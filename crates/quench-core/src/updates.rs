@@ -14,7 +14,7 @@ mod cache;
 #[cfg(windows)]
 mod installed;
 #[cfg(windows)]
-pub use installed::confirm_installed_update_after_relaunch;
+pub use installed::{ArmedUpdate, PreparedUpdate, confirm_installed_update_after_relaunch};
 mod transfer;
 #[cfg(test)]
 use cache::inspect_with_client;
@@ -811,6 +811,13 @@ pub fn reveal_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreErr
     launched
         .map(|_| ())
         .map_err(|e| update_error(format!("failed to reveal update package: {e}")))
+}
+
+/// Verify and pin the official update while the desktop is running.
+/// Preparing a token does not grant permission to exit or modify anything.
+#[cfg(windows)]
+pub fn prepare_downloaded_update(update: &DownloadedUpdate) -> Result<PreparedUpdate, CoreError> {
+    installed::prepare(update)
 }
 
 /// Starts silent Setup only for an exact, confirmed, compatible Windows installation.

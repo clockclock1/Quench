@@ -76,7 +76,7 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
     for (case, selector, allowed) in [
         (
             Case { busy: true, ..base },
-            "settings-update-action-UpdateGetPackage",
+            "settings-update-action-UpdateInstall",
             true,
         ),
         (
@@ -85,7 +85,24 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
                 busy: true,
                 ..base
             },
+            "settings-update-action-UpdateResumeInstall",
+            true,
+        ),
+        (
+            Case {
+                paused: true,
+                supported: false,
+                ..base
+            },
             "settings-update-action-UpdateResume",
+            true,
+        ),
+        (
+            Case {
+                supported: false,
+                ..base
+            },
+            "settings-update-action-UpdateGetPackage",
             true,
         ),
         (

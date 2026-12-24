@@ -795,6 +795,8 @@ pub struct AppState {
     request_context_key: Option<(TurnId, u64)>,
     /// Context window assumed for this session's model.
     pub context_window_tokens: u32,
+    /// The picker may change while this turn still reports usage against the previous model.
+    next_model_budget: Option<(String, u32)>,
     /// Characters produced since the last usage report, for the live context gauge.
     pub estimated_context_chars: usize,
     /// Whether the last turn failed; shown as an error badge in the sidebar.
@@ -865,6 +867,7 @@ impl AppState {
             request_context: None,
             request_context_key: None,
             context_window_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            next_model_budget: None,
             estimated_context_chars: 0,
             has_error: false,
             locale: LanguageSetting::Auto.resolve(),
@@ -1692,6 +1695,16 @@ impl AppState {
         !matches!(self.agent_state, AgentState::Idle)
     }
 
+    fn configure_next_model(&mut self, model: String, budget: u32) {
+        if self.is_busy() {
+            self.next_model_budget = Some((model, budget));
+        } else {
+            self.next_model_budget = None;
+            self.model = model;
+            self.context_window_tokens = budget;
+        }
+    }
+
     pub(crate) fn supplement_target(&self) -> Option<TurnId> {
         let id = self.live_turn_id?;
         (matches!(
@@ -1923,6 +1936,9 @@ impl AppState {
                 self.agent_state = state;
                 if state == AgentState::Idle {
                     self.live_turn_id = None;
+                    if let Some((model, budget)) = self.next_model_budget.take() {
+                        self.configure_next_model(model, budget);
+                    }
                 }
                 if thinking {
                     self.has_error = false;
@@ -4875,6 +4891,8 @@ pub struct WorkbenchState {
     /// Active approval permission policy (`Ask`, `AcceptEdits`, or `Auto`).
     pub permission_mode: PermissionMode,
     pending_execution_saves: HashMap<SessionId, u64>,
+    /// A failed or unconfirmed in-flight change must never drain queued work under the old mode.
+    queued_permission_holds: HashMap<SessionId, u64>,
     /// Whether the composer's agent mode picker popover is open.
     pub mode_menu_open: bool,
     /// Whether the composer's permission policy picker popover is open.
@@ -5194,6 +5212,7 @@ impl WorkbenchState {
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
             pending_execution_saves: HashMap::new(),
+            queued_permission_holds: HashMap::new(),
             mode_menu_open: false,
             settings_search: String::new(),
             provider_editor_open: false,
@@ -5392,8 +5411,22 @@ impl WorkbenchState {
 
     pub(crate) fn can_install_silently(&self, asset: &quench_core::ReleaseAsset) -> bool {
         self.update_silent_supported
+            && self.is_current_update(asset)
+            && self.latest_release.as_ref().is_some_and(|release| {
+                release.tag_name.trim_start_matches('v') == "0.17.0"
+                    || quench_core::is_newer_version("0.17.0", &release.tag_name)
+            })
             && asset.name.to_ascii_lowercase().ends_with(".exe")
             && crate::update_handoff::needs_exit(std::path::Path::new(&asset.name), cfg!(windows))
+    }
+
+    /// These live inputs are not restored by the installed app's automatic restart.
+    pub(crate) fn update_has_unsent_work(&self) -> bool {
+        self.draft_texts.values().any(|draft| !draft.is_empty())
+            || self.queued_prompts.values().any(|queue| !queue.is_empty())
+            || self.attached_files.values().any(|files| !files.is_empty())
+            || !self.pending_supplement_drafts.is_empty()
+            || !self.pending_execution_saves.is_empty()
     }
 
     pub(crate) fn is_current_update(&self, asset: &quench_core::ReleaseAsset) -> bool {
@@ -5835,6 +5868,9 @@ impl WorkbenchState {
     /// permission into the UI, or copy it into the next runtime configuration.
     pub fn set_agent_mode(&mut self, mode: AgentMode) -> Option<BridgeCommand> {
         self.mode_menu_open = false;
+        if self.active_state().is_some_and(AppState::is_busy) {
+            return None;
+        }
         self.request_execution_modes(mode, self.permission_mode)
     }
 
@@ -5851,7 +5887,7 @@ impl WorkbenchState {
         agent_mode: AgentMode,
         permission_mode: PermissionMode,
     ) -> Option<BridgeCommand> {
-        if self.active_state().is_some_and(AppState::is_busy) || self.execution_save_pending() {
+        if self.execution_save_pending() {
             return None;
         }
         let meta = self.active_meta()?;
@@ -5862,6 +5898,12 @@ impl WorkbenchState {
         );
         self.pending_execution_saves
             .insert(session_id.clone(), revision);
+        if self.active_state().is_some_and(AppState::is_busy)
+            || self.queued_permission_holds.contains_key(&session_id)
+        {
+            self.queued_permission_holds
+                .insert(session_id.clone(), revision);
+        }
         Some(BridgeCommand::UpdateSessionModes {
             session_id,
             workspace,
@@ -5892,6 +5934,12 @@ impl WorkbenchState {
             expected_revision: revision,
             mode,
         })
+    }
+
+    pub(crate) fn queue_waited_for_execution_save(&self, meta: &SessionMeta) -> bool {
+        self.queued_permission_holds
+            .get(&meta.id)
+            .is_some_and(|&revision| meta.execution_revision == revision.saturating_add(1))
     }
 
     pub(crate) fn execution_save_pending(&self) -> bool {
@@ -6196,6 +6244,9 @@ impl WorkbenchState {
         }
         queue[index].delivery = QueuedDelivery::Queued;
         queue[..=index].rotate_right(1);
+        if let Some(session) = &self.active_session_id {
+            self.queued_permission_holds.remove(session);
+        }
         true
     }
 
@@ -7866,18 +7917,15 @@ impl WorkbenchState {
         let profile = choice
             .as_ref()
             .and_then(|c| self.settings.profiles.iter().find(|p| p.id == c.profile_id));
-        if let Some(choice) = choice
-            && meta.is_some_and(|m| m.model_selection.is_some())
-        {
-            state.model = choice.model;
-        }
-        if let Some(profile) = profile.or_else(|| self.settings.active_profile()) {
-            state.context_window_tokens = self
-                .settings
-                .resolved_model_context_window(profile, &state.model);
-        } else {
-            state.context_window_tokens = self.active_context_window_tokens;
-        }
+        let model = choice
+            .filter(|_| meta.is_some_and(|m| m.model_selection.is_some()))
+            .map_or_else(|| state.model.clone(), |c| c.model);
+        let budget = profile
+            .or_else(|| self.settings.active_profile())
+            .map_or(self.active_context_window_tokens, |p| {
+                self.settings.resolved_model_context_window(p, &model)
+            });
+        state.configure_next_model(model, budget);
     }
 
     /// Usage ratio of the active session's context window.
@@ -7971,10 +8019,11 @@ impl WorkbenchState {
                 .as_ref()
                 .and_then(|c| self.settings.profiles.iter().find(|p| p.id == c.profile_id))
                 .unwrap_or(&profile);
-            state.model = choice.map_or_else(|| selected.model.clone(), |c| c.model);
-            state.context_window_tokens = self
+            let model = choice.map_or_else(|| selected.model.clone(), |c| c.model);
+            let budget = self
                 .settings
-                .resolved_model_context_window(selected, &state.model);
+                .resolved_model_context_window(selected, &model);
+            state.configure_next_model(model, budget);
             state.locale = self.locale;
         }
     }
@@ -8112,6 +8161,11 @@ impl WorkbenchState {
 
     /// Reduces one bridge event, keeping background sessions out of the active timeline.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent) -> WorkbenchEffect {
+        if let BridgeEvent::SessionExecutionSaved { meta } = &event
+            && self.queue_waited_for_execution_save(meta)
+        {
+            self.queued_permission_holds.remove(&meta.id);
+        }
         match event {
             BridgeEvent::BrowserScoped {
                 owner,
@@ -8352,6 +8406,7 @@ impl WorkbenchState {
                     .retain(|(owner, _, _), _| owner != &session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.cancel_execution_save(&session_id);
+                self.queued_permission_holds.remove(&session_id);
                 self.session_drawer_tabs.remove(&session_id);
                 self.session_open_tools.remove(&session_id);
                 self.settings
@@ -8898,8 +8953,7 @@ impl WorkbenchState {
                 context_window_tokens,
             } => {
                 if let Some(state) = self.states.get_mut(&session_id) {
-                    state.model = model.clone();
-                    state.context_window_tokens = context_window_tokens;
+                    state.configure_next_model(model.clone(), context_window_tokens);
                 }
                 if let Some(meta) = self.sessions.iter_mut().find(|meta| meta.id == session_id) {
                     meta.model = model;
@@ -9351,7 +9405,10 @@ impl WorkbenchState {
     }
 
     pub(crate) fn next_queued_command(&mut self, id: &SessionId) -> Option<BridgeCommand> {
-        if self.states.get(id)?.is_busy() {
+        if self.states.get(id)?.is_busy()
+            || self.pending_execution_saves.contains_key(id)
+            || self.queued_permission_holds.contains_key(id)
+        {
             return None;
         }
         let item = self.pop_next_queued_prompt(id)?;
@@ -9691,6 +9748,40 @@ mod tests {
             work.update_download_bytes.is_none(),
             "another version's bytes are never displayed"
         );
+    }
+
+    #[test]
+    fn update_idle_guard_preserves_parked_drafts_and_attachments() {
+        let mut work = WorkbenchState::new("test", "test");
+        let id = SessionId::generate();
+        assert!(!work.update_has_unsent_work());
+        work.draft_texts
+            .insert(id.clone(), "unsent elsewhere".into());
+        assert!(work.update_has_unsent_work());
+        work.draft_texts.clear();
+        work.attached_files.insert(id, vec!["fixture.txt".into()]);
+        assert!(work.update_has_unsent_work());
+        work.attached_files.clear();
+        assert!(!work.update_has_unsent_work());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_handshake_requires_current_verified_protocol_release() {
+        let mut work = WorkbenchState::new("test", "test");
+        let mut release = updater_release_fixture(true);
+        release.assets[0].name = release.assets[0].name.replace(".zip", ".exe");
+        let asset = release.assets[0].clone();
+        work.update_silent_supported = true;
+        release.tag_name = "v0.16.0".into();
+        work.latest_release = Some(release.clone());
+        assert!(!work.can_install_silently(&asset));
+        release.tag_name = "v0.17.0".into();
+        work.latest_release = Some(release.clone());
+        assert!(work.can_install_silently(&asset));
+        release.verified_metadata = false;
+        work.latest_release = Some(release);
+        assert!(!work.can_install_silently(&asset));
     }
 
     #[test]
@@ -11777,6 +11868,52 @@ mod workbench_tests {
             model: model.to_string(),
             api_key: "sk-test-secret".to_string(),
             available_models: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn queued_prompt_survives_idle_before_permission_save_and_failure() {
+        for success in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let mut meta = SessionMeta::new(SessionId::generate(), "A", root.path(), "fixture");
+            let id = meta.id.clone();
+            let mut w = WorkbenchState::new(root.path(), "fixture");
+            w.apply_bridge_event(BridgeEvent::SessionOpened {
+                meta: meta.clone(),
+                records: vec![],
+            });
+            w.apply_bridge_event(BridgeEvent::Agent {
+                session_id: id.clone(),
+                event: AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                },
+            });
+            let queued = w.enqueue_prompt("next".into(), vec![]).unwrap();
+            assert!(w.set_permission_mode(PermissionMode::AcceptEdits).is_some());
+            w.apply_bridge_event(BridgeEvent::Agent {
+                session_id: id.clone(),
+                event: AgentEvent::StateChanged {
+                    state: AgentState::Idle,
+                },
+            });
+            assert!(w.next_queued_command(&id).is_none());
+            assert_eq!(w.active_queued_prompts()[0].id, queued);
+            if success {
+                let mut execution = quench_core::session::SessionExecution::bind(&meta).unwrap();
+                execution.permission_mode = PermissionMode::AcceptEdits;
+                meta.execution = Some(execution);
+                meta.execution_revision += 1;
+                w.apply_bridge_event(BridgeEvent::SessionExecutionSaved { meta });
+            } else {
+                w.apply_bridge_event(BridgeEvent::Error {
+                    session_id: Some(id.clone()),
+                    message: "save failed".into(),
+                });
+                assert!(w.next_queued_command(&id).is_none());
+                assert!(w.prioritize_queued_prompt(queued));
+            }
+            assert!(w.next_queued_command(&id).is_some());
+            assert!(w.next_queued_command(&id).is_none());
         }
     }
 

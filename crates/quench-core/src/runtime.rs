@@ -268,6 +268,8 @@ struct TurnRunner {
     metrics: TurnMetrics,
     cancel: CancellationToken,
     config: Arc<AgentConfig>,
+    // Only permission_mode can change in this snapshot during an accepted turn.
+    permission_config: tokio::sync::watch::Receiver<Arc<AgentConfig>>,
     /// System prompt composed once at turn start (built-in mode + custom mode + project files).
     system_prompt: String,
     /// Tool names approved for the whole session via [`ApprovalDecision::ApproveForSession`].
@@ -1009,7 +1011,8 @@ impl TurnRunner {
                                 );
                             }
                             if !tool_calls.is_empty() {
-                                let full_auto = self.config.permission_mode == PermissionMode::Auto;
+                                let policy = self.permission_config.borrow().clone();
+                                let full_auto = policy.permission_mode == PermissionMode::Auto;
                                 let proposals = if full_auto {
                                     // Full-auto never gates a corrected proposal on review.
                                     reviewable_proposals(&tool_calls, &request).unwrap_or_default()
@@ -1028,6 +1031,7 @@ impl TurnRunner {
                                 };
                                 if !self
                                     .regenerated_public_searches_are_covered(
+                                        &policy,
                                         &tool_calls,
                                         &workspace,
                                     )
@@ -1697,7 +1701,7 @@ impl TurnRunner {
                 }
                 let auto_exec = (self.config.goal_auto_approve
                     && self.config.agent_mode == AgentMode::Goal)
-                    || self.config.permission_mode == PermissionMode::Auto
+                    || self.permission_config.borrow().permission_mode == PermissionMode::Auto
                     || forced_allow
                     || session_granted;
                 if auto_exec {
@@ -1732,7 +1736,7 @@ impl TurnRunner {
                     && self.config.agent_mode == AgentMode::Goal)
                     || forced_allow
                     || matches!(
-                        self.config.permission_mode,
+                        self.permission_config.borrow().permission_mode,
                         PermissionMode::AcceptEdits | PermissionMode::Auto
                     );
                 if auto_edit {
@@ -1920,6 +1924,7 @@ impl TurnRunner {
 }
 
 struct ActiveTurn {
+    permission_config: tokio::sync::watch::Sender<Arc<AgentConfig>>,
     supplements: Arc<StdMutex<SupplementInbox>>,
     accepts_images: bool,
     turn_id: TurnId,
@@ -2356,6 +2361,14 @@ impl AgentRuntime {
                 }
             }
             UserCommand::CompactConversation => self.compact_now().await,
+            UserCommand::SetPermissionMode { mode } => {
+                self.config.permission_mode = mode;
+                if let Some(active) = &self.active {
+                    active.permission_config.send_modify(|snapshot| {
+                        Arc::make_mut(snapshot).permission_mode = mode;
+                    });
+                }
+            }
             UserCommand::ClearSessionApprovals => {
                 let cleared = self
                     .session_approvals
@@ -2610,6 +2623,8 @@ impl AgentRuntime {
         let supplements = Arc::new(StdMutex::new(SupplementInbox::default()));
         let mut turn_tools = crate::network_tools::bind(&self.tools, &self.config, false);
         let skill_catalog = self.config.bind_turn_skills(&mut turn_tools);
+        let config = Arc::new(self.config.clone());
+        let (permission_tx, permission_rx) = tokio::sync::watch::channel(config.clone());
         let runner = TurnRunner {
             checklist: self.checklist.clone(),
             web_request_scope,
@@ -2617,7 +2632,8 @@ impl AgentRuntime {
             turn_id,
             metrics: Default::default(),
             cancel: cancel.clone(),
-            config: Arc::new(self.config.clone()),
+            config,
+            permission_config: permission_rx.clone(),
             tools: Arc::new(turn_tools),
             llm: self.llm.clone(),
             conversation: self.conversation.clone(),
@@ -2635,11 +2651,15 @@ impl AgentRuntime {
         let task = tokio::spawn(async move {
             let parent = (runner.config.clone(), runner.llm.clone());
             crate::delegation::PARENT_TURN
-                .scope(parent, runner.run())
+                .scope(
+                    parent,
+                    crate::delegation::LIVE_PARENT_CONFIG.scope(permission_rx, runner.run()),
+                )
                 .await;
             let _ = done_tx.send(());
         });
         self.active = Some(ActiveTurn {
+            permission_config: permission_tx,
             supplements,
             accepts_images: self.config.allows_model_image_input(),
             turn_id,

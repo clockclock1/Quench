@@ -12,28 +12,8 @@ use tracing_subscriber::EnvFilter;
 fn main() -> anyhow::Result<()> {
     init_diagnostics();
     let result = start_workbench();
-    // The GUI runtime thread has already joined, session stores were flushed, the
-    // crash sentinel was marked clean and the tray is gone. Never launch on crash.
-    #[cfg(windows)]
-    if result.is_ok()
-        && let Some((package, locale)) = quench_ui::update_handoff::take_confirmed()
-        && let Err(error) = quench_core::launch_downloaded_update(&package)
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        use windows::core::{HSTRING, w};
-        tracing::warn!(%error,"confirmed update could not start after shutdown");
-        let message = HSTRING::from(format!(
-            "{}\n\n{}\n\n{}",
-            quench_ui::t(locale, quench_ui::TextKey::UpdateLaunchFallback),
-            package.file_path.display(),
-            error
-        ));
-        // No workbench remains to report this failure. Never automatically relaunch
-        // Setup (in particular after a cancelled UAC prompt) or bypass verification.
-        unsafe {
-            let _ = MessageBoxW(None, &message, w!("Quench"), MB_ICONERROR | MB_OK);
-        }
-    }
+    // An authorized updater is already waiting for this process before the
+    // ordinary workbench teardown. Never launch an installer a second time.
     if let Err(error) = &result {
         tracing::error!(error = %format_args!("{error:#}"), "quench-ui failed to start");
     }

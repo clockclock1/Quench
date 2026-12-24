@@ -143,8 +143,73 @@ fn args(scope: Scope, pid: u32) -> Vec<String> {
     .chain(Some(format!("/QUENCHWAITPID={pid}")))
     .collect()
 }
-pub(super) fn apply(package: &DownloadedUpdate) -> Result<(), CoreError> {
-    let _pin = verify_cached_update(package)?;
+/// A verified and pinned update, prepared independently of the UI teardown.
+pub struct PreparedUpdate {
+    package: DownloadedUpdate,
+    executable: PathBuf,
+    scope: Scope,
+    directory: PathBuf,
+    cache: PathBuf,
+    _package_pin: std::fs::File,
+    _directory_pin: Vec<std::fs::File>,
+    _cache_pin: Vec<std::fs::File>,
+}
+
+fn pin_directory(dir: &Path) -> Result<std::fs::File, CoreError> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut options = std::fs::OpenOptions::new();
+    // Deny moving the directory while the installer handoff is pending.
+    options.read(true).share_mode(3).custom_flags(0x0220_0000);
+    let handle = options
+        .open(dir)
+        .map_err(|error| update_error(format!("cannot pin update directory: {error}")))?;
+    let metadata = handle
+        .metadata()
+        .map_err(|error| update_error(error.to_string()))?;
+    if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(update_error(
+            "update directory must be a real directory, not a reparse point",
+        ));
+    }
+    Ok(handle)
+}
+
+fn pin_directory_chain(dir: &Path) -> Result<Vec<std::fs::File>, CoreError> {
+    if !dir.is_absolute() {
+        return Err(update_error("update directory must be absolute"));
+    }
+    // Pin parent-to-child before opening any package. A verified leaf handle by
+    // itself would not protect a replaceable ancestor from pathname redirection.
+    let ancestors: Vec<_> = dir.ancestors().collect();
+    ancestors.into_iter().rev().map(pin_directory).collect()
+}
+
+fn win32_directory(path: &Path) -> Result<PathBuf, CoreError> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::{Component, Prefix};
+    // Inno expects a normal absolute local drive path, not NT/UNC device syntax.
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) if path.is_absolute() => match prefix.kind() {
+            Prefix::Disk(_) => Ok(path.to_owned()),
+            Prefix::VerbatimDisk(_) => {
+                let units: Vec<_> = path.as_os_str().encode_wide().collect();
+                Ok(PathBuf::from(OsString::from_wide(&units[4..])))
+            }
+            _ => Err(update_error(
+                "silent updates require a local drive installation",
+            )),
+        },
+        _ => Err(update_error("invalid Windows installation directory")),
+    }
+}
+
+pub(super) fn prepare(package: &DownloadedUpdate) -> Result<PreparedUpdate, CoreError> {
+    let package_parent = package
+        .file_path
+        .parent()
+        .ok_or_else(|| update_error("missing update directory"))?;
+    let cache_pin = pin_directory_chain(package_parent)?;
+    let package_pin = verify_cached_update(package)?;
     let exe = std::env::current_exe().map_err(|e| update_error(e.to_string()))?;
     let scope = current_scope(&exe).ok_or_else(|| {
         update_error(
@@ -171,11 +236,56 @@ pub(super) fn apply(package: &DownloadedUpdate) -> Result<(), CoreError> {
             "expected a newer official Setup package for this installation",
         ));
     }
-    // Keep this share-deny-write/delete handle pinned until the process has started.
-    cache::record(&dir, package, &exe)?;
-    spawn(&package.file_path, scope)?;
-    Ok(())
+    // Packages before the two-phase helper protocol cannot be safely armed while
+    // the desktop remains open: they may install if the user quits independently.
+    if is_newer_version(tag, "0.17.0") {
+        return Err(update_error(
+            "This release requires a manual install (older update protocol).",
+        ));
+    }
+    let directory = win32_directory(
+        exe.parent()
+            .ok_or_else(|| update_error("missing install directory"))?,
+    )?;
+    let directory_pin = pin_directory_chain(&directory)?;
+    if current_scope(&exe) != Some(scope) {
+        return Err(update_error(
+            "install location changed while preparing update",
+        ));
+    }
+    Ok(PreparedUpdate {
+        package: package.clone(),
+        executable: exe,
+        scope,
+        directory,
+        cache: dir,
+        _package_pin: package_pin,
+        _directory_pin: directory_pin,
+        _cache_pin: cache_pin,
+    })
 }
+
+mod handshake;
+pub use handshake::ArmedUpdate;
+
+impl PreparedUpdate {
+    /// Start the independent installer and await its readiness while the UI remains
+    /// running. A separate one-shot commit is necessary before the helper may change files.
+    pub fn start(self) -> Result<ArmedUpdate, CoreError> {
+        if std::env::current_exe().ok().as_ref() != Some(&self.executable)
+            || current_scope(&self.executable) != Some(self.scope)
+        {
+            return Err(update_error(
+                "install location changed; the update was not started",
+            ));
+        }
+        handshake::start(self)
+    }
+}
+pub(super) fn apply(package: &DownloadedUpdate) -> Result<(), CoreError> {
+    prepare(package)?.start()?.commit()
+}
+#[cfg(test)]
 fn spawn(path: &Path, scope: Scope) -> Result<(), CoreError> {
     retry_sharing(|| {
         std::process::Command::new(path)
@@ -269,6 +379,15 @@ mod tests {
         assert_eq!(scope(&exe, [Some(dir.clone()), Some(dir.clone())]), None);
         std::fs::write(dir.join("portable.txt"), []).unwrap();
         assert_eq!(scope(&exe, [Some(dir), None]), None);
+    }
+    #[test]
+    fn normalized_installer_directory_is_absolute_local_drive_only() {
+        assert_eq!(
+            win32_directory(Path::new(r"\\?\C:\Program Files\Quench")).unwrap(),
+            Path::new(r"C:\Program Files\Quench")
+        );
+        assert!(win32_directory(Path::new(r"\\server\share\Quench")).is_err());
+        assert!(win32_directory(Path::new(r"C:Quench")).is_err());
     }
     #[test]
     fn fixed_handoff_only_waits_no_exit_or_reboot_coercion() {

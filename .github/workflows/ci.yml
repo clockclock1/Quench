@@ -10,6 +10,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows-update-smoke:
+    name: Windows installer / real silent update
+    runs-on: windows-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and exercise the Inno installer in an isolated fixture
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Get-Command iscc -ErrorAction SilentlyContinue).Source
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC not available on hosted Windows runner" }
+          ./packaging/windows/test_silent_update.ps1 -Iscc $iscc
+
   core:
     name: core / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

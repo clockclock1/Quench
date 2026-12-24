@@ -16,43 +16,50 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// File extensions the composer offers in the attach dialog.
 pub(crate) const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
-/// Wraps raw image bytes in a `data:` URL.
-///
-/// Returns `None` when the image is larger than [`MAX_IMAGE_BYTES`], so callers can surface a
-/// notice instead of building a request the provider will reject.
-pub(crate) fn encode_image_data_url(mime: &str, bytes: &[u8]) -> Option<String> {
+/// Validate on a worker, never trusting the clipboard label or filename. Normalize
+/// BMP and single-frame GIF to a media type understood by all vision adapters.
+pub(crate) fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
+    use image::{AnimationDecoder as _, ImageFormat as F, ImageReader, Limits};
+    use std::io::Cursor;
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
-    let mime = normalize_mime(mime);
-    let encoded = BASE64.encode(bytes);
-    Some(format!("data:{mime};base64,{encoded}"))
-}
-
-/// Maps a file extension to the MIME type used in the `data:` URL.
-pub(crate) fn mime_for_extension(extension: &str) -> &'static str {
-    match extension
-        .trim_start_matches('.')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        _ => "image/png",
+    let format = image::guess_format(bytes).ok()?;
+    let mime = match format {
+        F::Png | F::Bmp | F::Gif => "image/png",
+        F::Jpeg => "image/jpeg",
+        F::WebP => "image/webp",
+        _ => return None,
+    };
+    let reader = || ImageReader::with_format(Cursor::new(bytes), format);
+    let (w, h) = reader().into_dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_777_216 {
+        return None;
     }
-}
-
-/// Falls back to PNG for an empty MIME type.
-fn normalize_mime(mime: &str) -> &str {
-    let trimmed = mime.trim();
-    if trimmed.is_empty() {
-        "image/png"
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    let mut source = reader();
+    source.limits(limits.clone());
+    let decoded = source.decode().ok()?;
+    let mut png = Cursor::new(Vec::new());
+    let data = if matches!(format, F::Bmp | F::Gif) {
+        if format == F::Gif {
+            use image::ImageDecoder as _;
+            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+            decoder.set_limits(limits).ok()?;
+            if decoder.into_frames().nth(1).is_some() {
+                return None;
+            }
+        }
+        decoded.write_to(&mut png, F::Png).ok()?;
+        if png.get_ref().len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        png.get_ref().as_slice()
     } else {
-        trimmed
-    }
+        bytes
+    };
+    Some(format!("data:{mime};base64,{}", BASE64.encode(data)))
 }
 
 /// Human-friendly size for the composer chip, e.g. `1.4 MB`.
@@ -116,19 +123,20 @@ pub(crate) fn prepare(
                         .read_to_end(&mut bytes)
                 })
                 .ok()
-                .and_then(|_| encode_image_data_url(mime_for_extension(&ext), &bytes));
+                .and_then(|_| encode_image_data_url(&bytes));
             if let Some(url) = url {
                 images.push(url)
             } else {
                 rejected = true
             }
         } else {
-            files.push(
-                path.strip_prefix(workspace)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
+            // Use the sandbox's canonical workspace spelling, not the path
+            // supplied by the picker (which may be absolute or use aliases).
+            if let Some(root) = &root {
+                files.push(root.display_path(&resolved));
+            } else {
+                rejected = true;
+            }
         }
     }
     (files, images, rejected)
@@ -138,39 +146,64 @@ pub(crate) fn prepare(
 mod tests {
     use super::*;
 
-    #[test]
-    fn encodes_png_bytes_as_a_data_url() {
-        let url = encode_image_data_url("image/png", &[0x89, b'P', b'N', b'G']).expect("encoded");
-        assert!(url.starts_with("data:image/png;base64,"), "got {url}");
-        assert!(url.ends_with("iVBORw=="), "got {url}");
+    fn sample(format: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 1)
+            .write_to(&mut out, format)
+            .unwrap();
+        out.into_inner()
     }
 
     #[test]
-    fn rejects_empty_and_oversized_images() {
-        assert!(encode_image_data_url("image/png", &[]).is_none());
-        let oversized = vec![0u8; MAX_IMAGE_BYTES + 1];
-        assert!(encode_image_data_url("image/png", &oversized).is_none());
-    }
-
-    #[test]
-    fn empty_mime_defaults_to_png() {
-        let url = encode_image_data_url("  ", &[1, 2, 3]).expect("encoded");
-        assert!(url.starts_with("data:image/png;base64,"), "got {url}");
-    }
-
-    #[test]
-    fn extension_mapping_covers_the_dialog_filter() {
-        assert_eq!(mime_for_extension("png"), "image/png");
-        assert_eq!(mime_for_extension(".JPG"), "image/jpeg");
-        assert_eq!(mime_for_extension("jpeg"), "image/jpeg");
-        assert_eq!(mime_for_extension("webp"), "image/webp");
-        assert_eq!(mime_for_extension("gif"), "image/gif");
-        assert_eq!(mime_for_extension("bmp"), "image/bmp");
-        for extension in IMAGE_EXTENSIONS {
-            assert!(!mime_for_extension(extension).is_empty());
+    fn preserves_real_bytes_and_normalizes_portable_formats() {
+        use image::ImageFormat::*;
+        for (format, mime) in [
+            (Png, "png"),
+            (Jpeg, "jpeg"),
+            (WebP, "webp"),
+            (Bmp, "png"),
+            (Gif, "png"),
+        ] {
+            let bytes = sample(format);
+            let url = encode_image_data_url(&bytes).unwrap();
+            let payload = url
+                .strip_prefix(&format!("data:image/{mime};base64,"))
+                .unwrap();
+            let decoded = BASE64.decode(payload).unwrap();
+            assert_eq!(image::load_from_memory(&decoded).unwrap().width(), 2);
+            if !matches!(format, Bmp | Gif) {
+                assert_eq!(decoded, bytes);
+            }
         }
     }
 
+    #[test]
+    fn rejects_fake_truncated_empty_or_oversized_input() {
+        for bytes in [
+            &[][..],
+            b"not an image",
+            b"GIF89a",
+            &sample(image::ImageFormat::Png)[..20],
+            &vec![0; MAX_IMAGE_BYTES + 1],
+        ] {
+            assert!(encode_image_data_url(bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn workspace_file_reference_never_falls_back_to_an_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(dir.path().join("other")).unwrap();
+        let file = workspace.join("note.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        let alias = dir.path().join("other").join("..").join("work");
+        let (files, images, rejected) = prepare(&alias, vec![file], false);
+        assert_eq!(files, ["note.txt"]);
+        assert!(images.is_empty());
+        assert!(!rejected);
+    }
     #[test]
     fn size_labels_stay_readable() {
         assert_eq!(image_size_label(512), "512 B");

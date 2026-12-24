@@ -123,10 +123,16 @@ tokio::task_local! {
     // A registry outlives a turn. Never use process-wide mutable model/policy state:
     // concurrent sessions and an in-flight turn can all have different providers.
     pub(crate) static PARENT_TURN: ParentTurn;
+    // Newly delegated work must not inherit a stale Auto grant.
+    pub(crate) static LIVE_PARENT_CONFIG: tokio::sync::watch::Receiver<Arc<AgentConfig>>;
 }
 
 pub(crate) fn active_turn() -> Option<ParentTurn> {
-    PARENT_TURN.try_with(Clone::clone).ok()
+    let (captured, provider) = PARENT_TURN.try_with(Clone::clone).ok()?;
+    let policy = LIVE_PARENT_CONFIG
+        .try_with(|live| live.borrow().clone())
+        .unwrap_or(captured);
+    Some((policy, provider))
 }
 
 pub(crate) struct Role<'a> {

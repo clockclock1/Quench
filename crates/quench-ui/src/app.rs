@@ -307,21 +307,6 @@ fn worktree_event_invalidates_diff(event: &BridgeEvent, active: Option<&SessionI
     }
 }
 
-/// MIME type of an image handed over by the OS clipboard.
-pub(crate) fn clipboard_image_mime(format: gpui_kit::ImageFormat) -> &'static str {
-    match format {
-        gpui_kit::ImageFormat::Png => "image/png",
-        gpui_kit::ImageFormat::Jpeg => "image/jpeg",
-        gpui_kit::ImageFormat::Webp => "image/webp",
-        gpui_kit::ImageFormat::Gif => "image/gif",
-        gpui_kit::ImageFormat::Bmp => "image/bmp",
-        gpui_kit::ImageFormat::Tiff => "image/tiff",
-        gpui_kit::ImageFormat::Svg => "image/svg+xml",
-        gpui_kit::ImageFormat::Ico => "image/x-icon",
-        gpui_kit::ImageFormat::Pnm => "image/x-portable-anymap",
-    }
-}
-
 /// A bridge call appended one row to the active timeline.
 const APPENDED: WorkbenchEffect = WorkbenchEffect {
     repaint: true,
@@ -645,11 +630,12 @@ pub struct QuenchApp {
     settings_focus: crate::views::settings::SettingsFocus,
     settings_error: Option<(SettingsTab, String)>,
     pending_file_prompt: Option<crate::bridge::FileChange>,
-    update_prompt_requested: bool,
-    update_prompt_open: bool,
+    requested_update: Option<quench_core::ReleaseAsset>,
+    update_launching: bool,
     /// Dropping this process-local one-package consent cancels the pending idle check.
     deferred_update: Option<Task<()>>,
     /// Keep dispatch paused until the preceding bridge field is dropped during teardown.
+    #[cfg(windows)]
     update_exit_lease: Option<tokio::sync::watch::Sender<()>>,
     /// Coalesce repeated X, Alt+F4 and tray quit requests into one confirmation.
     exit_confirmation: ExitConfirmation,
@@ -777,6 +763,8 @@ pub struct QuenchApp {
     /// Session currently awaiting a `TurnRewound` response so the failed turn can be auto-retried.
     manual_rerun: ManualRerun,
     image_drafts: std::collections::HashMap<SessionId, Vec<String>>,
+    attachment_jobs: std::collections::HashMap<SessionId, usize>,
+    attachment_pickers: usize,
     draft_owner: Option<SessionId>,
     sync_draft: bool,
     session_epoch: u64,
@@ -875,7 +863,7 @@ impl QuenchApp {
             &composer_reasoning_slider,
             window,
             |this: &mut Self, _, event: &SliderEvent, _window, cx| {
-                if !this.workbench.model_menu_open || this.composer_controls_blocked() {
+                if !this.workbench.model_menu_open || this.composer_model_blocked() {
                     return;
                 }
                 // The native range owns mouse capture, click, keyboard and
@@ -927,7 +915,8 @@ impl QuenchApp {
                 .update(cx, |app, cx| {
                     // Shortcut recording outranks everything: while a row is armed the next
                     // keystroke belongs to the recorder, never to the composer or the keymap.
-                    app.handle_shortcut_recording_key(&event.keystroke, window, cx)
+                    app.update_launching
+                        || app.handle_shortcut_recording_key(&event.keystroke, window, cx)
                         || app.handle_composer_picker_key(event, window, cx)
                         || app.handle_completion_key(event, window, cx)
                 })
@@ -1290,9 +1279,10 @@ impl QuenchApp {
             settings_focus: Default::default(),
             settings_error: None,
             pending_file_prompt: None,
-            update_prompt_requested: false,
-            update_prompt_open: false,
+            requested_update: None,
+            update_launching: false,
             deferred_update: None,
+            #[cfg(windows)]
             update_exit_lease: None,
             exit_confirmation: ExitConfirmation::default(),
             unavailable_workspace: None,
@@ -1383,6 +1373,8 @@ impl QuenchApp {
             pending_images: Vec::new(),
             manual_rerun: Default::default(),
             image_drafts: Default::default(),
+            attachment_jobs: Default::default(),
+            attachment_pickers: 0,
             draft_owner: None,
             sync_draft: false,
             session_epoch: 0,
@@ -1435,6 +1427,9 @@ impl QuenchApp {
             loop {
                 cx.background_executor().timer(delay).await;
                 let Ok(next) = this.update(cx, |app, cx| {
+                    if app.update_launching {
+                        return Duration::from_secs(30);
+                    }
                     let now = std::time::Instant::now();
                     if let Some(cmd) = app.workbench.begin_update_check(true, now) {
                         app.dispatch_update_operation(cmd, cx);
@@ -1487,6 +1482,8 @@ impl QuenchApp {
     /// Records that the kernel runtime went away.
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.pump = None;
+        self.requested_update = None;
+        self.update_launching = false;
         self.deferred_update = None;
         self.automatic_update_task = None;
         let locale = self.workbench.locale;
@@ -1582,11 +1579,6 @@ impl QuenchApp {
                 }
                 _ => {}
             }
-        }
-        if self.workbench.downloading_update
-            && matches!(&event, BridgeEvent::UpdateInstallerReady { asset,.. } if self.workbench.is_current_update(asset) && self.workbench.can_install_silently(asset))
-        {
-            self.update_prompt_requested = true;
         }
         if let BridgeEvent::ConnectionTestFinished { profile_id, .. } = &mut event
             && profile_id.starts_with("quench-setup-test:")
@@ -1794,12 +1786,18 @@ impl QuenchApp {
                 images,
                 rejected,
             } => {
+                if let Some(count) = self.attachment_jobs.get_mut(&session_id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.attachment_jobs.remove(&session_id);
+                    }
+                }
                 if self.workbench.session_meta(&session_id).is_none() {
                     return;
                 }
                 self.workbench.attach_files_for(session_id.clone(), files);
                 let active = self.workbench.active_session_id.as_ref() == Some(&session_id);
-                let unsupported = !images.is_empty() && !self.active_profile_accepts_images();
+                let unsupported = !images.is_empty() && !self.can_stage_images_for(&session_id);
                 let pending = if active {
                     &mut self.pending_images
                 } else {
@@ -2297,6 +2295,14 @@ impl QuenchApp {
                 Err(error) => self.workbench.skill_save_feedback = Some((false, error.clone())),
             }
         }
+        let resume_permission_queue = match &event {
+            BridgeEvent::SessionExecutionSaved { meta }
+                if self.workbench.queue_waited_for_execution_save(meta) =>
+            {
+                Some(meta.id.clone())
+            }
+            _ => None,
+        };
         let execution_result = match &event {
             BridgeEvent::SessionExecutionSaved { meta }
                 if self.execute_plan_after_save.as_ref() == Some(&meta.id)
@@ -2350,10 +2356,9 @@ impl QuenchApp {
             self.clear_provider_setup_draft();
         }
         let preview_scope_changed = self.workbench.sync_preview_scope();
-        if self.composer_controls_blocked()
-            && (self.workbench.model_menu_open
-                || self.workbench.permission_menu_open
-                || self.workbench.mode_menu_open)
+        if (self.workbench.model_menu_open && self.composer_model_blocked())
+            || (self.workbench.mode_menu_open && self.composer_controls_blocked())
+            || (self.workbench.permission_menu_open && self.composer_permission_blocked())
         {
             self.workbench.close_all_composer_popovers();
         }
@@ -2368,6 +2373,15 @@ impl QuenchApp {
             self.pending_memory_sync = true;
         }
         self.sync_draft_owner(cx);
+        if let Some(id) = resume_permission_queue
+            && self
+                .workbench
+                .states
+                .get(&id)
+                .is_some_and(|state| !state.is_busy())
+        {
+            self.run_next_queued_for(id, cx);
+        }
         if let Some((id, was_busy)) = activity {
             let busy = self.workbench.states.get(&id).is_some_and(|s| s.is_busy());
             if was_busy && !busy {
@@ -2669,6 +2683,10 @@ impl QuenchApp {
             }
             return;
         };
+        let attachment_owner = match &command {
+            BridgeCommand::PrepareAttachments { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
         if let Err(error) = bridge.send(command) {
             if let Some((id, ticket)) = retry_owner {
                 self.manual_rerun
@@ -2680,6 +2698,9 @@ impl QuenchApp {
             if let Some(state) = self.workbench.active_state_mut() {
                 state.push_notice(NoticeLevel::Error, error);
             }
+        } else if let Some(owner) = attachment_owner {
+            *self.attachment_jobs.entry(owner).or_default() += 1;
+            _cx.notify();
         }
     }
 
@@ -2970,31 +2991,6 @@ impl QuenchApp {
         }
     }
 
-    /// Attaches one image (`data:` URL) to the next message.
-    ///
-    /// Refuses images when the active provider cannot read them, so the composer never stages a
-    /// payload the model would ignore.
-    pub(crate) fn attach_image(&mut self, data_url: String, cx: &mut Context<Self>) {
-        if !self.active_profile_accepts_images() {
-            self.notify_error(crate::i18n::TextKey::AttachImageUnsupported, cx);
-            return;
-        }
-        if self.pending_images.len() >= MAX_PENDING_IMAGES {
-            return;
-        }
-        self.pending_images.push(data_url);
-        cx.notify();
-    }
-
-    /// Drops every pending image without sending.
-    pub(crate) fn clear_pending_images(&mut self, cx: &mut Context<Self>) {
-        if self.pending_images.is_empty() {
-            return;
-        }
-        self.pending_images.clear();
-        cx.notify();
-    }
-
     /// Whether the exact model selected by this session can consume image input.
     pub(crate) fn active_profile_accepts_images(&self) -> bool {
         match self.workbench.composer_settings().active_profile() {
@@ -3007,28 +3003,107 @@ impl QuenchApp {
         }
     }
 
-    /// Attaches an image already sitting on the clipboard, if there is one.
-    ///
-    /// Returns `true` when an image was consumed, so the composer can skip the normal text paste.
+    /// A busy conversation may supplement its pinned model or queue for the next
+    /// one. Resolve the exact destination at send time (runtime receipt for supplements).
+    pub(crate) fn attachments_loading(&self) -> bool {
+        self.workbench
+            .active_session_id
+            .as_ref()
+            .is_some_and(|id| self.attachment_jobs.contains_key(id))
+    }
+
+    fn can_stage_images_for(&self, id: &SessionId) -> bool {
+        self.workbench.states.get(id).is_some_and(|s| s.is_busy())
+            || self.session_accepts_images(id)
+    }
+
+    fn session_accepts_images(&self, id: &SessionId) -> bool {
+        if self.workbench.active_session_id.as_ref() == Some(id) {
+            return self.active_profile_accepts_images();
+        }
+        let settings = &self.workbench.settings;
+        self.workbench
+            .session_meta(id)
+            .and_then(|meta| {
+                quench_core::session_model::SessionModel::resolve(
+                    settings,
+                    meta.model_selection.as_ref(),
+                    &meta.model,
+                )
+            })
+            .and_then(|choice| {
+                settings
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == choice.profile_id)
+                    .map(|p| settings.resolved_model_supports_vision(p, &choice.model))
+            })
+            .unwrap_or(true)
+    }
+
+    /// Consume image clipboard entries, even invalid ones, so a failed upload
+    /// cannot quietly fall back to pasting unrelated clipboard text.
     pub(crate) fn attach_clipboard_image(&mut self, cx: &mut Context<Self>) -> bool {
-        use gpui_kit::ClipboardEntry;
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let found = item.entries.into_iter().find_map(|entry| match entry {
-            ClipboardEntry::Image(image) => {
-                let mime = clipboard_image_mime(image.format);
-                crate::attachments::encode_image_data_url(mime, &image.bytes)
-            }
-            _ => None,
-        });
-        match found {
-            Some(data_url) => {
-                self.attach_image(data_url, cx);
-                true
-            }
-            None => false,
+        self.attach_clipboard_item(&item, cx)
+    }
+
+    fn attach_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::ClipboardEntry;
+        let Some(session_id) = self.workbench.active_session_id.clone() else {
+            return false;
+        };
+        let mut entries = item
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(image.clone()),
+                _ => None,
+            })
+            .peekable();
+        if entries.peek().is_none() {
+            return false;
         }
+        if !self.can_stage_images_for(&session_id) {
+            self.notify_error(TextKey::AttachImageUnsupported, cx);
+            return true;
+        }
+        let available = MAX_PENDING_IMAGES.saturating_sub(self.pending_images.len());
+        if available == 0 {
+            self.notify_error(TextKey::AttachImageLimitReached, cx);
+            return true;
+        }
+        let batch: Vec<_> = entries.by_ref().take(available).collect();
+        let overflow = entries.next().is_some();
+        *self.attachment_jobs.entry(session_id.clone()).or_default() += 1;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let count = batch.len();
+            let urls: Vec<_> = batch
+                .into_iter()
+                .filter_map(|image| crate::attachments::encode_image_data_url(&image.bytes))
+                .collect();
+            let rejected = overflow || urls.len() != count;
+            (urls, rejected)
+        });
+        cx.spawn(async move |this, cx| {
+            let (images, rejected) = job.await;
+            let _ = this.update(cx, |app, cx| {
+                app.apply_bridge_event(
+                    BridgeEvent::AttachmentsReady {
+                        session_id,
+                        files: vec![],
+                        images,
+                        rejected,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+        true
     }
 
     /// Opens a file dialog and attaches every picked image.
@@ -3066,9 +3141,12 @@ impl QuenchApp {
             multiple: true,
             prompt: Some(t(self.workbench.locale, label).into()),
         });
+        self.attachment_pickers += 1;
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await {
-                let _ = this.update(cx, |app, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |app, cx| {
+                app.attachment_pickers = app.attachment_pickers.saturating_sub(1);
+                if let Ok(Ok(Some(paths))) = result {
                     app.dispatch(
                         BridgeCommand::PrepareAttachments {
                             session_id,
@@ -3078,8 +3156,9 @@ impl QuenchApp {
                         },
                         cx,
                     );
-                });
-            }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -3200,7 +3279,7 @@ impl QuenchApp {
 
     /// Switches permission mode for the composer and the active session.
     fn choose_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
-        if self.composer_controls_blocked() || self.workbench.agent_mode == AgentMode::Goal {
+        if self.composer_permission_blocked() {
             return;
         }
         let command = self.workbench.set_permission_mode(mode);
@@ -3311,7 +3390,10 @@ impl QuenchApp {
         ) {
             return;
         }
-        if !item.images.is_empty() && !self.active_profile_accepts_images() {
+        if !item.images.is_empty()
+            && !self.workbench.active_state().is_some_and(|s| s.is_busy())
+            && !self.active_profile_accepts_images()
+        {
             self.notify_error(TextKey::AttachImageUnsupported, cx);
             return;
         }
@@ -3370,7 +3452,7 @@ impl QuenchApp {
                     .find(|p| p.delivery == crate::state::QueuedDelivery::Queued)
             })
             .is_some_and(|item| !item.images.is_empty())
-            && !self.active_profile_accepts_images()
+            && !self.session_accepts_images(&session_id)
         {
             if active {
                 self.notify_error(TextKey::AttachImageUnsupported, cx);
@@ -3435,7 +3517,7 @@ impl QuenchApp {
                     if has_image {
                         return weak
                             .update(cx, |app, cx| {
-                                if app.attach_clipboard_image(cx) {
+                                if app.attach_clipboard_item(item, cx) {
                                     cx.notify();
                                     true
                                 } else {
@@ -3471,13 +3553,30 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| app.detach_file(path, cx));
                 }
             })),
-            clear_images: Some(callback(weak.clone(), |app, _window, cx| {
-                app.clear_pending_images(cx)
+            remove_image: Some(Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |index, _, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) && index < app.pending_images.len() {
+                            app.pending_images.remove(index);
+                            cx.notify();
+                        }
+                    });
+                }
             })),
-            preview_image: Some(callback(weak.clone(), |app, _window, cx| {
-                if let Some(first) = app.pending_images.first().cloned() {
-                    app.workbench.lightbox_image = Some(first);
-                    cx.notify();
+            preview_image: Some(Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |index, _, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app)
+                            && let Some(url) = app.pending_images.get(index)
+                        {
+                            app.workbench.lightbox_image = Some(url.clone());
+                            cx.notify();
+                        }
+                    });
                 }
             })),
             toggle_mode_menu: Some(callback(weak.clone(), |app, window, cx| {
@@ -4096,8 +4195,14 @@ impl QuenchApp {
                 .is_some_and(|session| session.is_busy())
     }
 
+    fn composer_model_blocked(&self) -> bool {
+        self.session_preview_pending()
+            || self.workbench.active_meta().is_none()
+            || self.workbench.execution_save_pending()
+    }
+
     fn toggle_composer_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer_controls_blocked() {
+        if self.composer_model_blocked() {
             return;
         }
         self.workbench.toggle_model_menu();
@@ -4167,8 +4272,14 @@ impl QuenchApp {
         true
     }
 
+    fn composer_permission_blocked(&self) -> bool {
+        self.workbench.active_meta().is_none()
+            || self.workbench.execution_save_pending()
+            || self.workbench.agent_mode == AgentMode::Goal
+    }
+
     fn toggle_composer_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.composer_controls_blocked() || self.workbench.agent_mode == AgentMode::Goal {
+        if self.composer_permission_blocked() {
             return;
         }
         self.workbench.toggle_permission_menu();
@@ -4190,7 +4301,7 @@ impl QuenchApp {
         choice: crate::views::composer::ComposerModelChoice,
         cx: &mut Context<Self>,
     ) {
-        if self.composer_controls_blocked()
+        if self.composer_model_blocked()
             || self.composer_model_save.is_some()
             || (choice.selected && !self.workbench.needs_session_model_choice())
         {
@@ -4378,7 +4489,8 @@ impl QuenchApp {
         // Native input modifiers can insert a newline rather than emit PressEnter. Intercept
         // this chord ahead of the keymap, only in a focused running composer's own input.
         if busy && crate::views::composer::is_supplement_chord(keystroke) {
-            if completion.is_open()
+            if self.attachments_loading()
+                || completion.is_open()
                 || self.workbench.settings_onboarding
                 || self.workbench.execution_save_pending()
                 || self.workbench.settings_open
@@ -4395,10 +4507,7 @@ impl QuenchApp {
             ) {
                 return true;
             }
-            if !self.pending_images.is_empty() && !self.active_profile_accepts_images() {
-                self.notify_error(TextKey::AttachImageUnsupported, cx);
-                return true;
-            }
+            // The active turn, not the next-turn picker, validates supplement images.
             if let Some(command) = self
                 .workbench
                 .begin_draft_supplement(&draft, &self.pending_images)
@@ -5552,7 +5661,7 @@ impl QuenchApp {
 
     /// Switches reasoning effort level for the active session and persists it.
     fn choose_thinking_level(&mut self, level: ThinkingLevel, cx: &mut Context<Self>) {
-        if self.composer_controls_blocked()
+        if self.composer_model_blocked()
             || self.composer_model_save.is_some()
             || level == self.workbench.thinking_level
             || !crate::views::composer::composer_thinking_levels(self.workbench.composer_settings())
@@ -6523,6 +6632,9 @@ impl QuenchApp {
 
     /// Called only for a real exit. The Windows tray subclass handles hide before this hook.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.update_launching {
+            return false;
+        }
         match self.exit_confirmation.request(
             self.workbench.exit_interrupts_tasks()
                 || self
@@ -6578,117 +6690,29 @@ impl QuenchApp {
                 .is_some_and(TokioAgentBridge::has_active_workers)
     }
 
-    /// Verification only makes the package available. Recheck the release and running
-    /// tasks again when the user answers: a scheduled run may have started in the meantime.
-    fn show_update_install_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.update_prompt_open {
-            return true;
-        }
-        if !std::mem::take(&mut self.update_prompt_requested) || self.deferred_update.is_some() {
-            return false;
-        }
-        let Some((asset, package)) = self.workbench.staged_update.clone() else {
-            return false;
+    /// Consent is scoped to an explicit user request for this verified release.
+    fn advance_requested_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(asset) = self.requested_update.clone() else {
+            return;
         };
         if !self.workbench.is_current_update(&asset) || !self.workbench.can_install_silently(&asset)
         {
-            return false;
+            self.requested_update = None;
+            return;
         }
-        let locale = self.workbench.locale;
-        let busy = self.install_would_interrupt();
-        let mut buttons = vec![gpui_kit::PromptButton::cancel(t(
-            locale,
-            TextKey::UpdateLater,
-        ))];
-        buttons.push(gpui_kit::PromptButton::new(t(
-            locale,
-            if busy {
-                TextKey::UpdateWhenIdle
-            } else {
-                TextKey::UpdateExitInstall
-            },
-        )));
-        self.update_prompt_open = true;
-        let detail = format!(
-            "{}\n\n{}",
-            t(
-                locale,
-                if busy {
-                    TextKey::UpdateInstallBusy
-                } else {
-                    TextKey::UpdateInstallReady
-                }
-            ),
-            package.file_path.display()
-        );
-        let answer = window.prompt(
-            gpui_kit::PromptLevel::Info,
-            t(locale, TextKey::UpdatesTitle),
-            Some(&detail),
-            &buttons,
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await.ok();
-            if busy && answer == Some(1) {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    app.update_prompt_open = false;
-                    if app.matches_update(&asset, &package) {
-                        app.defer_confirmed_install(asset, package, window, cx);
-                    }
-                    cx.notify();
-                });
-                return;
-            }
-            let guard = if !busy && answer == Some(1) {
-                this.update(cx, |app, _| {
-                    app.bridge
-                        .as_ref()
-                        .and_then(TokioAgentBridge::request_update_exit_guard)
-                })
-                .ok()
-                .flatten()
-            } else {
-                None
-            };
-            // Arm nothing while we wait. Closing, cancelling, or losing the window drops
-            // this lease; backend failure is treated as busy, never as consent to exit.
-            let lease = if let Some(guard) = guard {
-                guard.wait().await
-            } else {
-                None
-            };
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.update_prompt_open = false;
-                if !busy
-                    && answer == Some(1)
-                    && app.workbench.is_current_update(&asset)
-                    && app.workbench.can_install_silently(&asset)
-                    && app
-                        .workbench
-                        .staged_update
-                        .as_ref()
-                        .is_some_and(|(a, p)| a == &asset && p == &package)
-                {
-                    let busy_now = lease.is_none() || app.install_would_interrupt();
-                    if crate::update_handoff::confirm(answer, busy_now, package, locale) {
-                        app.update_exit_lease = lease;
-                        // Bypass hide-to-tray; use ordinary window and runtime teardown.
-                        app.finish_window_placement(window, cx);
-                        window.remove_window();
-                        cx.quit();
-                    } else if busy_now {
-                        app.workbench.update_download_feedback =
-                            Some((false, t(locale, TextKey::UpdateInstallBusy).to_owned()));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        true
+        if self.workbench.downloading_update {
+            return;
+        }
+        self.requested_update = None;
+        let Some((staged, package)) = self.workbench.staged_update.clone() else {
+            return;
+        };
+        if staged == asset && self.deferred_update.is_none() {
+            self.defer_confirmed_install(asset, package, window, cx);
+        }
     }
 
+    #[cfg(windows)]
     fn matches_update(
         &self,
         asset: &quench_core::ReleaseAsset,
@@ -6707,24 +6731,35 @@ impl QuenchApp {
         self.install_would_interrupt()
             || self.workbench.checking_updates
             || self.workbench.downloading_update
+            || self.workbench.voice_recording
+            || self.attachment_pickers != 0
+            || self.exit_confirmation.pending
+            || self.manual_rerun.pending.is_some()
+            || self.pending_file_prompt.is_some()
+            || self.attachment_jobs.values().any(|n| *n != 0)
+            || self.provider_save_pending.is_some()
+            || self.composer_model_save.is_some()
+            || (self.workbench.settings_open
+                && (self.workbench.provider_editor_open || self.catalog_editor.is_some()))
             || !self.textarea.read(cx).value().is_empty()
-            || self.workbench.draft_texts.values().any(|s| !s.is_empty())
-            || self
-                .workbench
-                .queued_prompts
-                .values()
-                .any(|q| !q.is_empty())
-            || self
-                .workbench
-                .attached_files
-                .values()
-                .any(|v| !v.is_empty())
+            || self.workbench.update_has_unsent_work()
             || !self.pending_images.is_empty()
             || self.image_drafts.values().any(|v| !v.is_empty())
     }
 
-    /// Only an explicit "update when idle" schedules a check. Cancelling or closing the
-    /// workbench drops its task and any pending backend guard. Nothing is armed on disk.
+    #[cfg(windows)]
+    fn update_launch_failure(&mut self, message: String, cx: &mut Context<Self>) {
+        self.update_launching = false;
+        self.deferred_update = None;
+        self.workbench.update_install_failed = true;
+        self.workbench.update_download_feedback = Some((false, message.clone()));
+        self.notify_error_text(message, cx);
+        cx.notify();
+    }
+
+    /// Prepare only the explicitly requested verified package. Setup cannot replace files
+    /// until the backend lease and final GUI check pass.
+    #[cfg(windows)]
     fn defer_confirmed_install(
         &mut self,
         asset: quench_core::ReleaseAsset,
@@ -6733,8 +6768,27 @@ impl QuenchApp {
         cx: &mut Context<Self>,
     ) {
         self.deferred_update = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+            let source = package.clone();
+            let prepared = cx
+                .background_executor()
+                .spawn(async move { quench_core::updates::prepare_downloaded_update(&source) })
+                .await;
+            let prepared = match prepared {
+                Ok(p) => p,
+                Err(error) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.update_launch_failure(error.to_string(), cx);
+                        if let Some(command) = app.workbench.inspect_update_cache() {
+                            app.dispatch(command, cx);
+                        }
+                    });
+                    return;
+                }
+            };
+            let lease = loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 let Ok(Some(probe)) = this.update(cx, |app, cx| {
                     if !app.matches_update(&asset, &package) || app.bridge.is_none() {
                         app.deferred_update = None;
@@ -6753,43 +6807,76 @@ impl QuenchApp {
                 let Some(lease) = probe.wait().await else {
                     continue;
                 };
-                if this
-                    .update_in(cx, |app, window, cx| {
-                        if !app.matches_update(&asset, &package) || app.deferred_update.is_none() {
-                            app.deferred_update = None;
+                let ready = this
+                    .update(cx, |app, cx| {
+                        if app.matches_update(&asset, &package)
+                            && app.deferred_update.is_some()
+                            && !app.deferred_exit_busy(cx)
+                        {
+                            app.update_launching = true;
                             cx.notify();
-                            return true;
+                            true
+                        } else {
+                            false
                         }
-                        if app.deferred_exit_busy(cx) {
-                            return false;
-                        }
-                        if crate::update_handoff::confirm(
-                            Some(1),
-                            false,
-                            package.clone(),
-                            app.workbench.locale,
-                        ) {
-                            app.update_exit_lease = Some(lease);
-                            app.finish_window_placement(window, cx);
-                            window.remove_window();
-                            cx.quit();
-                        }
-                        app.deferred_update = None;
-                        true
                     })
-                    .unwrap_or(true)
+                    .unwrap_or(false);
+                if ready {
+                    break lease;
+                }
+            };
+            // While waiting for setup/UAC, the GUI displays an update-only page
+            // and the lease holds other command sources paused.
+            let armed = cx
+                .background_executor()
+                .spawn(async move { prepared.start() })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let armed = match armed {
+                    Ok(a) => a,
+                    Err(error) => {
+                        app.update_launch_failure(error.to_string(), cx);
+                        app.open_settings_at(SettingsTab::Info, window, cx);
+                        return;
+                    }
+                };
+                if !app.matches_update(&asset, &package)
+                    || app.deferred_update.is_none()
+                    || app.deferred_exit_busy(cx)
                 {
+                    app.update_launch_failure(
+                        t(app.workbench.locale, TextKey::UpdateInstallBusy).to_owned(),
+                        cx,
+                    );
+                    app.open_settings_at(SettingsTab::Info, window, cx);
                     return;
                 }
-            }
+                if let Err(error) = armed.commit() {
+                    app.update_launch_failure(error.to_string(), cx);
+                    app.open_settings_at(SettingsTab::Info, window, cx);
+                    return;
+                }
+                app.update_exit_lease = Some(lease);
+                app.finish_window_placement(window, cx);
+                window.remove_window();
+                cx.quit();
+            });
         }));
+    }
+
+    #[cfg(not(windows))]
+    fn defer_confirmed_install(
+        &mut self,
+        _asset: quench_core::ReleaseAsset,
+        _package: quench_core::DownloadedUpdate,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
     }
 
     fn show_pending_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::PromptLevel;
-        if self.show_update_install_prompt(window, cx) {
-            return;
-        }
+        self.advance_requested_update(window, cx);
         let locale = self.workbench.locale;
         let cancel = t(locale, TextKey::PromptCancel);
         if let Some((workspace, suggestion)) = self.unavailable_workspace.take() {
@@ -6869,7 +6956,10 @@ impl QuenchApp {
 
     /// The composer's primary button: Send while idle, queue the draft while a turn runs.
     fn primary_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_composer_permission(window, cx) || self.session_preview_pending() {
+        if self.dismiss_composer_permission(window, cx)
+            || self.session_preview_pending()
+            || self.attachments_loading()
+        {
             return;
         }
         if self.workbench.settings_onboarding {
@@ -10942,7 +11032,12 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
-                        if app.deferred_update.take().is_some() {
+                        if app.update_launching {
+                            return;
+                        }
+                        if app.requested_update.take().is_some()
+                            || app.deferred_update.take().is_some()
+                        {
                             cx.notify();
                             return;
                         }
@@ -10954,7 +11049,7 @@ impl QuenchApp {
                                 .is_some_and(|(staged, _)| staged == &asset)
                         {
                             if app.workbench.can_install_silently(&asset) {
-                                app.update_prompt_requested = !app.update_prompt_open;
+                                app.requested_update = Some(asset.clone());
                             } else if let Some((_, package)) = &app.workbench.staged_update {
                                 app.dispatch(
                                     BridgeCommand::RevealUpdatePackage {
@@ -10964,7 +11059,11 @@ impl QuenchApp {
                                 );
                             }
                             cx.notify();
-                        } else if let Some(cmd) = app.workbench.begin_update_download(asset) {
+                        } else if let Some(cmd) = app.workbench.begin_update_download(asset.clone())
+                        {
+                            if app.workbench.can_install_silently(&asset) {
+                                app.requested_update = Some(asset);
+                            }
                             app.dispatch_update_operation(cmd, cx);
                         }
                     });
@@ -11626,6 +11725,7 @@ impl QuenchApp {
         weak: WeakEntity<Self>,
         focused: Option<gpui_kit::FocusHandle>,
         tokens: &ThemeTokens,
+        cx: &App,
     ) -> Option<gpui_kit::AnyElement> {
         if !self.workbench.settings_open {
             return None;
@@ -11696,8 +11796,9 @@ impl QuenchApp {
                     relocate_destination: self.relocate_destination.as_deref(),
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
                     update_install_failed: self.workbench.update_install_failed,
-                    update_work_busy: self.install_would_interrupt(),
-                    update_queued: self.deferred_update.is_some(),
+                    update_work_busy: self.deferred_exit_busy(cx),
+                    update_queued: self.requested_update.is_some()
+                        || self.deferred_update.is_some(),
                     update_silent_supported: self
                         .workbench
                         .current_update_asset()
@@ -12205,6 +12306,26 @@ impl QuenchApp {
 
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.update_launching {
+            let tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .bg(tokens.canvas)
+                .child(
+                    Label::new(t(self.workbench.locale, TextKey::UpdateLaunching))
+                        .text_color(tokens.text_primary),
+                )
+                .child(
+                    Label::new(t(self.workbench.locale, TextKey::UpdateLaunchHint))
+                        .text_color(tokens.text_muted),
+                )
+                .into_any_element();
+        }
         self.show_pending_prompts(window, cx);
         self.workbench.sync_preview_scope();
         if self.sync_draft {
@@ -12598,8 +12719,10 @@ impl Render for QuenchApp {
                     image_bytes: self.pending_image_bytes(),
                     image_preview_url: self.pending_images.first().map(String::as_str),
                     busy,
-                    session_preview_pending,
+                    session_preview_pending: session_preview_pending || self.attachments_loading(),
                     selections_locked: self.composer_controls_blocked(),
+                    permission_selection_locked: self.composer_permission_blocked(),
+                    model_selection_locked: self.composer_model_blocked(),
                     execution_save_pending: self.workbench.execution_save_pending(),
                     focused: composer_focused,
                     needs_model_setup: self.workbench.settings_onboarding,
@@ -12685,7 +12808,7 @@ impl Render for QuenchApp {
         });
 
         let settings_panel =
-            self.render_settings(width, height, weak.clone(), window.focused(cx), &tokens);
+            self.render_settings(width, height, weak.clone(), window.focused(cx), &tokens, cx);
         let settings_backdrop_opacity = gpui_kit::base::motion::transition(
             ("settings-backdrop", "dismiss"),
             if self.workbench.settings_open { 1. } else { 0. },
@@ -14442,6 +14565,7 @@ impl Render for QuenchApp {
                         move |el, p| el.bg(lightbox_scrim.opacity(crate::motion::fade(p))),
                     )
             }))
+            .into_any_element()
     }
 }
 

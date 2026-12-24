@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-24
+
+### 简体中文
+
+- **运行中切换权限。** 在输入框底部切换权限后，本轮下一次工具审批就按新模式判断。已经弹出的确认仍须处理，已经开始的命令不会被撤销；禁用规则和沙箱限制不变。
+- **提前选好下一轮模型。** 不必停下当前任务即可更换供应商、模型和推理档位。当前轮及其工具调用后的续答沿用原设置；下一条新消息（包括排队后开始的新轮次）使用新选择。直接补充到当前轮的消息不会切换模型。
+- **图片与文件分开处理。** 粘贴图片、选图或拖入图片时，Quench 解码实际内容再确定 MIME 类型。PNG、JPEG、WebP 保留原格式；BMP 和单帧 GIF 转为 PNG。动画 GIF、无法解码或超限的图片不发送。每条消息最多 6 张，每张最多 5 MiB、16,777,216 像素；转换后的 PNG 也须符合大小限制。发送图片需要支持视觉输入的模型。非图片文件仅作为工作区相对路径引用，不会当作附件上传。
+- **Windows 更新不必手动退出。** 使用官方 Setup `.exe` 安装的用户，从 v0.17.0 起可在设置的更新区域点“下载、更新并自动重启”。下载和 SHA-256 校验在后台进行；有运行中的任务、终端、排队消息或未发送草稿时，Quench 等待，不强制退出。安装程序确认就绪、应用再次确认空闲后，旧进程正常退出，随后替换文件并启动新版。Windows 如要求授权，仍需确认。便携版、MSI、macOS 和 Linux 仍使用手动安装；从旧版升到 v0.17.0 时请沿用原更新方式。
+
+### English
+
+- **Change permissions during a run.** A change in the composer applies to the next tool authorization decision in the active turn. An existing approval prompt still needs an answer, and a command already running is not undone. Explicit denials and sandbox restrictions still apply.
+- **Pick the model for the next turn.** Change the provider, model or reasoning effort without stopping a task. The active turn keeps its original settings, including follow-up requests after tools. The next new turn, including a queued message, uses the new selection. A supplement sent directly into the active turn does not switch models.
+- **Images and file references are distinct.** Paste, pick or drop an image; Quench decodes the bytes to identify its media type. PNG, JPEG and WebP retain their format; BMP and single-frame GIF become PNG. Animated GIFs, undecodable images and oversized images are rejected. A message can include up to six images, each at most 5 MiB and 16,777,216 pixels; converted PNGs must also fit the byte limit. Sending images requires a vision-capable model. Other files are workspace-relative references, not uploaded attachments.
+- **Update on Windows without quitting manually.** Starting with v0.17.0, official Setup `.exe` installations offer **Download, update & restart** in Settings. Download and SHA-256 verification run in the background. Quench waits for running tasks, terminals, queued messages and unsent drafts. Once Setup signals readiness and the app confirms it is idle, the old process exits normally before files are replaced and the new version launches. Windows may still ask for authorization. Portable, MSI, macOS and Linux installs keep the manual package path. To reach v0.17.0 from an older client, use that client's existing update procedure.
+
 ## [0.16.0] - 2026-12-23
 
 ### 简体中文

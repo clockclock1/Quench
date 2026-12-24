@@ -1194,6 +1194,93 @@ async fn accept_edits_auto_approves_diffs_while_asking_before_commands() {
 }
 
 #[tokio::test]
+async fn live_permission_choices_apply_between_calls_without_answering_pending_approvals() {
+    let write = |id, path| {
+        tool_call_response(ToolCall::new(
+            id,
+            "write_file",
+            json!({"path":path,"content":"fixture"}).to_string(),
+        ))
+    };
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        write("first", "rejected.txt"),
+        write("second", "allowed.txt"),
+        tool_call_response(ToolCall::new(
+            "barrier",
+            "run_command",
+            json!({"command":"echo fixture"}).to_string(),
+        )),
+        write("fourth", "ask-again.txt"),
+        text_response("complete"),
+    ]));
+    let mut h = Harness::start(provider, 12);
+    h.send(UserCommand::SendComposerMessage {
+        content: "Exercise a local test fixture.".into(),
+        images: vec![],
+    });
+    for (id, next_mode) in [
+        ("first", PermissionMode::AcceptEdits),
+        ("barrier", PermissionMode::Ask),
+        ("fourth", PermissionMode::Auto),
+    ] {
+        let events = h
+            .until(Duration::from_secs(5), |e| diff_of(e).is_some())
+            .await;
+        assert_eq!(events.iter().find_map(diff_of).unwrap().call_id, id);
+        h.send(UserCommand::SetPermissionMode { mode: next_mode });
+        h.send(UserCommand::RespondApproval {
+            call_id: id.into(),
+            decision: ApprovalDecision::Reject { reason: None },
+        });
+    }
+    h.wait_for_state(AgentState::Idle).await;
+    assert!(!h.path("rejected.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(h.path("allowed.txt")).unwrap(),
+        "fixture"
+    );
+    assert!(!h.path("ask-again.txt").exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_auto_does_not_override_a_denied_tool() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_response(ToolCall::new(
+            "barrier",
+            "run_command",
+            json!({"command":"echo fixture"}).to_string(),
+        )),
+        tool_call_response(write_file_call(json!({"path":"denied.txt","content":"no"}))),
+        text_response("done"),
+    ]));
+    let mut h = Harness::start_with(provider, |dir| {
+        let mut cfg = AgentConfig::new(dir).with_permission_mode(PermissionMode::Ask);
+        cfg.tool_permissions
+            .insert("write_file".into(), quench_core::ToolPermission::Deny);
+        cfg
+    });
+    h.send(UserCommand::SendComposerMessage {
+        content: "Exercise explicit denial".into(),
+        images: vec![],
+    });
+    let events = h
+        .until(Duration::from_secs(5), |event| diff_of(event).is_some())
+        .await;
+    assert_eq!(events.iter().find_map(diff_of).unwrap().call_id, "barrier");
+    h.send(UserCommand::SetPermissionMode {
+        mode: PermissionMode::Auto,
+    });
+    h.send(UserCommand::RespondApproval {
+        call_id: "barrier".into(),
+        decision: ApprovalDecision::Reject { reason: None },
+    });
+    h.wait_for_state(AgentState::Idle).await;
+    assert!(!h.path("denied.txt").exists());
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn auto_permission_executes_diffs_and_commands_without_prompt() {
     let write_call = ToolCall {
         id: "call-write".to_string(),

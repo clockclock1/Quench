@@ -294,6 +294,7 @@ pub enum TextKey {
     AttachFilesTip,
     SwitchWorkspaceTip,
     SelectModelTip,
+    NextMessageModel,
     SendTip,
     QueuePromptTip,
     StopTip,
@@ -721,6 +722,9 @@ pub enum TextKey {
     UpdateCachedReady,
     UpdateInstallNotConfirmed,
     UpdateExitInstall,
+    UpdateResumeInstall,
+    UpdateLaunching,
+    UpdateLaunchHint,
     UpdateInstallReady,
     UpdateInstallBusy,
     UpdateWhenIdle,
@@ -969,6 +973,7 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::AttachFilesTip,
     TextKey::SwitchWorkspaceTip,
     TextKey::SelectModelTip,
+    TextKey::NextMessageModel,
     TextKey::SendTip,
     TextKey::QueuePromptTip,
     TextKey::StopTip,
@@ -1362,6 +1367,9 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::UpdateCachedReady,
     TextKey::UpdateInstallNotConfirmed,
     TextKey::UpdateExitInstall,
+    TextKey::UpdateResumeInstall,
+    TextKey::UpdateLaunching,
+    TextKey::UpdateLaunchHint,
     TextKey::UpdateInstallReady,
     TextKey::UpdateInstallBusy,
     TextKey::UpdateWhenIdle,
@@ -2419,6 +2427,17 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Fr => "Changer de dossier de travail",
             Locale::PtBr => "Trocar a pasta do workspace",
         },
+        TextKey::NextMessageModel => match locale {
+            Locale::En => "Model for next message",
+            Locale::ZhCn => "下次发送使用的模型",
+            Locale::ZhTw => "下次傳送使用的模型",
+            Locale::Ja => "次のメッセージのモデル",
+            Locale::Ko => "다음 메시지에 사용할 모델",
+            Locale::De => "Modell für die nächste Nachricht",
+            Locale::Es => "Modelo del próximo mensaje",
+            Locale::Fr => "Modèle du prochain message",
+            Locale::PtBr => "Modelo da próxima mensagem",
+        },
         TextKey::SelectModelTip => match locale {
             Locale::En => "Switch active provider / model",
             Locale::ZhCn => "切换当前模型配置",
@@ -2849,31 +2868,31 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         },
         TextKey::PermAutoDesc => match locale {
             Locale::En => {
-                "Permitted edits and commands run automatically. For web access, Auto covers unmetered public searches on the topic you asked about and public documentation links you supplied. Other outbound requests and regenerated tool calls may need review. Deny rules and sandbox limits still apply."
+                "Permitted edits, commands and web tools run without asking, including metered searches and regenerated calls. Deny rules and sandbox limits still apply. Switching does not approve requests already waiting for review."
             }
             Locale::ZhCn => {
-                "允许的编辑和命令会自动执行。联网时，可自动进行与你本次提问相关的非计费公开搜索，并读取你提供的公开文档链接。其他联网请求和重新生成的工具调用仍可能需要确认。禁用规则和沙箱限制不变。"
+                "允许的编辑、命令和联网工具无需询问即可执行，包括可能收费的搜索及重新生成的调用。禁用规则和沙箱限制仍然有效。切换权限不会批准已在等待确认的请求。"
             }
             Locale::ZhTw => {
-                "允許的編輯和命令會自動執行。連網時，可自動進行與你這次提問有關的非計費公開搜尋，並讀取你提供的公開文件連結。其他連網請求和重新產生的工具呼叫仍可能需要確認。停用規則與沙箱限制不變。"
+                "允許的編輯、命令和連網工具無須詢問即可執行，包括可能收費的搜尋及重新產生的呼叫。停用規則與沙箱限制仍然有效。切換權限不會核准已在等待確認的要求。"
             }
             Locale::Ja => {
-                "許可された編集とコマンドは自動で実行します。今回の依頼に沿った従量課金のない公開検索と、指定された公開ドキュメントのリンクが対象です。その他の外部通信や再生成されたツール呼び出しは確認が必要な場合があります。禁止ルールとサンドボックスの制限は引き続き適用されます。"
+                "許可された編集・コマンド・ネットワークツールは確認なしで実行されます。従量課金の検索や再生成された呼び出しも対象です。禁止ルールとサンドボックス制限は有効なままです。確認待ちの操作は自動承認されません。"
             }
             Locale::Ko => {
-                "허용된 편집과 명령은 자동으로 실행됩니다. 이번 요청의 주제에 맞는 비종량제 공개 검색과 직접 제공한 공개 문서 링크가 대상입니다. 다른 외부 요청이나 다시 생성된 도구 호출은 확인이 필요할 수 있습니다. 차단 규칙과 샌드박스 제한은 그대로 유지됩니다."
+                "허용된 편집, 명령 및 웹 도구는 확인 없이 실행됩니다. 유료 검색과 다시 생성된 호출도 포함됩니다. 차단 규칙과 샌드박스 제한은 유지되며, 확인 대기 중인 요청은 자동으로 승인되지 않습니다."
             }
             Locale::De => {
-                "Erlaubte Änderungen und Befehle laufen automatisch. Dies gilt auch für öffentliche Suchen ohne nutzungsabhängige Kosten zum Thema Ihrer aktuellen Anfrage und für von Ihnen angegebene öffentliche Dokumentationslinks. Andere externe Anfragen und neu erzeugte Werkzeugaufrufe können eine Bestätigung erfordern. Verbote und Sandbox-Grenzen bleiben bestehen."
+                "Erlaubte Änderungen, Befehle und Webtools laufen ohne Nachfrage, auch kostenpflichtige Suchen und neu generierte Aufrufe. Verbote und Sandbox-Grenzen gelten weiterhin. Bereits wartende Anfragen werden nicht genehmigt."
             }
             Locale::Es => {
-                "Las ediciones y los comandos permitidos se ejecutan automáticamente. Se incluyen las búsquedas públicas sin coste por uso sobre el tema de tu solicitud y los enlaces de documentación pública que proporciones. Otras solicitudes externas y las llamadas regeneradas pueden requerir confirmación. Se mantienen los bloqueos y los límites del entorno aislado."
+                "Las ediciones, los comandos y las herramientas web permitidos se ejecutan sin preguntar, incluidas las búsquedas de pago y las llamadas regeneradas. Se mantienen los bloqueos y los límites del entorno aislado. Las solicitudes pendientes no se aprueban al cambiar de modo."
             }
             Locale::Fr => {
-                "Les modifications et commandes autorisées sont automatiques, tout comme les recherches publiques sans facturation à l’usage sur le sujet de votre demande et la lecture des liens de documentation publique que vous fournissez. Les autres requêtes externes et les appels d’outils régénérés peuvent nécessiter une confirmation. Les interdictions et les limites du bac à sable restent en vigueur."
+                "Les modifications, commandes et outils web autorisés s’exécutent sans confirmation, y compris les recherches payantes et les appels régénérés. Les interdictions et les limites du bac à sable restent en vigueur. Les demandes en attente ne sont pas approuvées lors du changement."
             }
             Locale::PtBr => {
-                "Edições e comandos permitidos são executados automaticamente. Isso inclui pesquisas públicas sem cobrança por uso sobre o tema do seu pedido e os links de documentação pública que você indicar. Outras solicitações externas e chamadas de ferramentas regeneradas podem exigir confirmação. Os bloqueios e limites do ambiente isolado continuam valendo."
+                "Edições, comandos e ferramentas web permitidos são executados sem confirmação, inclusive pesquisas pagas e chamadas geradas novamente. Os bloqueios e limites do ambiente isolado continuam valendo. A troca não aprova solicitações pendentes."
             }
         },
         TextKey::PermPlanReadOnly => match locale {
@@ -5189,8 +5208,12 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Reverter e editar",
         },
         TextKey::AttachmentRejected => match locale {
-            Locale::En => "Some files could not be attached",
-            Locale::ZhCn => "部分附件无法读取或超出工作区",
+            Locale::En => {
+                "Could not attach some files. Use workspace file references or valid PNG, JPEG, WebP, BMP or static GIF images (up to 5 MiB and 16 megapixels each; 6 per message)."
+            }
+            Locale::ZhCn => {
+                "部分附件未添加。文件引用须在工作区内；图片支持 PNG、JPEG、WebP、BMP 和静态 GIF，每张限 5 MiB、约 1678 万像素，每条消息最多 6 张。"
+            }
             Locale::ZhTw => "部分附件無法讀取或超出工作區",
             Locale::Ja => "一部のファイルを添付できません",
             Locale::Ko => "일부 파일을 첨부할 수 없습니다",
@@ -6865,15 +6888,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::PtBr => "Baixar pacote",
         },
         TextKey::UpdateInstall => match locale {
-            Locale::En => "Download and install",
-            Locale::ZhCn => "下载并安装",
-            Locale::ZhTw => "下載並安裝",
-            Locale::Ja => "ダウンロードしてインストール",
-            Locale::Ko => "다운로드 및 설치",
-            Locale::De => "Herunterladen und installieren",
-            Locale::Es => "Descargar e instalar",
-            Locale::Fr => "Télécharger et installer",
-            Locale::PtBr => "Baixar e instalar",
+            Locale::En => "Download, update & restart",
+            Locale::ZhCn => "下载、更新并自动重启",
+            Locale::ZhTw => "下載、更新並自動重新啟動",
+            Locale::Ja => "ダウンロード・更新・再起動",
+            Locale::Ko => "다운로드, 업데이트 및 재시작",
+            Locale::De => "Herunterladen, aktualisieren und neu starten",
+            Locale::Es => "Descargar, actualizar y reiniciar",
+            Locale::Fr => "Télécharger, mettre à jour et redémarrer",
+            Locale::PtBr => "Baixar, atualizar e reiniciar",
         },
         TextKey::UpdateDownloading => match locale {
             Locale::En => "Downloading",
@@ -7013,16 +7036,61 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
                 "A atualização não terminou. Tente novamente com o pacote verificado que foi salvo."
             }
         },
+        TextKey::UpdateResumeInstall => match locale {
+            Locale::En => "Resume update & restart",
+            Locale::ZhCn => "继续更新并重启",
+            Locale::ZhTw => "繼續更新並重新啟動",
+            Locale::Ja => "更新を再開して再起動",
+            Locale::Ko => "업데이트 계속 및 재시작",
+            Locale::De => "Update fortsetzen und neu starten",
+            Locale::Es => "Reanudar actualización y reiniciar",
+            Locale::Fr => "Reprendre la mise à jour et redémarrer",
+            Locale::PtBr => "Retomar atualização e reiniciar",
+        },
+        TextKey::UpdateLaunching => match locale {
+            Locale::En => "Preparing to update and restart…",
+            Locale::ZhCn => "正在准备更新并自动重启…",
+            Locale::ZhTw => "正在準備更新並自動重新啟動…",
+            Locale::Ja => "更新と再起動を準備中…",
+            Locale::Ko => "업데이트 및 재시작 준비 중…",
+            Locale::De => "Update und Neustart werden vorbereitet…",
+            Locale::Es => "Preparando actualización y reinicio…",
+            Locale::Fr => "Préparation de la mise à jour et du redémarrage…",
+            Locale::PtBr => "Preparando atualização e reinício…",
+        },
+        TextKey::UpdateLaunchHint => match locale {
+            Locale::En => {
+                "Confirm the Windows permission prompt if shown. Quench will restart automatically."
+            }
+            Locale::ZhCn => "如出现 Windows 安装授权，请确认。Quench 将自动重启。",
+            Locale::ZhTw => "如出現 Windows 安裝授權，請確認。Quench 將自動重新啟動。",
+            Locale::Ja => {
+                "Windows の許可画面が表示されたら確認してください。自動的に再起動します。"
+            }
+            Locale::Ko => "Windows 권한 요청이 표시되면 확인하세요. 자동으로 재시작됩니다.",
+            Locale::De => {
+                "Bestätigen Sie ggf. die Windows-Berechtigungsanfrage. Quench startet automatisch neu."
+            }
+            Locale::Es => {
+                "Confirma el permiso de Windows si se solicita. Quench se reiniciará automáticamente."
+            }
+            Locale::Fr => {
+                "Confirmez l’autorisation Windows si nécessaire. Quench redémarrera automatiquement."
+            }
+            Locale::PtBr => {
+                "Confirme a permissão do Windows, se solicitada. O Quench reiniciará automaticamente."
+            }
+        },
         TextKey::UpdateExitInstall => match locale {
-            Locale::En => "Exit and update silently",
-            Locale::ZhCn => "退出并静默更新",
-            Locale::ZhTw => "結束並靜默更新",
-            Locale::Ja => "終了して自動更新",
-            Locale::Ko => "종료 후 자동 업데이트",
-            Locale::De => "Beenden und still aktualisieren",
-            Locale::Es => "Salir y actualizar en silencio",
-            Locale::Fr => "Quitter et mettre à jour sans assistant",
-            Locale::PtBr => "Sair e atualizar silenciosamente",
+            Locale::En => "Update & restart",
+            Locale::ZhCn => "更新并自动重启",
+            Locale::ZhTw => "更新並自動重新啟動",
+            Locale::Ja => "更新して再起動",
+            Locale::Ko => "업데이트 및 자동 재시작",
+            Locale::De => "Aktualisieren und neu starten",
+            Locale::Es => "Actualizar y reiniciar",
+            Locale::Fr => "Mettre à jour et redémarrer",
+            Locale::PtBr => "Atualizar e reiniciar",
         },
         TextKey::UpdateInstallReady => match locale {
             Locale::En => {
@@ -7054,15 +7122,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             }
         },
         TextKey::UpdateWhenIdle => match locale {
-            Locale::En => "Update when idle",
-            Locale::ZhCn => "空闲后更新",
-            Locale::ZhTw => "閒置後更新",
-            Locale::Ja => "作業終了後に更新",
-            Locale::Ko => "유휴 상태에서 업데이트",
-            Locale::De => "Im Leerlauf aktualisieren",
-            Locale::Es => "Actualizar al quedar libre",
-            Locale::Fr => "Mettre à jour une fois inactif",
-            Locale::PtBr => "Atualizar quando ocioso",
+            Locale::En => "Update & restart when idle",
+            Locale::ZhCn => "空闲后更新并重启",
+            Locale::ZhTw => "閒置後更新並重新啟動",
+            Locale::Ja => "作業終了後に更新して再起動",
+            Locale::Ko => "작업 완료 후 업데이트 및 재시작",
+            Locale::De => "Im Leerlauf aktualisieren und neu starten",
+            Locale::Es => "Actualizar y reiniciar al quedar libre",
+            Locale::Fr => "Mettre à jour et redémarrer une fois inactif",
+            Locale::PtBr => "Atualizar e reiniciar quando ocioso",
         },
         TextKey::UpdateCancelQueued => match locale {
             Locale::En => "Cancel queued update",
@@ -7077,60 +7145,60 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         },
         TextKey::UpdateQueuedHint => match locale {
             Locale::En => {
-                "Update queued. Quench will exit after tasks finish, terminals close and unsent drafts are cleared. Cancel here to keep working."
+                "Update scheduled. After verification, Quench will wait for tasks and terminals to finish and drafts to be sent or cleared, then update and restart automatically. Cancel automatic restart here."
             }
             Locale::ZhCn => {
-                "已安排更新。任务结束、内置终端关闭且没有待发送草稿后，Quench 会自动退出并更新。可在此取消。"
+                "已安排更新。校验完成后会等待任务和终端结束、草稿发送或清空，再自动更新并重启。可在这里取消自动更新。"
             }
             Locale::ZhTw => {
-                "已排定更新。工作結束、內建終端機關閉且沒有待傳送草稿後，Quench 會自動結束並更新。可在此取消。"
+                "已排定更新。驗證後會等待工作及終端機結束、草稿傳送或清空，再自動更新並重新啟動。可在此取消。"
             }
             Locale::Ja => {
-                "作業が終了し、ターミナルを閉じ、未送信の下書きがなくなると自動終了して更新します。ここで取り消せます。"
+                "更新を予約しました。検証後、作業・ターミナルの終了と下書きの解消を待ち、自動更新して再起動します。ここで取り消せます。"
             }
             Locale::Ko => {
-                "작업이 끝나고 터미널을 닫고 미전송 초안이 없어지면 Quench가 종료되어 업데이트됩니다. 여기서 취소할 수 있습니다."
+                "검증 후 작업 및 터미널 종료, 초안 정리까지 기다린 다음 자동 업데이트하고 재시작합니다. 여기서 취소할 수 있습니다."
             }
             Locale::De => {
-                "Nach Abschluss der Aufgaben und Schließen der Terminals beendet sich Quench zum Aktualisieren, sofern keine Entwürfe offen sind. Hier abbrechbar."
+                "Update vorgemerkt. Nach der Prüfung wartet Quench auf Aufgaben, Terminals und Entwürfe und startet nach dem Update automatisch neu. Hier abbrechbar."
             }
             Locale::Es => {
-                "Quench se cerrará para actualizar cuando terminen las tareas, se cierren las terminales y no queden borradores sin enviar. Puedes cancelarlo aquí."
+                "Actualización programada. Tras verificar, esperará a que terminen tareas y terminales y no queden borradores; luego actualizará y reiniciará. Puedes cancelarla aquí."
             }
             Locale::Fr => {
-                "Quench se fermera pour la mise à jour après les tâches, la fermeture des terminaux et l’envoi ou l’effacement des brouillons. Annulation possible ici."
+                "Mise à jour planifiée. Après vérification, Quench attend la fin des tâches et des terminaux et l’absence de brouillons, puis redémarre. Annulation possible ici."
             }
             Locale::PtBr => {
-                "O Quench será fechado para atualizar quando as tarefas terminarem, os terminais forem fechados e não houver rascunhos pendentes. Você pode cancelar aqui."
+                "Atualização agendada. Após a verificação, aguarda tarefas, terminais e rascunhos, atualiza e reinicia automaticamente. Cancele aqui."
             }
         },
         TextKey::UpdateInstallBusy => match locale {
             Locale::En => {
-                "Save your edits. You can have Quench exit and update automatically once tasks finish, terminals close and no unsent drafts remain. No running work will be stopped. You can cancel in Settings."
+                "Continue working during verification. Quench will update and restart automatically only when tasks are finished, terminals closed and no unsent drafts remain. Windows may still ask for permission."
             }
             Locale::ZhCn => {
-                "请先保存编辑。你可以选择「空闲后更新」：任务结束、内置终端关闭且没有待发送草稿后，Quench 会自动退出并静默更新，不会强停任务。可在设置中取消。"
+                "下载校验期间可继续使用。任务结束、终端关闭且没有待发送草稿后，Quench 才会自动更新并重启。Windows 可能请求安装授权。"
             }
             Locale::ZhTw => {
-                "請先儲存編輯。選擇「閒置後更新」，工作結束、內建終端機關閉且沒有待傳送草稿後，Quench 將自動結束並更新。可在設定中取消。"
+                "下載驗證期間可繼續使用。工作結束、終端機關閉且沒有待傳送草稿後，Quench 才會自動更新並重新啟動。Windows 可能要求授權。"
             }
             Locale::Ja => {
-                "編集内容を保存してください。作業終了・ターミナルの終了・下書きの解消後に自動終了して更新できます。実行中の作業は停止しません。設定で取り消せます。"
+                "検証中も作業を続けられます。作業・ターミナルの終了と下書きの解消後に自動更新して再起動します。Windows の許可が必要な場合があります。"
             }
             Locale::Ko => {
-                "편집 내용을 저장하세요. 작업이 끝나고 터미널을 닫고 미전송 초안이 없으면 자동으로 종료해 업데이트할 수 있습니다. 설정에서 취소할 수 있습니다."
+                "검증 중에도 작업할 수 있습니다. 작업과 터미널을 종료하고 초안을 정리한 후 자동 업데이트 및 재시작합니다. Windows 권한이 필요할 수 있습니다."
             }
             Locale::De => {
-                "Speichern Sie Ihre Änderungen. Nach Abschluss der Aufgaben und Schließen der Terminals kann Quench sich ohne offene Entwürfe automatisch beenden und aktualisieren. In den Einstellungen abbrechbar."
+                "Während der Prüfung können Sie weiterarbeiten. Erst wenn Aufgaben, Terminals und Entwürfe abgeschlossen sind, aktualisiert Quench sich und startet neu. Windows kann um Erlaubnis bitten."
             }
             Locale::Es => {
-                "Guarda los cambios. Quench puede cerrarse y actualizar cuando terminen las tareas, se cierren las terminales y no haya borradores sin enviar. Puedes cancelarlo en Ajustes."
+                "Puedes seguir trabajando durante la verificación. Quench actualizará y reiniciará solo al acabar las tareas, cerrar las terminales y resolver los borradores. Windows puede pedir permiso."
             }
             Locale::Fr => {
-                "Enregistrez vos modifications. Quench peut quitter et se mettre à jour après les tâches, la fermeture des terminaux et l’envoi ou la suppression des brouillons. Annulation possible dans les paramètres."
+                "Vous pouvez continuer à travailler pendant la vérification. Quench se mettra à jour et redémarrera après les tâches, terminaux et brouillons. Windows peut demander une autorisation."
             }
             Locale::PtBr => {
-                "Salve suas alterações. O Quench pode sair e atualizar quando as tarefas terminarem, os terminais forem fechados e não houver rascunhos pendentes. Você pode cancelar nas configurações."
+                "Continue trabalhando durante a verificação. O Quench atualizará e reiniciará só após concluir tarefas, terminais e rascunhos. O Windows pode pedir permissão."
             }
         },
         TextKey::UpdateLater => match locale {

@@ -139,6 +139,8 @@ impl Render for Fixture {
                 busy: false,
                 session_preview_pending: false,
                 selections_locked: false,
+                permission_selection_locked: false,
+                model_selection_locked: false,
                 execution_save_pending: false,
                 focused: false,
                 viewport_height: f.height,

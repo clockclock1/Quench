@@ -187,6 +187,10 @@ impl Render for Fixture {
             busy: self.wb.active_state().is_some_and(|s| s.is_busy()),
             session_preview_pending: false,
             selections_locked: self.wb.active_meta().is_none(),
+            permission_selection_locked: self.wb.active_meta().is_none()
+                || self.wb.execution_save_pending(),
+            model_selection_locked: self.wb.active_meta().is_none()
+                || self.wb.execution_save_pending(),
             execution_save_pending: self.wb.execution_save_pending(),
             focused: self.textarea.read(cx).focus_handle(cx).is_focused(w),
             viewport_height: 580.,
@@ -658,6 +662,18 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
         "composer-choose-model-1",
         "composer-choose-effort-2",
     ] {
+        if id == "composer-permission-trigger" {
+            f.update(v, |f, cx| {
+                f.wb.apply_bridge_event(BridgeEvent::Agent {
+                    session_id: a.id.clone(),
+                    event: quench_core::AgentEvent::StateChanged {
+                        state: quench_core::AgentState::Thinking,
+                    },
+                });
+                cx.notify();
+            });
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        }
         let bounds = v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
         assert!(
             bounds.left() >= px(0.) && bounds.right() <= px(420.),
@@ -666,6 +682,20 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
         v.simulate_click(bounds.center(), Default::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
     }
+    f.update(v, |f, _| {
+        assert_eq!(f.wb.active_state().unwrap().model, "fixture-model");
+        assert_eq!(
+            f.wb.composer_settings().active_profile().unwrap().model,
+            "other"
+        );
+        f.wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: a.id.clone(),
+            event: quench_core::AgentEvent::StateChanged {
+                state: quench_core::AgentState::Idle,
+            },
+        });
+        assert_eq!(f.wb.active_state().unwrap().model, "other");
+    });
     for (id, want) in [
         (&b.id, (AgentMode::Agent, PermissionMode::Ask)),
         (&a.id, (AgentMode::Plan, PermissionMode::Auto)),

@@ -1820,6 +1820,7 @@ impl TokioAgentBridge {
     }
 
     /// Request an idle barrier in command order; no UI blocking and no post-restart grants.
+    #[cfg(any(windows, test))]
     pub(crate) fn request_update_exit_guard(&self) -> Option<UpdateExitCheck> {
         let (tx, grant) = watch::channel(None);
         let (hold, rx) = watch::channel(());
@@ -2133,10 +2134,12 @@ fn run_background_thread(
 }
 
 /// Dropping a finished or abandoned UI request releases its dispatch barrier.
+#[cfg(any(windows, test))]
 pub(crate) struct UpdateExitCheck {
     grant: watch::Receiver<Option<bool>>,
     hold: watch::Sender<()>,
 }
+#[cfg(any(windows, test))]
 impl UpdateExitCheck {
     pub(crate) async fn wait(mut self) -> Option<watch::Sender<()>> {
         self.grant.changed().await.ok()?;
@@ -6417,7 +6420,38 @@ impl Worker {
         }).await;
         match outcome {
             Ok(meta) => {
-                // Preserve the current run's captured config. Runner UpdateConfig only changes the next turn.
+                // Persist first. Only an explicit permission choice for this interactive
+                // session may change a running turn. Model/default updates never do so.
+                let (agent, permission) = meta.execution_modes();
+                if modes.is_some()
+                    && let Some(live) = self.sessions.get_mut(&session_id)
+                    && live.interactive_composer
+                    && live.agent_mode == agent
+                    && agent != AgentMode::Goal
+                    && live.permission_mode != permission
+                {
+                    // This FIFO barrier is answered even while a tool awaits approval.
+                    // A visible save acknowledgment must mean the runner received the policy,
+                    // not just that the command is sitting in its mailbox.
+                    let (barrier, mut ack) = quench_core::event::IdleProbe::channel();
+                    if live
+                        .cmd_tx
+                        .send(UserCommand::SetPermissionMode { mode: permission })
+                        .is_err()
+                        || live.cmd_tx.send(barrier).is_err()
+                        || !matches!(
+                            tokio::time::timeout(std::time::Duration::from_secs(3), ack.changed())
+                                .await,
+                            Ok(Ok(()))
+                        )
+                    {
+                        self.emit(BridgeEvent::SessionUpdated { meta });
+                        self.report(Some(session_id), "Permission saved, but the running session did not confirm the change. Queued messages have not been sent.");
+                        return;
+                    }
+                    live.permission_mode = permission;
+                }
+                // Other config fields (including model, agent or custom mode) are next-turn only.
                 // A changed/missing restrictive mode must never be replaced with "no
                 // restrictions" for already accepted work. Fresh submissions fail preflight.
                 if let Ok(custom_mode) = Self::resolve_custom(&meta)
@@ -7245,8 +7279,10 @@ async fn open_mcp_oauth_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod attachment_wire;
     mod browser_sessions;
     mod controlled_retry;
+    mod next_turn_model;
     mod public_search;
 
     #[test]
@@ -8504,7 +8540,12 @@ mod tests {
             }
         }
         let image = tmp.path().join("sample.gif");
-        fs::write(&image, b"GIF89a").unwrap();
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 1)
+            .write_to(&mut raw, image::ImageFormat::Png)
+            .unwrap();
+        let expected = crate::attachments::encode_image_data_url(raw.get_ref()).unwrap();
+        fs::write(&image, raw.into_inner()).unwrap();
         let outside = tmp.path().join("outside.txt");
         fs::write(&outside, "not part of this project").unwrap();
         let oversized = workspace.join("oversized.jpg");
@@ -8546,7 +8587,7 @@ mod tests {
             } else {
                 assert_eq!(files, ["navigator.rs"])
             }
-            assert_eq!(images, ["data:image/gif;base64,R0lGODlh"]);
+            assert_eq!(images.as_slice(), std::slice::from_ref(&expected));
             assert!(rejected);
         }
     }

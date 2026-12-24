@@ -316,6 +316,12 @@ pub enum UserCommand {
         /// New configuration to apply.
         config: crate::config::AgentConfig,
     },
+    /// Apply an explicit composer permission choice at the next tool decision.
+    /// Never resolves an outstanding approval or replaces the running model.
+    SetPermissionMode {
+        /// New permission mode; hard restrictions remain in force.
+        mode: crate::config::PermissionMode,
+    },
     /// Forget every "allow for this session" approval granted so far.
     ClearSessionApprovals,
     /// Set or update one tool's permission policy (`allow` / `ask` / `deny`) live.

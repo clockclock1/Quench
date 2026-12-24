@@ -18,6 +18,7 @@ const FOLLOWUP: &str = "去网上找mcp啊，开源项目的";
 struct SearchScript {
     repair: bool,
     mixed: bool,
+    followup_edit: bool,
     unknown: bool,
     wire: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
@@ -122,6 +123,8 @@ fn endpoint(
                 } else if !done && script.as_ref().is_some_and(|s| s.mixed) {
                     let (second, arguments) = if script.as_ref().is_some_and(|s| s.unknown) {
                         ("fixture_unregistered", "{}")
+                    } else if script.as_ref().is_some_and(|s| s.followup_edit) {
+                        ("write_file", r#"{"path":"second.txt","content":"second"}"#)
                     } else {
                         ("read_file", r#"{"path":"fixture-note.txt"}"#)
                     };
@@ -144,6 +147,96 @@ fn endpoint(
         }
     });
     (base, hits, server)
+}
+
+/// Real composer command -> durable session choice -> running agent. A permission
+/// upgrade during an approval only applies to the following call in the same batch.
+#[test]
+fn running_desktop_permission_picker_preserves_pending_approval_and_changes_next_edit() {
+    let (base, _, server) = endpoint(
+        "write_file",
+        json!({"path":"first.txt","content":"first"}),
+        Some(SearchScript {
+            mixed: true,
+            followup_edit: true,
+            ..Default::default()
+        }),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("work");
+    fs::create_dir(&ws).unwrap();
+    let db = Arc::new(FileSessionStore::open(temp.path().join("history")).unwrap());
+    let prefs = Arc::new(MemorySettingsStore::default());
+    let mut settings = settings_with_active_profile();
+    settings.profiles[0].api_base = format!("{base}/v1");
+    settings.proxy.direct = true;
+    settings.new_session_permission_mode = PermissionMode::Ask;
+    prefs.save_settings(&settings).unwrap();
+    let (bridge, mut e) = TokioAgentBridge::start_with_stores(test_config(&ws), db, prefs).unwrap();
+    bridge.send(BridgeCommand::LoadSettings).unwrap();
+    wait_for(&mut e, |ev| {
+        matches!(ev, BridgeEvent::SettingsLoaded { .. })
+    });
+    bridge
+        .send(BridgeCommand::CreateOrReuseDesktopSession {
+            workspace: ws.clone(),
+            current: None,
+            protected: vec![],
+        })
+        .unwrap();
+    let meta = expect_created(&mut e);
+    wait_for(
+        &mut e,
+        |ev| matches!(ev, BridgeEvent::SessionOpened { meta: m, .. } if m.id == meta.id),
+    );
+    let send = |command| {
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: meta.id.clone(),
+                resume: Some(DesktopResumeConfig { model: None }),
+                command,
+            })
+            .unwrap()
+    };
+    send(UserCommand::SendMessage {
+        content: "Write the two local test files".into(),
+        images: vec![],
+    });
+    wait_for(&mut e, |ev| {
+        matches!(ev, BridgeEvent::Agent {
+        event: AgentEvent::ApprovalPending { request }, .. } if request.call_id == "test-call")
+    });
+    bridge
+        .send(BridgeCommand::UpdateSessionModes {
+            session_id: meta.id.clone(),
+            workspace: ws.clone(),
+            expected_revision: meta.execution_revision,
+            agent_mode: AgentMode::Agent,
+            permission_mode: PermissionMode::AcceptEdits,
+        })
+        .unwrap();
+    wait_for(
+        &mut e,
+        |ev| matches!(ev, BridgeEvent::SessionExecutionSaved { meta: m } if m.id == meta.id && m.execution_modes().1 == PermissionMode::AcceptEdits),
+    );
+    assert!(!ws.join("first.txt").exists() && !ws.join("second.txt").exists());
+    send(UserCommand::RespondApproval {
+        call_id: "test-call".into(),
+        decision: quench_core::ApprovalDecision::Reject { reason: None },
+    });
+    wait_for(&mut e, |ev| {
+        matches!(
+            ev,
+            BridgeEvent::Agent {
+                event: AgentEvent::TurnCompleted { .. },
+                ..
+            }
+        )
+    });
+    assert!(!ws.join("first.txt").exists());
+    assert_eq!(fs::read_to_string(ws.join("second.txt")).unwrap(), "second");
+    bridge.shutdown();
+    server.join().unwrap();
 }
 
 #[derive(Debug, Clone, Copy)]

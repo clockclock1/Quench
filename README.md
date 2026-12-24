@@ -4,7 +4,7 @@
 
 Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and a terminal client (`quench`). Open a repository, choose a model, and ask it to trace a bug. You can inspect the files it read, review its proposed edit, approve the test command, and see the result in the same conversation. Use an isolated Git worktree when you want to review a task before bringing its changes back to your branch.
 
-**New in v0.16.0:** Web pages and tools share one row in the window title bar. Expand the work panel without maximizing the window, and manage skills by scope or MCP connections by server in Settings. [Release notes](CHANGELOG.md#0160---2026-12-23)
+**New in v0.17.0:** Change permissions during a run, choose the model for your next message, and attach validated images. Official Windows Setup installs can download updates in the background and restart when your work is safe to interrupt. [Release notes](CHANGELOG.md#0170---2026-12-24)
 
 [Get started](#get-started) · [Workbench](#working-in-a-session) · [Tools and permissions](#tools-and-permissions) · [Architecture and credits](#architecture-and-credits) · [Build and test](#build-and-test)
 
@@ -22,6 +22,8 @@ Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and 
 2. Launch **Quench** (or extract the archive and run `quench-ui`). Open a project folder. **Settings → Providers** is where you enter your endpoint and model, add a key if required, and test the connection. Quench does not supply model weights, a provider account, or API credit.
 3. Choose **Ask** for your first session. Try: *“Find the code that handles this error. Explain it and propose a minimal fix.”* Switch to **Plan** if you want inspection without file edits or shell execution. Plan answers remain in the conversation rather than automatically creating a Markdown artifact; existing files are untouched. A workspace need not be a Git repository; creating worktrees and merging them back do require Git.
 
+**Updating Quench.** If you installed v0.17.0 or later with the official Windows Setup `.exe`, choose **Download, update & restart** in Settings when a newer version is available. Keep working during download and verification. Finish running tasks and terminals, and send or clear drafts and queued messages before the automatic restart. Portable, MSI, macOS and Linux users install the verified package manually.
+
 **Prefer the terminal?** Set `QUENCH_API_BASE`, `QUENCH_MODEL` and, when the service requires it, `QUENCH_API_KEY` in your shell. Then run `quench --workspace .`. The default route is OpenAI Chat Completions at `https://api.openai.com/v1`; an OpenAI-compatible hosted or local endpoint can use its own base URL and model ID. Do not put credentials in a project file or shell example you plan to share. `quench --guide` prints the operations manual without calling a model.
 
 ## Working in a session
@@ -30,6 +32,8 @@ Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and 
 
 | When you want to… | What Quench does |
 |---|---|
+| Change permissions or models mid-run | Use the controls below the message. Permissions apply at the next tool authorization decision; a pending approval still needs your answer. Provider, model and reasoning effort change only on the next new turn, not during the current response or its tool calls. |
+| Send images or reference files | Paste, drop or select images for a vision-capable model (up to 6 per message, 5 MiB and 16,777,216 pixels each). PNG, JPEG and WebP keep their format; BMP and still GIF become PNG. Animated GIFs are not supported. Other selected files must be inside the workspace and are sent as relative path references, not file contents. |
 | Add a detail while the agent works | **Ctrl+Enter** (**Cmd+Enter** on macOS) sends a supplement directly to the active turn. **Send now** on a queued message uses the same path. The current request/tool is not cancelled; the next model request receives the instruction. A supplement that cannot be applied is kept for review. **Shift+Enter** inserts a newline. |
 | See what actually finished | **Task checklist** is the model's ordered plan for this session, not an estimate based on its final prose. A completed tool or child does not check off the parent task. Cancelled items are excluded from the denominator. **Agents** in the work panel instead shows real queued, running, blocked and settled jobs; select one to inspect its role, effective model, recorded activity and report. Incomplete history after restart is unconfirmed, not live. [Details](docs/DELEGATED_WORK_AND_COMPUTER.md) |
 | Switch projects without losing your place | Sessions can run in the background. The sidebar marks running sessions and unread completions; opening a completed session clears the mark. Idle sessions reserve no icon space. The two sidebars remember their open/closed state per session. Scroll up to read; return to the bottom or press the down arrow to follow new output. |

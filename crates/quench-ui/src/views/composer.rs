@@ -280,7 +280,9 @@ pub fn subscribe(
                     // the draft or dispatch a send to a session that is not yet ready.
                     if !submit_destination_ready(
                         this.workbench().settings_onboarding,
-                        this.session_preview_pending() || this.workbench().execution_save_pending(),
+                        this.session_preview_pending()
+                            || this.attachments_loading()
+                            || this.workbench().execution_save_pending(),
                     ) {
                         return;
                     }
@@ -361,6 +363,7 @@ pub(super) fn context_inspector_trigger(
 
 type SlashHandler = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 type MentionHandler = Rc<dyn Fn(crate::state::MentionCandidate, &mut Window, &mut App)>;
+type ImageHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type StringHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
 type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
@@ -384,10 +387,10 @@ pub struct ComposerActions {
     pub paste_clipboard: Option<PasteHandler>,
     /// Removes one staged attachment pill.
     pub remove_attachment: Option<StringHandler>,
-    /// Clears all staged vision images (`None` when none are staged).
-    pub clear_images: Option<Handler>,
+    /// Remove only the selected staged image.
+    pub remove_image: Option<ImageHandler>,
     /// Opens the staged image preview lightbox.
-    pub preview_image: Option<Handler>,
+    pub preview_image: Option<ImageHandler>,
     /// Opens / closes Agent Mode popover.
     pub toggle_mode_menu: Option<Handler>,
     /// Selects an Agent Mode (`Agent`, `Plan`, `Goal`).
@@ -435,6 +438,9 @@ pub struct ComposerProps<'a> {
     pub session_preview_pending: bool,
     /// Execution choices require a session owner and are immutable during an active turn.
     pub selections_locked: bool,
+    /// Unlike agent mode, permission can change while a turn is running.
+    pub permission_selection_locked: bool,
+    pub model_selection_locked: bool,
     pub execution_save_pending: bool,
     pub focused: bool,
     /// Available logical height of the workbench window.
@@ -843,6 +849,8 @@ fn render_capsule(
         busy,
         session_preview_pending,
         selections_locked,
+        permission_selection_locked,
+        model_selection_locked,
         execution_save_pending,
         focused,
         viewport_height,
@@ -1383,7 +1391,7 @@ fn render_capsule(
             ))
     });
 
-    let permission_locked = agent_mode == AgentMode::Goal;
+    let permission_locked = permission_selection_locked || agent_mode == AgentMode::Goal;
     let picker_width = (viewport_width - 24.).clamp(180., 324.);
     let picker_surface = tokens.surface;
     let mode_popover = (mode_menu_open && !selections_locked).then(|| {
@@ -1467,87 +1475,86 @@ fn render_capsule(
         }
         crate::motion::enter_in_place(menu, "composer-mode-popover-in", reduced_motion)
     });
-    let permission_popover = (permission_menu_open && !permission_locked && !selections_locked)
-        .then(|| {
-            let options = [
-                PermissionMode::Ask,
-                PermissionMode::AcceptEdits,
-                PermissionMode::Auto,
-            ];
-            let mut menu = div()
-                .id("composer-permission-popover")
-                .occlude()
-                .w(px(picker_width))
-                .max_h(px(menu_height))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .p(px(6.))
-                .rounded(px(CARD_RADIUS))
-                .bg(picker_surface)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .shadow(tokens.shadow_popover())
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation()
+    let permission_popover = (permission_menu_open && !permission_locked).then(|| {
+        let options = [
+            PermissionMode::Ask,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+        ];
+        let mut menu = div()
+            .id("composer-permission-popover")
+            .occlude()
+            .w(px(picker_width))
+            .max_h(px(menu_height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(6.))
+            .rounded(px(CARD_RADIUS))
+            .bg(picker_surface)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow(tokens.shadow_popover())
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_click(|_, _, cx| cx.stop_propagation());
+        menu = menu.child(picker_title(
+            "permission-picker-title",
+            t(locale, TextKey::PermissionLabel),
+            tokens,
+        ));
+        for (idx, policy) in options.into_iter().enumerate() {
+            let selected = effective_perm == policy;
+            let actions_ref = actions.clone();
+            let label = permission_mode_label(locale, policy);
+            menu = menu.child(
+                super::controls::action_button(
+                    keyboard_controls,
+                    SharedString::from(format!("permission-row-{idx}")),
+                )
+                .small()
+                .ghost()
+                .tab_stop(true)
+                .track_focus(&permission_row_focus[idx])
+                .debug_selector(|| format!("composer-choose-permission-{idx}"))
+                .w_full()
+                .h_auto()
+                .min_h(px(52.))
+                .py(px(8.))
+                .px(px(9.))
+                .rounded(px(ITEM_RADIUS))
+                .selected(selected)
+                .toggled(selected)
+                .accessibility_label(label)
+                .on_click(move |_, window, cx| {
+                    if let Some(callback) = &actions_ref.select_permission_mode {
+                        callback(policy, window, cx);
+                    }
                 })
-                .on_click(|_, _, cx| cx.stop_propagation());
-            menu = menu.child(picker_title(
-                "permission-picker-title",
-                t(locale, TextKey::PermissionLabel),
-                tokens,
-            ));
-            for (idx, policy) in options.into_iter().enumerate() {
-                let selected = effective_perm == policy;
-                let actions_ref = actions.clone();
-                let label = permission_mode_label(locale, policy);
-                menu = menu.child(
-                    super::controls::action_button(
-                        keyboard_controls,
-                        SharedString::from(format!("permission-row-{idx}")),
-                    )
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .track_focus(&permission_row_focus[idx])
-                    .debug_selector(|| format!("composer-choose-permission-{idx}"))
-                    .w_full()
-                    .h_auto()
-                    .min_h(px(52.))
-                    .py(px(8.))
-                    .px(px(9.))
-                    .rounded(px(ITEM_RADIUS))
-                    .selected(selected)
-                    .toggled(selected)
-                    .accessibility_label(label)
-                    .on_click(move |_, window, cx| {
-                        if let Some(callback) = &actions_ref.select_permission_mode {
-                            callback(policy, window, cx);
-                        }
-                    })
-                    .child(picker_option(
-                        ("permission-row-label", idx),
-                        ("permission-row-description", idx),
-                        label,
-                        t(locale, permission_description(policy)),
-                        permission_icon(
-                            policy,
-                            if policy == PermissionMode::Auto {
-                                tokens.status_approval
-                            } else if selected {
-                                tokens.accent
-                            } else {
-                                tokens.text_secondary
-                            },
-                        ),
-                        selected,
-                        tokens,
-                    )),
-                );
-            }
-            crate::motion::enter_in_place(menu, "composer-permission-popover-in", reduced_motion)
-        });
+                .child(picker_option(
+                    ("permission-row-label", idx),
+                    ("permission-row-description", idx),
+                    label,
+                    t(locale, permission_description(policy)),
+                    permission_icon(
+                        policy,
+                        if policy == PermissionMode::Auto {
+                            tokens.status_approval
+                        } else if selected {
+                            tokens.accent
+                        } else {
+                            tokens.text_secondary
+                        },
+                    ),
+                    selected,
+                    tokens,
+                )),
+            );
+        }
+        crate::motion::enter_in_place(menu, "composer-permission-popover-in", reduced_motion)
+    });
 
     let display_model_name = settings
         .active_profile()
@@ -1556,7 +1563,7 @@ fn render_capsule(
         .and_then(|config| config.alias.as_deref())
         .unwrap_or(model_name);
     let levels = composer_thinking_levels(settings);
-    let model_popover = (model_menu_open && !busy).then(|| {
+    let model_popover = (model_menu_open && !model_selection_locked).then(|| {
         let choices = scoped_model_choices(settings, model_query, model_source, model_recents);
         let multiple_profiles = settings.profiles.len() > 1;
         let (show_rail, popup_width) =
@@ -1602,11 +1609,18 @@ fn render_capsule(
                             .child(Icons::bot(17., tokens.accent)),
                     )
                     .child(
-                        Label::new(t(locale, TextKey::SettingsModels))
-                            .flex_1()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
-                            .text_color(tokens.text_primary),
+                        Label::new(t(
+                            locale,
+                            if busy {
+                                TextKey::NextMessageModel
+                            } else {
+                                TextKey::SettingsModels
+                            },
+                        ))
+                        .flex_1()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
+                        .text_color(tokens.text_primary),
                     )
                     .child(
                         div()
@@ -2289,65 +2303,90 @@ fn render_capsule(
     });
 
     // ── Image attachment chip ────────────────────────────────────────────
-    // Images travel to the model inline, so they never show up in the file strip; a count is the
-    // only affordance that tells the user the next message carries vision input.
+    // Each attachment has its own preview and remove action. Never remove sibling images.
     let image_chip = (image_count > 0).then(|| {
-        let preview_ref = actions.clone();
-        let clear_ref = actions.clone();
-        let thumb = image_preview_url.and_then(crate::views::gpui_image_from_data_url);
-        div()
+        let mut strip = div()
             .id("composer-image-chip-row")
             .px(px(12.))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .child(
-                super::controls::action_button(keyboard_controls, "composer-image-preview")
-                    .small()
-                    .ghost()
-                    .h(px(24.0))
-                    .tooltip(SharedString::from(format!(
-                        "{} · {}",
-                        t(locale, TextKey::ImagePreviewTitle),
-                        crate::attachments::image_size_label(image_bytes)
-                    )))
-                    .px(px(6.0))
-                    .rounded(px(PILL_RADIUS))
-                    .on_click(move |_, window, cx| call(&preview_ref.preview_image, window, cx))
+            .gap(px(4.));
+        let thumb = image_preview_url.and_then(crate::views::gpui_image_from_data_url);
+        for index in 0..image_count {
+            let preview = actions.preview_image.clone();
+            let remove = actions.remove_image.clone();
+            let preview_icon = if index == 0 {
+                thumb.clone().map(|img| {
+                    gpui_kit::img(img)
+                        .size(px(16.))
+                        .rounded(px(3.))
+                        .into_any_element()
+                })
+            } else {
+                None
+            }
+            .unwrap_or_else(|| Icons::paperclip(12., tokens.accent).into_any_element());
+            strip = strip.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(match thumb {
-                                Some(img) => gpui_kit::img(img)
-                                    .w(px(16.0))
-                                    .h(px(16.0))
-                                    .rounded(px(3.0))
-                                    .into_any_element(),
-                                None => Icons::paperclip(11.0, tokens.accent).into_any_element(),
-                            })
-                            .child(
-                                Label::new(SharedString::from(format!(
-                                    "{image_count} {}",
-                                    t(locale, TextKey::AttachImageCount)
-                                )))
-                                .id("composer-image-count")
-                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                .text_color(tokens.accent),
-                            ),
+                        super::controls::action_button(
+                            keyboard_controls,
+                            ("composer-preview-image", index),
+                        )
+                        .small()
+                        .ghost()
+                        .h(px(26.))
+                        .px(px(5.))
+                        .rounded(px(PILL_RADIUS))
+                        .tooltip(SharedString::from(format!(
+                            "{} {}/{} · {}",
+                            t(locale, TextKey::ImagePreviewTitle),
+                            index + 1,
+                            image_count,
+                            crate::attachments::image_size_label(image_bytes)
+                        )))
+                        .on_click(move |_, w, cx| {
+                            if let Some(f) = &preview {
+                                f(index, w, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
+                                .child(preview_icon)
+                                .child(
+                                    Label::new((index + 1).to_string())
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .text_color(tokens.accent),
+                                ),
+                        ),
+                    )
+                    .child(
+                        super::controls::action_button(
+                            keyboard_controls,
+                            ("composer-remove-image", index),
+                        )
+                        .icon(Icons::close(11., tokens.text_muted))
+                        .xsmall()
+                        .ghost()
+                        .tooltip(t(locale, TextKey::Delete))
+                        .on_click(move |_, w, cx| {
+                            if let Some(f) = &remove {
+                                f(index, w, cx);
+                            }
+                        }),
                     ),
-            )
-            .child(
-                super::controls::action_button(keyboard_controls, "composer-image-clear")
-                    .icon(Icons::close(11.0, tokens.text_muted))
-                    .xsmall()
-                    .ghost()
-                    .tooltip(t(locale, TextKey::AttachImageTip))
-                    .on_click(move |_, window, cx| call(&clear_ref.clear_images, window, cx)),
-            )
+            );
+        }
+        strip
     });
 
     let context_chip = show_context_pill.then(|| {
@@ -2605,7 +2644,7 @@ fn render_capsule(
                                         .tab_stop(true).track_focus(&permission_picker_focus).debug_selector(||"composer-permission-trigger".into())
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
                                         .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 5. } else { 7. }))
-                                        .rounded(px(ITEM_RADIUS)).disabled(permission_locked || selections_locked)
+                                        .rounded(px(ITEM_RADIUS)).disabled(permission_locked)
                                         .selected(permission_menu_open)
                                         .bg(if permission_menu_open { tokens.active } else { tokens.surface.opacity(0.) })
                                         .tooltip(tooltip)
@@ -2616,7 +2655,7 @@ fn render_capsule(
                                                 Label::new(label).id("composer-perm-chip-label").max_w(px(76.))
                                                     .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary)
                                             }))
-                                            .children((!permission_locked && !busy && show_left_chevrons).then(|| {
+                                            .children((!permission_locked && show_left_chevrons).then(|| {
                                                 Icons::chevron_down(10., tokens.text_muted)
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * perm_chevron_t))
                                             }))),
@@ -2649,7 +2688,7 @@ fn render_capsule(
                                     .child(super::controls::action_button(keyboard_controls, "composer-model-picker")
                                         .tab_stop(true).track_focus(&model_picker_focus).debug_selector(||"composer-model-trigger".into())
                                         .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 4. } else { 8. }))
-                                        .rounded(px(ITEM_RADIUS)).disabled(busy || (selections_locked && !needs_model_setup)).selected(model_menu_open)
+                                        .rounded(px(ITEM_RADIUS)).disabled(model_selection_locked && (!needs_model_setup || busy)).selected(model_menu_open)
                                         .bg(if model_menu_open { tokens.active } else { tokens.surface })
                                         .border_1()
                                         .border_color(if needs_model_setup {

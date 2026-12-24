@@ -105,12 +105,13 @@ impl TurnRunner {
     ) -> Option<bool> {
         // Full-auto (`PermissionMode::Auto`) is an explicit, session-wide grant: every web
         // read is covered without topic/URL scoping or any approval prompt.
-        if explicit || self.config.permission_mode == PermissionMode::Auto {
+        let policy = self.permission_config.borrow();
+        if explicit || policy.permission_mode == PermissionMode::Auto {
             return Some(false);
         }
         self.web_request_scope
             .as_ref()
-            .filter(|scope| scope.permits(&self.config, name, input, detail))
+            .filter(|scope| scope.permits(&policy, name, input, detail))
             .map(|_| name == "web_fetch")
     }
 
@@ -119,10 +120,11 @@ impl TurnRunner {
     /// substitutes for the user's direct topic. Preparation performs no network I/O.
     pub(super) async fn regenerated_public_searches_are_covered(
         &self,
+        policy: &AgentConfig,
         calls: &[ToolCall],
         workspace: &WorkspaceRoot,
     ) -> bool {
-        if self.config.permission_mode == PermissionMode::Auto {
+        if policy.permission_mode == PermissionMode::Auto {
             return !self.cancel.is_cancelled();
         }
         let Some(scope) = self.web_request_scope.as_ref() else {
@@ -150,7 +152,7 @@ impl TurnRunner {
             else {
                 return false;
             };
-            if !scope.permits(&self.config, &call.name, &input, &detail) {
+            if !scope.permits(policy, &call.name, &input, &detail) {
                 return false;
             }
         }

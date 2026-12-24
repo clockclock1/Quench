@@ -1160,8 +1160,12 @@ pub(super) fn render_update_installer(
             TextKey::UpdateRetryInstall
         } else if ready {
             TextKey::UpdateExitInstall
+        } else if paused && silent_supported {
+            TextKey::UpdateResumeInstall
         } else if paused {
             TextKey::UpdateResume
+        } else if silent_supported {
+            TextKey::UpdateInstall
         } else if feedback.is_some_and(|(ok, _)| !ok) {
             TextKey::UpdateRetry
         } else {
@@ -1208,6 +1212,8 @@ pub(super) fn render_update_installer(
                                     TextKey::UpdateInstallNotConfirmed
                                 } else if ready {
                                     TextKey::UpdateCachedReady
+                                } else if silent_supported {
+                                    TextKey::UpdateInstallBusy
                                 } else {
                                     TextKey::UpdateVerifyHint
                                 },

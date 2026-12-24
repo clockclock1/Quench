@@ -1,4 +1,4 @@
-﻿; Inno Setup 6 installer script for Quench (x86_64 and ARM64).
+; Inno Setup 6 installer script for Quench (x86_64 and ARM64).
 ; Invoked by .github/workflows/release.yml with:
 ;   iscc /DMyAppVersion=0.4.0 /DMyAppTag=v0.4.0 /DMyAppArch=x64compatible /DMyArchSuffix=x86_64 /DMyStageDir=... /DMyOutputDir=... packaging\windows\quench.iss
 
@@ -98,6 +98,10 @@ english.TargetAccess=Setup cannot replace %1 (Windows error %2). If Quench is ru
 zhcn.TargetAccess=无法替换 %1（Windows 错误 %2）。如果 Quench 正在运行，请先完成任务并从托盘退出；否则请检查目标目录写入权限，再重试。尚未修改任何文件。
 zhtw.TargetAccess=無法取代 %1（Windows 錯誤 %2）。若 Quench 正在執行，請先完成工作並從系統匣結束；否則請檢查目標資料夾權限再重試。尚未修改任何檔案。
 
+english.UpdateRecoveryFailed=Quench could not safely restart. Open Quench manually or retry Setup. Your workspace and data were not removed.
+zhcn.UpdateRecoveryFailed=Quench 无法安全自动重启。请手动打开 Quench 或重试安装程序。工作区和用户数据未被删除。
+zhtw.UpdateRecoveryFailed=Quench 無法安全自動重新啟動。請手動開啟 Quench 或重試安裝程式。工作區和使用者資料未被刪除。
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "{cm:AddToPath}"
@@ -118,14 +122,37 @@ Name: "{autodesktop}\Quench"; Filename: "{app}\quench-ui.exe"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\quench-ui.exe"; Description: "{cm:LaunchProgram,Quench}"; Flags: nowait postinstall skipifsilent
-; Only a confirmed in-app update supplies a parent PID. This is not run by a
-; normal interactive or unattended installation. Do not relaunch elevated on behalf of Setup.
-Filename: "{app}\quench-ui.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsConfirmedUpdate
+; Confirmed in-app updates relaunch exactly once in DeinitializeSetup.
 
 [Code]
 const
   EnvKeyUser = 'Environment';
   EnvKeySystem = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  UpdateRegistryKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{9F4C6E2B-7B4D-4F0D-9B2E-4A8D3A21E701}_is1';
+  ReadyNamePrefix = 'Local\Quench.Update.Ready.';
+
+var
+  OriginExited, UpdateCommitted, InstallSucceeded, RecoverySnapshot, RestartAttempted: Boolean;
+  PreviousHashes, ExpectedHashes: array[0..6] of string;
+  UpdateFiles: array[0..6] of string;
+
+procedure InitUpdateFiles;
+begin
+  UpdateFiles[0] := 'quench-ui.exe';
+  UpdateFiles[1] := 'quench.exe';
+  UpdateFiles[2] := 'README.md';
+  UpdateFiles[3] := 'README.zh-CN.md';
+  UpdateFiles[4] := 'CHANGELOG.md';
+  UpdateFiles[5] := 'LICENSE';
+  UpdateFiles[6] := 'THIRD_PARTY_NOTICES.txt';
+  ExpectedHashes[0] := '{#GetSHA256OfFile(MyStageDir + "\quench-ui.exe")}';
+  ExpectedHashes[1] := '{#GetSHA256OfFile(MyStageDir + "\quench.exe")}';
+  ExpectedHashes[2] := '{#GetSHA256OfFile(MyStageDir + "\README.md")}';
+  ExpectedHashes[3] := '{#GetSHA256OfFile(MyStageDir + "\README.zh-CN.md")}';
+  ExpectedHashes[4] := '{#GetSHA256OfFile(MyStageDir + "\CHANGELOG.md")}';
+  ExpectedHashes[5] := '{#GetSHA256OfFile(MyStageDir + "\LICENSE")}';
+  ExpectedHashes[6] := '{#GetSHA256OfFile(MyStageDir + "\THIRD_PARTY_NOTICES.txt")}';
+end;
 
 // OPEN_EXISTING only: acquire and release the right to update the existing
 // file without writing, renaming, deleting, probing process names or stopping it.
@@ -141,9 +168,56 @@ function OpenUpdateProcess(Access, Inherit, ProcessId: LongWord): THandle;
 function WaitUpdateProcess(Handle: THandle; Milliseconds: LongWord): LongWord;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 
+function OpenUpdateEvent(Access, Inherit: LongWord; Name: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SignalUpdateEvent(Handle: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+
 function IsConfirmedUpdate: Boolean;
 begin
   Result := WizardSilent and (StrToIntDef(ExpandConstant('{param:QUENCHWAITPID|0}'), 0) > 0);
+end;
+
+// Never acknowledge a new client's handoff for a different install directory or
+// scope. Old clients do not supply a readiness token and retain legacy behavior.
+function RegisteredUpdateTarget: Boolean;
+var
+  Registered, Expected: string;
+  RootKey: Integer;
+begin
+  Result := False;
+  if IsAdminInstallMode then RootKey := HKLM64 else RootKey := HKCU64;
+  if not RegQueryStringValue(RootKey, UpdateRegistryKey, 'InstallLocation', Registered) then Exit;
+  Registered := RemoveBackslashUnlessRoot(Registered);
+  if CompareText(Registered, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0 then Exit;
+  if FileExists(ExpandConstant('{app}\portable.txt')) then Exit;
+  if not FileExists(ExpandConstant('{app}\quench-ui.exe')) then Exit;
+  Expected := ExpandConstant('{param:QUENCHTARGET|}');
+  Result := (Expected = '') or (CompareText(RemoveBackslashUnlessRoot(Expected), Registered) = 0);
+end;
+
+function CommitReadyHandoff: Boolean;
+var
+  Name: string;
+  Ready, Commit: THandle;
+begin
+  Name := ExpandConstant('{param:QUENCHREADY|}');
+  // Legacy official clients launch only after graceful shutdown.
+  Result := Name = '';
+  if Result then Exit;
+  if Pos(ReadyNamePrefix, Name) <> 1 then Exit;
+  if ExpandConstant('{param:QUENCHTARGET|}') = '' then Exit;
+  Ready := OpenUpdateEvent($0002, 0, Name);
+  if Ready = 0 then Exit;
+  Commit := OpenUpdateEvent($00100000, 0, Name + '.Commit');
+  if Commit <> 0 then begin
+    // Parent holds a shutdown lease and must acknowledge. Without commit we
+    // cannot continue, even if an unrelated manual quit happens later.
+    if SignalUpdateEvent(Ready) then
+      Result := WaitUpdateProcess(Commit, 45000) = 0;
+    CloseUpdateHandle(Commit);
+  end;
+  CloseUpdateHandle(Ready);
 end;
 
 function WaitForInitiator: Boolean;
@@ -153,16 +227,80 @@ var
 begin
   Result := True;
   if not IsConfirmedUpdate then Exit;
+  if OriginExited then Exit;
+  Result := False;
+  if not RegisteredUpdateTarget then Exit;
   Pid := StrToIntDef(ExpandConstant('{param:QUENCHWAITPID|0}'), 0);
   H := OpenUpdateProcess($00100000, 0, Pid);
   if H = 0 then begin
     Code := DLLGetLastError;
-    // ERROR_INVALID_PARAMETER: the originating process already exited.
-    Result := Code = 87;
+    // Only a legacy client may already be gone before the helper is ready.
+    OriginExited := (Code = 87) and (ExpandConstant('{param:QUENCHREADY|}') = '');
+    UpdateCommitted := OriginExited;
+    Result := OriginExited;
     Exit;
   end;
-  Result := WaitUpdateProcess(H, 30000) = 0;
+  UpdateCommitted := CommitReadyHandoff;
+  if UpdateCommitted then
+    OriginExited := WaitUpdateProcess(H, 60000) = 0;
   CloseUpdateHandle(H);
+  Result := OriginExited;
+end;
+
+function SnapshotPrevious: Boolean;
+var
+  I: Integer;
+  FileName: string;
+begin
+  Result := False;
+  try
+    for I := 0 to 6 do begin
+      FileName := ExpandConstant('{app}\') + UpdateFiles[I];
+      // Refuse auto-update on incomplete installations while the desktop is
+      // still running. A manual installer may repair them separately.
+      if not FileExists(FileName) then Exit;
+      PreviousHashes[I] := GetSHA256OfFile(FileName);
+      if Length(PreviousHashes[I]) <> 64 then Exit;
+    end;
+    Result := True;
+  except
+    Log('Could not capture update rollback fingerprints');
+  end;
+end;
+
+function PreviousFilesUnchanged: Boolean;
+var
+  I: Integer;
+  FileName: string;
+begin
+  Result := False;
+  if not RecoverySnapshot then Exit;
+  try
+    for I := 0 to 6 do begin
+      FileName := ExpandConstant('{app}\') + UpdateFiles[I];
+      if FileExists(FileName) then begin
+        if CompareText(PreviousHashes[I], GetSHA256OfFile(FileName)) <> 0 then Exit;
+      end else if PreviousHashes[I] <> '' then Exit;
+    end;
+    Result := True;
+  except
+    Log('Could not verify previous files after unsuccessful update');
+  end;
+end;
+
+function InstalledFilesVerified: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  try
+    for I := 0 to 6 do
+      if CompareText(GetSHA256OfFile(ExpandConstant('{app}\') + UpdateFiles[I]),
+        ExpectedHashes[I]) <> 0 then Exit;
+    Result := True;
+  except
+    Log('Could not verify complete installed payload');
+  end;
 end;
 
 function ProbeUpdateTarget(const Name: string): Integer;
@@ -187,35 +325,41 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
-  Files: array[0..6] of string;
   I, Attempt, Code: Integer;
 begin
+  InitUpdateFiles;
+  // Authenticate the existing install before reading it. Capture every original
+  // file before READY: failure must not ask the current desktop to exit.
+  if IsConfirmedUpdate and not RecoverySnapshot then begin
+    if RegisteredUpdateTarget then RecoverySnapshot := SnapshotPrevious;
+    if not RecoverySnapshot then begin
+      Result := FmtMessage(CustomMessage('TargetAccess'), ['Quench', 'incomplete install']);
+      Exit;
+    end;
+  end;
   if not WaitForInitiator then begin
     Result := FmtMessage(CustomMessage('LockedTarget'), ['quench-ui.exe']);
     Exit;
   end;
-  Files[0] := 'quench-ui.exe';
-  Files[1] := 'quench.exe';
-  Files[2] := 'README.md';
-  Files[3] := 'README.zh-CN.md';
-  Files[4] := 'CHANGELOG.md';
-  Files[5] := 'LICENSE';
-  Files[6] := 'THIRD_PARTY_NOTICES.txt';
+  if IsConfirmedUpdate and not PreviousFilesUnchanged then begin
+    Result := FmtMessage(CustomMessage('TargetAccess'), ['Quench', 'files changed']);
+    Exit;
+  end;
   Result := '';
   for Attempt := 0 to 6 do begin
     for I := 0 to 6 do begin
-      Code := ProbeUpdateTarget(Files[I]);
+      Code := ProbeUpdateTarget(UpdateFiles[I]);
       if Code <> 0 then Break;
     end;
     if Code = 0 then Exit;
-    Log(Format('Quench update preflight: %s error %d (attempt %d)', [Files[I], Code, Attempt + 1]));
+    Log(Format('Quench update preflight: %s error %d (attempt %d)', [UpdateFiles[I], Code, Attempt + 1]));
     // Mapped images and short-lived scanners can manifest as ACCESS_DENIED.
     // Other errors do not improve with retries.
     if (Attempt = 6) or (not IsSharingFailure(Code) and (Code <> 5)) then begin
       if IsSharingFailure(Code) then
-        Result := FmtMessage(CustomMessage('LockedTarget'), [Files[I]])
+        Result := FmtMessage(CustomMessage('LockedTarget'), [UpdateFiles[I]])
       else
-        Result := FmtMessage(CustomMessage('TargetAccess'), [Files[I], IntToStr(Code)]);
+        Result := FmtMessage(CustomMessage('TargetAccess'), [UpdateFiles[I], IntToStr(Code)]);
       Exit;
     end;
     Sleep(125 * (Attempt + 1));
@@ -283,8 +427,50 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssDone then InstallSucceeded := True;
   if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
     EnvAddPath(ExpandConstant('{app}'));
+end;
+
+// A verified Setup is the detached update helper. Inno owns replacement and
+// rollback. Never launch a partially replaced app, or a second app instance.
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+  CanLaunch: Boolean;
+  Name: string;
+begin
+  if not OriginExited or not UpdateCommitted or RestartAttempted then Exit;
+  RestartAttempted := True;
+  Name := ExpandConstant('{app}\quench-ui.exe');
+  CanLaunch := False;
+  try
+    if InstallSucceeded then
+      CanLaunch := InstalledFilesVerified
+    else
+      CanLaunch := PreviousFilesUnchanged;
+  except
+    Log('Quench update restart verification failed');
+  end;
+  if not CanLaunch then begin
+    Log('Quench update restart suppressed: executable or rollback files could not be verified');
+    MsgBox(CustomMessage('UpdateRecoveryFailed'), mbError, MB_OK);
+    Exit;
+  end;
+  Code := ProbeUpdateTarget('quench-ui.exe');
+  if Code <> 0 then begin
+    Log('Quench already running or restart target inaccessible; no second launch');
+    if not IsSharingFailure(Code) then
+      MsgBox(CustomMessage('UpdateRecoveryFailed'), mbError, MB_OK);
+    Exit;
+  end;
+  try
+    if ExecAsOriginalUser(Name, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, Code) then Exit;
+    Log(Format('Quench relaunch failed: %d', [Code]));
+  except
+    Log('Quench relaunch raised an exception');
+  end;
+  MsgBox(CustomMessage('UpdateRecoveryFailed'), mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
