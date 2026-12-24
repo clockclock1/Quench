@@ -24,6 +24,10 @@ mod ask_card;
 #[path = "app_conversation_width_preview.rs"]
 mod conversation_width_preview;
 
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "app_clipboard_image_tests.rs"]
+mod clipboard_image_tests;
+
 #[cfg(all(test, windows, feature = "ui-test-support"))]
 #[path = "app_browser_diagnostic_probe.rs"]
 mod browser_diagnostic_probe;
@@ -1587,6 +1591,7 @@ impl QuenchApp {
     }
 
     /// Pushes an unlocalised (already formatted) error notice onto the active session.
+    #[cfg(windows)]
     pub(crate) fn notify_error_text(&mut self, message: String, cx: &mut Context<Self>) {
         if let Some(state) = self.workbench.active_state_mut() {
             state.push_notice(NoticeLevel::Error, message);
@@ -3184,6 +3189,9 @@ impl QuenchApp {
 
     fn attach_clipboard_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         use gpui_kit::ClipboardEntry;
+        if self.workbench.active_worker_parent().is_some() {
+            return false;
+        }
         let Some(session_id) = self.workbench.active_session_id.clone() else {
             return false;
         };
@@ -3191,12 +3199,30 @@ impl QuenchApp {
             .entries()
             .iter()
             .filter_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(image.clone()),
+                ClipboardEntry::Image(image) => Some(image),
                 _ => None,
             })
             .peekable();
+        // Native image bytes take precedence over file or plain-text
+        // representations of the same clipboard item. Explorer file copies are
+        // explicit paths; image imports may be outside the workspace, while
+        // ordinary file references are still constrained by prepare().
         if entries.peek().is_none() {
-            return false;
+            let paths: Vec<_> = item
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+                    _ => None,
+                })
+                .flatten()
+                .cloned()
+                .collect();
+            if paths.is_empty() {
+                return false;
+            }
+            self.stage_paths(paths, false, cx);
+            return true;
         }
         if !self.can_stage_images_for(&session_id) {
             self.notify_error(TextKey::AttachImageUnsupported, cx);
@@ -3207,15 +3233,35 @@ impl QuenchApp {
             self.notify_error(TextKey::AttachImageLimitReached, cx);
             return true;
         }
-        let batch: Vec<_> = entries.by_ref().take(available).collect();
-        let overflow = entries.next().is_some();
+        // Do not duplicate arbitrary oversized native image buffers. Keep a
+        // bounded batch of input bytes and normalize on the background worker.
+        let mut remaining_bytes = crate::attachments::MAX_IMAGE_IMPORT_BYTES;
+        let mut overflow = false;
+        let batch: Vec<_> = entries
+            .by_ref()
+            .take(available)
+            .filter_map(|image| {
+                if image.bytes.is_empty() || image.bytes.len() > remaining_bytes {
+                    overflow = true;
+                    None
+                } else {
+                    remaining_bytes -= image.bytes.len();
+                    Some(image.bytes.clone())
+                }
+            })
+            .collect();
+        overflow |= entries.next().is_some();
+        if batch.is_empty() {
+            self.notify_error(TextKey::AttachmentRejected, cx);
+            return true;
+        }
         *self.attachment_jobs.entry(session_id.clone()).or_default() += 1;
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let count = batch.len();
             let urls: Vec<_> = batch
                 .into_iter()
-                .filter_map(|image| crate::attachments::encode_image_data_url(&image.bytes))
+                .filter_map(|bytes| crate::attachments::encode_image_data_url(&bytes))
                 .collect();
             let rejected = overflow || urls.len() != count;
             (urls, rejected)
@@ -3642,40 +3688,14 @@ impl QuenchApp {
             paste_clipboard: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |item: &ClipboardItem, _window: &mut Window, cx: &mut App| {
-                    let has_image = item
-                        .entries()
-                        .iter()
-                        .any(|entry| matches!(entry, gpui_kit::ClipboardEntry::Image(_)));
-                    let external_paths: Vec<PathBuf> = item
-                        .entries()
-                        .iter()
-                        .filter_map(|entry| match entry {
-                            gpui_kit::ClipboardEntry::ExternalPaths(paths) => {
-                                Some(paths.paths().to_vec())
-                            }
-                            _ => None,
-                        })
-                        .flatten()
-                        .collect();
-                    if has_image {
-                        return weak
-                            .update(cx, |app, cx| {
-                                if app.attach_clipboard_item(item, cx) {
-                                    cx.notify();
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                    }
-                    if !external_paths.is_empty() {
-                        let _ = weak.update(cx, |app, cx| {
-                            app.stage_paths(external_paths, false, cx);
-                        });
-                        return true;
-                    }
-                    false
+                    weak.update(cx, |app, cx| {
+                        let handled = app.attach_clipboard_item(item, cx);
+                        if handled {
+                            cx.notify();
+                        }
+                        handled
+                    })
+                    .unwrap_or(false)
                 }
             })),
             primary: Some(callback(weak.clone(), |app, window, cx| {

@@ -7,61 +7,172 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-/// Largest single image accepted, in bytes.
-///
-/// Base64 inflates by roughly 4/3, so a 5 MiB image becomes a ~6.7 MiB request body; the cap
-/// keeps one paste inside every provider's request limit.
+/// Largest encoded image payload accepted by the provider, in bytes.
+/// Base64 inflates a 5 MiB image to roughly 6.7 MiB in the request body.
 pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// Clipboard screenshots are often uncompressed BMP/DIB bitmaps. A normal
+/// 4K screenshot is ~32 MiB before encoding. Bound the *source* independently
+/// from the final payload so a valid image need not be saved to the workspace
+/// or manually resized first.
+pub(crate) const MAX_IMAGE_IMPORT_BYTES: usize = 129 * 1024 * 1024;
+const MAX_IMAGE_IMPORT_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_IMAGE_IMPORT_AXIS: u32 = 16_384;
+const MAX_IMAGE_PIXELS: u64 = 16_777_216;
 
 /// File extensions the composer offers in the attach dialog.
 pub(crate) const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
-/// Validate on a worker, never trusting the clipboard label or filename. Normalize
-/// BMP and single-frame GIF to a media type understood by all vision adapters.
+/// A bounded writer avoids allocating a huge intermediate PNG before checking
+/// its size. Once an encoder exceeds the final provider limit, abandon it.
+#[derive(Default)]
+struct ImagePayload(Vec<u8>);
+
+impl std::io::Write for ImagePayload {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > MAX_IMAGE_BYTES.saturating_sub(self.0.len()) {
+            return Err(std::io::Error::other("image exceeds payload limit"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn data_url(mime: &str, data: &[u8]) -> String {
+    format!("data:{mime};base64,{}", BASE64.encode(data))
+}
+
+fn bounded_png(image: &image::DynamicImage) -> Option<String> {
+    use image::{ImageEncoder as _, codecs::png::PngEncoder};
+    let mut payload = ImagePayload::default();
+    PngEncoder::new(&mut payload)
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .ok()?;
+    Some(data_url("image/png", &payload.0))
+}
+
+fn bounded_jpeg(image: &image::DynamicImage, quality: u8) -> Option<String> {
+    use image::{ImageEncoder as _, codecs::jpeg::JpegEncoder};
+    let mut payload = ImagePayload::default();
+    JpegEncoder::new_with_quality(&mut payload, quality)
+        .write_image(
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image.color().into(),
+        )
+        .ok()?;
+    Some(data_url("image/jpeg", &payload.0))
+}
+
+/// Validate on a worker, never trusting clipboard labels or filenames. Keep
+/// already-compatible small images byte-identical. For large explicit image
+/// imports, normalize locally and bound the final encoded bytes/pixels. Prefer
+/// lossless PNG; if it cannot fit, use high-quality JPEG for opaque images only
+/// (never discard transparency), then reduce dimensions with a bounded loop.
+/// Nothing is written to disk or fetched from the network.
 pub(crate) fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
-    use image::{AnimationDecoder as _, ImageFormat as F, ImageReader, Limits};
+    use image::{AnimationDecoder as _, DynamicImage, ImageFormat as F, ImageReader, Limits};
     use std::io::Cursor;
-    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_IMPORT_BYTES {
         return None;
     }
     let format = image::guess_format(bytes).ok()?;
-    let mime = match format {
-        F::Png | F::Bmp | F::Gif => "image/png",
-        F::Jpeg => "image/jpeg",
-        F::WebP => "image/webp",
+    let native_mime = match format {
+        F::Png => Some("image/png"),
+        F::Jpeg => Some("image/jpeg"),
+        F::WebP => Some("image/webp"),
+        F::Bmp | F::Gif => None,
         _ => return None,
     };
     let reader = || ImageReader::with_format(Cursor::new(bytes), format);
     let (w, h) = reader().into_dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_777_216 {
+    let pixels = u64::from(w) * u64::from(h);
+    if w == 0
+        || h == 0
+        || w > MAX_IMAGE_IMPORT_AXIS
+        || h > MAX_IMAGE_IMPORT_AXIS
+        || pixels > MAX_IMAGE_IMPORT_PIXELS
+    {
         return None;
     }
     let mut limits = Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_IMAGE_IMPORT_AXIS);
+    limits.max_image_height = Some(MAX_IMAGE_IMPORT_AXIS);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     let mut source = reader();
     source.limits(limits.clone());
     let decoded = source.decode().ok()?;
-    let mut png = Cursor::new(Vec::new());
-    let data = if matches!(format, F::Bmp | F::Gif) {
-        if format == F::Gif {
-            use image::ImageDecoder as _;
-            let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-            decoder.set_limits(limits).ok()?;
-            if decoder.into_frames().nth(1).is_some() {
-                return None;
-            }
-        }
-        decoded.write_to(&mut png, F::Png).ok()?;
-        if png.get_ref().len() > MAX_IMAGE_BYTES {
+    if format == F::Gif {
+        use image::ImageDecoder as _;
+        let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
+        decoder.set_limits(limits).ok()?;
+        if decoder.into_frames().nth(1).is_some() {
             return None;
         }
-        png.get_ref().as_slice()
-    } else {
-        bytes
-    };
-    Some(format!("data:{mime};base64,{}", BASE64.encode(data)))
-}
+    }
+    if let Some(mime) = native_mime
+        && bytes.len() <= MAX_IMAGE_BYTES
+        && pixels <= MAX_IMAGE_PIXELS
+    {
+        return Some(data_url(mime, bytes));
+    }
 
+    // Avoid taking transparent screenshots through JPEG. Fully opaque RGBA
+    // (common in clipboard bitmaps) can be safely encoded without alpha.
+    let mut image = if decoded.color().has_alpha() {
+        let rgba = decoded.into_rgba8();
+        if rgba.pixels().any(|pixel| pixel.0[3] != 255) {
+            DynamicImage::ImageRgba8(rgba)
+        } else {
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).into_rgb8())
+        }
+    } else {
+        DynamicImage::ImageRgb8(decoded.into_rgb8())
+    };
+    let opaque = !image.color().has_alpha();
+
+    if pixels > MAX_IMAGE_PIXELS {
+        let scale = (MAX_IMAGE_PIXELS as f64 / pixels as f64).sqrt();
+        let (w, h) = (
+            (f64::from(w) * scale).floor().max(1.0) as u32,
+            (f64::from(h) * scale).floor().max(1.0) as u32,
+        );
+        image = image.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+    }
+
+    for _ in 0..8 {
+        if let Some(url) = bounded_png(&image) {
+            return Some(url);
+        }
+        if opaque {
+            for quality in [90, 82, 72] {
+                if let Some(url) = bounded_jpeg(&image, quality) {
+                    return Some(url);
+                }
+            }
+        }
+        let (w, h) = (image.width(), image.height());
+        if w == 1 && h == 1 {
+            break;
+        }
+        image = image.resize_exact(
+            (w * 3 / 4).max(1),
+            (h * 3 / 4).max(1),
+            image::imageops::FilterType::Lanczos3,
+        );
+    }
+    None
+}
 /// Human-friendly size for the composer chip, e.g. `1.4 MB`.
 pub(crate) fn image_size_label(bytes: usize) -> String {
     const KIB: usize = 1024;
@@ -119,7 +230,7 @@ pub(crate) fn prepare(
             let mut bytes = Vec::new();
             let url = std::fs::File::open(resolved)
                 .and_then(|file| {
-                    file.take(MAX_IMAGE_BYTES as u64 + 1)
+                    file.take(MAX_IMAGE_IMPORT_BYTES as u64 + 1)
                         .read_to_end(&mut bytes)
                 })
                 .ok()
@@ -177,6 +288,115 @@ mod tests {
         }
     }
 
+    fn decoded_payload(url: &str) -> (String, Vec<u8>, image::DynamicImage) {
+        let (prefix, payload) = url.split_once(',').unwrap();
+        let bytes = BASE64.decode(payload).unwrap();
+        assert!(bytes.len() <= MAX_IMAGE_BYTES);
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert!(u64::from(decoded.width()) * u64::from(decoded.height()) <= MAX_IMAGE_PIXELS);
+        (prefix.to_owned(), bytes, decoded)
+    }
+
+    /// A Windows screenshot is usually delivered as a large uncompressed DIB/
+    /// BMP even when the eventual PNG is quite small.
+    fn screenshot_bmp() -> Vec<u8> {
+        let image = image::RgbImage::from_fn(1920, 1080, |x, y| {
+            image::Rgb([(x / 32) as u8, (y / 32) as u8, 160])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut out, image::ImageFormat::Bmp)
+            .unwrap();
+        assert!(out.get_ref().len() > MAX_IMAGE_BYTES);
+        out.into_inner()
+    }
+
+    #[test]
+    fn full_hd_clipboard_bitmap_imports_as_lossless_png_without_workspace() {
+        let bytes = screenshot_bmp();
+        let (prefix, _, decoded) = decoded_payload(&encode_image_data_url(&bytes).unwrap());
+        assert_eq!(prefix, "data:image/png;base64");
+        assert_eq!((decoded.width(), decoded.height()), (1920, 1080));
+        assert_eq!(decoded.to_rgb8().get_pixel(832, 416).0, [26, 13, 160]);
+    }
+
+    #[test]
+    fn high_entropy_large_image_is_encoded_inside_provider_budget() {
+        let mut seed = 0x517c_c1b7u32;
+        let mut raw = vec![0u8; 2048 * 1024 * 3];
+        for byte in &mut raw {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        let image = image::RgbImage::from_raw(2048, 1024, raw).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        assert!(out.get_ref().len() > MAX_IMAGE_BYTES);
+        let (_, _, decoded) = decoded_payload(&encode_image_data_url(out.get_ref()).unwrap());
+        assert!(decoded.width() <= 2048 && decoded.height() <= 1024);
+        assert_eq!(decoded.width() / decoded.height(), 2);
+    }
+
+    #[test]
+    fn screenshot_above_provider_pixel_limit_is_resized_without_manual_preparation() {
+        let mut out = std::io::Cursor::new(Vec::new());
+        let screenshot = image::DynamicImage::new_rgb8(5000, 3400);
+        assert!(u64::from(screenshot.width()) * u64::from(screenshot.height()) > MAX_IMAGE_PIXELS);
+        screenshot
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        let (_, _, decoded) = decoded_payload(&encode_image_data_url(out.get_ref()).unwrap());
+        assert!(decoded.width() < 5000 && decoded.height() < 3400);
+        assert!(
+            (f64::from(decoded.width()) / f64::from(decoded.height()) - 5000. / 3400.).abs()
+                < 0.002
+        );
+    }
+
+    #[test]
+    fn oversized_transparent_png_does_not_lose_alpha_to_jpeg_fallback() {
+        let mut seed = 0x8129_7a43u32;
+        let mut raw = vec![0u8; 1800 * 1000 * 4];
+        for byte in &mut raw {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        let image = image::RgbaImage::from_raw(1800, 1000, raw).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        assert!(out.get_ref().len() > MAX_IMAGE_BYTES);
+        let (prefix, _, decoded) = decoded_payload(&encode_image_data_url(out.get_ref()).unwrap());
+        assert_eq!(prefix, "data:image/png;base64");
+        assert!(decoded.color().has_alpha());
+        assert!(decoded.to_rgba8().pixels().any(|pixel| pixel.0[3] != 255));
+    }
+    #[test]
+    fn explicit_external_bitmap_import_does_not_relax_non_image_file_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let screenshot = dir.path().join("external-screenshot.bmp");
+        let note = workspace.join("note.txt");
+        let external = dir.path().join("private.txt");
+        std::fs::write(&screenshot, screenshot_bmp()).unwrap();
+        std::fs::write(&note, "workspace reference").unwrap();
+        std::fs::write(&external, "not authorized as a workspace reference").unwrap();
+        let (files, images, rejected) =
+            prepare(&workspace, vec![screenshot, note, external], false);
+        assert_eq!(files, ["note.txt"]);
+        assert_eq!(images.len(), 1);
+        assert!(rejected);
+        let (_, _, decoded) = decoded_payload(&images[0]);
+        assert_eq!((decoded.width(), decoded.height()), (1920, 1080));
+    }
     #[test]
     fn rejects_fake_truncated_empty_or_oversized_input() {
         for bytes in [

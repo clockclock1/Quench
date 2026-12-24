@@ -3459,7 +3459,9 @@ fn render_item(
                 text_primary
             };
 
-            let code_header_w = code_header_width(tokens);
+            // The renderer anchors actions to the block's top-right corner. Keep the
+            // toolbar intrinsic rather than giving it the outer reading column's width:
+            // list and quote indentation makes the block narrower than that column.
             let code_header_bg = tokens.inset_control_surface();
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
@@ -3500,13 +3502,20 @@ fn render_item(
                     let is_copied = copied_code_key.as_deref() == Some(block_key.as_str());
                     let notify_copy = on_code_copied.clone();
 
+                    let header_id = format!(
+                        "code-header-{id}-{}",
+                        code_block.span.map_or(0, |span| span.start)
+                    );
+                    let copy_selector = format!("{header_id}-copy");
+                    let preview_selector = format!("{header_id}-preview");
                     div()
+                        .debug_selector(move || header_id.clone())
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .w(px(code_header_w))
+                        .w_full()
                         .max_w_full()
                         .min_w(px(0.))
                         .overflow_hidden()
@@ -3519,6 +3528,7 @@ fn render_item(
                         .child(
                             Label::new(lang)
                                 .min_w(px(0.))
+                                .max_w(px(96.))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .whitespace_nowrap()
@@ -3541,6 +3551,7 @@ fn render_item(
                                         keyboard_controls,
                                         SharedString::from(format!("preview-{key_preview}")),
                                     )
+                                    .debug_selector(move || preview_selector.clone())
                                     .icon(Icons::globe(11.0, accent))
                                     .label(if preview_lang == "mermaid" {
                                         i18n::t(locale, TextKey::PreviewMermaid)
@@ -3566,6 +3577,7 @@ fn render_item(
                                         keyboard_controls,
                                         SharedString::from(format!("copy-{block_key}")),
                                     )
+                                    .debug_selector(move || copy_selector.clone())
                                     .icon(if is_copied {
                                         Icons::check(11.0, status_ok)
                                     } else {
@@ -4858,17 +4870,8 @@ fn notice_max_width(column_width: f32, reading_width: f32) -> f32 {
         .max(0.)
 }
 
-/// Height of the full-width header strip drawn at the top of every code block.
+/// Height of the compact action toolbar pinned inside each fenced code block.
 const CODE_HEADER_HEIGHT: f32 = 24.0;
-
-/// Width of the code block header strip: the assistant markdown column
-/// (`MessageScroller` rows inset `px_3` per side, [`centered_row`] gutters of
-/// `CONTENT_PX` per side, capped by `tokens.reading_width`) minus the 8px insets
-/// `gpui-base` anchors `code_block_actions` at.
-fn code_header_width(tokens: &ThemeTokens) -> f32 {
-    (crate::theme::conversation_content_width(tokens.column_width, tokens.reading_width) - 16.)
-        .max(120.0)
-}
 
 /// The first-token wait has its own continuous visual; the fixed-size dot lane
 /// never changes the virtual row's height or pushes on the input below it.
@@ -6728,6 +6731,89 @@ pub(crate) mod process_window_test {
                 v.debug_bounds("copy-assistant-0").is_some(),
                 "sealed Markdown keeps its copy action"
             );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn fenced_code_actions_stay_inside_list_and_quote_at_narrow_and_wide_widths(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let source = "```rust\nroot\n```\n\n- nested item\n\n  ```sh\n  nested\n  ```\n\n> ```html\n> quoted\n> ```\n\n- long label\n\n  ~~~this-is-a-deliberately-unreasonably-long-language-identifier\n  long-label\n  ~~~\n";
+        for width in [300., 360., 740., 1160.] {
+            let answer_id = Rc::new(Cell::new(0));
+            let capture = answer_id.clone();
+            let (_, v) = cx.add_window_view(move |window, cx| {
+                let entity = cx.new(|cx| {
+                    let mut state = AppState::new("fixture", "model");
+                    state.apply_event(AgentEvent::TextDelta {
+                        turn_id: 1,
+                        delta: source.into(),
+                    });
+                    state.apply_event(AgentEvent::TurnCompleted {
+                        turn_id: 1,
+                        final_text: source.into(),
+                    });
+                    capture.set(state.items[0].id());
+                    let n = state.items.blocks().len();
+                    TimelineHarness {
+                        scene: Some((width, 720., UiThemeMode::PureWhite)),
+                        display: Default::default(),
+                        state,
+                        scroller: cx.new(|cx| MessageScrollerState::new(n, cx)),
+                    }
+                });
+                gpui_kit::base::Root::new(entity, window, cx)
+            });
+            v.update(|window, cx| window.draw(cx).clear(cx));
+            let body = v.debug_bounds("reply-text-body-0").expect("assistant body");
+            for (marker, minimum_indent, expected_code) in [
+                ("```rust", 0., "root"),
+                ("```sh", 18., "nested"),
+                ("```html", 8., "quoted"),
+                (
+                    "~~~this-is-a-deliberately-unreasonably-long-language-identifier",
+                    18.,
+                    "long-label",
+                ),
+            ] {
+                let start = source.find(marker).unwrap();
+                let id = format!("code-header-{}-{start}", answer_id.get());
+                let copy_id = format!("{id}-copy");
+                let preview_id = format!("{id}-preview");
+                let bounds = v
+                    .debug_bounds(Box::leak(id.into_boxed_str()))
+                    .expect("code header");
+                let copy = v
+                    .debug_bounds(Box::leak(copy_id.into_boxed_str()))
+                    .expect("copy action");
+                assert!(
+                    bounds.left() >= body.left() + px(minimum_indent) - px(1.)
+                        && bounds.right() <= body.right() + px(1.)
+                        && bounds.size.width >= px(48.),
+                    "{marker} at {width}px: body {body:?}, header {bounds:?}"
+                );
+                assert!(
+                    copy.left() >= bounds.left() - px(1.)
+                        && copy.right() <= bounds.right() + px(1.),
+                    "copy action clipped at {width}px: {copy:?} in {bounds:?}"
+                );
+                if marker == "```html" {
+                    let preview = v
+                        .debug_bounds(Box::leak(preview_id.into_boxed_str()))
+                        .expect("preview action");
+                    assert!(
+                        preview.left() >= bounds.left() - px(1.)
+                            && preview.right() <= bounds.right() + px(1.),
+                        "preview action clipped at {width}px: {preview:?} in {bounds:?}"
+                    );
+                }
+                v.simulate_click(copy.center(), Default::default());
+                let copied = v
+                    .update(|_, cx| cx.read_from_clipboard().and_then(|v| v.text()))
+                    .expect("copied code");
+                assert_eq!(copied.trim_end_matches('\n'), expected_code);
+            }
         }
     }
 

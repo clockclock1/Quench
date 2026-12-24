@@ -5209,10 +5209,10 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
         },
         TextKey::AttachmentRejected => match locale {
             Locale::En => {
-                "Could not attach some files. Use workspace file references or valid PNG, JPEG, WebP, BMP or static GIF images (up to 5 MiB and 16 megapixels each; 6 per message)."
+                "Could not attach some items. Explicitly selected or pasted images can be imported from outside the workspace; ordinary file references must stay inside it. PNG, JPEG, WebP, BMP and static GIF are supported. Valid large images are reduced to the send limits (5 MiB, 16.7 megapixels each; 6 per message). Invalid or excessively large sources are rejected."
             }
             Locale::ZhCn => {
-                "部分附件未添加。文件引用须在工作区内；图片支持 PNG、JPEG、WebP、BMP 和静态 GIF，每张限 5 MiB、约 1678 万像素，每条消息最多 6 张。"
+                "部分附件未添加。图片可从任意位置显式导入或直接粘贴，普通文件引用须在工作区内。支持 PNG、JPEG、WebP、BMP 和静态 GIF；有效大图会自动压缩或缩放至发送上限（每张 5 MiB、约 1678 万像素，每条最多 6 张）。无效或过大的源图不会添加。"
             }
             Locale::ZhTw => "部分附件無法讀取或超出工作區",
             Locale::Ja => "一部のファイルを添付できません",

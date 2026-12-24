@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-24
+
+### Fixed
+
+- Keep Markdown code-block language, copy and preview controls inside the actual block, including nested lists and blockquotes and narrow chat columns.
+- Paste clipboard screenshots and explicitly selected images outside the workspace directly. Normalize large clipboard bitmaps locally, preserve small native-format images and alpha, and compress/downscale only as needed for the existing provider payload limits. Ordinary file references remain workspace-bound.
+- Limit the Windows-only update error notice helper to Windows so Linux UI lint does not fail for unused code.
+- Include the tagged version's changelog in GitHub Release notes while preserving build and download information.
+
+### 修复
+
+- 代码块的语言标签、复制和预览操作区按块本身布局，修复列表及引用中越出边框的问题。
+- 修复剪贴板截图及工作区外显式选择图片的导入，无需手动落盘；本地编码、必要时自动压缩和缩放，保留原有发送限制及普通文件引用的工作区隔离。
+- 修复 Linux UI Clippy 的 Windows 专用方法未使用警告；后续 GitHub Release 自动加入该版本的更新说明。
+
+
 ## [0.19.0] - 2026-12-24
 
 ### Added

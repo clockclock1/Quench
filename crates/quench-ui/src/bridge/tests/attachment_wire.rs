@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 
 /// Real attachment-bridge worker, compose/submit command and local HTTP adapter.
 #[test]
-fn two_picked_images_reach_provider_as_distinct_payloads_alongside_workspace_reference() {
+fn picked_images_and_large_external_screenshot_reach_provider_as_inline_payloads() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("work");
     fs::create_dir(&ws).unwrap();
@@ -46,6 +46,19 @@ fn two_picked_images_reach_provider_as_distinct_payloads_alongside_workspace_ref
         fs::write(&path, bytes.into_inner()).unwrap();
         paths.push(path);
     }
+    // The screenshot is an explicit image import outside the workspace;
+    // its raw Windows bitmap exceeds the historical 5 MiB source cap.
+    let mut screenshot = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1920, 1080)
+        .write_to(&mut screenshot, image::ImageFormat::Bmp)
+        .unwrap();
+    assert!(screenshot.get_ref().len() > crate::attachments::MAX_IMAGE_BYTES);
+    let normalized = crate::attachments::encode_image_data_url(screenshot.get_ref()).unwrap();
+    assert!(normalized.starts_with("data:image/png;base64,"));
+    expected.push(normalized);
+    let screenshot_path = tmp.path().join("external-screenshot.bmp");
+    fs::write(&screenshot_path, screenshot.into_inner()).unwrap();
+    paths.push(screenshot_path);
     let note = ws.join("note.txt");
     fs::write(&note, "workspace note").unwrap();
     paths.push(note);
