@@ -1092,6 +1092,10 @@ mod tests {
             let html = workspace.path().join("fixture.html");
             std::fs::write(&html, "<h1>fixture browser</h1>").unwrap();
             let url = crate::browser::path_to_file_url(&html).unwrap();
+            // Windows TEMP may use an 8.3 alias. The browser must still navigate
+            // to exactly the canonical file validated in its workspace.
+            let expected_url =
+                crate::browser::path_to_file_url(&dunce::canonicalize(&html).unwrap()).unwrap();
             let (requests, mut host) = mpsc::unbounded_channel();
             let mut tools = quench_tools::ToolRegistry::with_builtin();
             for tool in tools_for(BrowserBackend::Embedded(requests)) {
@@ -1144,8 +1148,8 @@ mod tests {
                                 .unwrap();
                             let cd = host.recv().await.unwrap();
                             assert_eq!(cd.method, "Page.navigate");
-                            assert_eq!(cd.params["url"], url);
-                            cd.reply.send(Ok(json!({"url":url}))).unwrap();
+                            assert_eq!(cd.params["url"], expected_url);
+                            cd.reply.send(Ok(json!({"url":expected_url}))).unwrap();
                         }
                         AgentEvent::ToolCallFinished {
                             call_id, is_error, ..
