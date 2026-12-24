@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.19.2] - 2026-12-25
+## [0.19.3] - 2026-12-25
 
 ### Added
 
@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Preserve the embedded browser's per-conversation tabs, active page, zoom, and drawer layout across restarts. Restore only safe saved addresses, validate local HTML/SVG against the owning workspace, load inactive tabs on selection, and retry pending state writes rather than silently losing them.
 
+- Correct the dependency lockfile used by the unpublished v0.19.2 tag. Preserve all third-party dependency versions; v0.19.3 supersedes that failed packaging attempt.
+
 ### 中文摘要
 
 - 新增按提供商与模型单独启用的安全输出升档：明确设置基础值和硬上限，仅在可安全恢复的明确截断后升档一次，再回落；未启用的现有模型配置不变。
@@ -39,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 全自动模式下，合法公开网页导航不再因为浏览器与读取器的网络线路独立而额外确认；询问/自动编辑模式、主动拒绝、禁止访问和不安全目标继续受原有约束。
 
 - 修复侧栏浏览器重启后标签丢失：按会话保存标签顺序、当前页、缩放及侧栏布局；校验安全网址和所属工作区的本地 HTML/SVG，非活动页按需加载，持久化失败自动重试。
+
+- 修正 v0.19.2 未成功打包的依赖锁文件版本，保留原有第三方依赖；v0.19.3 为本轮首个正式发布版本。
 
 ## [0.19.1] - 2026-12-24
 
