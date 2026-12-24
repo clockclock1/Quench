@@ -75,6 +75,34 @@ pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Discovered skill metadata surfaced to the Skills settings tab.
+/// Actual discovery origin, not a model role or inferred write permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOrigin {
+    Quench,
+    PublicAgent,
+    Codex,
+    Claude,
+    Gemini,
+    Cursor,
+    OpenCode,
+    Unknown,
+}
+impl SkillOrigin {
+    /// Stable human-readable source badge shown within the two catalog groups.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quench => "Quench",
+            Self::PublicAgent => ".agents",
+            Self::Codex => "Codex",
+            Self::Claude => "Claude",
+            Self::Gemini => "Gemini",
+            Self::Cursor => "Cursor",
+            Self::OpenCode => "OpenCode",
+            Self::Unknown => "Compatible",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSummary {
     /// Model-facing skill id (`skill:<slug>`).
@@ -89,6 +117,14 @@ pub struct SkillSummary {
     pub source: SkillSource,
     /// Absolute path on disk.
     pub path: PathBuf,
+    /// Source badge based on the discovered directory.
+    pub origin: SkillOrigin,
+    /// Exact root containing this package.
+    pub origin_root: PathBuf,
+    /// Verified discovery conflict (never infer missing dependencies from Markdown).
+    pub diagnostic: Option<String>,
+    /// Unique package preference and detail key, distinct from its model-facing ID.
+    pub toggle_key: String,
 }
 
 /// Operation performed on a completed turn. All three preserve the source transcript.
@@ -334,11 +370,17 @@ pub enum BridgeCommand {
     /// Load persisted settings, seeding a default profile from the environment once.
     LoadSettings,
     /// Probe one saved MCP server without replacing the active tool registry.
-    TestMcpServer { name: String },
+    TestMcpServer {
+        name: String,
+    },
     /// Starts OAuth for one user-configured HTTP MCP server.
-    StartMcpOAuth { name: String },
+    StartMcpOAuth {
+        name: String,
+    },
     /// Cancels sign-in or forgets one session-only OAuth grant.
-    DisconnectMcpOAuth { name: String },
+    DisconnectMcpOAuth {
+        name: String,
+    },
     /// Persist visual preferences without touching runtime or provider configuration.
     SaveLayout {
         reading_width: Option<u16>,
@@ -414,6 +456,17 @@ pub enum BridgeCommand {
         /// Explicit management scope; never inferred from a document ID.
         scope: SkillScope,
     },
+    /// Save one exact package (or an entire displayed Global group) in one transaction.
+    SetSkillEnabled {
+        workspace: PathBuf,
+        scope: SkillScope,
+        revision: u64,
+        /// None = one exact row; Some(true)=Quench, Some(false)=public compatibility group.
+        managed_group: Option<bool>,
+        keys: Vec<String>,
+        enabled: bool,
+        expected_disabled: Vec<String>,
+    },
     /// Load a complete editable skill document, not the preview.
     LoadWorkspaceSkillEdit {
         /// Active workspace root.
@@ -459,7 +512,9 @@ pub enum BridgeCommand {
         file: Option<PathBuf>,
     },
     /// Preview a pasted external MCP config without touching the disk or starting a process.
-    PreviewMcpText { text: McpImportText },
+    PreviewMcpText {
+        text: McpImportText,
+    },
     /// Persist the displayed candidates without activating them or overwriting names.
     ApplyMcpImport {
         preview: quench_core::ExternalConfigImport,
@@ -695,7 +750,10 @@ pub enum BridgeCommand {
         request_id: Option<u64>,
     },
     /// Change project archive/pin state without overwriting the rest of the record.
-    RenameProject { id: String, name: String },
+    RenameProject {
+        id: String,
+        name: String,
+    },
     SetProjectFlags {
         id: String,
         archived: Option<bool>,
@@ -892,11 +950,18 @@ pub enum BridgeCommand {
         force: bool,
     },
     /// Start capturing live microphone audio for voice input.
-    StartVoiceRecording { session_id: SessionId },
+    StartVoiceRecording {
+        session_id: SessionId,
+    },
     /// End microphone capture without transcription or network transmission.
     DiscardVoiceRecording,
     /// Stop live microphone capture and transcribe the captured audio.
     StopVoiceRecording,
+    ManageVoiceDeployment {
+        remove: bool,
+    },
+    CancelVoiceDeployment,
+    TestVoiceConnection,
     /// Open a file in the user's editor; never blocks the UI.
     OpenInEditor {
         /// File to open.
@@ -1006,7 +1071,9 @@ pub enum BridgeEvent {
         suggestion: PathBuf,
     },
     /// Persisting the settings form failed.
-    SettingsSaveFailed { message: String },
+    SettingsSaveFailed {
+        message: String,
+    },
     /// Ask the foreground to confirm a versioned operation.
     FileChangeReady(FileChange),
     /// The new transcript and runtime are ready for a branch or a revised prompt.
@@ -1030,7 +1097,10 @@ pub enum BridgeEvent {
         snapshots: Vec<TurnSnapshot>,
     },
     /// The explicitly requested rerun failed; a generic background error cannot release this latch.
-    ManualRetryAborted { session_id: SessionId, ticket: u64 },
+    ManualRetryAborted {
+        session_id: SessionId,
+        ticket: u64,
+    },
     /// Validated paths and image payloads from one picker or file drop.
     AttachmentsReady {
         session_id: SessionId,
@@ -1048,7 +1118,9 @@ pub enum BridgeEvent {
     },
     /// A session was created and saved.
     /// An existing empty conversation satisfied the new-chat request.
-    DesktopSessionReused { session_id: SessionId },
+    DesktopSessionReused {
+        session_id: SessionId,
+    },
     SessionCreated {
         /// Metadata of the new session.
         meta: SessionMeta,
@@ -1077,7 +1149,9 @@ pub enum BridgeEvent {
         meta: SessionMeta,
     },
     /// Positive acknowledgement of an explicit execution-settings edit; never sent on conflicts.
-    SessionExecutionSaved { meta: SessionMeta },
+    SessionExecutionSaved {
+        meta: SessionMeta,
+    },
     /// A session was deleted from disk.
     SessionDeleted {
         /// Deleted session id.
@@ -1216,6 +1290,14 @@ pub enum BridgeEvent {
         scope: SkillScope,
         /// Discovered standalone skills across user and workspace roots.
         skills: Vec<SkillSummary>,
+    },
+    /// Authoritative durable preference receipt. No package files are modified.
+    SkillPreferencesSaved {
+        workspace: PathBuf,
+        scope: SkillScope,
+        revision: u64,
+        disabled: Option<Vec<String>>,
+        error: Option<String>,
     },
     /// Complete workspace skill body, loaded only on explicit Edit.
     WorkspaceSkillEditLoaded {
@@ -1381,6 +1463,13 @@ pub enum BridgeEvent {
         /// `true` while microphone capture is active.
         recording: bool,
         /// Optional error if starting/stopping capture failed.
+        error: Option<String>,
+    },
+    VoiceTranscriptionState(bool),
+    VoiceConnectionTestFinished(Option<String>),
+    VoiceDeploymentProgress(u64),
+    VoiceDeploymentFinished {
+        removed: bool,
         error: Option<String>,
     },
     /// Outcome of Whisper audio transcription.
@@ -2050,6 +2139,9 @@ fn run_background_thread(
             preview_server: None,
             preview_seq: 0,
             voice_recorder: None,
+            voice_job: None,
+            voice_deploy_job: None,
+            voice_deploy_cancel: None,
         };
         {
             let events = event_tx.clone();
@@ -2187,17 +2279,24 @@ fn register_computer_capabilities(
     tools: &mut quench_core::ToolRegistry,
     interactive: bool,
     controls_enabled: bool,
+    driver_available: bool,
 ) {
     if interactive {
         tools.register(std::sync::Arc::new(quench_core::ComputerDriverStatus {
             controls_enabled,
         }));
-    }
-    if controls_enabled {
-        for tool in quench_core::computer_tools() {
-            tools.register(tool);
+        if controls_enabled && driver_available {
+            for tool in quench_core::computer_tools() {
+                if cfg!(windows) || tool.spec().name != "scroll" {
+                    tools.register(tool);
+                }
+            }
         }
     }
+}
+
+fn browser_capability_available(embedded_supported: bool, configured: Option<&str>) -> bool {
+    embedded_supported || configured.is_some_and(|value| !value.trim().is_empty())
 }
 
 /// State of the background worker: base config, stores plus every live session.
@@ -2259,7 +2358,16 @@ struct Worker {
     /// Monotonic counter for preview route ids.
     preview_seq: u64,
     /// Active live microphone recorder when voice capture is running.
-    voice_recorder: Option<(SessionId, quench_core::LiveVoiceRecorder)>,
+    voice_recorder: Option<(
+        SessionId,
+        quench_core::LiveVoiceRecorder,
+        ProviderProfile,
+        quench_core::voice::VoiceConfig,
+        quench_core::config::NetworkProxyConfig,
+    )>,
+    voice_job: Option<TaskHandle<()>>,
+    voice_deploy_job: Option<TaskHandle<()>>,
+    voice_deploy_cancel: Option<CancellationToken>,
 }
 
 #[derive(Default)]
@@ -2335,13 +2443,50 @@ fn eligible_for_auto_archive(
         && now_ms.saturating_sub(meta.updated_at_ms) >= u64::from(days) * 86_400_000
 }
 
+fn skill_origin(root: &Path, managed: bool) -> SkillOrigin {
+    if managed {
+        return SkillOrigin::Quench;
+    }
+    match root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+    {
+        Some(".agents") => SkillOrigin::PublicAgent,
+        Some(".codex") => SkillOrigin::Codex,
+        Some(".claude") => SkillOrigin::Claude,
+        Some(".gemini") => SkillOrigin::Gemini,
+        Some(".cursor") => SkillOrigin::Cursor,
+        Some(".opencode" | "opencode") => SkillOrigin::OpenCode,
+        Some(".quench") => SkillOrigin::Quench,
+        _ if std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .is_some_and(|p| p.join("skills") == root) =>
+        {
+            SkillOrigin::Codex
+        }
+        _ => SkillOrigin::Unknown,
+    }
+}
+
 fn discover_skill_summaries(workspace: &Path, scope: &SkillScope) -> Vec<SkillSummary> {
     let Ok(root) = WorkspaceRoot::new(workspace) else {
         return Vec::new();
     };
     let set = SkillSet::for_management(&root, scope);
     let mut out = Vec::new();
+    let mut counts = BTreeMap::new();
+    for (_, skill) in set.skill_records() {
+        *counts.entry(skill.id.as_str()).or_insert(0) += 1;
+    }
     for (source, skill) in set.skill_records() {
+        let origin_root = skill
+            .path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(root.root())
+            .to_owned();
         out.push(SkillSummary {
             id: skill.id.clone(),
             name: skill.name.clone(),
@@ -2349,10 +2494,51 @@ fn discover_skill_summaries(workspace: &Path, scope: &SkillScope) -> Vec<SkillSu
             managed: skill.managed,
             source,
             path: skill.path.clone(),
+            origin: skill_origin(&origin_root, skill.managed),
+            origin_root,
+            diagnostic: (counts[skill.id.as_str()] > 1)
+                .then(|| "Duplicate model skill ID; only the first enabled source is used.".into()),
+            toggle_key: skill.management_key(),
         });
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.sort_by(|a, b| {
+        a.id.cmp(&b.id)
+            .then_with(|| b.managed.cmp(&a.managed))
+            .then_with(|| a.path.cmp(&b.path))
+    });
     out
+}
+
+fn apply_skill_preference_change(
+    workspace: &Path,
+    scope: &SkillScope,
+    catalog: &[SkillSummary],
+    managed_group: Option<bool>,
+    keys: &[String],
+    enabled: bool,
+    disabled: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let selected: std::collections::BTreeSet<_> = keys.iter().collect();
+    let available: std::collections::BTreeSet<_> = catalog
+        .iter()
+        .filter(|row| managed_group.is_none_or(|managed| row.managed == managed))
+        .map(|row| &row.toggle_key)
+        .collect();
+    let valid = !selected.is_empty()
+        && selected.len() == keys.len()
+        && match managed_group {
+            Some(_) => matches!(scope, SkillScope::Global) && selected == available,
+            None => selected.len() == 1 && selected.is_subset(&available),
+        };
+    if !valid {
+        return Err(CoreError::Agent(
+            "Skill catalog changed; refresh the selected library and try again.".into(),
+        ));
+    }
+    for key in keys {
+        scope.set_enabled_in(workspace, disabled, key, enabled);
+    }
+    Ok(())
 }
 
 fn browser_request_is_current(
@@ -2376,9 +2562,98 @@ impl Worker {
         });
     }
 
+    // Keep the scope and optimistic concurrency checks explicit at the bridge boundary.
+    #[allow(clippy::too_many_arguments)]
+    async fn change_skill_preferences(
+        &mut self,
+        workspace: PathBuf,
+        scope: SkillScope,
+        revision: u64,
+        managed_group: Option<bool>,
+        keys: Vec<String>,
+        enabled: bool,
+        expected_disabled: Vec<String>,
+    ) {
+        let dir = workspace.clone();
+        let which = scope.clone();
+        let fallback = self.model_settings.clone();
+        let result = settings_call(self.settings_store.clone(), move |store| {
+            let catalog = discover_skill_summaries(&dir, &which);
+            let mut settings = store.load_settings()?.unwrap_or(fallback);
+            if settings.disabled_skills != expected_disabled {
+                return Err(CoreError::Agent(
+                    "Skill preferences changed; reload before retrying.".into(),
+                ));
+            }
+            apply_skill_preference_change(
+                &dir,
+                &which,
+                &catalog,
+                managed_group,
+                &keys,
+                enabled,
+                &mut settings.disabled_skills,
+            )?;
+            store.save_settings(&settings)?;
+            Ok(settings.disabled_skills)
+        })
+        .await;
+        match result {
+            Ok(disabled) => {
+                self.model_settings.disabled_skills.clone_from(&disabled);
+                self.base.disabled_skills.clone_from(&disabled);
+                // Reproject current config only for subsequent turns; existing work is unchanged.
+                let sessions: Vec<_> = self.sessions.keys().cloned().collect();
+                for session_id in sessions {
+                    let config = self.base.clone();
+                    self.send_agent_command(session_id, UserCommand::UpdateConfig { config })
+                        .await;
+                }
+                self.emit(BridgeEvent::SkillPreferencesSaved {
+                    workspace,
+                    scope,
+                    revision,
+                    disabled: Some(disabled),
+                    error: None,
+                });
+            }
+            Err(error) => {
+                // If another settings writer changed preferences, recover their actual
+                // durable value so a retry cannot silently overwrite it or loop on a stale copy.
+                let disabled = settings_call(self.settings_store.clone(), |store| {
+                    Ok(store.load_settings()?.map(|s| s.disabled_skills))
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(disabled) = &disabled {
+                    self.model_settings.disabled_skills.clone_from(disabled);
+                    self.base.disabled_skills.clone_from(disabled);
+                }
+                self.emit(BridgeEvent::SkillPreferencesSaved {
+                    workspace: workspace.clone(),
+                    scope: scope.clone(),
+                    revision,
+                    disabled,
+                    error: Some(error.to_string()),
+                });
+                self.load_skill_catalog(workspace, scope).await;
+            }
+        }
+    }
+
     /// The command loop is paused while checking. This includes pending input ahead
     /// of the idle probe, not only the last state the GUI happened to paint.
     async fn can_exit_for_update(&self) -> bool {
+        if self.voice_recorder.is_some()
+            || self.voice_job.as_ref().is_some_and(|j| !j.is_finished())
+            || self
+                .voice_deploy_job
+                .as_ref()
+                .is_some_and(|j| !j.is_finished())
+        {
+            return false;
+        }
         for session in self.sessions.values() {
             let (command, mut reply) = quench_core::event::IdleProbe::channel();
             if session.runtime_task.is_finished() {
@@ -2827,6 +3102,15 @@ impl Worker {
             } => {
                 let id = session_id.clone();
                 let result = store_call(self.store.clone(), move |store| {
+                    if store
+                        .load_meta(&id)?
+                        .is_some_and(|meta| meta.parent_session_id.is_some())
+                    {
+                        return Err(CoreError::Session(
+                            "Worker transcript is read-only; return to its parent conversation."
+                                .into(),
+                        ));
+                    }
                     let title = store
                         .load_meta(&id)?
                         .map(|meta| format!("{} · ↗ {}", meta.title, turn + 1))
@@ -2879,6 +3163,15 @@ impl Worker {
                 }
                 let id = session_id.clone();
                 let rewound = store_call(self.store.clone(), move |store| {
+                    if store
+                        .load_meta(&id)?
+                        .is_some_and(|meta| meta.parent_session_id.is_some())
+                    {
+                        return Err(CoreError::Session(
+                            "Worker transcript is read-only; return to its parent conversation."
+                                .into(),
+                        ));
+                    }
                     store.rewind_to_turn(&id, turn)
                 })
                 .await;
@@ -3137,70 +3430,108 @@ impl Worker {
                 self.query_worktree_diff(session_id).await;
             }
             BridgeCommand::StartVoiceRecording { session_id } => {
-                if self.voice_recorder.is_some() {
+                if self.voice_recorder.is_some()
+                    || self.voice_job.as_ref().is_some_and(|j| !j.is_finished())
+                    || self
+                        .voice_deploy_job
+                        .as_ref()
+                        .is_some_and(|j| !j.is_finished())
+                {
+                    return ControlFlow::Continue;
+                }
+                let settings = match settings_call(self.settings_store.clone(), |s| {
+                    Ok(s.load_settings()?.unwrap_or_default())
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.emit(BridgeEvent::VoiceRecordingState {
+                            recording: false,
+                            error: Some("Cannot load voice configuration".into()),
+                        });
+                        return ControlFlow::Continue;
+                    }
+                };
+                if !settings.voice.microphone_enabled {
+                    self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: false,
+                        error: Some("Enable the microphone in Settings > Voice".into()),
+                    });
+                    return ControlFlow::Continue;
+                }
+                let profile = match voice_transcription_profile(&settings) {
+                    Ok(p) => p
+                        .cloned()
+                        .unwrap_or_else(|| media_connection_from_base(&self.base)),
+                    Err(error) => {
+                        self.emit(BridgeEvent::VoiceRecordingState {
+                            recording: false,
+                            error: Some(error),
+                        });
+                        return ControlFlow::Continue;
+                    }
+                };
+                if settings.voice.use_local_whisper
+                    && !settings.voice.use_managed_whisper
+                    && settings.voice.local_model_path.trim().is_empty()
+                {
+                    self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: false,
+                        error: Some("Configure a local Whisper model first".into()),
+                    });
                     return ControlFlow::Continue;
                 }
                 match quench_core::LiveVoiceRecorder::start() {
                     Ok(recorder) => {
-                        self.voice_recorder = Some((session_id, recorder));
+                        self.voice_recorder = Some((
+                            session_id,
+                            recorder,
+                            profile,
+                            settings.voice,
+                            settings.proxy,
+                        ));
                         self.emit(BridgeEvent::VoiceRecordingState {
                             recording: true,
                             error: None,
                         });
                     }
-                    Err(err) => {
-                        self.emit(BridgeEvent::VoiceRecordingState {
-                            recording: false,
-                            error: Some(err.to_string()),
-                        });
-                    }
+                    Err(err) => self.emit(BridgeEvent::VoiceRecordingState {
+                        recording: false,
+                        error: Some(err.to_string()),
+                    }),
                 }
             }
             BridgeCommand::DiscardVoiceRecording => {
                 drop(self.voice_recorder.take());
+                if let Some(j) = self.voice_job.take() {
+                    j.abort();
+                }
                 self.emit(BridgeEvent::VoiceRecordingState {
                     recording: false,
                     error: None,
                 });
+                self.emit(BridgeEvent::VoiceTranscriptionState(false));
+                self.emit(BridgeEvent::VoiceConnectionTestFinished(Some(
+                    "Voice operation canceled".into(),
+                )));
             }
             BridgeCommand::StopVoiceRecording => {
-                let Some((session_id, recorder)) = self.voice_recorder.take() else {
-                    self.emit(BridgeEvent::VoiceRecordingState {
-                        recording: false,
-                        error: None,
-                    });
+                let Some((session_id, recorder, profile, voice_cfg, proxy)) =
+                    self.voice_recorder.take()
+                else {
                     return ControlFlow::Continue;
                 };
                 self.emit(BridgeEvent::VoiceRecordingState {
                     recording: false,
                     error: None,
                 });
-                let settings = settings_call(self.settings_store.clone(), |store| {
-                    Ok(store.load_settings()?.unwrap_or_default())
-                })
-                .await
-                .unwrap_or_default();
-                let profile = match voice_transcription_profile(&settings) {
-                    Ok(profile) => profile,
-                    Err(error) => {
-                        self.emit(BridgeEvent::AudioTranscribed {
-                            session_id,
-                            text: None,
-                            error: Some(error),
-                        });
-                        return ControlFlow::Continue;
-                    }
-                }
-                .cloned()
-                .unwrap_or_else(|| media_connection_from_base(&self.base));
-                let proxy = settings.proxy.clone();
-                let voice_cfg = settings.voice.clone();
+                self.emit(BridgeEvent::VoiceTranscriptionState(true));
                 let events = self.events.clone();
-                tokio::spawn(async move {
-                    let wav = tokio::task::spawn_blocking(move || recorder.stop_and_read()).await;
-                    match wav {
-                        Ok(Ok(bytes)) => {
-                            match quench_core::transcribe_audio_with_config(
+                self.voice_job = Some(tokio::spawn(async move {
+                    let result =
+                        match tokio::task::spawn_blocking(move || recorder.stop_and_read()).await {
+                            Ok(Ok(bytes)) => quench_core::transcribe_audio_with_config(
                                 &profile,
                                 Some(&proxy),
                                 bytes,
@@ -3208,39 +3539,151 @@ impl Worker {
                                 &voice_cfg,
                             )
                             .await
-                            {
-                                Ok(text) => {
-                                    let _ = events.send(BridgeEvent::AudioTranscribed {
-                                        session_id,
-                                        text: Some(text),
-                                        error: None,
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = events.send(BridgeEvent::AudioTranscribed {
-                                        session_id,
-                                        text: None,
-                                        error: Some(err.to_string()),
-                                    });
-                                }
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            let _ = events.send(BridgeEvent::AudioTranscribed {
-                                session_id,
-                                text: None,
-                                error: Some(err.to_string()),
-                            });
-                        }
-                        Err(err) => {
-                            let _ = events.send(BridgeEvent::AudioTranscribed {
-                                session_id,
-                                text: None,
-                                error: Some(err.to_string()),
-                            });
-                        }
+                            .map_err(|e| e.to_string()),
+                            Ok(Err(err)) => Err(err.to_string()),
+                            Err(_) => Err("Unable to finish recording".into()),
+                        };
+                    let (text, error) = match result {
+                        Ok(s) if !s.trim().is_empty() => (Some(s), None),
+                        Ok(_) => (None, Some("No speech recognized".into())),
+                        Err(e) => (None, Some(e)),
+                    };
+                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                        session_id,
+                        text,
+                        error,
+                    });
+                    let _ = events.send(BridgeEvent::VoiceTranscriptionState(false));
+                }));
+            }
+            BridgeCommand::TestVoiceConnection => {
+                if self.voice_recorder.is_some()
+                    || self.voice_job.as_ref().is_some_and(|j| !j.is_finished())
+                    || self
+                        .voice_deploy_job
+                        .as_ref()
+                        .is_some_and(|j| !j.is_finished())
+                {
+                    self.emit(BridgeEvent::VoiceConnectionTestFinished(Some(
+                        "Voice worker is busy".into(),
+                    )));
+                    return ControlFlow::Continue;
+                }
+                let settings = match settings_call(self.settings_store.clone(), |s| {
+                    Ok(s.load_settings()?.unwrap_or_default())
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.emit(BridgeEvent::VoiceConnectionTestFinished(Some(
+                            "Cannot load voice settings".into(),
+                        )));
+                        return ControlFlow::Continue;
                     }
-                });
+                };
+                if settings.voice.use_local_whisper {
+                    self.emit(BridgeEvent::VoiceConnectionTestFinished(Some(
+                        "Select a remote speech provider first".into(),
+                    )));
+                    return ControlFlow::Continue;
+                }
+                let profile = match voice_transcription_profile(&settings) {
+                    Ok(p) => p
+                        .cloned()
+                        .unwrap_or_else(|| media_connection_from_base(&self.base)),
+                    Err(e) => {
+                        self.emit(BridgeEvent::VoiceConnectionTestFinished(Some(e)));
+                        return ControlFlow::Continue;
+                    }
+                };
+                let events = self.events.clone();
+                self.voice_job = Some(tokio::spawn(async move {
+                    let silence = quench_core::voice::encode_pcm16_wav(&[0; 16000], 16000);
+                    let result = quench_core::transcribe_audio_with_config(
+                        &profile,
+                        Some(&settings.proxy),
+                        silence,
+                        "connection-test.wav",
+                        &settings.voice,
+                    )
+                    .await;
+                    let _ = events.send(BridgeEvent::VoiceConnectionTestFinished(
+                        result.err().map(|e| e.to_string()),
+                    ));
+                }));
+            }
+            BridgeCommand::CancelVoiceDeployment => {
+                if let Some(c) = self.voice_deploy_cancel.as_ref() {
+                    c.cancel();
+                }
+            }
+            BridgeCommand::ManageVoiceDeployment { remove } => {
+                use quench_core::voice::managed;
+                if self.voice_recorder.is_some()
+                    || self.voice_job.as_ref().is_some_and(|j| !j.is_finished())
+                    || self
+                        .voice_deploy_job
+                        .as_ref()
+                        .is_some_and(|j| !j.is_finished())
+                {
+                    self.emit(BridgeEvent::VoiceDeploymentFinished {
+                        removed: false,
+                        error: Some("Finish or cancel voice recording/transcription first".into()),
+                    });
+                    return ControlFlow::Continue;
+                }
+                let root = match quench_core::paths::data_root() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.emit(BridgeEvent::VoiceDeploymentFinished {
+                            removed: false,
+                            error: Some(e.to_string()),
+                        });
+                        return ControlFlow::Continue;
+                    }
+                };
+                let settings = match settings_call(self.settings_store.clone(), |s| {
+                    Ok(s.load_settings()?.unwrap_or_default())
+                })
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.emit(BridgeEvent::VoiceDeploymentFinished {
+                            removed: false,
+                            error: Some(e.to_string()),
+                        });
+                        return ControlFlow::Continue;
+                    }
+                };
+                let cancel = CancellationToken::new();
+                self.voice_deploy_cancel = Some(cancel.clone());
+                let events = self.events.clone();
+                self.voice_deploy_job = Some(tokio::spawn(async move {
+                    let result = if remove {
+                        tokio::task::spawn_blocking(move || managed::remove(&root))
+                            .await
+                            .map_err(|_| "Voice removal worker failed".to_owned())
+                            .and_then(|r| r.map_err(|e| e.to_string()))
+                    } else {
+                        let progress = events.clone();
+                        let last = std::sync::atomic::AtomicU64::new(0);
+                        managed::deploy(&root, Some(&settings.proxy), cancel, |bytes| {
+                            use std::sync::atomic::Ordering;
+                            if bytes.saturating_sub(last.load(Ordering::Relaxed)) >= 256 * 1024 {
+                                last.store(bytes, Ordering::Relaxed);
+                                let _ = progress.send(BridgeEvent::VoiceDeploymentProgress(bytes));
+                            }
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                    };
+                    let _ = events.send(BridgeEvent::VoiceDeploymentFinished {
+                        removed: remove && result.is_ok(),
+                        error: result.err(),
+                    });
+                }));
             }
             BridgeCommand::OpenInEditor { path, line } => self.open_in_editor(path, line).await,
             BridgeCommand::SwitchBrowserSession {
@@ -3335,6 +3778,11 @@ impl Worker {
                 // This field changes via its dedicated picker (or an explicit settings restore).
                 settings.new_session_permission_mode =
                     self.model_settings.new_session_permission_mode;
+                // Skill toggles are scoped atomic transactions; a delayed general
+                // settings form must not restore preferences it never edited.
+                settings
+                    .disabled_skills
+                    .clone_from(&self.model_settings.disabled_skills);
                 self.save_settings(settings).await;
             }
             BridgeCommand::SaveAgentDefaults {
@@ -3451,6 +3899,26 @@ impl Worker {
             BridgeCommand::LoadSkills { workspace, scope } => {
                 self.load_skill_catalog(workspace, scope).await;
             }
+            BridgeCommand::SetSkillEnabled {
+                workspace,
+                scope,
+                revision,
+                managed_group,
+                keys,
+                enabled,
+                expected_disabled,
+            } => {
+                self.change_skill_preferences(
+                    workspace,
+                    scope,
+                    revision,
+                    managed_group,
+                    keys,
+                    enabled,
+                    expected_disabled,
+                )
+                .await
+            }
             BridgeCommand::LoadWorkspaceSkillEdit {
                 workspace,
                 scope,
@@ -3494,7 +3962,16 @@ impl Worker {
                         &description,
                         &body,
                     )
-                    .map(|skill| skill.id)
+                    .map(|skill| {
+                        if existing_id
+                            .as_deref()
+                            .is_some_and(|id| id.contains("|package:"))
+                        {
+                            skill.management_key()
+                        } else {
+                            skill.id
+                        }
+                    })
                     .map_err(|e| e.to_string())
                 })
                 .await
@@ -4037,13 +4514,39 @@ impl Worker {
                 });
             }
             BridgeCommand::TranscribeAudioFile { path, session_id } => {
-                let settings = settings_call(self.settings_store.clone(), |store| {
+                if self.voice_recorder.is_some()
+                    || self.voice_job.as_ref().is_some_and(|j| !j.is_finished())
+                    || self
+                        .voice_deploy_job
+                        .as_ref()
+                        .is_some_and(|j| !j.is_finished())
+                {
+                    self.emit(BridgeEvent::AudioTranscribed {
+                        session_id,
+                        text: None,
+                        error: Some("Voice operation already active".into()),
+                    });
+                    return ControlFlow::Continue;
+                }
+                let settings = match settings_call(self.settings_store.clone(), |store| {
                     Ok(store.load_settings()?.unwrap_or_default())
                 })
                 .await
-                .unwrap_or_default();
+                {
+                    Ok(settings) => settings,
+                    Err(_) => {
+                        self.emit(BridgeEvent::AudioTranscribed {
+                            session_id,
+                            text: None,
+                            error: Some("Cannot load voice settings".into()),
+                        });
+                        return ControlFlow::Continue;
+                    }
+                };
                 let profile = match voice_transcription_profile(&settings) {
-                    Ok(profile) => profile,
+                    Ok(profile) => profile
+                        .cloned()
+                        .unwrap_or_else(|| media_connection_from_base(&self.base)),
                     Err(error) => {
                         self.emit(BridgeEvent::AudioTranscribed {
                             session_id,
@@ -4052,55 +4555,54 @@ impl Worker {
                         });
                         return ControlFlow::Continue;
                     }
-                }
-                .cloned()
-                .unwrap_or_else(|| media_connection_from_base(&self.base));
-                let proxy = settings.proxy.clone();
-                let voice_cfg = settings.voice.clone();
+                };
+                self.emit(BridgeEvent::VoiceTranscriptionState(true));
                 let events = self.events.clone();
-                tokio::spawn(async move {
-                    let filename = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("voice.wav")
-                        .to_string();
-                    let read_res = tokio::fs::read(&path).await;
-                    match read_res {
-                        Ok(bytes) => {
-                            match quench_core::transcribe_audio_with_config(
-                                &profile,
-                                Some(&proxy),
-                                bytes,
-                                &filename,
-                                &voice_cfg,
-                            )
+                self.voice_job = Some(tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt as _;
+                    let result = async {
+                        let ext = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !matches!(
+                            ext.as_str(),
+                            "wav" | "mp3" | "m4a" | "mp4" | "webm" | "ogg" | "flac"
+                        ) {
+                            return Err("Select a supported audio file".to_owned());
+                        }
+                        let mut file = tokio::fs::File::open(&path)
                             .await
-                            {
-                                Ok(text) => {
-                                    let _ = events.send(BridgeEvent::AudioTranscribed {
-                                        session_id,
-                                        text: Some(text),
-                                        error: None,
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = events.send(BridgeEvent::AudioTranscribed {
-                                        session_id,
-                                        text: None,
-                                        error: Some(err.to_string()),
-                                    });
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let _ = events.send(BridgeEvent::AudioTranscribed {
-                                session_id,
-                                text: None,
-                                error: Some(format!("failed to read audio file: {err}")),
-                            });
-                        }
+                            .map_err(|_| "Cannot read selected audio file".to_owned())?
+                            .take(25 * 1024 * 1024 + 1);
+                        let mut bytes = Vec::new();
+                        file.read_to_end(&mut bytes)
+                            .await
+                            .map_err(|_| "Cannot read selected audio file".to_owned())?;
+                        quench_core::transcribe_audio_with_config(
+                            &profile,
+                            Some(&settings.proxy),
+                            bytes,
+                            &format!("audio.{ext}"),
+                            &settings.voice,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
                     }
-                });
+                    .await;
+                    let (text, error) = match result {
+                        Ok(s) if !s.trim().is_empty() => (Some(s), None),
+                        Ok(_) => (None, Some("No speech recognized".into())),
+                        Err(e) => (None, Some(e)),
+                    };
+                    let _ = events.send(BridgeEvent::AudioTranscribed {
+                        session_id,
+                        text,
+                        error,
+                    });
+                    let _ = events.send(BridgeEvent::VoiceTranscriptionState(false));
+                }));
             }
             BridgeCommand::OpenGenerativePreview {
                 owner,
@@ -5456,6 +5958,12 @@ impl Worker {
                     return;
                 }
             };
+            // A delegated child has an owner and a narrower runtime policy. Its
+            // saved transcript is not a standalone session with default permissions.
+            if meta.parent_session_id.is_some() {
+                reject(self,"This worker transcript is read-only. Use the parent conversation's live worker controls to continue, cancel, or release it.".into());
+                return;
+            }
             let store = self.store.clone();
             let id = session_id.clone();
             let records = match store_call(store, move |store| store.load_records(&id)).await {
@@ -5791,6 +6299,9 @@ impl Worker {
     /// Do not dispatch after a junction is repointed or a mode changes. Another program
     /// instance may also have revoked an approval policy since this runtime started.
     fn validate_live_scope(&self, meta: &SessionMeta) -> Result<(), CoreError> {
+        if meta.parent_session_id.is_some() {
+            return Err(CoreError::Session("Worker transcript is read-only; use its parent conversation to control the live worker.".into()));
+        }
         let Some(live) = self.sessions.get(&meta.id) else {
             return Ok(());
         };
@@ -5835,6 +6346,7 @@ impl Worker {
             &mut tools,
             meta.parent_session_id.is_none() && scheduled.is_none(),
             config.computer_use,
+            quench_core::cua_driver_source() != quench_core::CuaDriverSource::Missing,
         );
         // A sub-agent gets the same tool set minus `task` itself; nesting past
         // `AgentConfig::max_subagent_depth` re-arms `task` for the child instead.
@@ -5862,7 +6374,15 @@ impl Worker {
         }
         // The in-app browser is interactive and shared by the main window. Unattended
         // schedules and worker sessions must not read or control another session's page.
-        if meta.parent_session_id.is_none() && scheduled.is_none() {
+        // On other platforms only an explicitly operator-configured endpoint is supported.
+        let configured_cdp = std::env::var(quench_core::ENV_CDP_URL).ok();
+        if meta.parent_session_id.is_none()
+            && scheduled.is_none()
+            && browser_capability_available(
+                crate::browser_host::BROWSER_PANEL_SUPPORTED,
+                configured_cdp.as_deref(),
+            )
+        {
             let (bound, mut requests) =
                 tokio::sync::mpsc::unbounded_channel::<quench_core::BrowserCdpRequest>();
             let dispatch = self.browser_cdp_tx.clone();
@@ -5955,6 +6475,11 @@ impl Worker {
             relay_agent_events(
                 event_rx,
                 |event| {
+                    // Raw local telemetry belongs to the worker monitor; the root
+                    // desktop receives only identity-bound WorkUpdated snapshots.
+                    if matches!(&event, AgentEvent::GenerationPulse { .. }) {
+                        return true;
+                    }
                     if scheduled.is_some() {
                         let outcome = match &event {
                             AgentEvent::TurnCompleted { .. } => Some(("completed", String::new())),
@@ -7287,14 +7812,29 @@ mod tests {
 
     #[test]
     fn default_desktop_driver_discovery_does_not_register_any_screen_or_input_tools() {
-        for (interactive, enabled) in [(true, false), (false, false), (true, true)] {
-            let mut tools = quench_core::ToolRegistry::default();
-            super::register_computer_capabilities(&mut tools, interactive, enabled);
-            assert_eq!(tools.get("computer_driver_status").is_some(), interactive);
-            for tool in quench_core::computer_tools() {
-                assert_eq!(tools.get(&tool.spec().name).is_some(), enabled);
+        for interactive in [false, true] {
+            for enabled in [false, true] {
+                for driver in [false, true] {
+                    let mut tools = quench_core::ToolRegistry::default();
+                    super::register_computer_capabilities(&mut tools, interactive, enabled, driver);
+                    assert_eq!(tools.get("computer_driver_status").is_some(), interactive);
+                    for tool in quench_core::computer_tools() {
+                        let name = tool.spec().name;
+                        assert_eq!(
+                            tools.get(&name).is_some(),
+                            interactive && enabled && driver && (cfg!(windows) || name != "scroll")
+                        );
+                    }
+                }
             }
         }
+        assert!(super::browser_capability_available(true, None));
+        assert!(!super::browser_capability_available(false, None));
+        assert!(!super::browser_capability_available(false, Some(" ")));
+        assert!(super::browser_capability_available(
+            false,
+            Some("http://localhost:9222")
+        ));
     }
     #[tokio::test]
     async fn reported_progress_relay_never_waits_for_metadata_or_invents_deltas() {
@@ -7467,6 +8007,150 @@ mod tests {
     }
 
     include!("bridge/skill_catalog_tests.rs");
+
+    #[test]
+    fn scoped_skill_group_changes_validate_exact_members_and_persist_only_preferences() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("project");
+        let native = ws.join(".quench/skills/same/SKILL.md");
+        let external = ws.join(".agents/skills/same/SKILL.md");
+        let codex = ws.join(".codex/skills/codex/SKILL.md");
+        for path in [&native, &external, &codex] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("---\nname: {}\n---\nfixture", path.display())).unwrap();
+        }
+        let catalog = discover_skill_summaries(&ws, &SkillScope::Workspace);
+        assert_eq!(catalog.len(), 3);
+        let managed = catalog.iter().find(|s| s.managed).unwrap();
+        let external_row = catalog
+            .iter()
+            .find(|s| s.origin == SkillOrigin::PublicAgent)
+            .unwrap();
+        assert_ne!(managed.toggle_key, external_row.toggle_key);
+        assert!(managed.diagnostic.is_some() && external_row.diagnostic.is_some());
+        assert_eq!(
+            external_row.origin_root,
+            WorkspaceRoot::new(&ws)
+                .unwrap()
+                .root()
+                .join(".agents/skills")
+        );
+        let public_keys: Vec<_> = catalog
+            .iter()
+            .filter(|s| !s.managed)
+            .map(|s| s.toggle_key.clone())
+            .collect();
+        let mut disabled = vec![];
+        // Global-group transaction validates exact set before changing any preference.
+        assert!(
+            apply_skill_preference_change(
+                &ws,
+                &SkillScope::Global,
+                &catalog,
+                Some(false),
+                &public_keys[..1],
+                false,
+                &mut disabled
+            )
+            .is_err()
+        );
+        assert!(disabled.is_empty());
+        assert!(
+            apply_skill_preference_change(
+                &ws,
+                &SkillScope::Workspace,
+                &catalog,
+                Some(false),
+                &public_keys,
+                false,
+                &mut disabled
+            )
+            .is_err()
+        );
+        assert!(disabled.is_empty());
+        apply_skill_preference_change(
+            &ws,
+            &SkillScope::Global,
+            &catalog,
+            Some(false),
+            &public_keys,
+            false,
+            &mut disabled,
+        )
+        .unwrap();
+        assert!(SkillScope::Global.enabled_in(&ws, &disabled, &managed.toggle_key));
+        assert!(
+            public_keys
+                .iter()
+                .all(|k| !SkillScope::Global.enabled_in(&ws, &disabled, k))
+        );
+        assert!(
+            public_keys
+                .iter()
+                .all(|k| SkillScope::Workspace.enabled_in(&ws, &disabled, k))
+        );
+        apply_skill_preference_change(
+            &ws,
+            &SkillScope::Global,
+            &catalog,
+            Some(false),
+            &public_keys,
+            true,
+            &mut disabled,
+        )
+        .unwrap();
+        assert!(disabled.is_empty());
+
+        // Real command entry point exercises persistence and exact row scope without
+        // reading the actual user's global skill home.
+        let prefs = Arc::new(MemorySettingsStore::default());
+        prefs.save_settings(&AppSettings::default()).unwrap();
+        let sessions = Arc::new(FileSessionStore::open(tmp.path().join("sessions")).unwrap());
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_stores(test_config(&ws), sessions, prefs.clone()).unwrap();
+        let cmd = |expected_disabled| BridgeCommand::SetSkillEnabled {
+            workspace: ws.clone(),
+            scope: SkillScope::Workspace,
+            revision: 1,
+            managed_group: None,
+            keys: vec![external_row.toggle_key.clone()],
+            enabled: false,
+            expected_disabled,
+        };
+        bridge.send(cmd(vec![])).unwrap();
+        let event = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SkillPreferencesSaved { .. })
+        });
+        assert!(matches!(
+            event,
+            BridgeEvent::SkillPreferencesSaved {
+                disabled: Some(_),
+                error: None,
+                ..
+            }
+        ));
+        let saved = prefs.load_settings().unwrap().unwrap();
+        assert!(!SkillScope::Workspace.enabled_in(
+            &ws,
+            &saved.disabled_skills,
+            &external_row.toggle_key
+        ));
+        assert!(SkillScope::Workspace.enabled_in(&ws, &saved.disabled_skills, &managed.toggle_key));
+        bridge.send(cmd(vec![])).unwrap();
+        let stale = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SkillPreferencesSaved { .. })
+        });
+        assert!(matches!(
+            stale,
+            BridgeEvent::SkillPreferencesSaved { error: Some(_), .. }
+        ));
+        assert_eq!(
+            prefs.load_settings().unwrap().unwrap().disabled_skills,
+            saved.disabled_skills
+        );
+        assert!(fs::read_to_string(external).unwrap().ends_with("fixture"));
+        bridge.shutdown();
+    }
 
     #[test]
     fn retired_manifests_are_ignored_while_standalone_workspace_skills_remain_editable() {

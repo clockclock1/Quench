@@ -606,6 +606,28 @@ fn chinese_mcp_lookup_preserves_auto_session_permissions_after_protocol_repair()
             })
             .unwrap()
         };
+        if case == Scenario::ChildRepair {
+            // Archived worker transcripts are inspection-only. They cannot be
+            // cold-recreated as top-level runtimes with broader permissions.
+            // Reusing a durable worker must happen through the owning parent.
+            for text in [PRIOR, FOLLOWUP] {
+                submit(text);
+                let BridgeEvent::Error { message, .. } = wait_for(
+                    &mut e,
+                    |x| matches!(x, BridgeEvent::Error {session_id: Some(id), ..} if id == &m.id),
+                ) else {
+                    unreachable!()
+                };
+                assert!(message.contains("read-only"));
+            }
+            assert!(db.load_records(&m.id).unwrap().is_empty());
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+            assert!(script.wire.lock().unwrap().is_empty());
+            b.shutdown();
+            script.stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            continue;
+        }
         if case != Scenario::MissingPrior {
             submit(PRIOR);
             wait_for(
@@ -686,11 +708,12 @@ fn chinese_mcp_lookup_preserves_auto_session_permissions_after_protocol_repair()
                 );
                 assert_eq!(successful_results, 0);
             }
-            Scenario::DeniedRepair | Scenario::ChildRepair => {
-                // A saved deny policy, or a spawned child that does not inherit full-auto.
+            Scenario::DeniedRepair => {
+                // A saved deny policy is still authoritative.
                 assert!(wire.is_empty(), "{case:?} ignored the saved deny policy");
                 assert_eq!(successful_results, 0);
             }
+            Scenario::ChildRepair => unreachable!("worker transcript is rejected before runtime"),
             _ => {
                 // Full-auto: never a prompt, the search always runs.
                 assert_eq!(prompts, 0, "{case:?}: full-auto unexpectedly paused");

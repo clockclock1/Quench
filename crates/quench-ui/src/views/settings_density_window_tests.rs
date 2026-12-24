@@ -46,6 +46,10 @@ impl Render for DensityFixture {
             DensityPage::Skills => {
                 let rows = [SkillSummary {
                     id: "skill:weekly-report".into(),
+                    toggle_key: "skill:weekly-report".into(),
+                    origin: crate::bridge::SkillOrigin::Quench,
+                    origin_root: "fixture/.quench/skills".into(),
+                    diagnostic: None,
                     name: "周报整理".into(),
                     description: "将项目进度整理为周报草稿。".into(),
                     managed: true,
@@ -332,4 +336,366 @@ fn model_catalog_controls_keep_distinct_hit_targets_at_narrow_width(cx: &mut Tes
     assert!(search.size.height >= px(38.));
     assert!(first.size.height >= px(32.) && first.size.width >= px(38.));
     assert!(second.left() >= first.right() + px(4.) || second.top() >= first.bottom() + px(4.));
+}
+
+struct AllSettingsFixture {
+    inputs: SettingsInputs,
+    settings: AppSettings,
+    width: f32,
+    height: f32,
+    tab: SettingsTab,
+    mode: UiThemeMode,
+    scale: f32,
+    focus: SettingsFocus,
+}
+impl AllSettingsFixture {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut settings = AppSettings::default();
+        settings.custom_subagents.push(quench_core::CustomSubagent {
+            id: "synthetic-role".into(),
+            name: "项目审阅助手".into(),
+            description: "检查测试结果与变更说明。".into(),
+            system_prompt: "Synthetic fixture instructions".into(),
+            model: Some("fixture-model".into()),
+            fallback_model: None,
+        });
+        let mut mcp = quench_core::McpServerConfig::new(
+            "测试文档工具",
+            "fixture-never-execute",
+            ["--sample"],
+        );
+        mcp.disabled = true;
+        settings.mcp_servers.push(mcp);
+        Self {
+            inputs: SettingsInputs::new(Locale::ZhCn, window, cx),
+            settings,
+            width: 1024.,
+            height: 760.,
+            tab: SettingsTab::Subagents,
+            mode: UiThemeMode::PiDark,
+            scale: 1.,
+            focus: Default::default(),
+        }
+    }
+}
+impl Render for AllSettingsFixture {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut tokens = ThemeTokens::for_mode(self.mode);
+        tokens.ui_font_scale = self.scale;
+        let queries = [String::new(), String::new(), String::new()];
+        let tests = HashMap::new();
+        let oauth = HashMap::new();
+        let projects = [ProjectRecord::new(
+            "fixture-project",
+            "设计工作室",
+            "fixture/project",
+        )];
+        let skills = [SkillSummary {
+            id: "skill:fixture".into(),
+            toggle_key: "skill:fixture".into(),
+            name: "示例周报".into(),
+            description: "仅用于视觉测试的技能简介。".into(),
+            managed: true,
+            source: quench_core::SkillSource::User,
+            path: "fixture/.quench/skills/sample/SKILL.md".into(),
+            origin: crate::bridge::SkillOrigin::Quench,
+            origin_root: "fixture/.quench/skills".into(),
+            diagnostic: None,
+        }];
+        let extended = ExtendedSettingsView {
+            instructions: &[],
+            memory_feedback: None,
+            modes: &[],
+            active_custom_mode_id: None,
+            active_custom_mode_matches: false,
+            can_select_custom_mode: true,
+            new_mode_read_only: false,
+            mode_editor_tab: ModeEditorTab::Mode,
+            mode_feedback: None,
+            mcp_editor_id: None,
+            mcp_editor_http: false,
+            mcp_editor_saving: false,
+            mcp_test_status: &tests,
+            scheduled_tasks: &[],
+            scheduled_runs: &[],
+            webui_status: None,
+            webui_error: None,
+            latest_release: None,
+            update_check_error: None,
+            checking_updates: false,
+            settings_search: "",
+            provider_editor_open: false,
+            projects: &projects,
+            project_sessions: &[],
+            expanded_project_card: None,
+            project_query: "",
+            catalog_queries: &queries,
+            catalog_editor: None,
+            projects_sort_by_name: false,
+            project_add_pending: false,
+            project_feedback: None,
+            discovered_external_sessions: &[],
+            external_scan_done: false,
+            export_feedback: None,
+            relocate_feedback: None,
+            relocate_destination: None,
+            update_download_feedback: None,
+            staged_update_asset: None,
+            update_install_failed: false,
+            update_work_busy: false,
+            update_queued: false,
+            update_silent_supported: false,
+            downloading_update: false,
+            update_download_bytes: None,
+        };
+        div().size_full().bg(tokens.canvas).child(render(
+            self.width,
+            self.height,
+            Locale::ZhCn,
+            &self.settings,
+            None,
+            false,
+            self.tab,
+            self.mode,
+            LanguageSetting::Fixed(Locale::ZhCn),
+            FontScale::Default,
+            true,
+            &ConnectionTestState::Idle,
+            false,
+            None,
+            0,
+            &[],
+            &oauth,
+            false,
+            None,
+            &skills,
+            None,
+            None,
+            None,
+            extended,
+            None,
+            &self.inputs,
+            SettingsActions {
+                focus: self.focus.clone(),
+                ..Default::default()
+            },
+            &tokens,
+        ))
+    }
+}
+
+#[gpui_kit::test]
+fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::AppContext as _;
+    cx.update(gpui_kit::init);
+    let retained = Rc::new(RefCell::new(None));
+    let slot = retained.clone();
+    let (_, v) = cx.add_window_view(move |w, cx| {
+        let fixture = cx.new(|cx| AllSettingsFixture::new(w, cx));
+        slot.borrow_mut().replace(fixture.clone());
+        Root::new(fixture, w, cx)
+    });
+    let fixture = retained.borrow_mut().take().unwrap();
+    for (width, mode, scale) in [
+        (1024., UiThemeMode::PiDark, 1.),
+        (680., UiThemeMode::PureWhite, 1.),
+        (1000., UiThemeMode::PureWhite, 1.5),
+    ] {
+        v.simulate_resize(gpui_kit::size(px(width), px(760.)));
+        for tab in SettingsTab::ALL {
+            v.update(|w, cx| {
+                fixture.update(cx, |f, cx| {
+                    f.tab = tab;
+                    f.width = width;
+                    f.mode = mode;
+                    f.scale = scale;
+                    f.focus = Default::default();
+                    cx.notify();
+                });
+                w.draw(cx).clear(cx);
+            });
+            let search = v.debug_bounds("settings-rail-search").unwrap();
+            let icon = v.debug_bounds("settings-rail-search-icon").unwrap();
+            let pane = v.debug_bounds("settings-body-viewport").unwrap();
+            let heading = v.debug_bounds("settings-page-heading").unwrap();
+            assert!(
+                search.size.height >= px(if scale > 1. { 48. } else { 38. }) - px(1.),
+                "{tab:?} {width}: {search:?}"
+            );
+            assert!(
+                icon.left() - search.left() >= px(10.),
+                "{tab:?}: icon against border: {icon:?} {search:?}"
+            );
+            assert!(
+                (icon.center().y - search.center().y).abs() <= px(2.),
+                "{tab:?}: search icon misaligned"
+            );
+            assert!(
+                search.right() < pane.left()
+                    && heading.left() >= pane.left()
+                    && heading.right() <= pane.right() + px(1.),
+                "{tab:?}: rail/body overlap"
+            );
+            if tab == SettingsTab::Network {
+                for id in [
+                    "net-vault-toggle",
+                    "webui-start-btn",
+                    "settings-clear-archived",
+                ] {
+                    let control = v.debug_bounds(id).expect(id);
+                    assert!(
+                        control.right() <= pane.right() + px(1.)
+                            && control.left() >= pane.left()
+                            && control.size.height
+                                >= px(if scale > 1. && id != "net-vault-toggle" {
+                                    48.
+                                } else {
+                                    38.
+                                }) - px(1.),
+                        "{width} {scale} {id}: {control:?} outside or undersized in {pane:?}"
+                    );
+                }
+            }
+        }
+    }
+    // Click the leading icon, not just the text region: the actual editor owns keyboard focus.
+    v.update(|w, cx| {
+        fixture.update(cx, |f, cx| {
+            f.tab = SettingsTab::Subagents;
+            f.width = 1024.;
+            f.scale = 1.;
+            f.mode = UiThemeMode::PiDark;
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    });
+    let icon = v.debug_bounds("catalog-search-icon").unwrap();
+    let before = v.debug_bounds("catalog-search").unwrap();
+    v.simulate_click(icon.center(), Default::default());
+    v.simulate_keystrokes("f i x");
+    v.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        assert_eq!(
+            fixture.read(cx).inputs.catalog_query[2]
+                .read(cx)
+                .value()
+                .as_str(),
+            "fix"
+        );
+    });
+    assert_eq!(
+        before,
+        v.debug_bounds("catalog-search").unwrap(),
+        "search focus or typing moves the hitbox"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "synthetic native GPU capture of all 17 actual Settings destinations, no user preferences"]
+fn capture_all_settings_destinations() {
+    use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, point, size};
+    let out = std::path::PathBuf::from(
+        std::env::var_os("QUENCH_SETTINGS_ALL_CAPTURE").expect("set output folder"),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            let slot = Rc::new(RefCell::new(None));
+            let retained = slot.clone();
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: point(px(-10000.), px(-10000.)),
+                            size: size(px(1024.), px(760.)),
+                        })),
+                        focus: false,
+                        show: false,
+                        ..Default::default()
+                    },
+                    move |w, cx| {
+                        let f = cx.new(|cx| AllSettingsFixture::new(w, cx));
+                        retained.borrow_mut().replace(f.clone());
+                        cx.new(|cx| Root::new(f, w, cx))
+                    },
+                )
+                .expect("open hidden isolated settings fixture");
+            let f = slot.borrow_mut().take().unwrap();
+            cx.update_window(handle.into(), |_, w, _| w.resize(size(px(1024.), px(760.))))
+                .unwrap();
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                for (width, mode, label) in [
+                    (1024., UiThemeMode::PiDark, "dark"),
+                    (680., UiThemeMode::PureWhite, "light-narrow"),
+                ] {
+                    cx.update(|cx| crate::theme::apply_to_gpui(mode, cx));
+                    cx.update_window(handle.into(), |_, w, _| w.resize(size(px(width), px(760.))))
+                        .unwrap();
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(180))
+                        .await;
+                    for tab in SettingsTab::ALL {
+                        let path = out.join(format!("{tab:?}-{label}.png"));
+                        cx.update_window(handle.into(), |_, w, cx| {
+                            f.update(cx, |f, cx| {
+                                f.tab = tab;
+                                f.width = width;
+                                f.mode = mode;
+                                f.focus = Default::default();
+                                cx.notify();
+                            });
+                            w.refresh();
+                            w.draw(cx).clear(cx);
+                        })
+                        .unwrap();
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(55))
+                            .await;
+                        let mut im = cx
+                            .update_window(handle.into(), |_, w, cx| {
+                                w.refresh();
+                                for _ in 0..3 {
+                                    w.draw(cx).clear(cx);
+                                }
+                                w.render_to_image().expect("GPU output")
+                            })
+                            .unwrap();
+                        // Native hidden surfaces may take an extra compositor frame after a resize.
+                        // Never accept a blank readback as successful visual evidence.
+                        for _ in 0..2 {
+                            if im.pixels().any(|p| p != im.get_pixel(0, 0)) {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(160))
+                                .await;
+                            im = cx
+                                .update_window(handle.into(), |_, w, cx| {
+                                    w.refresh();
+                                    w.draw(cx).clear(cx);
+                                    w.draw(cx).clear(cx);
+                                    w.render_to_image().expect("GPU output")
+                                })
+                                .unwrap();
+                        }
+                        assert!(
+                            im.pixels().any(|p| p != im.get_pixel(0, 0)),
+                            "blank {tab:?}"
+                        );
+                        im.save(path).unwrap();
+                    }
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
 }

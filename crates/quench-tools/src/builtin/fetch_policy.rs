@@ -1,7 +1,9 @@
 //! Network boundary for a user-supplied web target, not a general-purpose HTTP client.
-//! A fresh, proxy-free, address-pinned transport is created per hop **only after**
-//! the system route is verified direct. No pool, redirected request or retry can
-//! select an unchecked host. URL parsing/validation never performs I/O.
+//! A fresh, address-pinned transport is created per hop only after validating
+//! its route and every DNS answer. No proxy may resolve a supplied destination.
+//! URL parsing/validation never performs I/O.
+#[path = "fetch_tunnel.rs"]
+mod tunnel;
 use crate::error::ToolError;
 use reqwest::{Client, Response, Url};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
@@ -13,7 +15,64 @@ fn invalid(reason: &str) -> ToolError {
 fn error(reason: &str) -> ToolError {
     ToolError::Execution(reason.into())
 }
-const PROXY_ERROR: &str = "This public-URL reader cannot safely pin the destination through the configured or automatically detected proxy route. No direct fallback was attempted. Use a browser, or explicitly select Direct in network settings if your network permits direct access.";
+pub(super) const RECOVERY: &str = "No direct fallback was attempted. Try the native browser only when it is separately available and authorized, or ask the user to review proxy settings (Direct only if their network permits it). Never infer facts from a failed read.";
+fn route_error(code: &str, reason: &str) -> ToolError {
+    error(&format!(
+        "Public reader failed.\n{}",
+        serde_json::json!({
+            "kind": "web_fetch_error", "error_code": code, "message": reason, "recovery": RECOVERY,
+        })
+    ))
+}
+fn unverified_route() -> ToolError {
+    route_error(
+        "web_fetch_route_unverified",
+        "The public reader could not establish a trustworthy system proxy route. PAC/WPAD and ambiguous settings are not bypassed.",
+    )
+}
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
+
+#[derive(Clone)]
+pub(super) enum RoutePolicy {
+    System,
+    Direct,
+    Custom { proxy: String, bypass: String },
+}
+enum Route {
+    Direct,
+    Proxy(Intercept),
+}
+pub(super) fn custom_route(proxy: &str, bypass: &str) -> Result<RoutePolicy, ToolError> {
+    let parsed = Url::parse(proxy.trim()).map_err(|_| unverified_route())?;
+    if parsed.host_str().is_none()
+        || parsed.port() == Some(0)
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || !matches!(parsed.scheme(), "http" | "https" | "socks5")
+    {
+        return Err(route_error(
+            "web_fetch_proxy_unsupported",
+            "The configured proxy is invalid or requires remote DNS, which the public reader cannot safely pin.",
+        ));
+    }
+    Ok(RoutePolicy::Custom {
+        proxy: parsed.to_string(),
+        bypass: bypass.to_owned(),
+    })
+}
+fn proxy_route(proxy: Intercept) -> Result<Route, ToolError> {
+    if !matches!(proxy.uri().scheme_str(), Some("http" | "https" | "socks5"))
+        || proxy.uri().host().is_none()
+        || proxy.uri().port_u16() == Some(0)
+    {
+        return Err(route_error(
+            "web_fetch_proxy_unsupported",
+            "This proxy protocol cannot safely pin the destination. Remote-DNS SOCKS variants are not supported.",
+        ));
+    }
+    Ok(Route::Proxy(proxy))
+}
 const MAX_URL: usize = 8192;
 
 pub(super) fn public_address(ip: IpAddr) -> bool {
@@ -161,35 +220,53 @@ pub(super) fn redirect(base: &Url, location: &str) -> Result<Url, ToolError> {
     Ok(next)
 }
 
-fn ensure_direct(
+fn choose_route(
     uri: &http::Uri,
-    matcher: &hyper_util::client::proxy::matcher::Matcher,
+    matcher: &Matcher,
     unverified: bool,
-    has_env_proxy: bool,
+    has_proxy: bool,
     bypass: &str,
-) -> Result<(), ToolError> {
-    if matcher.intercept(uri).is_some() || unverified {
-        return Err(error(PROXY_ERROR));
+) -> Result<Route, ToolError> {
+    // The application must never opportunistically bypass an unresolved PAC or
+    // desktop policy. Only a verified explicit environment or custom route can
+    // take precedence.
+    if unverified {
+        return Err(unverified_route());
     }
-    // Also fail closed for malformed/unsupported environment proxy URIs.
-    if has_env_proxy
-        && hyper_util::client::proxy::matcher::Matcher::builder()
+    if let Some(proxy) = matcher.intercept(uri) {
+        return proxy_route(proxy);
+    }
+    if has_proxy
+        && Matcher::builder()
             .all("http://policy.invalid")
             .no(bypass.to_owned())
             .build()
             .intercept(uri)
             .is_some()
     {
-        return Err(error(PROXY_ERROR));
+        return Err(unverified_route());
     }
-    Ok(())
+    Ok(Route::Direct)
 }
-fn direct_route(url: &Url) -> Result<(), ToolError> {
+
+fn route(url: &Url, policy: &RoutePolicy) -> Result<Route, ToolError> {
+    if matches!(policy, RoutePolicy::Direct) {
+        return Ok(Route::Direct);
+    }
     let uri = url
         .origin()
         .ascii_serialization()
         .parse::<http::Uri>()
         .map_err(|_| invalid("Invalid destination origin."))?;
+    if let RoutePolicy::Custom { proxy, bypass } = policy {
+        return choose_route(
+            &uri,
+            &Matcher::builder().all(proxy).no(bypass).build(),
+            false,
+            true,
+            bypass,
+        );
+    }
     let vars = if url.scheme() == "https" {
         ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
     } else {
@@ -201,17 +278,104 @@ fn direct_route(url: &Url) -> Result<(), ToolError> {
     let bypass = std::env::var("NO_PROXY")
         .or_else(|_| std::env::var("no_proxy"))
         .unwrap_or_default();
-    ensure_direct(
-        &uri,
-        &hyper_util::client::proxy::matcher::Matcher::from_system(),
-        automatic_route_unknown(url.scheme())?,
-        has,
-        &bypass,
-    )
+    // Match the HTTP client's documented explicit environment precedence, while
+    // refusing malformed routes or unverified system-direct fallbacks.
+    if has {
+        let env = Matcher::from_env();
+        if let Some(proxy) = env.intercept(&uri) {
+            return proxy_route(proxy);
+        }
+        if Matcher::builder()
+            .all("http://policy.invalid")
+            .no(bypass.clone())
+            .build()
+            .intercept(&uri)
+            .is_some()
+        {
+            return Err(unverified_route());
+        }
+    }
+    system_route(url, &uri, has, &bypass)
+}
+
+// WinHTTP supplies a single snapshot of the current user's route policy. The
+// prefix in 'https=host:port' identifies the *destination* scheme, not the
+// protocol spoken to the proxy. Avoid interpreting the prefix as proxy TLS.
+#[cfg(any(windows, test))]
+fn windows_static_route(uri: &http::Uri, config: &str, bypass: &str) -> Result<Route, ToolError> {
+    if config.trim().is_empty() {
+        return Ok(Route::Direct);
+    }
+    let requested = uri.scheme_str().unwrap_or_default();
+    let host = uri
+        .host()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    let mut selected = None;
+    let mut common = None;
+    for entry in config.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((scheme, address)) = entry.split_once('=') {
+            if scheme.trim().eq_ignore_ascii_case(requested)
+                && selected.replace(address.trim()).is_some()
+            {
+                return Err(unverified_route());
+            }
+        } else if common.replace(entry).is_some() {
+            return Err(unverified_route());
+        }
+    }
+    // Do not reinterpret arbitrary Windows wildcard/port entries as a liberal
+    // NO_PROXY match. Only the supported precise forms authorize direct.
+    for entry in bypass.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        if entry.eq_ignore_ascii_case("<local>") {
+            continue;
+        } // public URLs cannot be local names.
+        if entry == "*" || entry.trim_end_matches('.').eq_ignore_ascii_case(host) {
+            return Ok(Route::Direct);
+        }
+        if let Some(suffix) = entry.strip_prefix("*.") {
+            if !suffix.is_empty() && !suffix.contains('*') {
+                let suffix = format!(".{}", suffix.trim_end_matches('.').to_ascii_lowercase());
+                if host.to_ascii_lowercase().ends_with(&suffix) {
+                    return Ok(Route::Direct);
+                }
+                continue;
+            }
+        }
+        // Other wildcard/protocol/port forms are not understood. Fail closed
+        // instead of routing either around the proxy or against a user's bypass.
+        if entry.contains(['*', ':', '/']) && entry.parse::<IpAddr>().is_err() {
+            return Err(unverified_route());
+        }
+    }
+    let value = selected.or(common).ok_or_else(unverified_route)?;
+    if value.is_empty() {
+        return Err(unverified_route());
+    }
+    let proxy = if value.contains("://") {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    };
+    let RoutePolicy::Custom { proxy, .. } = custom_route(&proxy, "")? else {
+        unreachable!()
+    };
+    let matched = Matcher::builder()
+        .all(proxy)
+        .build()
+        .intercept(uri)
+        .ok_or_else(unverified_route)?;
+    proxy_route(matched)
 }
 
 #[cfg(windows)]
-fn automatic_route_unknown(_scheme: &str) -> Result<bool, ToolError> {
+fn system_route(
+    _url: &Url,
+    uri: &http::Uri,
+    has: bool,
+    env_bypass: &str,
+) -> Result<Route, ToolError> {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         Networking::WinHttp::{
@@ -219,13 +383,22 @@ fn automatic_route_unknown(_scheme: &str) -> Result<bool, ToolError> {
         },
     };
     let mut state = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
-    // Read local settings only. Never execute a PAC, issue WPAD requests, forward URL
-    // queries to a PAC or quietly route around automatic enterprise configuration.
+    // No PAC execution or WPAD network access. Copy local static strings while
+    // owning their buffers; a single snapshot avoids races between route reads.
     if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut state) } == 0 {
-        return Err(error(PROXY_ERROR));
+        return Err(unverified_route());
     }
-    let unknown =
-        state.fAutoDetect != 0 || !state.lpszAutoConfigUrl.is_null() || !state.lpszProxy.is_null();
+    fn copy_wide(p: *const u16) -> Option<String> {
+        if p.is_null() {
+            return Some(String::new());
+        }
+        // The OS provides NUL-terminated UTF-16. Limit size for malformed policy.
+        let len = (0..32768).find(|i| unsafe { *p.add(*i) == 0 })?;
+        String::from_utf16(unsafe { std::slice::from_raw_parts(p, len) }).ok()
+    }
+    let unknown = state.fAutoDetect != 0 || !state.lpszAutoConfigUrl.is_null();
+    let proxy = copy_wide(state.lpszProxy);
+    let bypass = copy_wide(state.lpszProxyBypass);
     for p in [
         state.lpszProxy,
         state.lpszProxyBypass,
@@ -237,30 +410,51 @@ fn automatic_route_unknown(_scheme: &str) -> Result<bool, ToolError> {
             }
         }
     }
-    Ok(unknown)
+    if unknown {
+        return Err(unverified_route());
+    }
+    // An explicitly configured environment proxy and matching NO_PROXY rule
+    // take precedence over static system settings, just as the general client.
+    if has
+        && Matcher::builder()
+            .all("http://policy.invalid")
+            .no(env_bypass.to_owned())
+            .build()
+            .intercept(uri)
+            .is_none()
+    {
+        return Ok(Route::Direct);
+    }
+    windows_static_route(
+        uri,
+        &proxy.ok_or_else(unverified_route)?,
+        &bypass.ok_or_else(unverified_route)?,
+    )
 }
+
+#[cfg(not(windows))]
+fn system_route(url: &Url, uri: &http::Uri, has: bool, bypass: &str) -> Result<Route, ToolError> {
+    let (unknown, configured) = system_route_state(url.scheme())?;
+    choose_route(
+        uri,
+        &Matcher::from_system(),
+        unknown,
+        has || configured,
+        bypass,
+    )
+}
+
 #[cfg(target_os = "macos")]
-fn automatic_route_unknown(scheme: &str) -> Result<bool, ToolError> {
+fn system_route_state(scheme: &str) -> Result<(bool, bool), ToolError> {
     use system_configuration::{
         core_foundation::{base::TCFType, number::CFNumber, string::CFString},
         dynamic_store::SCDynamicStoreBuilder,
     };
     let store = SCDynamicStoreBuilder::new("Quench public web fetch")
         .build()
-        .ok_or_else(|| error(PROXY_ERROR))?;
-    let p = store.get_proxies().ok_or_else(|| error(PROXY_ERROR))?;
-    Ok([
-        "ProxyAutoConfigEnable",
-        "ProxyAutoDiscoveryEnable",
-        "SOCKSEnable",
-        if scheme == "https" {
-            "HTTPSEnable"
-        } else {
-            "HTTPEnable"
-        },
-    ]
-    .iter()
-    .any(|k| {
+        .ok_or_else(|| unverified_route())?;
+    let p = store.get_proxies().ok_or_else(|| unverified_route())?;
+    let enabled = |k: &str| {
         p.find(CFString::new(k).as_concrete_TypeRef())
             .is_some_and(|v| {
                 v.downcast::<CFNumber>()
@@ -268,13 +462,26 @@ fn automatic_route_unknown(scheme: &str) -> Result<bool, ToolError> {
                     .unwrap_or(1)
                     != 0
             })
-    }))
+    };
+    Ok((
+        enabled("ProxyAutoConfigEnable")
+            || enabled("ProxyAutoDiscoveryEnable")
+            || enabled("SOCKSEnable"),
+        enabled(if scheme == "https" {
+            "HTTPSEnable"
+        } else {
+            "HTTPEnable"
+        }),
+    ))
 }
 #[cfg(not(any(windows, target_os = "macos")))]
-fn automatic_route_unknown(_scheme: &str) -> Result<bool, ToolError> {
-    Ok(["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"]
-        .iter()
-        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())))
+fn system_route_state(_scheme: &str) -> Result<(bool, bool), ToolError> {
+    Ok((
+        ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())),
+        false,
+    ))
 }
 
 fn check_resolved(addrs: &[SocketAddr]) -> Result<(), ToolError> {
@@ -343,7 +550,7 @@ async fn pinned_send(url: Url, addrs: &[SocketAddr]) -> Result<Response, ToolErr
     }
     Ok(r)
 }
-pub(super) async fn public_get(url: Url, explicit_direct: bool) -> Result<Response, ToolError> {
+pub(super) async fn public_get(url: Url, policy: RoutePolicy) -> Result<Response, ToolError> {
     // DNS and PAC configuration APIs can block in the OS. Cancellation stops the HTTP
     // operation immediately; a lingering resolver, which cannot connect, retains its permit.
     static RESOLVERS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
@@ -355,11 +562,9 @@ pub(super) async fn public_get(url: Url, explicit_direct: bool) -> Result<Respon
         .await
         .map_err(|_| error("Resolver unavailable."))?;
     let target = url.clone();
-    let addrs = tokio::task::spawn_blocking(move || {
+    let (route, addrs) = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        if !explicit_direct {
-            direct_route(&target)?;
-        }
+        let route = route(&target, &policy)?;
         let h = host(&target)?;
         let port = target
             .port_or_known_default()
@@ -375,11 +580,14 @@ pub(super) async fn public_get(url: Url, explicit_direct: bool) -> Result<Respon
                 .collect()
         };
         check_resolved(&addrs)?;
-        Ok::<_, ToolError>(addrs)
+        Ok::<_, ToolError>((route, addrs))
     })
     .await
     .map_err(|_| error("Public resolver interrupted."))??;
-    pinned_send(url, &addrs).await
+    match route {
+        Route::Direct => pinned_send(url, &addrs).await,
+        Route::Proxy(proxy) => tunnel::send(url, &addrs, proxy).await,
+    }
 }
 
 #[cfg(test)]
@@ -421,11 +629,115 @@ mod tests {
         let via_proxy = Matcher::builder()
             .https("http://proxy.invalid:8080")
             .build();
-        assert!(ensure_direct(&uri, &direct, false, false, "").is_ok());
-        assert!(ensure_direct(&uri, &via_proxy, false, true, "").is_err());
-        assert!(ensure_direct(&uri, &direct, true, false, "").is_err());
-        assert!(ensure_direct(&uri, &direct, false, true, "").is_err());
-        assert!(ensure_direct(&uri, &direct, false, true, "reader.example.com").is_ok());
+        assert!(matches!(
+            choose_route(&uri, &direct, false, false, ""),
+            Ok(Route::Direct)
+        ));
+        assert!(matches!(
+            choose_route(&uri, &via_proxy, false, true, ""),
+            Ok(Route::Proxy(_))
+        ));
+        assert!(choose_route(&uri, &direct, true, false, "").is_err());
+        assert!(choose_route(&uri, &direct, false, true, "").is_err());
+        assert!(choose_route(&uri, &direct, false, true, "reader.example.com").is_ok());
+    }
+    #[tokio::test]
+    async fn numeric_ipv6_tunnel_uses_original_sni_and_rejects_untrusted_certificate() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Test-only isolated self-signed certificate/key. Its SAN exactly
+        // matches our fixture name; only trust-chain rejection causes failure.
+        const FIXTURE_CERT: &str = "MIIBUjCB+aADAgECAggw25z+V06dwDAKBggqhkjOPQQDAjAdMRswGQYDVQQDExJyZWFkZXIuZXhhbXBsZS5jb20wIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMB0xGzAZBgNVBAMTEnJlYWRlci5leGFtcGxlLmNvbTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABJz0IQO4vzqfZkXgW4Zy1CpVfqQabAw/cT7nWoDGvQ+FHJIS6TLdvuDFbM0AU0oB0e4gf0w2sym/2Up+mvSg17KjITAfMB0GA1UdEQQWMBSCEnJlYWRlci5leGFtcGxlLmNvbTAKBggqhkjOPQQDAgNIADBFAiEA1C46wk7RKRIV3FCwRpVBaSf4gPD2tPkATlNIjbkzB5sCIGKy+L9Nupp0/r9o9QC2WISQ8K0VlzHKi2u5x/ZEW9vz";
+        const FIXTURE_KEY: &str = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+c7D31ekziUp47Ds1IY8DwKQDo1XDIi7aXEgRwpAstKhRANCAASc9CEDuL86n2ZF4FuGctQqVX6kGmwMP3E+51qAxr0PhRySEuky3b7gxWzNAFNKAdHuIH9MNrMpv9lKfpr0oNey";
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = server.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 16384);
+                headers.push(peer.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"CONNECT [2606:4700:4700::1111]:443 HTTP/1.1\r\n"));
+            peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let hello =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), peer)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                hello.client_hello().server_name(),
+                Some("reader.example.com")
+            );
+            // Exercise the same Ring TLS provider as the reader.
+            #[allow(deprecated)]
+            let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(STANDARD.decode(FIXTURE_CERT).unwrap())],
+                PrivatePkcs8KeyDer::from(STANDARD.decode(FIXTURE_KEY).unwrap()).into(),
+            )
+            .unwrap();
+            assert!(
+                hello
+                    .into_stream(std::sync::Arc::new(config))
+                    .await
+                    .is_err(),
+                "untrusted server completed TLS"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), server.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let url = validate_url("https://reader.example.com/page").unwrap();
+        let proxy = Matcher::builder()
+            .all(format!("http://{addr}"))
+            .build()
+            .intercept(&url.origin().ascii_serialization().parse().unwrap())
+            .unwrap();
+        let err = tunnel::send(url, &["[2606:4700:4700::1111]:443".parse().unwrap()], proxy)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("web_fetch_proxy_tls"), "{err}");
+        tokio::time::timeout(Duration::from_secs(3), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn windows_manual_proxy_route_preserves_target_scheme_and_exact_bypass() {
+        let base: http::Uri = "https://reader.example.com".parse().unwrap();
+        let config = "http=127.0.0.1:8000;https=127.0.0.1:8443";
+        let Route::Proxy(p) = windows_static_route(&base, config, "").unwrap() else {
+            panic!("expected proxy")
+        };
+        assert_eq!(p.uri().to_string(), "http://127.0.0.1:8443/");
+        assert!(matches!(
+            windows_static_route(&base, config, "*.example.com;<local>"),
+            Ok(Route::Direct)
+        ));
+        let bare = "https://example.com".parse().unwrap();
+        assert!(matches!(
+            windows_static_route(&bare, config, "*.example.com"),
+            Ok(Route::Proxy(_))
+        ));
+        assert!(windows_static_route(&base, config, "*reader*").is_err());
+        assert!(windows_static_route(&base, "http=127.0.0.1:8000", "").is_err());
+        assert!(matches!(
+            windows_static_route(&base, "127.0.0.1:8080", ""),
+            Ok(Route::Proxy(_))
+        ));
     }
     #[test]
     fn rejects_special_or_ambiguous_destinations_before_request() {

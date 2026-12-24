@@ -13,6 +13,19 @@ pub(super) struct AskChoiceDock {
     submit: Submit,
     fields: Vec<Entity<InputState>>,
     choices: Vec<Vec<String>>,
+    custom_open: Vec<bool>,
+    option_focus: Vec<Vec<FocusHandle>>,
+    custom_focus: Vec<FocusHandle>,
+    custom_rows: Vec<usize>,
+    scroll: gpui_kit::ScrollHandle,
+    last_focus_reveal: Option<usize>,
+    placeholder_locale: Option<Locale>,
+    #[cfg(all(test, windows, feature = "ui-test-support"))]
+    pub(super) native_probe_rows: Rc<
+        std::cell::RefCell<
+            std::collections::HashMap<(usize, usize), gpui_kit::Bounds<gpui_kit::Pixels>>,
+        >,
+    >,
     _changes: Vec<Subscription>,
     expanded: bool,
     sent: bool,
@@ -29,8 +42,40 @@ impl AskChoiceDock {
     ) -> Self {
         let mut fields = Vec::new();
         let mut changes = Vec::new();
+        let mut option_focus = Vec::new();
+        let mut custom_focus = Vec::new();
+        let mut custom_open = Vec::new();
+        let mut custom_rows = Vec::new();
+        let mut next_row = 0;
         for (i, q) in form.questions.iter().enumerate() {
             let field = cx.new(|cx| InputState::new(window, cx));
+            // Direct scroll children are question heading, options, then custom input/disclosure.
+            let mut focuses = Vec::new();
+            for j in 0..q.options.len() {
+                let focus = cx.focus_handle().tab_stop(true);
+                let row = next_row + j + 1;
+                changes.push(cx.on_focus(&focus, window, move |dock: &mut Self, w, cx| {
+                    Self::reveal_row(&dock.scroll, row);
+                    w.refresh();
+                    cx.notify();
+                }));
+                focuses.push(focus);
+            }
+            option_focus.push(focuses);
+            let row = next_row + q.options.len() + 1;
+            custom_rows.push(row);
+            next_row = row + 1;
+            let button_focus = cx.focus_handle().tab_stop(true);
+            let field_focus = field.read(cx).focus_handle(cx);
+            for handle in [&button_focus, &field_focus] {
+                changes.push(cx.on_focus(handle, window, move |dock: &mut Self, w, cx| {
+                    Self::reveal_row(&dock.scroll, row);
+                    w.refresh();
+                    cx.notify();
+                }));
+            }
+            custom_focus.push(button_focus);
+            custom_open.push(q.options.is_empty());
             let multi = q.multi_select;
             changes.push(cx.subscribe(
                 &field,
@@ -53,6 +98,15 @@ impl AskChoiceDock {
             submit,
             fields,
             choices,
+            custom_open,
+            option_focus,
+            custom_focus,
+            custom_rows,
+            scroll: Default::default(),
+            last_focus_reveal: None,
+            placeholder_locale: None,
+            #[cfg(all(test, windows, feature = "ui-test-support"))]
+            native_probe_rows: Default::default(),
             _changes: changes,
             expanded: true,
             sent: false,
@@ -88,6 +142,119 @@ impl AskChoiceDock {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
+    fn reveal_row(scroll: &gpui_kit::ScrollHandle, row: usize) {
+        // GPUI recalculates child bounds during prepaint, so schedule the native
+        // minimal-scroll reveal against the actual next layout, not stale bounds.
+        scroll.scroll_to_item(row);
+    }
+
+    fn reveal_probe(scroll: gpui_kit::ScrollHandle, focus: FocusHandle) -> gpui_kit::AnyElement {
+        // Fast-layer pointer scrolling may leave a cached layout offset while focus
+        // changes. Correct once against the actual prepainted row if the native
+        // item reveal missed it, without fighting later manual wheel scrolling.
+        gpui_kit::canvas(
+            move |row, w, _| {
+                let viewport = scroll.bounds();
+                if viewport.size.height <= px(0.) {
+                    return;
+                }
+                let delta = if row.top() < viewport.top() {
+                    viewport.top() - row.top()
+                } else if row.bottom() > viewport.bottom() {
+                    viewport.bottom() - row.bottom()
+                } else {
+                    px(0.)
+                };
+                if delta.abs() > px(1.) {
+                    let mut offset = scroll.offset();
+                    offset.y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+                    let scroll = scroll.clone();
+                    let focus = focus.clone();
+                    w.on_next_frame(move |w, _| {
+                        if focus.is_focused(w) {
+                            scroll.set_offset(offset);
+                            w.refresh();
+                        }
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    fn focus_option(&mut self, i: usize, j: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.option_focus[i].get(j) {
+            handle.focus(w, cx);
+            let row = self.custom_rows[i] - self.option_focus[i].len() + j;
+            Self::reveal_row(&self.scroll, row);
+            w.refresh();
+            cx.notify();
+        }
+    }
+
+    fn focus_custom_control(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.custom_open[i] {
+            self.fields[i].update(cx, |input, cx| input.focus(w, cx));
+        } else {
+            self.custom_focus[i].focus(w, cx);
+        }
+        Self::reveal_row(&self.scroll, self.custom_rows[i]);
+        w.refresh();
+        cx.notify();
+    }
+
+    // All answer controls remain reachable in source order even when a long form clips
+    // most of them. Do not trap Tab at the beginning/end of the dock.
+    fn tab_from_custom(&mut self, reverse: bool, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let current = (0..self.fields.len()).find(|&i| {
+            self.custom_focus[i].is_focused(w)
+                || self.fields[i].read(cx).focus_handle(cx).is_focused(w)
+        });
+        let Some(i) = current else { return false };
+        if reverse {
+            if let Some(j) = self.option_focus[i].len().checked_sub(1) {
+                self.focus_option(i, j, w, cx);
+                true
+            } else if let Some(previous) = i.checked_sub(1) {
+                self.focus_custom_control(previous, w, cx);
+                true
+            } else {
+                false
+            }
+        } else if i + 1 < self.fields.len() {
+            if self.option_focus[i + 1].is_empty() {
+                self.focus_custom_control(i + 1, w, cx);
+            } else {
+                self.focus_option(i + 1, 0, w, cx);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn show_custom(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sent {
+            return;
+        }
+        self.custom_open[i] = true;
+        let field = self.fields[i].clone();
+        field.update(cx, |input, cx| input.focus(window, cx));
+        let scroll = self.scroll.clone();
+        let row = self.custom_rows[i];
+        scroll.scroll_to_item(row);
+        window.on_next_frame(move |w, cx| {
+            if field.read(cx).focus_handle(cx).is_focused(w) {
+                scroll.scroll_to_item(row);
+                w.refresh();
+            }
+        });
+        cx.notify();
+    }
+
     fn pick(&mut self, i: usize, j: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.sent {
             return;
@@ -115,7 +282,21 @@ impl AskChoiceDock {
 impl Render for AskChoiceDock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (locale, tokens) = (self.presentation)(cx);
-        let cap = (f32::from(window.viewport_size().height) * 0.46).clamp(96., 540.);
+        if self.placeholder_locale != Some(locale) {
+            self.placeholder_locale = Some(locale);
+            for field in &self.fields {
+                field.update(cx, |input, cx| {
+                    input.set_placeholder(t(locale, TextKey::AskCustomPlaceholder), window, cx)
+                });
+            }
+        }
+        // The card is a compact dock, not another conversation viewport. Leave room for
+        // the composer and chat even with arbitrarily many or multiline options.
+        let cap = (f32::from(window.viewport_size().height) * 0.38).clamp(88., 360.);
+        let scale = tokens.ui_font_scale.max(1.);
+        let row_height = 36. + (scale - 1.) * 14.;
+        let custom_height = 32. + (scale - 1.) * 14.;
+        let narrow = tokens.column_width.min(tokens.reading_width) < 560. * scale;
         let reduced = cx.reduce_motion();
         let answered = self
             .choices
@@ -125,6 +306,31 @@ impl Render for AskChoiceDock {
             .count();
         let total = self.form.questions.len();
         let expanded = self.expanded;
+        // Native Tab traversal can move focus before a row's key handler runs.
+        // Reconcile the actual focused control at render, then reveal against the
+        // real next layout. A stable focus does not fight pointer scrolling.
+        let focused_row = if expanded {
+            (0..self.fields.len()).find_map(|i| {
+                self.option_focus[i]
+                    .iter()
+                    .position(|f| f.is_focused(window))
+                    .map(|j| self.custom_rows[i] - self.option_focus[i].len() + j)
+                    .or_else(|| {
+                        (self.custom_focus[i].is_focused(window)
+                            || self.fields[i].read(cx).focus_handle(cx).is_focused(window))
+                        .then_some(self.custom_rows[i])
+                    })
+            })
+        } else {
+            None
+        };
+        let focus_changed = self.last_focus_reveal != focused_row;
+        if focus_changed {
+            self.last_focus_reveal = focused_row;
+            if let Some(row) = focused_row {
+                Self::reveal_row(&self.scroll, row);
+            }
+        }
         let openness = if reduced {
             f32::from(expanded)
         } else {
@@ -142,60 +348,70 @@ impl Render for AskChoiceDock {
             .w_full()
             .max_h(px(cap))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .px(px(14.))
-            .py(px(8.))
-            .gap(px(16.));
+            .px(px(12.))
+            .py(px(7.))
+            .gap(px(4.));
         for (i, q) in self.form.questions.iter().enumerate() {
-            let mut section = div()
+            let mut heading = div()
+                .id(("ask-question-heading", i))
+                .debug_selector(move || format!("ask-question-heading-{i}"))
+                .when(i > 0, |d| {
+                    d.mt(px(7.))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                })
                 .flex_none()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(3.))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_start()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .w_full()
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(22.))
-                                .h(px(20.))
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(5.))
-                                .bg(tokens.tile_deep)
-                                .text_size(px(crate::theme::TEXT_MICRO_PX))
-                                .text_color(tokens.text_secondary)
-                                .child(format!("{:02}", i + 1)),
-                        )
+                        .when(total > 1, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .min_w(px(22.))
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .bg(tokens.tile_deep)
+                                    .text_size(px(crate::theme::TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary)
+                                    .child(format!("{:02}", i + 1)),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(128.))
+                                .min_w(px(0.))
                                 .whitespace_normal()
                                 .text_size(tokens.ui_text(crate::theme::TEXT_UI_PX))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(tokens.text_primary)
                                 .child(q.question.clone()),
                         )
-                        .when(!q.options.is_empty(), |el| {
+                        .when(!q.options.is_empty() && !narrow, |el| {
                             el.child(
                                 div()
                                     .max_w_full()
                                     .whitespace_normal()
                                     .rounded(px(8.))
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .bg(tokens.tile_deep)
+                                    .px(px(5.))
+                                    .py(px(1.))
                                     .text_size(tokens.ui_text(crate::theme::TEXT_MICRO_PX))
                                     .text_color(tokens.text_secondary)
                                     .child(t(
@@ -209,6 +425,26 @@ impl Render for AskChoiceDock {
                             )
                         }),
                 );
+            if narrow && !q.options.is_empty() {
+                heading = heading.child(
+                    div()
+                        .min_w_0()
+                        .w_full()
+                        .whitespace_normal()
+                        .pl(px(if total > 1 { 28. } else { 0. }))
+                        .text_size(tokens.ui_text(crate::theme::TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(t(
+                            locale,
+                            if q.multi_select {
+                                TextKey::AskMultiple
+                            } else {
+                                TextKey::AskSingle
+                            },
+                        )),
+                );
+            }
+            body = body.child(heading);
             for (j, label) in q.options.iter().enumerate() {
                 let selected = self.choices[i].contains(label);
                 let check_progress = if reduced {
@@ -228,7 +464,29 @@ impl Render for AskChoiceDock {
                 let focus = tokens.border_focus;
                 let key = cx.weak_entity();
                 let click = key.clone();
-                section = section.child(
+                let row_focus = self.option_focus[i][j].clone();
+                let option_count = q.options.len();
+                let correction = (focus_changed
+                    && focused_row == Some(self.custom_rows[i] - option_count + j))
+                .then(|| Self::reveal_probe(self.scroll.clone(), row_focus.clone()));
+                #[cfg(all(test, windows, feature = "ui-test-support"))]
+                let probe = Some(
+                    gpui_kit::canvas(
+                        {
+                            let rows = self.native_probe_rows.clone();
+                            move |bounds, _, _| {
+                                rows.borrow_mut().insert((i, j), bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .into_any_element(),
+                );
+                #[cfg(not(all(test, windows, feature = "ui-test-support")))]
+                let probe: Option<gpui_kit::AnyElement> = None;
+                body = body.child(
                     div()
                         .id(SharedString::from(format!("ask-opt-{i}-{j}")))
                         .debug_selector(move || format!("ask-opt-{i}-{j}"))
@@ -238,6 +496,7 @@ impl Render for AskChoiceDock {
                             gpui_kit::Role::RadioButton
                         })
                         .aria_label(label.clone())
+                        .relative()
                         .aria_toggled(if selected {
                             gpui_kit::accesskit::Toggled::True
                         } else {
@@ -247,16 +506,17 @@ impl Render for AskChoiceDock {
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .min_h(px(44.))
-                        .gap(px(12.))
-                        .px(px(12.))
-                        .py(px(7.))
+                        .flex_none()
+                        .min_h(px(row_height))
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(5.))
                         .bg(if selected {
                             tokens.accent_tint
                         } else {
                             tokens.tile
                         })
-                        .rounded(px(10.))
+                        .rounded(px(8.))
                         .border_1()
                         // Reserve the pixel so Tab focus never moves the row. Pointer
                         // selection is already communicated by its fill and check mark.
@@ -264,23 +524,56 @@ impl Render for AskChoiceDock {
                         .cursor_pointer()
                         .hover(move |s| if selected { s } else { s.bg(hover) })
                         .active(move |s| s.bg(tokens.accent_tint))
-                        .focusable()
+                        .track_focus(&self.option_focus[i][j])
                         .tab_stop(true)
                         .focus_visible(move |s| s.border_color(focus))
                         .on_key_down(move |e, w, cx| {
                             if matches!(e.keystroke.key.as_str(), "enter" | "space") {
                                 cx.stop_propagation();
                                 let _ = key.update(cx, |d, cx| d.pick(i, j, w, cx));
+                            } else if !e.keystroke.modifiers.control
+                                && !e.keystroke.modifiers.alt
+                                && !e.keystroke.modifiers.platform
+                            {
+                                // Native Tab can skip clipped hitboxes; explicitly preserve
+                                // order within the question and let edge Tab leave naturally.
+                                let reverse = matches!(e.keystroke.key.as_str(), "up")
+                                    || (e.keystroke.key == "tab" && e.keystroke.modifiers.shift);
+                                let forward = e.keystroke.key == "down"
+                                    || (e.keystroke.key == "tab" && !e.keystroke.modifiers.shift);
+                                let next = if reverse {
+                                    j.checked_sub(1)
+                                } else if forward && j + 1 < option_count {
+                                    Some(j + 1)
+                                } else {
+                                    None
+                                };
+                                if let Some(next) = next {
+                                    cx.stop_propagation();
+                                    let _ = key.update(cx, |d, cx| d.focus_option(i, next, w, cx));
+                                } else if e.keystroke.key == "tab"
+                                    && forward
+                                    && j + 1 == option_count
+                                {
+                                    cx.stop_propagation();
+                                    let _ =
+                                        key.update(cx, |d, cx| d.focus_custom_control(i, w, cx));
+                                } else if e.keystroke.key == "tab" && reverse && j == 0 && i > 0 {
+                                    cx.stop_propagation();
+                                    let _ = key
+                                        .update(cx, |d, cx| d.focus_custom_control(i - 1, w, cx));
+                                }
                             }
                         })
                         .on_click(move |_, w, cx| {
+                            row_focus.focus(w, cx);
                             let _ = click.update(cx, |d, cx| d.pick(i, j, w, cx));
                         })
                         .child(
                             div()
                                 .flex_none()
-                                .size(px(18.))
-                                .rounded(px(if q.multi_select { 5. } else { 9. }))
+                                .size(px(16.))
+                                .rounded(px(if q.multi_select { 4. } else { 8. }))
                                 .border_1()
                                 .bg(tokens.accent.opacity(check_progress))
                                 .border_color(if selected {
@@ -301,33 +594,96 @@ impl Render for AskChoiceDock {
                                 .text_size(tokens.ui_text(crate::theme::TEXT_UI_PX))
                                 .text_color(tokens.text_primary)
                                 .child(label.clone()),
-                        ),
+                        )
+                        .children(probe)
+                        .children(correction),
                 );
             }
-            section = section
-                .child(
+            // Keep a real free-text question always editable; otherwise reveal the optional
+            // answer only on demand. The state owns the answer, not the rendered control.
+            let correction =
+                (focus_changed && focused_row == Some(self.custom_rows[i])).then(|| {
+                    Self::reveal_probe(
+                        self.scroll.clone(),
+                        if self.custom_open[i] {
+                            self.fields[i].read(cx).focus_handle(cx)
+                        } else {
+                            self.custom_focus[i].clone()
+                        },
+                    )
+                });
+            if self.custom_open[i] {
+                let field = self.fields[i].clone();
+                body = body.child(
                     div()
-                        .pt(px(3.))
-                        .text_size(px(crate::theme::TEXT_MICRO_PX))
-                        .text_color(tokens.text_secondary)
-                        .child(t(locale, TextKey::AskCustomPlaceholder)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("ask-field-{i}")))
+                        .id(("ask-field", i))
                         .debug_selector(move || format!("ask-custom-{i}"))
+                        .relative()
                         .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            field.update(cx, |input, cx| input.focus(w, cx));
+                        })
                         .child(
                             Input::new(&self.fields[i])
-                                .h(px(tokens.form_control_height()))
+                                .w_full()
+                                .h(px(custom_height.max(tokens.form_control_height() - 2.)))
+                                .disabled(self.sent)
                                 .aria_label(format!(
                                     "{}: {}",
                                     q.question,
                                     t(locale, TextKey::AskCustomPlaceholder)
                                 )),
-                        ),
+                        )
+                        .children(correction),
                 );
-            body = body.child(section);
+            } else {
+                body = body.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_none()
+                        .child(
+                            Button::new(("ask-custom-toggle", i))
+                                .debug_selector(move || format!("ask-custom-toggle-{i}"))
+                                .ghost()
+                                .small()
+                                .h(px(custom_height))
+                                .px(px(8.))
+                                .w_full()
+                                .tab_stop(true)
+                                .track_focus(&self.custom_focus[i])
+                                .aria_expanded(false)
+                                .disabled(self.sent)
+                                .accessibility_label(format!(
+                                    "{}: {}",
+                                    q.question,
+                                    t(locale, TextKey::AskCustomPlaceholder)
+                                ))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(Icons::plus(14., tokens.text_secondary))
+                                        .child(
+                                            div()
+                                                .text_size(
+                                                    tokens.ui_text(crate::theme::TEXT_SMALL_PX),
+                                                )
+                                                .text_color(tokens.text_secondary)
+                                                .child(t(locale, TextKey::AskCustomPlaceholder)),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |d, _, w, cx| d.show_custom(i, w, cx)))
+                                .keyboard_focus_ring(),
+                        )
+                        .children(correction),
+                );
+            }
         }
         let disabled = self.sent || self.answer(cx).is_none();
         let button = crate::views::controls::form_action(Button::new("ask-submit-btn"), &tokens)
@@ -348,21 +704,14 @@ impl Render for AskChoiceDock {
                 }
             }))
             .keyboard_focus_ring();
-        let surface = div()
+        let surface = crate::views::composer_lane(&tokens)
             .id("ask-dock-surface")
-            .w_full()
             .flex_none()
-            .flex()
-            .justify_center()
-            .px(px(crate::theme::CONTENT_PX))
-            .pb(px(6.))
+            .pb(px(5.))
             .child(
-                div()
+                crate::views::composer_column(&tokens)
                     .id("ask-tool-card")
                     .debug_selector(|| "ask-tool-card".into())
-                    .w_full()
-                    .min_w_0()
-                    .max_w(px(tokens.reading_width))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -370,6 +719,17 @@ impl Render for AskChoiceDock {
                     .bg(tokens.surface)
                     .border_1()
                     .border_color(tokens.border)
+                    .on_key_down(cx.listener(|d, e: &gpui_kit::KeyDownEvent, w, cx| {
+                        let key = &e.keystroke;
+                        if key.key == "tab"
+                            && !key.modifiers.control
+                            && !key.modifiers.alt
+                            && !key.modifiers.platform
+                            && d.tab_from_custom(key.modifiers.shift, w, cx)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
                         Button::new("ask-disclosure")
                             .debug_selector(|| "ask-disclosure".into())
@@ -378,8 +738,8 @@ impl Render for AskChoiceDock {
                             .aria_expanded(expanded)
                             .accessibility_label(self.form.header.clone())
                             .w_full()
-                            .h(px(46.))
-                            .px(px(12.))
+                            .h(px(38. + (scale - 1.) * 14.))
+                            .px(px(10.))
                             .rounded(px(0.))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.expanded = !d.expanded;
@@ -391,17 +751,17 @@ impl Render for AskChoiceDock {
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
                                             .flex_none()
-                                            .size(px(30.))
-                                            .rounded(px(9.))
+                                            .size(px(25.))
+                                            .rounded(px(7.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .bg(tokens.accent_tint)
-                                            .child(Icons::sparkles(17., tokens.accent)),
+                                            .child(Icons::sparkles(14., tokens.accent)),
                                     )
                                     .child(
                                         div()
@@ -411,7 +771,7 @@ impl Render for AskChoiceDock {
                                             .whitespace_nowrap()
                                             .overflow_hidden()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_size(tokens.ui_text(15.))
+                                            .text_size(tokens.ui_text(14.))
                                             .text_color(tokens.text_primary)
                                             .child(self.form.header.clone()),
                                     )
@@ -441,11 +801,17 @@ impl Render for AskChoiceDock {
                         ),
                     )
                     .when(expanded, |card| {
-                        card.child(crate::motion::enter_in_place(
-                            body,
-                            "ask-questions-in",
-                            reduced,
-                        ))
+                        card.child(
+                            div()
+                                .w_full()
+                                .flex_none()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .child(crate::motion::enter_in_place(
+                                    body,
+                                    "ask-questions-in",
+                                    reduced,
+                                )),
+                        )
                         .child(
                             div()
                                 .flex_none()
@@ -456,8 +822,8 @@ impl Render for AskChoiceDock {
                                 .border_t_1()
                                 .border_color(tokens.border_subtle)
                                 .bg(tokens.tile)
-                                .px(px(14.))
-                                .py(px(9.))
+                                .px(px(12.))
+                                .py(px(5.))
                                 .child(
                                     div()
                                         .flex_1()

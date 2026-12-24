@@ -390,8 +390,8 @@ fn project_card_actions_menu(
             .tab_stop(true)
             .ghost()
             .small()
-            .w(px(30.))
-            .h(px(28.))
+            .w(px(tokens.form_control_height()))
+            .h(px(tokens.form_control_height()))
             .icon(Icons::ellipsis(14., tokens.text_secondary))
             .accessibility_label(label.clone())
             .tooltip(label),
@@ -461,13 +461,8 @@ pub fn render_projects_manager(
     let menu_open = inputs.project_actions_are_open();
     let zh = is_zh(locale);
     let visible = matching_projects(projects, query, by_name);
-    let sort = div()
-        .flex()
-        .items_center()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded_full()
-        .bg(tokens.tile)
+    let sort = super::settings_controls::segment_track(tokens)
+        .flex_none()
         .children(
             [
                 (
@@ -480,18 +475,18 @@ pub fn render_projects_manager(
             .into_iter()
             .map(|(value, id, label)| {
                 let actions = actions.clone();
-                Button::new(id)
-                    .label(label)
-                    .xsmall()
-                    .ghost()
-                    .rounded_full()
-                    .selected(value == by_name)
-                    .toggled(value == by_name)
-                    .on_click(move |_, window, cx| {
-                        if let Some(sort) = &actions.sort_projects_by_name {
-                            sort(value, window, cx);
-                        }
-                    })
+                super::settings_controls::segment_button(
+                    Button::new(id).label(label).tab_stop(true),
+                    value == by_name,
+                    tokens,
+                )
+                .selected(value == by_name)
+                .toggled(value == by_name)
+                .on_click(move |_, window, cx| {
+                    if let Some(sort) = &actions.sort_projects_by_name {
+                        sort(value, window, cx);
+                    }
+                })
             }),
         );
     let toolbar = div()
@@ -501,11 +496,15 @@ pub fn render_projects_manager(
         .gap(px(8.))
         .w_full()
         .child(sort)
-        .child(super::settings::catalog_search(
-            &inputs.project_query,
-            tokens,
-        ))
-        .child(div().flex_1())
+        .child(
+            super::settings_controls::search_field(
+                "project-catalog-search",
+                &inputs.project_query,
+                tokens,
+            )
+            .flex_1()
+            .min_w(px(136.)),
+        )
         .child(
             super::settings::catalog_form_button(
                 "proj-add-toggle",

@@ -643,6 +643,9 @@ pub struct AppSettings {
     /// Maximum nested sub-agent depth for `task` calls; `None` uses the built-in default.
     #[serde(default)]
     pub max_subagent_depth: Option<usize>,
+    /// Maximum simultaneously occupied subagent slots per root tree.
+    #[serde(default)]
+    pub max_active_subagents: Option<usize>,
     /// Per-tool approval overrides persisted across launches; `ask` entries are inert.
     #[serde(default)]
     pub tool_permissions: std::collections::BTreeMap<String, ToolPermission>,
@@ -748,6 +751,7 @@ impl fmt::Debug for AppSettings {
             .field("mcp_servers", &self.mcp_servers)
             .field("computer_use", &self.computer_use)
             .field("max_subagent_depth", &self.max_subagent_depth)
+            .field("max_active_subagents", &self.max_active_subagents)
             .field("tool_permissions", &self.tool_permissions)
             .field("keybindings", &self.keybindings)
             .field("unbound_keybindings", &self.unbound_keybindings)
@@ -981,6 +985,10 @@ impl AppSettings {
         let acp = self.acp_config_for_window(config.effective_context_window_tokens() as usize);
         config
             .with_max_subagent_depth(max_depth)
+            .with_max_active_subagents(
+                self.max_active_subagents
+                    .unwrap_or(crate::config::DEFAULT_MAX_ACTIVE_SUBAGENTS),
+            )
             .with_tool_permissions(self.tool_permissions.clone())
             .with_disabled_skills(self.disabled_skills.clone())
             .with_proxy(self.proxy.clone())

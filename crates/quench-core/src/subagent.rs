@@ -55,7 +55,8 @@ pub const MAX_SUBAGENT_TASK_CHARS: usize = 8 * 1024;
 pub const SUBAGENT_SYSTEM_PROMPT: &str = "\
 You are a focused sub-agent working inside a larger coding session. \
 You receive one self-contained job and must finish it without asking questions. \
-Investigate the workspace with the read-only tools before you change anything. \
+Your tool permissions, provider route and execution scope are fixed by the delegating agent. If a tool is unavailable or requires approval, do not try a different route to bypass it; report the blocked step and evidence to the parent. \
+Investigate the workspace with the dedicated native read-only tools before you change anything. Prefer native file/search/skill tools over shell or alternate integrations. \
 Prefer a small, correct change over a broad rewrite. \
 When you are done, reply with a short report: what you changed, where, and anything the \
 caller still needs to verify. Never claim a command succeeded unless you ran it.";
@@ -274,9 +275,17 @@ async fn run_job(
         cancel: cancel.clone(),
         output_tx: None,
     };
-    let mut conversation = Conversation::new(format!("{SUBAGENT_SYSTEM_PROMPT}\n\n{instructions}"));
-    conversation.push(Message::user(prompt));
     let specs = tools.specs();
+    let mut system = format!("{SUBAGENT_SYSTEM_PROMPT}\n\n{instructions}");
+    let web_research = crate::network_tools::web_research_prompt(&specs);
+    if !web_research.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(crate::network_tools::WEB_DATA_RULE);
+        system.push_str("\n\n");
+        system.push_str(&web_research);
+    }
+    let mut conversation = Conversation::new(system);
+    conversation.push(Message::user(prompt));
 
     if let Some(tx) = &progress {
         let _ = tx.send(SubagentProgress::Started {
@@ -308,7 +317,7 @@ async fn run_job(
             specs.clone(),
         );
         if let Some(config) = config {
-            let cfg = config.clone().with_model(&current_model);
+            let cfg = config.for_child_model(&current_model, None)?;
             request = request
                 .with_thinking_level(cfg.effective_thinking_level())
                 .with_max_output_tokens(cfg.effective_max_output_tokens());
@@ -344,7 +353,10 @@ async fn run_job(
         let mut consume = |event: LlmStreamEvent| {
             saw_event = true;
             match event {
-                LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta) => {
+                LlmStreamEvent::TextDelta(delta) => {
+                    if let Some(l) = lease.as_deref_mut() {
+                        l.stream_delta(&delta);
+                    }
                     if !delta.is_empty() && !responding {
                         responding = true;
                         if let Some(l) = lease.as_deref_mut() {
@@ -353,7 +365,29 @@ async fn run_job(
                     }
                     text.push_str(&delta);
                 }
-                LlmStreamEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
+                LlmStreamEvent::BufferedText(delta) => {
+                    if let Some(l) = lease.as_deref_mut() {
+                        l.stream_started();
+                    }
+                    if !delta.is_empty() && !responding {
+                        responding = true;
+                        if let Some(l) = lease.as_deref_mut() {
+                            l.trace(crate::WorkTraceKind::Responding, None);
+                        }
+                    }
+                    text.push_str(&delta);
+                }
+                LlmStreamEvent::ReasoningDelta(delta) => {
+                    if let Some(l) = lease.as_deref_mut() {
+                        l.stream_delta(&delta);
+                    }
+                    reasoning.push_str(&delta);
+                }
+                LlmStreamEvent::OutputStarted => {
+                    if let Some(l) = lease.as_deref_mut() {
+                        l.stream_started();
+                    }
+                }
                 LlmStreamEvent::ToolCall(call) => calls.push(call),
                 LlmStreamEvent::ProviderContinuation(value) => continuation = Some(value),
                 LlmStreamEvent::Retrying { .. } => {
@@ -379,6 +413,10 @@ async fn run_job(
         };
         while let Ok(e) = events.try_recv() {
             consume(e);
+        }
+        drop(consume);
+        if let Some(l) = lease.as_deref_mut() {
+            l.stream_waiting();
         }
         if let Err(error) = result {
             // The failing step hasn't dispatched any local tool. Preserve prior tool pairs,
@@ -464,7 +502,19 @@ async fn run_job(
             let output = match tools.get(&call.name) {
                 Some(tool) => match tokio::time::timeout(
                     deadline.saturating_duration_since(Instant::now()),
-                    run_subagent_tool(tool.as_ref(), &call, &context, &cancel, config),
+                    async {
+                        let invoke =
+                            run_subagent_tool(tool.as_ref(), &call, &context, &cancel, config);
+                        if let Some((parent, provider)) = crate::delegation::active_turn()
+                            && let Ok(current) = parent.for_child_model(&current_model, None)
+                        {
+                            crate::delegation::CHILD_TURN
+                                .scope((Arc::new(current), provider), invoke)
+                                .await
+                        } else {
+                            invoke.await
+                        }
+                    },
                 )
                 .await
                 {
@@ -550,6 +600,7 @@ pub struct SubagentTool {
     max_depth: usize,
     system_prompt_cache: std::sync::Mutex<Option<String>>,
     workers: Option<WorkerSink>,
+    fallback_pool: Arc<crate::delegation::DelegationPool>,
 }
 
 // The parent may drop the execution future on cancellation before the child loop
@@ -598,6 +649,9 @@ impl SubagentTool {
             tools,
             system_prompt_cache: std::sync::Mutex::new(None),
             workers: None,
+            fallback_pool: crate::delegation::DelegationPool::new(
+                crate::config::DEFAULT_MAX_ACTIVE_SUBAGENTS,
+            ),
             depth: 0,
             max_depth: 1,
         }
@@ -623,19 +677,29 @@ impl SubagentTool {
     /// callers are unaffected until they opt in through [`AgentConfig::max_subagent_depth`].
     pub fn with_nesting(mut self, depth: usize, max_depth: usize) -> Self {
         self.depth = depth;
-        self.max_depth = max_depth.max(1);
+        self.max_depth = max_depth.min(4);
         self
     }
 
     /// Tool set handed to a child sub-agent.
     ///
     /// When the depth budget allows another level the child gets its own `task` tool, so it
-    /// can delegate in turn; otherwise it is the historical leaf agent. Nested workers do not
-    /// mint their own worker sessions — the whole tree is reported under the top-level job.
+    /// can delegate in turn; otherwise it is the historical leaf agent. Nested workers
+    /// use the immediate child's saved session as their owner when persistence is available — the whole tree is reported under the top-level job.
+    #[cfg(test)]
     fn job_tools(
         &self,
         access: crate::delegation::RoleAccess,
         config: Option<&AgentConfig>,
+    ) -> ToolRegistry {
+        self.job_tools_with_parent(access, config, None)
+    }
+
+    fn job_tools_with_parent(
+        &self,
+        access: crate::delegation::RoleAccess,
+        config: Option<&AgentConfig>,
+        parent: Option<&crate::SessionId>,
     ) -> ToolRegistry {
         let permitted = |name: &str| {
             config.is_none_or(|c| {
@@ -668,7 +732,15 @@ impl SubagentTool {
                 model: self.model.clone(),
                 tools: self.tools.clone(),
                 system_prompt_cache: std::sync::Mutex::new(None),
-                workers: None,
+                workers: self.workers.as_ref().and_then(|sink| {
+                    let id = parent?;
+                    let parent = sink.store.load_meta(id).ok().flatten()?;
+                    Some(WorkerSink {
+                        store: sink.store.clone(),
+                        parent,
+                    })
+                }),
+                fallback_pool: self.fallback_pool.clone(),
                 depth: self.depth + 1,
                 max_depth: self.max_depth,
             }));
@@ -739,6 +811,7 @@ impl SubagentTool {
     pub fn from_config(config: &AgentConfig, tools: ToolRegistry) -> Self {
         let mut tool = Self::new(provider_for(config), config.model.clone(), tools);
         tool.config = Some(Arc::new(config.clone()));
+        tool.fallback_pool = crate::delegation::DelegationPool::new(config.max_active_subagents);
         tool
     }
 
@@ -780,6 +853,8 @@ impl Tool for SubagentTool {
                 "type": "object",
                 "properties": {
                     "role": role_schema,
+                    "model": {"type":"string","description":"Optional child model ID on the current provider (no provider/endpoint switch)."},
+                    "thinking_level":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Optional supported child reasoning tier; omitted model changes use that model's default."},
                     "description": {
                         "type": "string",
                         "description": "Short job title for the progress display."
@@ -804,6 +879,8 @@ impl Tool for SubagentTool {
                             "properties": {
                                 "role": role_schema,
                                 "description": { "type": "string" },
+                                "model": {"type":"string"},
+                                "thinking_level":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"]},
                                 "prompt": { "type": "string" },
                                 "max_steps": { "type": "integer" },
                                 "timeout_seconds": { "type": "integer" }
@@ -843,6 +920,13 @@ impl Tool for SubagentTool {
             .as_ref()
             .map(|(c, _)| c.as_ref())
             .or(self.config.as_deref());
+        let max_depth = config.map_or(self.max_depth, |c| c.max_subagent_depth);
+        if self.depth >= max_depth {
+            return Err(ToolError::InvalidInput(
+                "DEPTH_EXCEEDED: current delegation depth is not permitted".into(),
+            ));
+        }
+        let pool = crate::delegation::active_pool().unwrap_or_else(|| self.fallback_pool.clone());
         for job in &jobs {
             if crate::delegation::role(&job.role, config).is_none() {
                 return Err(ToolError::InvalidInput(format!(
@@ -851,124 +935,168 @@ impl Tool for SubagentTool {
                 )));
             }
         }
-        let queued: Vec<_> = jobs
-            .into_iter()
-            .map(|job| {
-                let role =
-                    crate::delegation::role(&job.role, config).expect("roles validated above");
-                let model = role
-                    .model
-                    .unwrap_or_else(|| config.map_or(self.model.as_str(), |c| c.model.as_str()));
-                let thinking = config.map_or(crate::ThinkingLevel::Off, |c| {
-                    c.clone().with_model(model).effective_thinking_level()
-                });
-                let lease = crate::progress::WorkLease::configured(
-                    &job.description,
-                    crate::WorkPhase::Queued,
-                    None,
-                    Some(&job.role),
-                    Some(model),
-                    Some(thinking),
-                );
-                (job, lease)
-            })
-            .collect();
-        let run = |(job, mut lease): (SubagentJob, Option<crate::progress::WorkLease>)| async move {
-            if ctx.cancel.is_cancelled() {
-                return Err(ToolError::Cancelled);
-            }
-            let role = crate::delegation::role(&job.role, config)
-                .ok_or_else(|| ToolError::InvalidInput("unknown role".into()))?;
-            let model = role
-                .model
-                .unwrap_or_else(|| config.map_or(self.model.as_str(), |c| c.model.as_str()));
-            let mut journal = WorkerJournal {
-                owner: self,
-                id: self.open_worker(&job, model),
-            };
-            if let Some(l) = &mut lease {
-                l.began(journal.id.clone());
-            }
-            let owner = lease.as_ref().map(|l| l.id());
-            let mut job_tools = self.job_tools(role.access, config);
-            let mut instructions = role.instructions.to_owned();
-            // Only Quench-managed workers get a fresh, read-only skill loader.
-            // Never reuse the parent's loader: it may contain main-agent-only packages.
-            if let Some(cfg) = config
-                && self.tools.manages_skills()
-                && cfg.tool_permission(quench_tools::SKILL_TOOL_NAME) != crate::ToolPermission::Deny
-                && cfg
-                    .effective_tool_allowlist()
-                    .is_none_or(|names| names.iter().any(|n| n == quench_tools::SKILL_TOOL_NAME))
-            {
-                let role_key = format!("role:{}", job.role);
-                let skills = quench_tools::SkillSet::for_agent(
-                    &ctx.workspace,
-                    &role_key,
-                    &cfg.disabled_skills,
-                );
-                if let Some(catalog) = skills.render_catalog() {
-                    instructions.push_str("\n\n");
-                    instructions.push_str(&catalog);
-                    job_tools.register(Arc::new(quench_tools::SkillTool::new(
-                        &skills,
-                        Some(ctx.workspace.clone()),
-                    )));
+        let queued: Vec<_> =
+            jobs.into_iter()
+                .map(|job| {
+                    let role =
+                        crate::delegation::role(&job.role, config).expect("roles validated above");
+                    let model = job.model.as_deref().or(role.model).unwrap_or_else(|| {
+                        config.map_or(self.model.as_str(), |c| c.model.as_str())
+                    });
+                    let thinking = config
+                        .and_then(|c| c.for_child_model(model, job.thinking_level).ok())
+                        .map_or(crate::ThinkingLevel::Off, |c| c.effective_thinking_level());
+                    let lease = crate::progress::WorkLease::configured(
+                        &job.description,
+                        crate::WorkPhase::Queued,
+                        None,
+                        Some(&job.role),
+                        Some(model),
+                        Some(thinking),
+                    );
+                    (job, lease)
+                })
+                .collect();
+        let run = |(job, mut lease): (SubagentJob, Option<crate::progress::WorkLease>)| {
+            let pool = pool.clone();
+            async move {
+                if ctx.cancel.is_cancelled() {
+                    return Err(ToolError::Cancelled);
                 }
-            }
-            let future = run_job(
-                provider.as_ref(),
-                model,
-                job_tools,
-                ctx.workspace.clone(),
-                &job.prompt,
-                clamp_steps(job.max_steps),
-                clamp_timeout_seconds(job.timeout_seconds),
-                ctx.cancel.clone(),
-                None,
-                config,
-                &instructions,
-                role.fallback,
-                lease.as_mut(),
-            );
-            let outcome = match owner {
-                Some(id) => crate::progress::CURRENT_JOB.scope(id, future).await,
-                None => future.await,
-            };
-            if let Some(l) = &mut lease {
-                let report = match &outcome {
-                    Ok(report) => Some(report.summary.as_str()),
-                    Err(_) => None,
+                let _slot = match pool.reserve() {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        if let Some(l) = &mut lease {
+                            l.finish(crate::WorkPhase::Failed, Some(&error));
+                        }
+                        return Ok(SubagentJobReport {
+                            description: job.description,
+                            outcome: Err(error),
+                            worker_session: None,
+                        });
+                    }
                 };
-                l.finish(
-                    match &outcome {
-                        _ if ctx.cancel.is_cancelled() => crate::WorkPhase::Cancelled,
-                        Ok(report) if report.truncated => crate::WorkPhase::Limited,
-                        Ok(_) => crate::WorkPhase::Returned,
-                        Err(_) => crate::WorkPhase::Failed,
-                    },
-                    report,
-                );
-            }
-            let worker = journal.id.take();
-            if let Some(worker) = &worker {
-                if let Ok(report) = &outcome
-                    && report.model != model
-                    && let Some(sink) = &self.workers
-                    && let Ok(Some(mut meta)) = sink.store.load_meta(worker)
+                let role = crate::delegation::role(&job.role, config)
+                    .ok_or_else(|| ToolError::InvalidInput("unknown role".into()))?;
+                let model =
+                    job.model.as_deref().or(role.model).unwrap_or_else(|| {
+                        config.map_or(self.model.as_str(), |c| c.model.as_str())
+                    });
+                let fixed = match config
+                    .map(|cfg| cfg.for_child_model(model, job.thinking_level))
+                    .transpose()
                 {
-                    meta.model.clone_from(&report.model);
-                    if let Err(error) = sink.store.save_meta(&meta) {
-                        tracing::warn!(%error, "could not record worker fallback model");
+                    Ok(fixed) => fixed,
+                    Err(error) => {
+                        if let Some(l) = &mut lease {
+                            l.finish(crate::WorkPhase::Failed, Some(&error));
+                        }
+                        return Ok(SubagentJobReport {
+                            description: job.description,
+                            outcome: Err(error),
+                            worker_session: None,
+                        });
+                    }
+                };
+                let mut journal = WorkerJournal {
+                    owner: self,
+                    id: self.open_worker(&job, model),
+                };
+                if let Some(l) = &mut lease {
+                    l.began(journal.id.clone());
+                }
+                let owner = lease.as_ref().map(|l| l.id());
+                let mut job_tools =
+                    self.job_tools_with_parent(role.access, config, journal.id.as_ref());
+                let mut instructions = role.instructions.to_owned();
+                // Only Quench-managed workers get a fresh, read-only skill loader.
+                // Never reuse the parent's loader: it may contain main-agent-only packages.
+                if let Some(cfg) = config
+                    && self.tools.manages_skills()
+                    && cfg.tool_permission(quench_tools::SKILL_TOOL_NAME)
+                        != crate::ToolPermission::Deny
+                    && cfg.effective_tool_allowlist().is_none_or(|names| {
+                        names.iter().any(|n| n == quench_tools::SKILL_TOOL_NAME)
+                    })
+                {
+                    let role_key = format!("role:{}", job.role);
+                    let skills = quench_tools::SkillSet::for_agent(
+                        &ctx.workspace,
+                        &role_key,
+                        &cfg.disabled_skills,
+                    );
+                    if let Some(catalog) = skills.render_catalog() {
+                        instructions.push_str("\n\n");
+                        instructions.push_str(&catalog);
+                        job_tools.register(Arc::new(quench_tools::SkillTool::new(
+                            &skills,
+                            Some(ctx.workspace.clone()),
+                        )));
                     }
                 }
-                self.close_worker(worker, &outcome);
+                let future = run_job(
+                    provider.as_ref(),
+                    model,
+                    job_tools,
+                    ctx.workspace.clone(),
+                    &job.prompt,
+                    clamp_steps(job.max_steps),
+                    clamp_timeout_seconds(job.timeout_seconds),
+                    ctx.cancel.clone(),
+                    None,
+                    fixed.as_ref(),
+                    &instructions,
+                    role.fallback,
+                    lease.as_mut(),
+                );
+                let child = async {
+                    if let Some(cfg) = fixed.as_ref() {
+                        crate::delegation::CHILD_TURN
+                            .scope((Arc::new(cfg.clone()), provider.clone()), future)
+                            .await
+                    } else {
+                        future.await
+                    }
+                };
+                let outcome = match owner {
+                    Some(id) => crate::progress::CURRENT_JOB.scope(id, child).await,
+                    None => child.await,
+                };
+                if let Some(l) = &mut lease {
+                    let report = match &outcome {
+                        Ok(report) => Some(report.summary.as_str()),
+                        Err(_) => None,
+                    };
+                    l.finish(
+                        match &outcome {
+                            _ if ctx.cancel.is_cancelled() => crate::WorkPhase::Cancelled,
+                            Ok(report) if report.truncated => crate::WorkPhase::Limited,
+                            Ok(_) => crate::WorkPhase::Returned,
+                            Err(_) => crate::WorkPhase::Failed,
+                        },
+                        report,
+                    );
+                }
+                let worker = journal.id.take();
+                if let Some(worker) = &worker {
+                    if let Ok(report) = &outcome
+                        && report.model != model
+                        && let Some(sink) = &self.workers
+                        && let Ok(Some(mut meta)) = sink.store.load_meta(worker)
+                    {
+                        meta.model.clone_from(&report.model);
+                        if let Err(error) = sink.store.save_meta(&meta) {
+                            tracing::warn!(%error, "could not record worker fallback model");
+                        }
+                    }
+                    self.close_worker(worker, &outcome);
+                }
+                Ok::<_, ToolError>(SubagentJobReport {
+                    description: job.description,
+                    outcome,
+                    worker_session: worker,
+                })
             }
-            Ok::<_, ToolError>(SubagentJobReport {
-                description: job.description,
-                outcome,
-                worker_session: worker,
-            })
         };
         // The declared role and *its actual tools* must both be read-only. An overriding
         // integration named read_file isn't assumed safe. Writable and custom jobs are
@@ -1055,6 +1183,10 @@ pub const MAX_PARALLEL_TASKS: usize = 8;
 pub struct SubagentJob {
     /// Quench catalog role; omitted roles default to the implementation worker.
     pub role: String,
+    /// Optional model on the existing provider route.
+    pub model: Option<String>,
+    /// Optional model-supported reasoning tier.
+    pub thinking_level: Option<crate::ThinkingLevel>,
     /// Short label shown in progress events and in the report header.
     pub description: String,
     /// Complete instructions for the sub-agent.
@@ -1131,8 +1263,27 @@ fn parse_one_job(value: &Value) -> Result<SubagentJob, String> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "role must be a non-empty role ID".to_string())?,
     };
+    let model = value
+        .get("model")
+        .map(|v| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+                .ok_or_else(|| "model must be a valid ID".to_string())
+        })
+        .transpose()?;
+    let thinking_level = value
+        .get("thinking_level")
+        .map(|v| {
+            serde_json::from_value::<crate::ThinkingLevel>(v.clone())
+                .map_err(|_| "invalid thinking_level".to_string())
+        })
+        .transpose()?;
     Ok(SubagentJob {
         role: role.to_owned(),
+        model,
+        thinking_level,
         description,
         prompt,
         max_steps: value.get("max_steps").and_then(Value::as_u64),
@@ -1379,8 +1530,16 @@ mod tests {
         assert!(phases.iter().all(|p| *p == crate::WorkPhase::Running));
         gate.notify_one();
         task.await.unwrap();
-        let Some(crate::AgentEvent::WorkUpdated { job, .. }) = rx.recv().await else {
-            panic!()
+        // Stream settlement may first clear a transient rate before the durable
+        // terminal snapshot; every preceding pulse still belongs to this run.
+        let job = loop {
+            let Some(crate::AgentEvent::WorkUpdated { job, .. }) = rx.recv().await else {
+                panic!("missing terminal run")
+            };
+            if job.phase.settled() {
+                break job;
+            }
+            assert_eq!(job.phase, crate::WorkPhase::Running);
         };
         assert_eq!(job.phase, crate::WorkPhase::Returned);
         assert_eq!(job.details.report.as_deref(), Some("Public final result"));
@@ -2081,7 +2240,21 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(live, disk);
+        // Rate-only revisions are intentionally not journaled. Every durable
+        // lifecycle checkpoint still matches its live revision except the transient
+        // generation pulse, which must be stripped before writing history.
+        assert!(disk.iter().all(|j| j.details.generation.is_none()));
+        assert!(live.iter().any(|j| j.details.generation.is_some()));
+        for checkpoint in &disk {
+            let mut observed = live
+                .iter()
+                .find(|j| j.details.revision == checkpoint.details.revision)
+                .expect("missing live durable revision")
+                .clone();
+            observed.details.generation = None;
+            assert_eq!(&observed, checkpoint);
+        }
+        assert_eq!(live.last(), disk.last());
         let mut phases: Vec<_> = live.iter().map(|j| j.phase).collect();
         phases.dedup();
         assert_eq!(

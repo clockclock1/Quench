@@ -7,10 +7,11 @@ use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::base::slider::{SliderIndicator, SliderState, SliderThumb, SliderTrack};
 use gpui_kit::base::{LogicalStyledExt as _, Switch, SwitchTrack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
 use gpui_kit::{
-    App, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, ParentElement as _, RenderOnce,
-    Rgba, SharedString, Styled, Window, div, px,
+    App, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, RenderOnce, Rgba, SharedString, Styled, Window, div, px,
 };
 
 // Geometry comes from one family: fields are framed, exclusive choices sit on
@@ -25,8 +26,10 @@ fn segment_height(tokens: &ThemeTokens) -> f32 {
 pub(super) fn field_chrome<T: Styled>(control: T, tokens: &ThemeTokens) -> T {
     control
         .h(px(tokens.form_control_height()))
+        .min_h(px(tokens.form_control_height()))
         .text_size(tokens.ui_text(TEXT_UI_PX))
         .min_w(px(0.))
+        .px(px(11.))
         .rounded(px(ITEM_RADIUS))
         .border_1()
         .border_color(tokens.border)
@@ -34,10 +37,52 @@ pub(super) fn field_chrome<T: Styled>(control: T, tokens: &ThemeTokens) -> T {
         .text_color(tokens.text_primary)
 }
 
+/// Native input chrome (rather than a manually bordered shell + borderless
+/// nested editor): one focus ring, a fixed leading inset and a real hit area.
+/// The prefix and all empty chrome click through to the editor state.
+pub(super) fn search_field(
+    id: &'static str,
+    input: &Entity<InputState>,
+    tokens: &ThemeTokens,
+) -> Div {
+    let focus = input.clone();
+    div()
+        .debug_selector(move || id.into())
+        .h(px(tokens.form_control_height()))
+        .min_h(px(tokens.form_control_height()))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            focus.update(cx, |state, cx| state.focus(w, cx));
+        })
+        .child(
+            field_chrome(
+                Input::new(input).cleanable(true).prefix(
+                    div()
+                        .debug_selector(move || format!("{id}-icon"))
+                        .flex_none()
+                        .size(px(16. * tokens.ui_font_scale.max(1.)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::icons::Icons::search(
+                            15. * tokens.ui_font_scale.max(1.),
+                            tokens.text_muted,
+                        )),
+                ),
+                tokens,
+            )
+            .w_full()
+            .gap(px(8.)),
+        )
+}
+
 pub(super) fn segment_track(tokens: &ThemeTokens) -> Div {
     div()
         .min_w(px(0.))
         .h(px(tokens.form_control_height()))
+        .min_h(px(tokens.form_control_height()))
         .flex()
         .items_center()
         .gap(px(2.))
@@ -55,8 +100,9 @@ pub(super) fn segment_button(button: Button, selected: bool, tokens: &ThemeToken
         .ghost()
         .min_w(px(0.))
         .h(px(segment_height(tokens)))
+        .min_h(px(segment_height(tokens)))
         .text_size(tokens.ui_text(TEXT_UI_PX))
-        .px(px(7.))
+        .px(px(10.))
         .rounded(px(6.))
         .border_1()
         .border_color(if selected {
@@ -96,8 +142,8 @@ pub(super) fn value_badge(
         .flex()
         .items_center()
         .gap(px(4.))
-        .min_h(px(22.))
-        .px(px(6.))
+        .min_h(tokens.ui_text(22.))
+        .px(px(7.))
         .rounded(px(5.))
         .border_1()
         .border_color(if emphasis {

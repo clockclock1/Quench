@@ -268,39 +268,68 @@ pub(super) fn routing(
     if !matches!(backend, WebSearchBackend::DuckDuckGo) {
         return vec![backend.engine()];
     }
+    let needs_current_web = q.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "pricing"
+                | "price"
+                | "prices"
+                | "coupon"
+                | "coupons"
+                | "discount"
+                | "discounts"
+                | "today"
+                | "latest"
+                | "news"
+        ) || word.len() == 4 && word.starts_with("20") && word.bytes().all(|b| b.is_ascii_digit())
+    }) || [
+        "价格", "價格", "优惠", "優惠", "折扣", "最新", "今日", "实时", "即時",
+    ]
+    .iter()
+    .any(|s| q.contains(*s));
     match source {
         "auto" if !site => {
             let tokens: BTreeSet<_> = q
                 .split(|c: char| !c.is_alphanumeric())
                 .map(str::to_ascii_lowercase)
                 .collect();
-            let mut engines = vec![Ddg, Wiby];
-            if [
-                "github",
-                "repository",
-                "repositories",
-                "crate",
-                "library",
-                "rust",
-                "opensource",
-            ]
-            .iter()
-            .any(|s| tokens.contains(*s))
-            {
+            let has = |words: &[&str]| words.iter().any(|s| tokens.contains(*s));
+            let repo = has(&["github", "repository", "repositories", "opensource"])
+                || ["开源", "開源", "仓库", "倉庫"]
+                    .iter()
+                    .any(|s| q.contains(*s));
+            let research = has(&["paper", "doi", "research", "journal", "publication"])
+                || ["论文", "論文", "期刊", "学术", "學術"]
+                    .iter()
+                    .any(|s| q.contains(*s));
+            let package = has(&["crate", "crates", "cratesio"]);
+            // Both DDG formats share one denial/rate-limit ledger. Lite is a
+            // format compatibility fallback, not a way around refusals.
+            let mut engines = vec![Ddg, Lite];
+            if repo {
                 engines.push(Github);
             }
-            if ["paper", "doi", "research", "journal", "publication"]
-                .iter()
-                .any(|s| tokens.contains(*s))
-            {
-                engines.extend([Crossref, Wiki]);
-            } else {
-                engines.extend([Wiki, Crossref]);
+            if package {
+                engines.push(Crates);
+            }
+            if research {
+                engines.push(Crossref);
+            }
+            // Wiby is a small classic-web index, not a general/current search.
+            // It is a poor automatic fallback for non-Latin search terms.
+            if !needs_current_web {
+                if inferred_locale(q).is_none() {
+                    engines.push(Wiby);
+                }
+                engines.push(Wiki);
             }
             engines
         }
-        "web" if !site => vec![Ddg, Wiby],
-        "auto" | "web" | "ddg-html" => vec![Ddg],
+        "web" if !site && !needs_current_web && inferred_locale(q).is_none() => {
+            vec![Ddg, Lite, Wiby]
+        }
+        "auto" | "web" => vec![Ddg, Lite],
+        "ddg-html" => vec![Ddg],
         "wiby" => vec![Wiby],
         "ddg-lite" => vec![Lite],
         "wikipedia" => vec![Wiki],
@@ -345,12 +374,41 @@ impl Problem {
         }
     }
 }
+pub(super) fn inferred_locale(q: &str) -> Option<&'static str> {
+    let kana = q.chars().any(|c| matches!(c as u32, 0x3040..=0x30ff));
+    let hangul = q.chars().any(|c| matches!(c as u32, 0xac00..=0xd7af));
+    let han = q
+        .chars()
+        .any(|c| matches!(c as u32, 0x3400..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af));
+    if kana {
+        Some("ja-JP")
+    } else if hangul {
+        Some("ko-KR")
+    } else if han {
+        Some("zh-CN")
+    } else {
+        None
+    }
+}
+fn effective_locale<'a>(req: &'a Request, query: &str) -> Option<&'a str> {
+    req.locale.as_deref().or_else(|| inferred_locale(query))
+}
 fn wiki_lang(locale: Option<&str>) -> &str {
     locale.unwrap_or("en").split('-').next().unwrap_or("en")
 }
 fn ddg_locale(locale: &str) -> Option<String> {
-    let (lang, reg) = locale.split_once('-')?;
-    Some(format!("{}-{}", reg.to_ascii_lowercase(), lang))
+    match locale {
+        "zh" | "zh-CN" => Some("cn-zh".into()),
+        "zh-TW" => Some("tw-tzh".into()),
+        "zh-HK" => Some("hk-tzh".into()),
+        "ja" | "ja-JP" => Some("jp-jp".into()),
+        "ko" | "ko-KR" => Some("kr-kr".into()),
+        "en-GB" => Some("uk-en".into()),
+        _ => {
+            let (lang, reg) = locale.split_once('-')?;
+            Some(format!("{}-{}", reg.to_ascii_lowercase(), lang))
+        }
+    }
 }
 fn make_request(
     c: &reqwest::Client,
@@ -361,7 +419,8 @@ fn make_request(
     n: usize,
 ) -> Result<RequestBuilder, Problem> {
     let count = n.to_string();
-    let lang = wiki_lang(req.locale.as_deref());
+    let locale = effective_locale(req, q);
+    let lang = wiki_lang(locale);
     let webq = build_effective_query(q, req.domain.as_deref()).map_err(|_| Problem::Invalid)?;
     let b = match e {
         Engine::Ddg | Engine::Lite => {
@@ -372,7 +431,7 @@ fn make_request(
                     "https://html.duckduckgo.com/html/"
                 })
                 .query(&[("q", &webq)]);
-            if let Some(kl) = req.locale.as_deref().and_then(ddg_locale) {
+            if let Some(kl) = locale.and_then(ddg_locale) {
                 b = b.query(&[("kl", kl)]);
             }
             b
@@ -419,7 +478,7 @@ fn make_request(
             let mut b = c
                 .get(searx_endpoint(base_url).ok_or(Problem::Invalid)?)
                 .query(&[("q", webq.as_str()), ("format", "json")]);
-            if let Some(l) = &req.locale {
+            if let Some(l) = locale {
                 b = b.query(&[("language", l)]);
             }
             b
@@ -446,7 +505,7 @@ fn make_request(
                 .query(&[("q", &webq), ("count", &count)])
         }
     };
-    Ok(if let Some(l) = req.locale.as_deref() {
+    Ok(if let Some(l) = locale {
         b.header("Accept-Language", l)
     } else {
         b
@@ -463,6 +522,14 @@ fn clean_text(raw: &str, cap: usize) -> String {
         .take(cap)
         .collect()
 }
+fn tracking_param(k: &str) -> bool {
+    let key = k.to_ascii_lowercase();
+    key.starts_with("utm_")
+        || matches!(
+            key.as_str(),
+            "fbclid" | "gclid" | "dclid" | "msclkid" | "mc_cid" | "mc_eid" | "igshid"
+        )
+}
 pub(super) fn clean_hit(h: WebSearchHit, domain: Option<&str>) -> Option<WebSearchHit> {
     if h.url.len() > 2048 {
         return None;
@@ -477,12 +544,10 @@ pub(super) fn clean_hit(h: WebSearchHit, domain: Option<&str>) -> Option<WebSear
         return None;
     }
     u.set_fragment(None);
-    if u.query_pairs()
-        .any(|(k, _)| k.starts_with("utm_") || k == "fbclid")
-    {
+    if u.query_pairs().any(|(k, _)| tracking_param(&k)) {
         let pairs: Vec<_> = u
             .query_pairs()
-            .filter(|(k, _)| !k.starts_with("utm_") && k != "fbclid")
+            .filter(|(k, _)| !tracking_param(k))
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         u.set_query(None);
@@ -521,6 +586,17 @@ async fn response(mut resp: reqwest::Response) -> Result<String, Problem> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
+    let charset = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.split(';').skip(1).find_map(|p| {
+                let (key, label) = p.trim().split_once('=')?;
+                key.eq_ignore_ascii_case("charset")
+                    .then(|| label.trim().trim_matches(['"', '\'']).to_owned())
+            })
+        });
     if let Some(d) = retry_after(resp.headers())
         && matches!(status, 403 | 429 | 503)
     {
@@ -563,13 +639,38 @@ async fn response(mut resp: reqwest::Response) -> Result<String, Problem> {
         }
         buf.extend_from_slice(&piece);
     }
-    decode_body(buf, &encoding)
+    decode_body_charset(buf, &encoding, charset.as_deref())
 }
+#[cfg(test)]
 fn decode_body(bytes: Vec<u8>, encoding: &str) -> Result<String, Problem> {
+    decode_body_charset(bytes, encoding, None)
+}
+fn decode_body_charset(
+    bytes: Vec<u8>,
+    encoding: &str,
+    charset: Option<&str>,
+) -> Result<String, Problem> {
+    fn decode(bytes: Vec<u8>, charset: Option<&str>) -> Result<String, Problem> {
+        if let Some((encoding, bom)) = encoding_rs::Encoding::for_bom(&bytes) {
+            let text = encoding
+                .decode_without_bom_handling_and_without_replacement(&bytes[bom..])
+                .ok_or(Problem::Invalid)?;
+            return Ok(text.into_owned());
+        }
+        if let Some(charset) = charset {
+            let encoding =
+                encoding_rs::Encoding::for_label(charset.as_bytes()).ok_or(Problem::Invalid)?;
+            return encoding
+                .decode_without_bom_handling_and_without_replacement(&bytes)
+                .map(|text| text.into_owned())
+                .ok_or(Problem::Invalid);
+        }
+        String::from_utf8(bytes).map_err(|_| Problem::Invalid)
+    }
     use std::io::Read;
     let mut reader: Box<dyn Read> = match encoding {
         "" | "identity" if !bytes.starts_with(&[0x1f, 0x8b]) => {
-            return String::from_utf8(bytes).map_err(|_| Problem::Invalid);
+            return decode(bytes, charset);
         }
         "gzip" | "x-gzip" | "" | "identity" => {
             Box::new(flate2::read::MultiGzDecoder::new(bytes.as_slice()))
@@ -585,7 +686,7 @@ fn decode_body(bytes: Vec<u8>, encoding: &str) -> Result<String, Problem> {
     if out.len() > MAX_RESPONSE {
         return Err(Problem::Size);
     }
-    String::from_utf8(out).map_err(|_| Problem::Invalid)
+    decode(out, charset)
 }
 fn per_engine_backoff(e: Engine, v: &Value) -> Option<Duration> {
     if e != Engine::Stack {
@@ -606,23 +707,18 @@ fn parse(
     locale: Option<&str>,
     n: usize,
 ) -> Result<(Vec<WebSearchHit>, Option<Duration>), Problem> {
-    if matches!(e, Engine::Ddg | Engine::Lite) {
-        let low = s.to_ascii_lowercase();
-        if low.contains("anomaly-modal")
+    let low = s.to_ascii_lowercase();
+    if (matches!(e, Engine::Ddg | Engine::Lite) || s.trim_start().starts_with('<'))
+        && (low.contains("anomaly-modal")
             || low.contains("challenge-form")
             || low.contains("verify you are human")
-        {
-            return Err(Problem::Denied);
-        }
-        let hits = if e == Engine::Ddg {
-            parse_duckduckgo_html(s, n)
-        } else {
-            parse_duckduckgo_html(
-                &s.replace("result-link", "result__a")
-                    .replace("result-snippet", "result__snippet"),
-                n,
-            )
-        };
+            || low.contains("cf-chl-")
+            || low.contains("g-recaptcha"))
+    {
+        return Err(Problem::Denied);
+    }
+    if matches!(e, Engine::Ddg | Engine::Lite) {
+        let hits = parse_duckduckgo_html(s, n);
         if hits.is_empty() && !low.contains("no results") && !low.contains("no-results") {
             return Err(Problem::Invalid);
         }
@@ -693,6 +789,17 @@ fn parse(
             });
         }
     }
+    if hits.is_empty() && !items.is_empty() {
+        return Err(Problem::Invalid);
+    }
+    if e == Engine::Searxng
+        && hits.is_empty()
+        && v["unresponsive_engines"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Err(Problem::Temporary);
+    }
     Ok((hits, per_engine_backoff(e, &v)))
 }
 pub(super) async fn attempt(
@@ -743,8 +850,7 @@ pub(super) async fn attempt(
         };
         // Some services return a fixed page regardless of the requested count.
         // Filter and deduplicate that page before applying the per-query hit cap.
-        let result =
-            r.and_then(|body| parse(e, &body, req.locale.as_deref(), WEB_SEARCH_MAX_RESULTS));
+        let result = r.and_then(|body| parse(e, &body, effective_locale(req, q), 48));
         drop(slot);
         match result {
             Ok((hits, backoff)) => {
@@ -878,7 +984,10 @@ mod tests {
         ] {
             assert!(Request::parse(&v, &b).is_err());
         }
-        assert_eq!(routing(&b, "auto", "rust", true), [Engine::Ddg]);
+        assert_eq!(
+            routing(&b, "auto", "rust", true),
+            [Engine::Ddg, Engine::Lite]
+        );
         assert_eq!(
             searx_endpoint("http://localhost:8811/root").unwrap().path(),
             "/root/search"
@@ -1010,7 +1119,7 @@ mod tests {
     #[tokio::test]
     async fn approved_search_falls_back_labels_deduplicates_and_stops_at_first_success() {
         let (u, c1, t1) = server(vec![("403 Forbidden", "blocked".into())]).await;
-        let (v,c2,t2)=server(vec![("200 OK",r#"{"query":{"search":[{"title":"ONE","pageid":1},{"title":"duplicate","pageid":1},{"title":"TWO","pageid":2}]}}"#.into())]).await;
+        let (v,c2,t2)=server(vec![("200 OK",r#"{"query":{"search":[{"title":"Ocean tides","pageid":1},{"title":"Ocean duplicate tides","pageid":1},{"title":"Tides on Earth","pageid":2}]}}"#.into())]).await;
         let (z, c3, t3) = server(vec![("500 Error", "never needed".into())]).await;
         let tool = fixture(
             WebSearchBackend::DuckDuckGo,
@@ -1264,6 +1373,169 @@ mod tests {
             h.abort();
         }
     }
+    #[test]
+    fn multilingual_requests_and_narrow_indexes_use_real_scope() {
+        let backend = WebSearchBackend::DuckDuckGo;
+        let req = Request::parse(&json!({"query":"日本 VPS 廉价 价格"}), &backend).unwrap();
+        let client = reqwest::Client::new();
+        let q = &req.queries[0];
+        let request = make_request(&client, Engine::Ddg, &backend, q, &req, 6)
+            .unwrap()
+            .build()
+            .unwrap();
+        let pairs = request.url().query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(pairs.get("q").unwrap().as_ref(), q.as_str());
+        assert_eq!(pairs.get("kl").unwrap().as_ref(), "cn-zh");
+        assert_eq!(ddg_locale("zh-TW").as_deref(), Some("tw-tzh"));
+        assert_eq!(ddg_locale("ja-JP").as_deref(), Some("jp-jp"));
+        assert_eq!(ddg_locale("en-GB").as_deref(), Some("uk-en"));
+        assert!(!routing(&backend, "auto", q, false).contains(&Engine::Wiby));
+        assert!(routing(&backend, "auto", "开源项目 GitHub", false).contains(&Engine::Github));
+        assert!(!routing(&backend, "auto", "VPS pricing", false).contains(&Engine::Crossref));
+        let (encoded, _, _) = encoding_rs::GBK.encode("搜索结果");
+        assert_eq!(
+            decode_body_charset(encoded.into_owned(), "identity", Some("gbk")).unwrap(),
+            "搜索结果"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_batch_preserves_query_attribution_and_other_successes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base =
+            Url::parse(&format!("http://{}/search", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let mut handlers = tokio::task::JoinSet::new();
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                handlers.spawn(async move {
+                    let mut bytes=[0;8192];
+                    let n=sock.read(&mut bytes).await.unwrap();
+                    let req=String::from_utf8_lossy(&bytes[..n]);
+                    let body=if req.contains("q=missing") { r#"{"results":[]}"# }
+                        else if req.contains("q=broken") { "not JSON" }
+                        else { r#"{"results":[{"title":"Working reference","url":"https://example.org/ref"}]}"# };
+                    let response=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                    sock.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+            while let Some(result) = handlers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let tool = fixture(
+            WebSearchBackend::Searxng {
+                base_url: base.to_string(),
+            },
+            &[(Engine::Searxng, base)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let input = json!({"queries":["missing","broken","working"],"max_results":3});
+        let prep = tool.prepare(&input, &ctx).await.unwrap();
+        let out = tool.execute(input, prep, &ctx).await.unwrap();
+        let groups: Value = serde_json::from_str(out.content.split_once('\n').unwrap().1).unwrap();
+        assert!(!out.is_error);
+        assert_eq!(out.metadata.as_ref().unwrap()["status"], "partial");
+        assert_eq!(out.metadata.as_ref().unwrap()["count"], 1);
+        assert_eq!(groups[0]["status"], "no_results");
+        assert_eq!(groups[1]["status"], "unavailable");
+        assert_eq!(groups[2]["status"], "ok");
+        assert_eq!(groups[2]["results"][0]["source"], "Configured SearXNG");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_and_malformed_responses_are_not_success() {
+        for (body, status) in [
+            (r#"{"results":[]}"#, "no_results"),
+            (r#"{"results":[{"unknown":"bad"}]}"#, "unavailable"),
+            (
+                "<html><form id='challenge-form'>verify you are human</form></html>",
+                "unavailable",
+            ),
+        ] {
+            let (url, count, task) = server(vec![("200 OK", body.to_owned())]).await;
+            let tool = fixture(
+                WebSearchBackend::Searxng {
+                    base_url: url.to_string(),
+                },
+                &[(Engine::Searxng, url)],
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = context(tmp.path());
+            let input = json!({"query":"synthetic fixture"});
+            let prep = tool.prepare(&input, &ctx).await.unwrap();
+            let out = tool.execute(input, prep, &ctx).await.unwrap();
+            assert!(out.is_error);
+            assert_eq!(out.metadata.as_ref().unwrap()["status"], status);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn html_format_fallback_does_not_evade_denial_and_noise_is_discarded() {
+        let (ddg, ddg_calls, t1) = server(vec![(
+            "200 OK",
+            "<html>unrecognized response</html>".into(),
+        )])
+        .await;
+        let (lite,lite_calls,t2)=server(vec![("200 OK",r#"<a HREF = 'https://example.com/vps?UTM_source=x' CLASS = result-link>VPS &#x4ef7;&#26684;</a><td class=result-snippet>VPS 服务</td>"#.into())]).await;
+        let tool = fixture(
+            WebSearchBackend::DuckDuckGo,
+            &[(Engine::Ddg, ddg), (Engine::Lite, lite)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let input = json!({"query":"VPS 价格","max_results":1});
+        let prep = tool.prepare(&input, &ctx).await.unwrap();
+        let out = tool.execute(input, prep, &ctx).await.unwrap();
+        assert!(!out.is_error);
+        assert!(out.content.contains("VPS 价格") && out.content.contains("DuckDuckGo Lite"));
+        assert!(!out.content.contains("UTM_source"));
+        assert_eq!(
+            (
+                ddg_calls.load(Ordering::SeqCst),
+                lite_calls.load(Ordering::SeqCst)
+            ),
+            (1, 1)
+        );
+        t1.abort();
+        t2.abort();
+
+        let (ddg, a, t1) = server(vec![("200 OK", "<form id='challenge-form'>".into())]).await;
+        let (lite, b, t2) = server(vec![("200 OK", "must not contact".into())]).await;
+        let (wiby,c,t3)=server(vec![("200 OK",r#"[{"Title":"Unrelated childhood homepage","URL":"https://example.org/noise","Snippet":"Old hobby page"}]"#.into())]).await;
+        let (wiki,d,t4)=server(vec![("200 OK",r#"{"query":{"search":[{"title":"Virtual private server VPS","pageid":123,"snippet":"VPS hosting guide"}]}}"#.into())]).await;
+        let tool = fixture(
+            WebSearchBackend::DuckDuckGo,
+            &[
+                (Engine::Ddg, ddg),
+                (Engine::Lite, lite),
+                (Engine::Wiby, wiby),
+                (Engine::Wiki, wiki),
+            ],
+        );
+        let args = json!({"query":"VPS hosting guide","max_results":3});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        assert!(!out.is_error && out.content.contains("Wikipedia"));
+        assert!(!out.content.contains("childhood homepage"));
+        assert_eq!(
+            (
+                a.load(Ordering::SeqCst),
+                b.load(Ordering::SeqCst),
+                c.load(Ordering::SeqCst),
+                d.load(Ordering::SeqCst)
+            ),
+            (1, 0, 1, 1)
+        );
+        for handle in [t1, t2, t3, t4] {
+            handle.abort();
+        }
+    }
+
     #[tokio::test]
     #[ignore = "manual, benign public search; normal tests never contact real services"]
     async fn public_live_native_auto_search() {

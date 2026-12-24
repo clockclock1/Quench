@@ -189,6 +189,7 @@ impl Render for Fixture {
                 compact_toolbar: layout.column() < 700.,
                 voice_enabled: false,
                 voice_recording: false,
+                voice_transcribing: false,
             },
             Default::default(),
             &t,

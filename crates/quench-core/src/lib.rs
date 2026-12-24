@@ -31,7 +31,10 @@ mod progress;
 pub mod projects;
 pub mod remote;
 pub mod runtime;
-pub use progress::{WorkDetails, WorkPhase, WorkSnapshot, WorkTrace, WorkTraceKind};
+pub use progress::{
+    GENERATION_STALE_AFTER, GenerationPulse, GenerationState, WorkDetails, WorkPhase, WorkSnapshot,
+    WorkTrace, WorkTraceKind,
+};
 pub mod scheduler;
 pub mod session;
 pub mod session_model;
@@ -68,8 +71,8 @@ pub use config::{
     ENV_API_BASE, ENV_API_KEY, ENV_MODEL, PermissionMode, UNLIMITED_MAX_STEPS,
 };
 pub use config::{
-    DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind, ThinkingLevel, ToolPermission,
-    TurnPermissionCeiling,
+    DEFAULT_MAX_ACTIVE_SUBAGENTS, DEFAULT_MAX_SUBAGENT_DEPTH, NetworkProxyConfig, ProviderKind,
+    ThinkingLevel, ToolPermission, TurnPermissionCeiling,
 };
 pub use config_sync::{
     RelocationReport, S3SyncConfig, SignedS3Headers, SyncDomain, hmac_sha256,
@@ -78,7 +81,8 @@ pub use config_sync::{
 pub use conversation::{Conversation, Message, Role, ToolCall};
 pub use error::{CoreError, LlmError};
 pub use event::{
-    AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest, TurnId, UserCommand,
+    AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest,
+    BROWSER_ROUTE_REVIEW_PREFIX, TurnId, UserCommand,
 };
 pub use filesearch::{
     FILE_SEARCH_MAX_DEPTH, FILE_SEARCH_MAX_HITS, FILE_SEARCH_MAX_NODES, FILE_SEARCH_SKIP_DIRS,
@@ -125,9 +129,10 @@ pub use modes::{
     workspace_modes_dir,
 };
 pub use orchestrator::{
-    COLLECT_WORKER_TOOL, DEFAULT_COLLECT_WAIT_SECS, LIST_WORKERS_TOOL, MAX_COLLECT_WAIT_SECS,
-    MAX_ORCHESTRATED_WORKERS, SEND_WORKER_TOOL, SPAWN_WORKER_TOOL, SessionOrchestrator,
-    WorkerActivity, WorkerProviderFactory, WorkerStatus, WorkerSummary, orchestrator_tools,
+    CANCEL_WORKER_TOOL, COLLECT_WORKER_TOOL, DEFAULT_COLLECT_WAIT_SECS, LIST_WORKERS_TOOL,
+    MAX_COLLECT_WAIT_SECS, MAX_ORCHESTRATED_WORKERS, RELEASE_WORKER_TOOL, SEND_WORKER_TOOL,
+    SPAWN_WORKER_TOOL, SessionOrchestrator, WorkerActivity, WorkerProviderFactory, WorkerStatus,
+    WorkerSummary, orchestrator_tools,
 };
 pub use paths::{
     PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,

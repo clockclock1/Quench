@@ -135,8 +135,17 @@ fn build_body(request: &LlmRequest, endpoint: &str, allow_effort: bool) -> Value
             }
             Role::Tool => {
                 if let Some(id) = &message.tool_call_id {
+                    let output = if message.images.is_empty() {
+                        json!(message.content)
+                    } else {
+                        let mut parts = vec![json!({"type":"input_text","text":message.content})];
+                        parts.extend(message.images.iter().map(
+                            |image| json!({"type":"input_image","image_url":image,"detail":"auto"}),
+                        ));
+                        json!(parts)
+                    };
                     input.push(json!({
-                        "type":"function_call_output","call_id":id,"output":message.content
+                        "type":"function_call_output","call_id":id,"output":output
                     }));
                 }
             }
@@ -578,6 +587,22 @@ impl LlmProvider for OpenAiResponsesProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn responses_native_screenshot_is_function_output_content() {
+        let call = crate::ToolCall::new("shot", "browser_screenshot", "{}");
+        let mut result = crate::Message::tool(&call, "saved screenshot");
+        result.images.push("data:image/png;base64,YQ==".into());
+        let request = crate::LlmRequest::new("fixture", vec![result], vec![]);
+        let body = build_body(&request, "http://fixture", false);
+        assert_eq!(body["input"][0]["type"], "function_call_output");
+        assert_eq!(body["input"][0]["call_id"], "shot");
+        assert_eq!(body["input"][0]["output"][1]["type"], "input_image");
+        assert_eq!(
+            body["input"][0]["output"][1]["image_url"],
+            "data:image/png;base64,YQ=="
+        );
+    }
     use crate::conversation::Message;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};

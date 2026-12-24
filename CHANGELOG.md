@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
+### 简体中文
+
+- **更自然的对话体验。** 思考和正文使用统一的流式文字渐显，随显示器回调更新，结束后停止请求动画帧。修复中文输入法组合输入、菜单焦点恢复、`@` 引用、会话切换和浏览器/输入框/对话区域滚动串扰。输入框保持上文下工具栏结构，紧凑的提问卡片、对话内容宽度、自适应布局及全部 17 个设置页统一视觉规范。实际呈现帧率仍取决于设备和负载。
+- **语音听写与本地部署。** 在设置 → 语音开启麦克风后，可在输入框里开始、停止或取消；转录文字追加到录音所属会话的草稿，不自动发送。Windows x64 CPU 支持一键部署官方 whisper.cpp v1.8.3 与多语言 tiny 模型（约 82 MB 下载、固定 SHA-256 校验、显示进度/路径、可取消），经确认只删除未被修改的 Quench 管理文件，不碰手工配置或文件。其他平台使用手工 Whisper CLI 路径（录音依赖平台能力）。远端支持选择 OpenAI 兼容语音供应商，独立指定转录模型、语言、服务 URL 和密钥，可主动用静音样本测试已保存的配置；使用远端时停止录音才上传音频，采用 HTTPS 或本机回环 HTTP。
+- **技能管理重构。** 参考 DSH Skills Manager 的双层分类布局，先选全局/项目范围，再区分 Quench 原生与公共兼容技能；项目下可切换项目或指定 Agent 范围。搜索、筛选、查看及管理状态更直接；Quench 管理的技能可增删改查，外部发现的技能只读源文件，可以启停，不擅自改写。
+- **原生子智能体容量与模型独立。** 每个根会话所有后代共用 1–32 个活动名额（默认 8，驻留但空闲的 worker 也计入），最大委派深度可设 0–4（默认 2，0 禁止委派）。子任务可以在当前供应商下单独选择模型和该模型支持的推理档位，会话型 worker 可取消或释放名额；智能体面板显示状态、实际模型及近似输出 tok/s。仍受明确角色、模型能力、授权和容量限制；不承诺跨进程冷恢复或任意层级自由消息互通。
+- **更优先使用原生能力。** 在工具可用且获准的前提下，给模型明确的原生文件、搜索、内嵌浏览器和桌面控制入口及优先使用指引，避免无谓地先绕到 shell。对于明确支持视觉和原生多模态工具返回的模型，可附上受限的真实截图像素；否则保留截图路径、DOM 或无障碍树等信息。权限、工具禁用规则、浏览器授权与外部驱动的系统权限均不绕过，模型行为也不保证每次相同。
+- **搜索结果与故障处理。** 各查询独立执行备用后端链，避免一条慢查询阻塞其他查询；改进多来源去重、相关度、来源标识与结果数量分配，处理编码异常及不合规响应，并明确区分成功、部分可用和失败。专用索引和 Wiby 爬取范围不会冒充整个互联网；用户明确选择的搜索服务不会被静默换掉。
+- **更可靠的公开网页读取。** 支持经可安全验证的 HTTP/HTTPS CONNECT 或 SOCKS5 代理访问公开地址：本地解析校验后固定数值 IP，TLS 仍验证原始站点名。拒绝非公开地址、异常重定向和无法安全验证的线路，包括 PAC/WPAD、SOCKS5h 等；读取失败不会静默绕过代理或授权，若改用浏览器需再按其权限得到明确授权。
+
+### English
+
+- **A calmer conversation layout.** Reasoning and answer text share the same streaming reveal, paced by display callbacks and stopped when animation ends. Fix Chinese IME composition, menu focus restoration, `@` references, session switches and unintended scroll propagation between the browser, composer and conversation. The composer retains its stacked text-and-controls layout, question cards are more compact, and conversation width, responsive layouts and all 17 settings pages follow a common visual system. Presented frame rate still depends on hardware and workload.
+- **Voice dictation and local deployment.** Enable the microphone in Settings → Voice to start, stop or cancel recording in the composer. Transcripts append to the originating session's draft, never auto-submit. Windows x64 CPU can deploy official whisper.cpp v1.8.3 and multilingual tiny in one click (about 82 MB to download, pinned SHA-256 verification, progress, location and cancellation); confirmed removal affects only unchanged Quench-managed files, not manual paths or files. Other platforms use manual Whisper CLI paths and their available capture utilities. Choose an OpenAI-compatible remote speech provider with a separate transcription model, language, URL and key; explicitly test saved settings with a silent sample. Remote audio is uploaded upon stopping recording, via HTTPS or loopback HTTP.
+- **Reorganized skill catalog.** Inspired by DSH Skills Manager, choose Global or Project, then Quench-native or Public & compatible skills. The project view also exposes the project and agent scopes. Search, filter and inspect details with clearer management controls. Quench-managed skills can be created, edited, removed or toggled; externally discovered sources remain read-only and can be enabled or disabled without rewriting their files.
+- **Native delegation capacity and independent models.** Descendants of one root conversation share 1–32 active slots (default 8; idle resident workers still occupy a slot). Set the delegation depth from 0–4 (default 2; 0 disables delegation). A child can choose a model on the current provider and a supported reasoning tier. Session workers can be cancelled or released. The agent panel reports state, actual model and approximate output tok/s. Roles, model capabilities, authorization and capacity still constrain execution; this is not cross-process cold resumption or unrestricted tree-wide messaging.
+- **Prefer the appropriate native tool.** When available and authorized, give the model concrete entry points and guidance for native file, search, embedded browser and desktop-control tools instead of unnecessary shell workarounds. Known vision-capable models using a compatible native multimodal tool-result protocol may receive bounded real screenshot pixels; other models receive paths, DOM or accessibility trees. Explicit denials and browser/driver/OS permissions remain in force. Model compliance is not guaranteed.
+- **Better search results and failure reporting.** Each query has its own fallback chain so a slow query does not hold up all the others. Improve multi-source deduplication, relevance, source labels and result allocation; handle malformed or misencoded responses and distinguish successful, partial and failed coverage. Specialist indexes and Wiby are not represented as full-web search. Explicitly selected search backends are not silently replaced.
+- **Safer public-page fetching through proxies.** On verifiable HTTP/HTTPS CONNECT and SOCKS5 routes, locally resolve and validate the destination, pin the numeric IP, and still verify the original hostname in TLS. Refuse non-public destinations, unsafe redirects and unverifiable routes such as PAC/WPAD or SOCKS5h. A reader failure cannot silently bypass the configured route or grant browser access; browser fallback requires its own authorization.
+
 ## [0.17.0] - 2026-12-24
 
 ### 简体中文

@@ -302,7 +302,7 @@ async fn main() -> Result<()> {
                     AgentEvent::ModelInterrupted { .. } => {
                         println!("{DIM}Model step interrupted. Previous tool results are retained; send a follow-up to continue.{RESET}");
                     }
-                    AgentEvent::WorkUpdated { .. } => {}
+            AgentEvent::WorkUpdated { .. } | AgentEvent::GenerationPulse { .. } => {}
                     AgentEvent::TodosUpdated { items, .. } => {
                         let done = items
                             .iter()

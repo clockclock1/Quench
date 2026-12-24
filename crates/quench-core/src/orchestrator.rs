@@ -36,8 +36,12 @@ pub const LIST_WORKERS_TOOL: &str = "list_worker_sessions";
 pub const SEND_WORKER_TOOL: &str = "send_worker_message";
 /// Tool name that waits for and collects a worker session's latest answer.
 pub const COLLECT_WORKER_TOOL: &str = "collect_worker_result";
+/// Interrupt exactly one resident worker's active turn, keeping its transcript.
+pub const CANCEL_WORKER_TOOL: &str = "cancel_worker_session";
+/// Stop and dispose exactly one worker runtime, freeing its resident slot.
+pub const RELEASE_WORKER_TOOL: &str = "release_worker_session";
 
-/// Maximum concurrent orchestrated worker sessions per parent session.
+/// Default per-root child capacity (historical compatibility constant).
 pub const MAX_ORCHESTRATED_WORKERS: usize = 8;
 /// Default wait timeout in seconds when collecting a worker's turn.
 pub const DEFAULT_COLLECT_WAIT_SECS: u64 = 180;
@@ -73,6 +77,12 @@ pub struct WorkerSummary {
     pub model: String,
     /// Live status.
     pub status: WorkerStatus,
+    /// True while this child retains a reusable runtime and occupies a root slot.
+    pub resident: bool,
+    /// True when disposal is pending (no new messages accepted).
+    pub closing: bool,
+    /// Actual requested reasoning tier after model capability policy.
+    pub thinking_level: crate::ThinkingLevel,
     /// Completed turn count.
     pub turns_completed: u32,
     /// Latest assistant response (or error summary).
@@ -109,6 +119,9 @@ struct ManagedWorker {
     // the parent switches configuration. Start a fresh worker in that case.
     parent_config: Arc<AgentConfig>,
     thinking: crate::ThinkingLevel,
+    epoch: u64,
+    resident_slot: Option<crate::delegation::DelegationSlot>,
+    closing: bool,
     cancel_link: Option<CancelLink>,
     active_turn: Option<WorkerTurnLease>,
     progress: Option<crate::progress::WorkLease>,
@@ -126,17 +139,23 @@ impl Drop for CancelLink {
 }
 fn link_cancel(
     owner: Option<CancellationToken>,
-    cmd: &mpsc::UnboundedSender<UserCommand>,
+    workers: Arc<Mutex<HashMap<SessionId, ManagedWorker>>>,
+    id: SessionId,
+    epoch: u64,
 ) -> Option<CancelLink> {
     let owner = owner?;
     let done = CancellationToken::new();
     let watch_done = done.clone();
-    let cmd = cmd.clone();
     tokio::spawn(async move {
         tokio::select! {
             biased;
             _ = watch_done.cancelled() => {},
-            _ = owner.cancelled() => { let _ = cmd.send(UserCommand::CancelCurrentTurn); }
+            _ = owner.cancelled() => {
+                // Serialize with a new follow-up: a late cancellation cannot stop its epoch.
+                if let Some(worker)=workers.lock().await.get(&id)
+                    && worker.epoch==epoch && worker.active_turn.is_some() && !worker.closing
+                { let _=worker.cmd_tx.send(UserCommand::CancelCurrentTurn); }
+            }
         }
     });
     Some(CancelLink(done))
@@ -152,6 +171,8 @@ pub struct SessionOrchestrator {
     store: Arc<dyn SessionStore>,
     provider_factory: Option<WorkerProviderFactory>,
     activity: WorkerActivity,
+    fallback_pool: Arc<crate::delegation::DelegationPool>,
+    shutdown: CancellationToken,
     workers: Arc<Mutex<HashMap<SessionId, ManagedWorker>>>,
 }
 
@@ -165,6 +186,8 @@ impl SessionOrchestrator {
     ) -> Self {
         Self {
             parent_session_id,
+            fallback_pool: crate::delegation::DelegationPool::new(base_config.max_active_subagents),
+            shutdown: CancellationToken::new(),
             base_config,
             store,
             provider_factory: None,
@@ -193,7 +216,7 @@ impl SessionOrchestrator {
         title: Option<String>,
         model_override: Option<String>,
     ) -> Result<WorkerSummary, CoreError> {
-        self.spawn_cancellable(role, prompt, title, model_override, None)
+        self.spawn_cancellable(role, prompt, title, model_override, None, None)
             .await
     }
 
@@ -203,34 +226,42 @@ impl SessionOrchestrator {
         prompt: String,
         title: Option<String>,
         model_override: Option<String>,
+        thinking_level: Option<crate::ThinkingLevel>,
         owner: Option<CancellationToken>,
     ) -> Result<WorkerSummary, CoreError> {
-        let mut slots = self.workers.lock().await;
-        if owner.as_ref().is_some_and(CancellationToken::is_cancelled) {
-            return Err(CoreError::Agent("worker launch cancelled".into()));
-        }
-        let session_id = SessionId::generate();
+        // Capture the parent route and policy before the first await.
         let turn = crate::delegation::active_turn();
         let parent_config = turn
             .as_ref()
             .map(|(c, _)| c.clone())
             .unwrap_or_else(|| Arc::new(self.base_config.clone()));
-        // Atomically reserve capacity through registration. Retire stale idle handles
-        // (their transcripts stay on disk) when switching profiles at the slot limit.
-        if slots.len() >= MAX_ORCHESTRATED_WORKERS {
-            let stale = slots.iter().find_map(|(id, w)| {
-                (w.active_turn.is_none() && *w.parent_config != *parent_config).then(|| id.clone())
-            });
-            if let Some(id) = stale
-                && let Some(worker) = slots.remove(&id)
-            {
-                let _ = worker.cmd_tx.send(UserCommand::Shutdown);
-            }
+        if parent_config.max_subagent_depth == 0 {
+            return Err(CoreError::Agent(
+                "DEPTH_EXCEEDED: delegation is disabled".into(),
+            ));
         }
-        if slots.len() >= MAX_ORCHESTRATED_WORKERS {
-            return Err(CoreError::Agent(format!(
-                "worker limit reached ({MAX_ORCHESTRATED_WORKERS}); reuse an existing worker"
-            )));
+        let pool = crate::delegation::active_pool().unwrap_or_else(|| self.fallback_pool.clone());
+        let resident_slot = pool.reserve().map_err(CoreError::Agent)?;
+        let mut slots = self.workers.lock().await;
+        if self.shutdown.is_cancelled()
+            || owner.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(CoreError::Agent("worker launch cancelled".into()));
+        }
+        let session_id = SessionId::generate();
+        // A released handle remains discoverable/readable, but not resident.
+        // Keep bounded in-memory summaries; the transcripts remain on disk.
+        if slots.len() >= 256 {
+            if let Some(id) = slots
+                .iter()
+                .find_map(|(id, w)| w.resident_slot.is_none().then(|| id.clone()))
+            {
+                slots.remove(&id);
+            } else {
+                return Err(CoreError::Agent(
+                    "worker catalog is full; release an existing worker".into(),
+                ));
+            }
         }
         let persona = crate::delegation::role(&role, Some(&parent_config));
         if role.starts_with("builtin:") && persona.is_none() {
@@ -238,20 +269,21 @@ impl SessionOrchestrator {
                 "unknown or disabled built-in worker role: {role}"
             )));
         }
-        let mut config = (*parent_config).clone();
+        let model = model_override
+            .as_deref()
+            .or_else(|| persona.as_ref().and_then(|r| r.model))
+            .unwrap_or(parent_config.model.as_str());
+        let mut config = parent_config
+            .for_child_model(model, thinking_level)
+            .map_err(CoreError::Agent)?;
         config.goal_auto_approve = false; // Interactive Goal shortcuts are not worker consent.
-        if let Some(model) = model_override
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| persona.as_ref().and_then(|r| r.model.map(str::to_owned)))
-        {
-            config.model = model;
-        }
+        config.report_generation_pulses = true;
         let instructions = persona.as_ref().map_or("", |r| r.instructions);
         let access = persona
             .as_ref()
             .map_or(crate::delegation::RoleAccess::General, |r| r.access);
         config.system_prompt = format!(
-            "You are a Quench Worker Session (role: {role}) coordinated by parent session {}.\n{instructions}\nComplete only your assigned work within the parent's permissions. Report steps requiring human approval back to the parent.\n\n{}",
+            "You are a Quench Worker Session (role: {role}) coordinated by parent session {}.\n{instructions}\nComplete only your assigned work within the parent's fixed permission scope. Do not retry blocked steps via an alternate tool or route; report what needs human approval. Use native Quench tools first for relevant operations. Your caller receives the final answer, not all intermediate evidence, so include the concrete result and limits.\n\n{}",
             self.parent_session_id.as_str(),
             config.system_prompt
         );
@@ -321,6 +353,9 @@ impl SessionOrchestrator {
             title: clean_title,
             model: config.model.clone(),
             status: WorkerStatus::Running,
+            resident: true,
+            closing: false,
+            thinking_level: config.effective_thinking_level(),
             turns_completed: 0,
             latest_output: String::new(),
         };
@@ -331,6 +366,9 @@ impl SessionOrchestrator {
                 ManagedWorker {
                     parent_config,
                     thinking: config.effective_thinking_level(),
+                    epoch: 1,
+                    resident_slot: Some(resident_slot),
+                    closing: false,
                     cancel_link: None,
                     active_turn: Some(self.activity.acquire()),
                     progress: crate::progress::WorkLease::configured(
@@ -354,9 +392,20 @@ impl SessionOrchestrator {
         let monitor_cmd = cmd_tx.clone();
         let monitor_notify = notify.clone();
         let monitor_activity = self.activity.clone();
+        let root_shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             let mut reported_active = false;
-            while let Some(event) = event_rx.recv().await {
+            let mut stopping = false;
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _=root_shutdown.cancelled(),if !stopping=>{
+                        stopping=true;
+                        let _=monitor_cmd.send(UserCommand::Shutdown);
+                        continue;
+                    }
+                    next=event_rx.recv()=>match next{Some(event)=>event,None=>break},
+                };
                 match event {
                     AgentEvent::TurnMetrics { metrics, .. } => {
                         if let Some(context) = metrics.context
@@ -368,9 +417,26 @@ impl SessionOrchestrator {
                                 &worker.summary.model,
                                 worker.thinking,
                             );
+                            if !metrics.request_pending() {
+                                progress.stream_waiting();
+                            }
                         }
                     }
-                    AgentEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                    AgentEvent::GenerationPulse { pulse, .. } => {
+                        if let Some(l) = workers_ref
+                            .lock()
+                            .await
+                            .get_mut(&monitor_sid)
+                            .and_then(|w| w.progress.as_mut())
+                        {
+                            l.forward_pulse(pulse);
+                            l.trace(crate::WorkTraceKind::Responding, None);
+                        }
+                    }
+                    AgentEvent::TextDelta { delta, .. }
+                    | AgentEvent::ReasoningDelta { delta, .. }
+                        if !delta.is_empty() =>
+                    {
                         if let Some(l) = workers_ref
                             .lock()
                             .await
@@ -496,7 +562,7 @@ impl SessionOrchestrator {
                             worker.summary.status = WorkerStatus::Idle;
                             worker.summary.turns_completed =
                                 worker.summary.turns_completed.saturating_add(1);
-                            worker.summary.latest_output = final_text;
+                            worker.summary.latest_output = bounded_worker_output(&final_text);
                         }
                         monitor_notify.notify_waiters();
                     }
@@ -534,10 +600,15 @@ impl SessionOrchestrator {
                 }
             }
             let mut guard = workers_ref.lock().await;
-            if let Some(worker) = guard.get_mut(&monitor_sid)
-                && worker.active_turn.take().is_some()
-            {
+            if let Some(worker) = guard.get_mut(&monitor_sid) {
+                worker.active_turn.take();
+                worker.cancel_link.take();
                 worker.progress.take();
+                // Event channel closure means the runtime has released its resources.
+                worker.resident_slot.take();
+                worker.summary.resident = false;
+                worker.summary.closing = false;
+                worker.closing = true;
                 worker.summary.status = WorkerStatus::Cancelled;
             }
             monitor_notify.notify_waiters();
@@ -550,14 +621,23 @@ impl SessionOrchestrator {
             })
             .is_err()
         {
-            slots.remove(&session_id);
+            // The monitor still owns teardown and will release the slot when its
+            // event stream closes. Never remove a starting/stopping child early.
+            if let Some(worker) = slots.get_mut(&session_id) {
+                worker.closing = true;
+            }
             return Err(CoreError::Agent("worker runtime channel closed".into()));
         }
 
         if let Some(worker) = slots.get_mut(&session_id)
             && worker.summary.status == WorkerStatus::Running
         {
-            worker.cancel_link = link_cancel(owner, &worker.cmd_tx);
+            worker.cancel_link = link_cancel(
+                owner,
+                self.workers.clone(),
+                session_id.clone(),
+                worker.epoch,
+            );
         }
         Ok(summary)
     }
@@ -597,6 +677,11 @@ impl SessionOrchestrator {
         {
             return Err(CoreError::Agent("Parent configuration changed. Start a new worker to use the current model and permissions.".into()));
         }
+        if worker.closing || worker.resident_slot.is_none() {
+            return Err(CoreError::Agent(
+                "Worker was released; start a new session or inspect its saved transcript.".into(),
+            ));
+        }
         if worker.active_turn.is_some() {
             return Err(CoreError::Agent(
                 "Worker is busy. Collect its current turn before sending a follow-up.".into(),
@@ -620,9 +705,12 @@ impl SessionOrchestrator {
         worker
             .active_turn
             .get_or_insert_with(|| self.activity.acquire());
-        worker.cancel_link = link_cancel(owner, &worker.cmd_tx);
+        worker.epoch = worker.epoch.wrapping_add(1);
+        worker.cancel_link =
+            link_cancel(owner, self.workers.clone(), worker_id.clone(), worker.epoch);
         worker.progress = lease;
         worker.summary.status = WorkerStatus::Running;
+        worker.summary.latest_output.clear();
         Ok(worker.summary.clone())
     }
 
@@ -647,6 +735,8 @@ impl SessionOrchestrator {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let guard = self.workers.lock().await;
                 if let Some(worker) = guard.get(worker_id)
@@ -667,18 +757,97 @@ impl SessionOrchestrator {
                     }
                     return Err(CoreError::Agent("worker disappeared before completion".to_string()));
                 }
-                _ = notified => {}
+                _ = &mut notified => {}
             }
         }
     }
 
     /// Shuts down every orchestrated worker runtime cleanly.
     pub async fn shutdown_all(&self) {
-        let guard = self.workers.lock().await;
-        for worker in guard.values() {
-            let _ = worker.cmd_tx.send(UserCommand::Shutdown);
+        self.shutdown.cancel();
+        let children: Vec<_> = self.workers.lock().await.keys().cloned().collect();
+        for id in children {
+            let _ = self
+                .release_worker(&id, Duration::from_secs(5), &CancellationToken::new())
+                .await;
         }
     }
+
+    /// Interrupt exactly the current turn; idle workers are unchanged.
+    pub async fn cancel_worker(&self, id: &SessionId) -> Result<WorkerSummary, CoreError> {
+        let guard = self.workers.lock().await;
+        let worker = guard
+            .get(id)
+            .ok_or_else(|| CoreError::Agent("unknown worker in this conversation".into()))?;
+        if worker.active_turn.is_some() && !worker.closing {
+            worker
+                .cmd_tx
+                .send(UserCommand::CancelCurrentTurn)
+                .map_err(|_| CoreError::Agent("worker runtime is unavailable".into()))?;
+        }
+        Ok(worker.summary.clone())
+    }
+
+    /// Dispose a resident child and wait until its runtime actually closed.
+    /// Keep the summary and durable transcript for later inspection.
+    pub async fn release_worker(
+        &self,
+        id: &SessionId,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<WorkerSummary, CoreError> {
+        let notify = {
+            let mut guard = self.workers.lock().await;
+            let worker = guard
+                .get_mut(id)
+                .ok_or_else(|| CoreError::Agent("unknown worker in this conversation".into()))?;
+            if worker.resident_slot.is_none() {
+                return Ok(worker.summary.clone());
+            }
+            worker.closing = true;
+            worker.summary.closing = true;
+            worker.cancel_link.take();
+            let _ = worker.cmd_tx.send(UserCommand::Shutdown);
+            worker.notify.clone()
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let guard = self.workers.lock().await;
+                let worker = guard
+                    .get(id)
+                    .ok_or_else(|| CoreError::Agent("worker no longer resident".into()))?;
+                if worker.resident_slot.is_none() {
+                    return Ok(worker.summary.clone());
+                }
+            }
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>return Err(CoreError::Agent("Release is still pending; worker is stopping.".into())),
+                _=tokio::time::sleep_until(deadline)=>return Err(CoreError::Agent("Release is still pending; slot remains reserved until cleanup.".into())),
+                _=&mut notified=>{}
+            }
+        }
+    }
+}
+
+impl Drop for SessionOrchestrator {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+fn bounded_worker_output(text: &str) -> String {
+    let limit = crate::subagent::MAX_SUBAGENT_REPORT_CHARS;
+    if text.chars().count() <= limit {
+        return text.into();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push_str("\n[Output truncated here; see the worker transcript for full evidence.]");
+    out
 }
 
 fn first_line_preview(text: &str, max_chars: usize) -> String {
@@ -697,7 +866,7 @@ fn first_line_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Returns the 4 Session Orchestrator tools backed by `orchestrator`.
+/// Native Session Orchestrator tools backed by this parent-owned manager.
 pub fn orchestrator_tools(orchestrator: Arc<SessionOrchestrator>) -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(SpawnWorkerTool {
@@ -709,7 +878,17 @@ pub fn orchestrator_tools(orchestrator: Arc<SessionOrchestrator>) -> Vec<Arc<dyn
         Arc::new(SendWorkerMessageTool {
             orchestrator: orchestrator.clone(),
         }),
-        Arc::new(CollectWorkerResultTool { orchestrator }),
+        Arc::new(CollectWorkerResultTool {
+            orchestrator: orchestrator.clone(),
+        }),
+        Arc::new(WorkerControlTool {
+            orchestrator: orchestrator.clone(),
+            release: false,
+        }),
+        Arc::new(WorkerControlTool {
+            orchestrator,
+            release: true,
+        }),
     ]
 }
 
@@ -728,7 +907,7 @@ impl Tool for SpawnWorkerTool {
             name: SPAWN_WORKER_TOOL.to_string(),
             description: "Spawn a full persistent Worker Session running in parallel with its own \
                           context window and persisted transcript. Returns its `session_id` \
-                          immediately; use `collect_worker_result` to gather its output."
+                          immediately. Collect every result needed by your task before claiming completion. A running/timeout response is not a finished result. Reuse a resident child for follow-up, or release it when done to free its root slot."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
@@ -736,7 +915,8 @@ impl Tool for SpawnWorkerTool {
                     "role": { "type": "string", "description": format!("Quench role ID ({}), or a short ad-hoc role. Built-ins inherit the current provider/model.", crate::delegation::role_ids(Some(config)).join(", ")) },
                     "prompt": { "type": "string", "description": "Self-contained task instructions for the worker." },
                     "title": { "type": "string", "description": "Optional display title for the worker session." },
-                    "model": { "type": "string", "description": "Optional model override for this worker." }
+                    "model": { "type": "string", "description": "Optional model ID on the current provider." },
+                    "thinking_level":{"type":"string","enum":["off","minimal","low","medium","high","xhigh","max"],"description":"Optional supported child reasoning tier."}
                 },
                 "required": ["role", "prompt"],
                 "additionalProperties": false
@@ -781,9 +961,23 @@ impl Tool for SpawnWorkerTool {
         let prompt = input["prompt"].as_str().unwrap_or("").trim().to_string();
         let title = input.get("title").and_then(Value::as_str).map(String::from);
         let model = input.get("model").and_then(Value::as_str).map(String::from);
+        let thinking_level = input
+            .get("thinking_level")
+            .map(|v| {
+                serde_json::from_value::<crate::ThinkingLevel>(v.clone())
+                    .map_err(|_| ToolError::InvalidInput("invalid thinking_level".into()))
+            })
+            .transpose()?;
         let summary = self
             .orchestrator
-            .spawn_cancellable(role, prompt, title, model, Some(ctx.cancel.clone()))
+            .spawn_cancellable(
+                role,
+                prompt,
+                title,
+                model,
+                thinking_level,
+                Some(ctx.cancel.clone()),
+            )
             .await
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         Ok(ToolOutput {
@@ -837,17 +1031,26 @@ impl Tool for ListWorkersTool {
         _ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let workers = self.orchestrator.list_workers().await;
+        let pool = crate::delegation::active_pool()
+            .unwrap_or_else(|| self.orchestrator.fallback_pool.clone());
+        let (occupied, limit) = pool.capacity();
         if workers.is_empty() {
             return Ok(ToolOutput {
-                content: "No worker sessions spawned yet.".to_string(),
+                content: format!(
+                    "No worker sessions spawned yet. Root capacity: {occupied}/{limit} occupied."
+                ),
                 is_error: false,
-                metadata: Some(json!({"workers": []})),
+                metadata: Some(
+                    json!({"workers": [],"capacity":{"occupied":occupied,"limit":limit}}),
+                ),
             });
         }
-        let mut lines = Vec::new();
+        let mut lines = vec![format!(
+            "Root child slots: {occupied}/{limit} occupied. Release a finished resident to free its slot."
+        )];
         for w in &workers {
             lines.push(format!(
-                "- `{}` [{}] role={} turns={} title={}",
+                "- `{}` [{}] resident={} closing={} role={} model={} effort={:?} turns={} title={}",
                 w.session_id.as_str(),
                 match w.status {
                     WorkerStatus::Running => "running",
@@ -855,7 +1058,11 @@ impl Tool for ListWorkersTool {
                     WorkerStatus::Failed => "failed",
                     WorkerStatus::Cancelled => "cancelled",
                 },
+                w.resident,
+                w.closing,
                 w.role,
+                w.model,
+                w.thinking_level,
                 w.turns_completed,
                 w.title
             ));
@@ -863,7 +1070,9 @@ impl Tool for ListWorkersTool {
         Ok(ToolOutput {
             content: lines.join("\n"),
             is_error: false,
-            metadata: Some(json!({"workers": workers})),
+            metadata: Some(
+                json!({"workers": workers,"capacity":{"occupied":occupied,"limit":limit}}),
+            ),
         })
     }
 }
@@ -1008,11 +1217,76 @@ impl Tool for CollectWorkerResultTool {
                 summary.turns_completed,
                 summary.latest_output
             ),
-            is_error: summary.status == WorkerStatus::Failed,
+            is_error: matches!(
+                summary.status,
+                WorkerStatus::Failed | WorkerStatus::Cancelled
+            ),
             metadata: serde_json::to_value(&summary).ok(),
         })
     }
 }
+
+struct WorkerControlTool {
+    orchestrator: Arc<SessionOrchestrator>,
+    release: bool,
+}
+
+#[async_trait]
+impl Tool for WorkerControlTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec{
+            name:if self.release{RELEASE_WORKER_TOOL}else{CANCEL_WORKER_TOOL}.into(),
+            description:if self.release{
+                "Stop and dispose one exact worker session owned by this parent. Wait for actual cleanup and return its slot. Transcript is preserved; released workers cannot be sent new turns."
+            } else {
+                "Interrupt one exact worker's active turn. Idle workers are unchanged; collect its settlement before reusing it. Does not cancel siblings or parent."
+            }.into(),
+            parameters_schema:json!({"type":"object","properties":{"worker_session_id":{"type":"string","description":"Exact owned worker session ID"}},"required":["worker_session_id"],"additionalProperties":false}),
+        }
+    }
+    async fn prepare(&self, input: &Value, _: &ToolContext) -> Result<ToolPreparation, ToolError> {
+        if input
+            .get("worker_session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(ToolError::InvalidInput(
+                "worker_session_id is required".into(),
+            ));
+        }
+        Ok(ToolPreparation::Ready)
+    }
+    async fn execute(
+        &self,
+        input: Value,
+        _: ToolPreparation,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        let id = SessionId::from(input["worker_session_id"].as_str().unwrap_or("").trim());
+        let summary = if self.release {
+            self.orchestrator
+                .release_worker(&id, Duration::from_secs(15), &ctx.cancel)
+                .await
+        } else {
+            self.orchestrator.cancel_worker(&id).await
+        }
+        .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+        Ok(ToolOutput {
+            content: if self.release {
+                format!("Released worker `{id}`; transcript retained.")
+            } else {
+                format!("Cancellation requested for `{id}`; collect its final status.")
+            },
+            is_error: false,
+            metadata: serde_json::to_value(summary).ok(),
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "orchestrator_rate_tests.rs"]
+mod rate_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1020,6 +1294,142 @@ mod tests {
     use crate::error::LlmError;
     use crate::llm::{LlmRequest, LlmStreamEvent};
     use crate::session::FileSessionStore;
+
+    #[tokio::test]
+    async fn root_pool_is_shared_with_task_and_release_waits_for_worker_cleanup() {
+        let ws = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let root = SessionId::generate();
+        let config = AgentConfig::new(ws.path()).with_max_active_subagents(1);
+        let provider = Arc::new(EchoMockProvider);
+        let manager = SessionOrchestrator::new(
+            root,
+            config.clone(),
+            Arc::new(FileSessionStore::open(db.path()).unwrap()),
+        )
+        .with_provider_factory(Arc::new(move |_| Arc::new(EchoMockProvider)));
+        let pool = crate::delegation::DelegationPool::new(1);
+        let task = crate::SubagentTool::new(provider, "fixture", ToolRegistry::with_builtin());
+        let context = ToolContext {
+            call_id: "fixture".into(),
+            workspace: quench_tools::WorkspaceRoot::new(ws.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        let args = json!({"role":"builtin:explorer","prompt":"inspect fixture"});
+        crate::delegation::ROOT_DELEGATION_POOL
+            .scope(pool.clone(), async {
+                let resident = manager
+                    .spawn_worker("builtin:worker".into(), "stay resident".into(), None, None)
+                    .await
+                    .unwrap();
+                let first = manager
+                    .collect_result(
+                        &resident.session_id,
+                        Duration::from_secs(3),
+                        &context.cancel,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(first.status, WorkerStatus::Idle);
+                assert!(first.resident);
+                assert_eq!(pool.capacity(), (1, 1));
+                let blocked = task
+                    .execute(args.clone(), ToolPreparation::Ready, &context)
+                    .await
+                    .unwrap();
+                assert!(blocked.is_error && blocked.content.contains("ACTIVATION_LIMIT_REACHED"));
+                assert!(
+                    manager
+                        .spawn_worker("builtin:worker".into(), "too many".into(), None, None)
+                        .await
+                        .is_err()
+                );
+                let released = manager
+                    .release_worker(
+                        &resident.session_id,
+                        Duration::from_secs(3),
+                        &context.cancel,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!released.resident);
+                assert_eq!(pool.capacity(), (0, 1));
+                assert!(
+                    manager
+                        .send_message(&resident.session_id, "late".into())
+                        .await
+                        .is_err()
+                );
+                let success = task
+                    .execute(args, ToolPreparation::Ready, &context)
+                    .await
+                    .unwrap();
+                assert!(!success.is_error, "{:?}", success.content);
+                assert!(success.content.contains("worker-ack"));
+                assert_eq!(pool.capacity(), (0, 1));
+            })
+            .await;
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn lowering_capacity_does_not_revoke_existing_leases() {
+        let pool = crate::delegation::DelegationPool::new(2);
+        let first = pool.reserve().unwrap();
+        let second = pool.reserve().unwrap();
+        pool.set_limit(1);
+        assert_eq!(pool.capacity(), (2, 1));
+        assert!(pool.reserve().is_err());
+        drop(first);
+        assert!(pool.reserve().is_err());
+        drop(second);
+        assert!(pool.reserve().is_ok());
+    }
+
+    #[tokio::test]
+    async fn zero_depth_refuses_child_admission() {
+        let ws = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let config = AgentConfig::new(ws.path()).with_max_subagent_depth(0);
+        let manager = SessionOrchestrator::new(
+            SessionId::generate(),
+            config.clone(),
+            Arc::new(FileSessionStore::open(db.path()).unwrap()),
+        )
+        .with_provider_factory(Arc::new(move |_| Arc::new(EchoMockProvider)));
+        assert!(
+            manager
+                .spawn_worker("builtin:worker".into(), "disabled".into(), None, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("DEPTH_EXCEEDED")
+        );
+        let task = crate::SubagentTool::new(
+            Arc::new(EchoMockProvider),
+            "fixture",
+            ToolRegistry::with_builtin(),
+        )
+        .with_nesting(0, 0);
+        let context = ToolContext {
+            call_id: "no".into(),
+            workspace: quench_tools::WorkspaceRoot::new(ws.path()).unwrap(),
+            cancel: CancellationToken::new(),
+            output_tx: None,
+        };
+        assert!(
+            task.execute(
+                json!({"prompt":"disabled"}),
+                ToolPreparation::Ready,
+                &context
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("DEPTH_EXCEEDED")
+        );
+    }
 
     struct EchoMockProvider;
 
@@ -1210,6 +1620,7 @@ mod tests {
             .spawn_cancellable(
                 "builtin:worker".into(),
                 "one".into(),
+                None,
                 None,
                 None,
                 Some(cancel.clone()),

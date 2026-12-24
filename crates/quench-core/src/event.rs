@@ -8,6 +8,10 @@ use quench_tools::{DiffPreview, OutputStream};
 /// Identifier of one user turn.
 pub type TurnId = u64;
 
+/// Trusted runtime marker for a browser navigation that needs a one-shot review
+/// of its independent routing, even during an Auto session.
+pub const BROWSER_ROUTE_REVIEW_PREFIX: &str = "Review independent browser route: ";
+
 /// Coarse runtime state exposed to the front-end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -235,6 +239,13 @@ pub enum AgentEvent {
     WorkUpdated {
         turn_id: TurnId,
         job: crate::WorkSnapshot,
+    },
+    /// Bounded telemetry from this exact runtime's raw model stream. Not journaled.
+    /// A durable worker monitor applies it to its own run lease; it is not used
+    /// as the parent's generation speed.
+    GenerationPulse {
+        turn_id: TurnId,
+        pulse: crate::GenerationPulse,
     },
     /// A per-turn file snapshot was recorded or updated after a file mutation.
     TurnSnapshotUpdated {

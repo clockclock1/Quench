@@ -736,10 +736,17 @@ fn tool_result_blocks(message: &Message) -> Vec<Value> {
     let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) else {
         return Vec::new();
     };
+    let content = if message.images.is_empty() {
+        json!(message.content)
+    } else {
+        let mut blocks = vec![json!({"type":"text","text":message.content})];
+        blocks.extend(message.images.iter().filter_map(|image| image_block(image)));
+        json!(blocks)
+    };
     vec![json!({
         "type": "tool_result",
         "tool_use_id": id,
-        "content": message.content,
+        "content": content,
     })]
 }
 
@@ -885,6 +892,18 @@ impl LlmProvider for AnthropicProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_screenshot_is_a_tool_result_image_not_a_user_message() {
+        let call = crate::ToolCall::new("shot", "browser_screenshot", "{}");
+        let mut result = crate::Message::tool(&call, "saved screenshot");
+        result.images.push("data:image/png;base64,YQ==".into());
+        let blocks = tool_result_blocks(&result);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[0]["tool_use_id"], "shot");
+        assert_eq!(blocks[0]["content"][1]["type"], "image");
+        assert_eq!(blocks[0]["content"][1]["source"]["data"], "YQ==");
+    }
 
     #[test]
     fn usage_distinguishes_cache_creation_from_reads_across_partial_snapshots() {

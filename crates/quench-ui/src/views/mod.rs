@@ -21,7 +21,7 @@
 
 /// The task checklist and the input capsule use the same physical conversation column.
 /// Insets belong inside the flexible parent (never a 100% card plus outside margins).
-pub(crate) fn composer_lane() -> gpui_kit::Div {
+pub(crate) fn composer_lane(tokens: &crate::theme::ThemeTokens) -> gpui_kit::Div {
     use gpui_kit::{Styled as _, div, px};
     div()
         .w_full()
@@ -29,14 +29,21 @@ pub(crate) fn composer_lane() -> gpui_kit::Div {
         .flex()
         .flex_col()
         .items_center()
-        .px(px(crate::theme::CONTENT_PX))
+        .px(px(crate::theme::CHAT_SCROLL_GUTTER
+            + crate::theme::conversation_content_gutter(
+                tokens.column_width,
+            )))
 }
 
 pub(crate) fn composer_column(tokens: &crate::theme::ThemeTokens) -> gpui_kit::Div {
     use gpui_kit::{Styled as _, div, px};
-    div().w_full().min_w(px(0.)).max_w(px(tokens
-        .reading_width
-        .min(crate::theme::COMPOSER_MAX_WIDTH)))
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .max_w(px(crate::theme::conversation_content_cap(
+            tokens.column_width,
+            tokens.reading_width,
+        )))
 }
 
 pub(crate) mod agent_runs;

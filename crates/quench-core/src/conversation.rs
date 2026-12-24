@@ -97,10 +97,9 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     /// For tool messages: the tool name.
     pub name: Option<String>,
-    /// Inline images attached by the user, as `data:` URLs.
-    ///
-    /// Only user messages ever carry images; every other role keeps this empty. They are
-    /// serialised as OpenAI `image_url` content parts alongside the text.
+    /// Inline images as `data:` URLs. User attachments appear in saved history.
+    /// Native screenshot observations exist only on ephemeral provider-request tool
+    /// messages and are never persisted as user input.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }

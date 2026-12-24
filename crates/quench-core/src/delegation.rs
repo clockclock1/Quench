@@ -118,16 +118,64 @@ pub const BUILTIN_ROLES: &[BuiltinRole] = &[
     },
 ];
 
+/// One root-owned capacity ledger. Admission never waits for another descendant:
+/// a waiting ancestor could otherwise consume the slot its child needs.
+pub(crate) struct DelegationPool {
+    state: std::sync::Mutex<(usize, usize)>, // (occupied, current limit)
+}
+impl DelegationPool {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((0, limit.clamp(1, 32))),
+        })
+    }
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = limit.clamp(1, 32);
+    }
+    pub(crate) fn reserve(self: &Arc<Self>) -> Result<DelegationSlot, String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 >= state.1 {
+            return Err(format!(
+                "ACTIVATION_LIMIT_REACHED: {} of {} child slots are occupied. Collect or release a resident child before delegating more work.",
+                state.0, state.1
+            ));
+        }
+        state.0 += 1;
+        Ok(DelegationSlot(self.clone()))
+    }
+    pub(crate) fn capacity(&self) -> (usize, usize) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+pub(crate) struct DelegationSlot(Arc<DelegationPool>);
+impl Drop for DelegationSlot {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+    }
+}
+
+pub(crate) fn active_pool() -> Option<Arc<DelegationPool>> {
+    ROOT_DELEGATION_POOL.try_with(Clone::clone).ok()
+}
+
 pub(crate) type ParentTurn = (Arc<AgentConfig>, Arc<dyn LlmProvider>);
 tokio::task_local! {
     // A registry outlives a turn. Never use process-wide mutable model/policy state:
     // concurrent sessions and an in-flight turn can all have different providers.
     pub(crate) static PARENT_TURN: ParentTurn;
+    pub(crate) static ROOT_DELEGATION_POOL: Arc<DelegationPool>;
+    // A one-shot child's role/model/policy is fixed. Its descendants must not see
+    // the root's later live permission or model selection.
+    pub(crate) static CHILD_TURN: ParentTurn;
     // Newly delegated work must not inherit a stale Auto grant.
     pub(crate) static LIVE_PARENT_CONFIG: tokio::sync::watch::Receiver<Arc<AgentConfig>>;
 }
 
 pub(crate) fn active_turn() -> Option<ParentTurn> {
+    if let Ok(child) = CHILD_TURN.try_with(Clone::clone) {
+        return Some(child);
+    }
     let (captured, provider) = PARENT_TURN.try_with(Clone::clone).ok()?;
     let policy = LIVE_PARENT_CONFIG
         .try_with(|live| live.borrow().clone())

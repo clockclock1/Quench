@@ -12,7 +12,8 @@ use super::settings_controls::AnimatedSwitch;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement as _, Styled, Window, div, px,
@@ -374,8 +375,8 @@ fn service_overview_row(
         .accessibility_label(more)
         .ghost()
         .tab_stop(true)
-        .w(px(28.))
-        .h(px(28.))
+        .w(px(tokens.form_control_height()))
+        .h(px(tokens.form_control_height()))
         .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
             let edit = menu_actions.select_profile.clone();
             let edit_id = id.clone();
@@ -592,7 +593,10 @@ fn behavior_menu<T: Copy + Eq + 'static>(
                             let value = value.clone();
                             move || format!("{id}-value-{value}")
                         })
+                        .min_w_0()
+                        .flex_1()
                         .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_ellipsis()
                         .child(value),
                 )
@@ -1119,6 +1123,11 @@ pub fn render_ai_tab(
             Locale::ZhTw => "自動模式可能查詢多個公開來源，審批時顯示此次範圍。指定單一來源可限制傳送對象。",
             _ => "Auto may query several public sources. The approval shows the destinations; select one source to narrow the request.",
         }).text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary)))
+        .child(div().w_full().min_w_0().whitespace_normal().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale {
+            Locale::ZhCn => "查找结果按每条查询显示来源、覆盖范围及部分失败；搜索摘要只是线索，重要信息需要读取原始页面验证。指定外部服务仅使用该服务，不自动发送查询到其他服务。",
+            Locale::ZhTw => "搜尋結果按每條查詢顯示來源、覆蓋範圍與部分失敗；摘要只是線索，重要資訊需要讀取原始頁面驗證。指定外部服務僅使用該服務，不自動向其他服務送出查詢。",
+            _ => "Results show each query's source, coverage and partial failures. Snippets are leads; verify important facts on source pages. An explicitly selected external backend remains exclusive, without sending queries to other providers automatically.",
+        }))
         .children((current_backend != "duckduckgo").then(|| {
             div()
                 .flex()
@@ -1375,6 +1384,47 @@ pub fn render_voice(
     let use_local = settings.voice.use_local_whisper;
     let a_whisper = actions.clone();
     let save_voice = actions.clone();
+    let managed_path = quench_core::paths::data_root().ok();
+    let present = managed_path
+        .as_ref()
+        .is_some_and(|p| quench_core::voice::managed::present(p));
+    let location = managed_path
+        .as_ref()
+        .map(|p| {
+            quench_core::voice::managed::location(p)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let zh = matches!(locale, Locale::ZhCn | Locale::ZhTw);
+    let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+    let deploy = actions.clone();
+    let remove = actions.clone();
+    let cancel = actions.clone();
+    let test = actions.clone();
+    let managed = actions.clone();
+    let manual = actions.clone();
+    let supported = quench_core::voice::managed::SUPPORTED;
+    let busy = actions.voice_deploy_busy;
+    let controls_disabled = busy || actions.voice_capture_busy;
+    let managed_card=div().flex().flex_col().gap(px(10.0)).p(px(12.)).rounded(px(CARD_RADIUS)).border_1().border_color(tokens.border)
+        .child(Label::new(tr("本地语音 · Whisper tiny（多语言）","Local voice · multilingual Whisper tiny")).text_color(tokens.text_primary))
+        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted)
+            .child(tr("Windows x64 CPU：约 82 MB 下载。固定版本与 SHA-256 校验；部署后转录在本机完成，不上传录音。","Windows x64 CPU: approximately 82 MB download. Pinned version and SHA-256 verification; recording stays on this machine during local transcription.")))
+        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(location))
+        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(
+            if busy {format!("{} {:.1} / ~82 MB", tr("处理中","Working"),actions.voice_deploy_bytes as f64/1_000_000.)}
+            else if present {tr("已部署 · 可直接使用","Installed · ready to select").into()}else if !supported{tr("此系统请手工配置","Manual setup on this platform").into()}else{tr("未部署","Not installed").into()}))
+        .when_some(actions.voice_deploy_error.clone(), |el,e|el.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.status_error).child(e)))
+        .when(actions.voice_remove_confirm, |el|el.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.status_error)
+            .child(tr("确认删除 Quench 部署的运行时及模型？手工模型和目录不会被修改。","Remove only Quench-managed runtime and model? Manual files and paths are unchanged."))))
+        .child(div().flex().flex_wrap().gap(px(8.))
+            .when(!present && supported && !busy,|el|el.child(super::controls::form_action(Button::new("voice-deploy"),tokens).label(tr("一键部署","Deploy locally")).primary().disabled(controls_disabled).on_click(move|_,w,cx|call(&deploy.deploy_voice,w,cx))))
+            .when(present && !busy,|el|el.child(super::controls::form_action(Button::new("voice-use-managed"),tokens).label(if settings.voice.use_managed_whisper&&use_local{tr("正在使用","Selected")}else{tr("使用本地部署","Use managed model")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&managed.use_managed_voice,w,cx)))
+                .child(super::controls::form_action(Button::new("voice-remove-managed"),tokens).label(if actions.voice_remove_confirm{tr("确认删除部署","Confirm removal")}else{tr("删除部署","Remove deployment")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&remove.remove_voice,w,cx))))
+            .when(busy||actions.voice_remove_confirm,|el|el.child(super::controls::form_action(Button::new("voice-deploy-cancel"),tokens).label(tr("取消","Cancel")).on_click(move|_,w,cx|call(&cancel.cancel_voice_deploy,w,cx))))
+            .child(super::controls::form_action(Button::new("voice-use-manual"),tokens).label(tr("使用手工路径","Use manual paths")).disabled(controls_disabled).on_click(move|_,w,cx|call(&manual.use_manual_voice,w,cx))));
+
     settings_card(tokens)
         .child(
             div()
@@ -1407,6 +1457,8 @@ pub fn render_voice(
                         ),
                 ),
         )
+        .child(managed_card)
+        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(tr("远端模式：选择 OpenAI 兼容供应商（模型供应商中设置 API 地址和密钥），这里填写独立的转录模型名称。停止录音后才向已选服务发送音频，不会自动发送转录文字。","Remote mode: configure an OpenAI-compatible provider URL and key in Providers; set its separate transcription model below. Audio is sent only after stopping recording; transcribed text is not submitted automatically.")))
         .child(
             super::settings::settings_form_pair(tokens)
                 .child(field(
@@ -1437,6 +1489,9 @@ pub fn render_voice(
                     tokens,
                 )),
         )
+        .when(!use_local, |el| el.child(div().flex().flex_col().gap(px(6.)).child(super::controls::form_action(Button::new("studio-voice-test"),tokens)
+            .label(if actions.voice_test_busy{tr("测试中…","Testing…")}else{tr("测试已保存的设置（发送 1 秒静音）","Test saved settings (send 1 second of silence)")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&test.test_voice,w,cx)))
+            .when_some(actions.voice_test_result.clone(),|el,r|el.child(div().text_size(px(TEXT_SMALL_PX)).child(match r{Ok(())=>tr("连接成功：转录服务已返回响应","Connection succeeded: transcription endpoint responded").to_owned(),Err(e)=>e})))))
         .child(
             div().flex().justify_end().child(
                 super::controls::form_action(Button::new("studio-voice-save"), tokens)

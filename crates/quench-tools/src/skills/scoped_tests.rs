@@ -1,5 +1,84 @@
 use super::*;
 
+#[test]
+fn management_exposes_duplicate_sources_and_toggles_exact_package_without_touching_external_files()
+{
+    let project = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let workspace = WorkspaceRoot::new(project.path()).unwrap();
+    let trusted_home = WorkspaceRoot::new(home.path()).unwrap();
+    let quench = trusted_home.root().join(".quench/skills");
+    let shared = trusted_home.root().join(".agents/skills");
+    let codex = trusted_home.root().join(".codex/skills");
+    let roots = vec![
+        (SkillSource::User, quench.clone()),
+        (SkillSource::User, shared.clone()),
+        (SkillSource::User, codex.clone()),
+    ];
+    for (root, label) in [(&quench, "Quench"), (&shared, "Public"), (&codex, "Codex")] {
+        std::fs::create_dir_all(root.join("same")).unwrap();
+        std::fs::write(
+            root.join("same/SKILL.md"),
+            format!("---\nname: {label}\n---\nbody {label}"),
+        )
+        .unwrap();
+    }
+    let scope = SkillScope::Global;
+    let catalog = SkillSet::management_at(&workspace, &scope, Some(trusted_home.root()), &roots);
+    let entries: Vec<_> = catalog.skill_records().map(|(_, skill)| skill).collect();
+    assert_eq!(entries.len(), 3);
+    assert!(entries[0].managed);
+    assert!(!entries[1].managed && !entries[2].managed);
+    assert!(entries.iter().all(|entry| entry.id == "skill:same"));
+    let keys: Vec<_> = entries.iter().map(|s| s.management_key()).collect();
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    let effective = |disabled: &[String]| {
+        SkillSet::for_agent_at(
+            &workspace,
+            "main",
+            disabled,
+            Some(trusted_home.root()),
+            &roots,
+        )
+    };
+    let mut disabled = Vec::new();
+    scope.set_enabled_in(workspace.root(), &mut disabled, &keys[0], false);
+    assert_eq!(
+        effective(&disabled).skill("skill:same").unwrap().name,
+        "Public"
+    );
+    scope.set_enabled_in(workspace.root(), &mut disabled, &keys[1], false);
+    assert_eq!(
+        effective(&disabled).skill("skill:same").unwrap().name,
+        "Codex"
+    );
+    scope.set_enabled_in(workspace.root(), &mut disabled, &keys[0], true);
+    assert_eq!(
+        effective(&disabled).skill("skill:same").unwrap().name,
+        "Quench"
+    );
+    let mut legacy = vec!["skill:same".into()];
+    scope.set_enabled_in(workspace.root(), &mut legacy, &keys[1], true);
+    assert!(scope.enabled_in(workspace.root(), &legacy, &keys[1]));
+    assert!(!scope.enabled_in(workspace.root(), &legacy, &keys[0]));
+    assert_eq!(
+        effective(&legacy).skill("skill:same").unwrap().name,
+        "Public"
+    );
+    assert!(delete_at(&trusted_home, &quench, &keys[1]).is_err());
+    assert!(
+        std::fs::read_to_string(shared.join("same/SKILL.md"))
+            .unwrap()
+            .contains("body Public")
+    );
+    assert!(
+        std::fs::read_to_string(codex.join("same/SKILL.md"))
+            .unwrap()
+            .contains("body Codex")
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_skill_home_resolves_real_dos_names_for_writes_and_discovery() {

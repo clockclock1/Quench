@@ -480,7 +480,7 @@ pub(crate) fn render(
                 div()
                     .w_full()
                     .min_w_0()
-                    .px_3()
+                    .px(px(crate::theme::CHAT_SCROLL_GUTTER))
                     .when(index + 1 < count, |el| el.pb_8())
                     .child(row(index, window, cx)),
             )

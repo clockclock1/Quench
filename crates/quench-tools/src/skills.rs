@@ -64,6 +64,19 @@ pub struct LocalSkill {
     pub path: PathBuf,
 }
 
+impl LocalSkill {
+    /// Stable preference identity for this exact package, distinct from its model ID.
+    /// The canonical document location is hashed, never exported in settings.
+    pub fn management_key(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+        format!(
+            "{}|package:{:x}",
+            self.id,
+            Sha256::digest(self.path.as_os_str().as_encoded_bytes())
+        )
+    }
+}
+
 /// Metadata from known standalone skill directories, in precedence order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SkillSet {

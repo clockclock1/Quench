@@ -6249,7 +6249,7 @@ checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quench-cli"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "quench-core",
@@ -6264,7 +6264,7 @@ dependencies = [
 
 [[package]]
 name = "quench-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6290,7 +6290,7 @@ dependencies = [
 
 [[package]]
 name = "quench-eval"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6307,9 +6307,10 @@ dependencies = [
 
 [[package]]
 name = "quench-tools"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "directories",
  "dunce",
  "encoding_rs",
@@ -6319,11 +6320,13 @@ dependencies = [
  "html5ever 0.27.0",
  "http",
  "httpdate",
+ "hyper",
  "hyper-util",
  "ignore",
  "libc",
  "regex",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6332,14 +6335,17 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-socks",
  "tokio-util",
  "tracing",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "quench-ui"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

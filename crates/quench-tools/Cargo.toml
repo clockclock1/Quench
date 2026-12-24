@@ -8,6 +8,7 @@ description = "Workspace sandbox, Tool trait and built-in tools for Quench"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 directories.workspace = true
 dunce.workspace = true
 encoding_rs.workspace = true
@@ -17,7 +18,12 @@ hex.workspace = true
 html5ever.workspace = true
 http.workspace = true
 httpdate.workspace = true
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http1"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+tokio-socks = "0.5"
 ignore.workspace = true
 regex.workspace = true
 reqwest.workspace = true

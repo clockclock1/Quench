@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::settings_controls::{
-    field_chrome, segment_button, segment_track, slider_track, value_badge,
+    field_chrome, search_field, segment_button, segment_track, slider_track, value_badge,
 };
 use gpui_kit::AnimationExt as _;
 use gpui_kit::base::FocusTrapElement as _;
@@ -1170,6 +1170,12 @@ pub(crate) struct SettingsFocus {
     anchor: Option<gpui_kit::ScrollAnchor>,
 }
 impl SettingsFocus {
+    pub(crate) fn scroll_offset(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
+        self.scroll.offset()
+    }
+    pub(crate) fn set_scroll_offset(&self, offset: gpui_kit::Point<gpui_kit::Pixels>) {
+        self.scroll.set_offset(offset);
+    }
     pub(crate) fn reveal(&mut self, key: TextKey, window: &mut Window, _cx: &mut App) {
         self.key = Some(key);
         let anchor = gpui_kit::ScrollAnchor::for_handle(self.scroll.clone());
@@ -1217,6 +1223,9 @@ pub(crate) enum Preference {
 /// Intents emitted by the Settings modal.
 pub type SkillScopeHandler = Rc<dyn Fn(quench_core::SkillScope, &mut Window, &mut App)>;
 type ProviderDefaultModelAction = Rc<dyn Fn(String, String, &mut Window, &mut App)>;
+type SkillGroupAction = Rc<dyn Fn(SkillCatalogGroup, bool, &mut Window, &mut App)>;
+type SkillFilterAction = Rc<dyn Fn(SkillCatalogFilter, &mut Window, &mut App)>;
+type SkillSourceFilterAction = Rc<dyn Fn(Option<SkillCatalogGroup>, &mut Window, &mut App)>;
 
 #[derive(Clone, Default)]
 pub struct SettingsActions {
@@ -1254,6 +1263,8 @@ pub struct SettingsActions {
     pub set_tool_permission: Option<ToolPermissionHandler>,
     /// Sets how many levels of `task` subagents may nest (1–4).
     pub set_subagent_depth: Option<DepthHandler>,
+    /// Maximum occupied child slots in the current delegation tree.
+    pub set_max_active_subagents: Option<DepthHandler>,
     /// Switches the wire protocol (`OpenAI` / `Anthropic`) of the profile being edited.
     pub set_provider_kind: Option<ProviderKindHandler>,
     /// Saves the edited settings through the bridge.
@@ -1311,6 +1322,16 @@ pub struct SettingsActions {
     pub dismiss_mcp_import: Option<Handler>,
     /// Toggles the raw JSON disclosure inside the MCP tab.
     pub toggle_mcp_raw_json: Option<Handler>,
+    pub(crate) skill_group_collapsed: [bool; 2],
+    pub(crate) set_skill_group_collapsed: Option<SkillGroupAction>,
+    pub(crate) set_skill_group_enabled: Option<SkillGroupAction>,
+    pub(crate) skill_filter: SkillCatalogFilter,
+    pub(crate) set_skill_filter: Option<SkillFilterAction>,
+    pub(crate) skill_source_filter: Option<SkillCatalogGroup>,
+    pub(crate) set_skill_source_filter: Option<SkillSourceFilterAction>,
+    pub(crate) skill_edit_id: Option<String>,
+    pub(crate) skill_editor_ready: bool,
+    pub(crate) skill_preferences_pending: bool,
     pub skill_scope: quench_core::SkillScope,
     pub skill_workspace: std::path::PathBuf,
     pub set_skill_scope: Option<SkillScopeHandler>,
@@ -1430,6 +1451,19 @@ pub struct SettingsActions {
     pub toggle_acp_ccr: Option<BoolHandler>,
     /// Toggles local whisper-cli preference.
     pub toggle_local_whisper: Option<BoolHandler>,
+    pub voice_deploy_busy: bool,
+    pub voice_deploy_bytes: u64,
+    pub voice_deploy_error: Option<String>,
+    pub voice_remove_confirm: bool,
+    pub voice_capture_busy: bool,
+    pub deploy_voice: Option<Handler>,
+    pub remove_voice: Option<Handler>,
+    pub cancel_voice_deploy: Option<Handler>,
+    pub use_managed_voice: Option<Handler>,
+    pub use_manual_voice: Option<Handler>,
+    pub voice_test_busy: bool,
+    pub voice_test_result: Option<Result<(), String>>,
+    pub test_voice: Option<Handler>,
     /// Saves AI & Capabilities form fields (web search arg, tool budget, image gen, voice).
     pub save_ai_settings: Option<Handler>,
     /// Toggles close-to-tray behavior.
@@ -2233,29 +2267,9 @@ pub fn render(
                 .bg(rail_fill)
                 .border_r_1()
                 .border_color(tokens.border_subtle)
-                .child(
-                    div().px(px(12.)).pt(px(14.)).pb(px(6.)).child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.))
-                            .h(px(32.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                            .bg(tokens.tile)
-                            .child(Icons::search(14., tokens.text_muted))
-                            .child(
-                                div().flex_1().min_w(px(0.)).child(
-                                    Input::new(&inputs.settings_search)
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
-                            ),
-                    ),
-                )
+                .child(div().px(px(12.)).pt(px(14.)).pb(px(10.)).child(
+                    search_field("settings-rail-search", &inputs.settings_search, tokens).w_full(),
+                ))
                 .child(nav),
         )
         .child(
@@ -2270,6 +2284,7 @@ pub fn render(
                 .child(
                     div()
                         .id(("settings-body-scroll", active_tab as usize))
+                        .debug_selector(|| "settings-body-viewport".into())
                         .track_scroll(&actions.focus.scroll)
                         .flex()
                         .flex_col()
@@ -2303,6 +2318,7 @@ pub fn render(
                                         .flex()
                                         .flex_col()
                                         .gap(px(4.))
+                                        .debug_selector(|| "settings-page-heading".into())
                                         .pb(px(12.))
                                         .border_b_1()
                                         .border_color(tokens.border_subtle)
@@ -3075,12 +3091,7 @@ fn render_providers_tab(
         .or_else(|| edited.as_ref().map(|profile| profile.kind))
         .unwrap_or_default();
     let kind_actions = actions.clone();
-    let kind_chips = Button::new("pi-provider-api-format")
-        .outline()
-        .small()
-        .bg(tokens.surface_deep)
-        .border_color(tokens.border)
-        .h(px(36.))
+    let kind_chips = field_chrome(Button::new("pi-provider-api-format").outline(), tokens)
         .w_full()
         .tab_stop(true)
         .accessibility_label(SharedString::from(current_kind.label()))
@@ -3266,12 +3277,8 @@ fn render_providers_tab(
                             .gap(px(4.))
                             .child(field_label(t(locale, TextKey::ApiKeyLabel)))
                             .child(
-                                Input::new(&inputs.api_key)
-                                    .h(px(36.))
-                                    .w_full()
-                                    .bg(tokens.surface_deep)
-                                    .border_color(tokens.border)
-                                    .mask_toggle(),
+                                field_chrome(Input::new(&inputs.api_key).mask_toggle(), tokens)
+                                    .w_full(),
                             ),
                     )
                     .child(
@@ -3862,31 +3869,14 @@ fn provider_connection_field(
                 .text_color(tokens.text_secondary)
                 .child(label),
         )
-        .child(
-            Input::new(input)
-                .h(px(36.))
-                .bg(tokens.surface_deep)
-                .border_color(tokens.border),
-        )
+        .child(field_chrome(Input::new(input), tokens).w_full())
 }
 
 fn provider_pane_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
-    field_chrome(div(), tokens)
+    search_field("provider-pane-search-shell", input, tokens)
         .flex_none()
-        .debug_selector(|| "provider-pane-search-shell".into())
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .w(px(176.))
+        .w(px(216. * tokens.ui_font_scale.max(1.)))
         .max_w_full()
-        .px(px(10.))
-        .child(Icons::search(14., tokens.text_muted))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(Input::new(input).small().appearance(false)),
-        )
 }
 
 fn model_limit_text(tokens: Option<u32>) -> String {
@@ -5113,20 +5103,9 @@ fn render_provider_manual_model(
 }
 
 pub(super) fn catalog_search(input: &Entity<InputState>, tokens: &ThemeTokens) -> impl IntoElement {
-    field_chrome(div(), tokens)
-        .flex()
+    search_field("catalog-search", input, tokens)
         .flex_1()
-        .min_w_0()
-        .max_w(px(320.))
-        .items_center()
-        .gap(px(6.))
-        .child(Icons::search(13., tokens.text_muted))
-        .child(
-            div()
-                .min_w(px(0.))
-                .flex_1()
-                .child(Input::new(input).small().appearance(false)),
-        )
+        .min_w(px(0.))
 }
 
 pub(super) fn catalog_empty(
@@ -5189,15 +5168,24 @@ fn local_catalog_toolbar(
     action: impl IntoElement + 'static,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let compact = tokens.column_width < 340. * tokens.ui_font_scale.max(1.);
     div()
         .debug_selector(|| "local-catalog-toolbar".into())
         .flex()
-        .items_center()
+        .w_full()
+        .min_w_0()
         .gap(px(8.))
-        .child(catalog_search(input, tokens))
+        .when(compact, |d| d.flex_col().items_end())
+        .when(!compact, |d| d.items_center())
+        .child(
+            search_field("catalog-search", input, tokens)
+                .when(compact, |d| d.w_full().flex_none())
+                .when(!compact, |d| d.flex_1()),
+        )
         .child(
             div()
-                .flex_1()
+                .w(px(0.))
+                .flex_none()
                 .debug_selector(|| "local-catalog-spacer".into()),
         )
         .child(action)
@@ -5539,6 +5527,7 @@ fn render_mcp_tab(
 #[path = "settings_skills.rs"]
 mod skills_page;
 use skills_page::render_skills_tab;
+pub(crate) use skills_page::{SkillCatalogFilter, SkillCatalogGroup};
 
 fn render_subagents_tab(
     locale: Locale,
@@ -5586,6 +5575,8 @@ fn render_subagents_tab(
         .filter(|r| settings.builtin_subagent_enabled(r.id))
         .count();
     let mut native_card = settings_card(tokens)
+        .gap(px(8.))
+        .id("builtin-role-list")
         .debug_selector(|| "builtin-role-list".into())
         .child(
             div()
@@ -5676,21 +5667,25 @@ fn render_subagents_tab(
         };
         native_card = native_card.child(
             div()
+                .id(SharedString::from(format!("role-row-{id}")))
                 .debug_selector(|| format!("role-row-{id}"))
+                .w_full()
+                .min_w_0()
+                .min_h(px(60.))
                 .flex()
-                .items_start()
-                .gap(px(9.))
-                .py(px(5.))
+                .items_center()
+                .gap(px(10.))
+                .py(px(9.))
                 .border_t_1()
                 .border_color(tokens.border_subtle)
                 .child(
                     div()
                         .flex()
                         .flex_none()
-                        .size(px(26.))
+                        .size(px(32.))
                         .items_center()
                         .justify_center()
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .bg(tokens.surface_deep)
                         .child(icon),
                 )
@@ -5708,21 +5703,20 @@ fn render_subagents_tab(
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(7.))
-                                .child(Label::new(name).text_color(tokens.text_primary))
                                 .child(
-                                    div()
-                                        .rounded(px(4.))
-                                        .bg(tokens.surface_deep)
-                                        .px(px(5.))
-                                        .text_size(px(TEXT_MICRO_PX))
-                                        .text_color(tokens.text_secondary)
-                                        .child(scope),
-                                ),
+                                    Label::new(name)
+                                        .id(SharedString::from(format!("role-name-{id}")))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                                        .text_color(tokens.text_primary),
+                                )
+                                .child(value_badge(scope, false, tokens)),
                         )
                         .child(
                             Label::new(description)
+                                .id(SharedString::from(format!("role-description-{id}")))
                                 .whitespace_normal()
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary),
                         ),
                 )
@@ -5754,6 +5748,8 @@ fn render_subagents_tab(
         );
     }
     let mut list_card = settings_card(tokens)
+        .gap(px(10.))
+        .id("custom-role-list")
         .debug_selector(|| "custom-role-list".into())
         .child(
             Label::new(SharedString::from(format!(
@@ -5804,8 +5800,8 @@ fn render_subagents_tab(
                     .debug_selector(|| format!("custom-role-{idx}"))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .p(px(10.0))
+                    .gap(px(7.))
+                    .p(px(12.))
                     .rounded(px(ITEM_RADIUS))
                     .bg(tokens.surface_deep)
                     .border_1()
@@ -5847,29 +5843,35 @@ fn render_subagents_tab(
                                     ),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("subagent-edit-{idx}")))
-                                    .debug_selector(|| format!("custom-role-edit-{idx}"))
-                                    .label(t(locale, TextKey::EditLabel))
-                                    .xsmall()
-                                    .ghost()
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &edit_actions.edit_subagent {
-                                            cb(edit_id.clone(), window, cx);
-                                        }
-                                    }),
+                                super::controls::form_action(
+                                    Button::new(SharedString::from(format!("subagent-edit-{idx}"))),
+                                    tokens,
+                                )
+                                .debug_selector(|| format!("custom-role-edit-{idx}"))
+                                .label(t(locale, TextKey::EditLabel))
+                                .ghost()
+                                .tab_stop(true)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &edit_actions.edit_subagent {
+                                        cb(edit_id.clone(), window, cx);
+                                    }
+                                }),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("subagent-del-{idx}")))
-                                    .debug_selector(|| format!("custom-role-delete-{idx}"))
-                                    .icon(Icons::trash(12.0, tokens.status_error))
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(t(locale, TextKey::DeleteLabel))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &del_actions.delete_subagent {
-                                            cb(del_id.clone(), window, cx);
-                                        }
-                                    }),
+                                super::controls::form_action(
+                                    Button::new(SharedString::from(format!("subagent-del-{idx}"))),
+                                    tokens,
+                                )
+                                .debug_selector(|| format!("custom-role-delete-{idx}"))
+                                .icon(Icons::trash(12.0, tokens.status_error))
+                                .ghost()
+                                .tab_stop(true)
+                                .tooltip(t(locale, TextKey::DeleteLabel))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &del_actions.delete_subagent {
+                                        cb(del_id.clone(), window, cx);
+                                    }
+                                }),
                             ),
                     )
                     .children((!sub.description.is_empty()).then(|| {
@@ -5948,7 +5950,12 @@ fn render_subagents_tab(
             locale,
             settings
                 .max_subagent_depth
-                .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH),
+                .unwrap_or(quench_core::DEFAULT_MAX_SUBAGENT_DEPTH)
+                .clamp(0, 4),
+            settings
+                .max_active_subagents
+                .unwrap_or(quench_core::DEFAULT_MAX_ACTIVE_SUBAGENTS)
+                .clamp(1, 32),
             actions,
             tokens,
         ))
@@ -6637,16 +6644,24 @@ fn render_network_tab(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
+                .gap(px(10.))
                 .items_center()
                 .justify_between()
                 .child(
                     Label::new(t(locale, TextKey::NetworkProxyTitle))
                         .id("net-proxy-heading")
-                        .text_size(px(TEXT_UI_PX))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(routing_controls),
         )
+        .child(div().w_full().min_w_0().whitespace_normal().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale {
+            Locale::ZhCn => "网页读取遵循本设置：支持可验证的 HTTP(S) CONNECT 与本地 DNS 的 SOCKS5。PAC/WPAD 或远程 DNS 线路无法安全验证时不会自动改为直连；独立浏览器线路需要另行确认。",
+            Locale::ZhTw => "網頁讀取遵循此設定：支援可驗證的 HTTP(S) CONNECT 與本地 DNS 的 SOCKS5。PAC/WPAD 或遠端 DNS 路由無法安全驗證時不會自動直連；獨立瀏覽器路由需要另行確認。",
+            _ => "The public reader follows this setting: verified HTTP(S) CONNECT and local-DNS SOCKS5 are supported. Unverified PAC/WPAD or remote-DNS routes never fall back to Direct; independent browser routing requires separate review.",
+        }))
         .children((mode == NetworkProxyMode::Custom).then(|| {
             div()
                 .flex()
@@ -6679,48 +6694,25 @@ fn render_network_tab(
 
     let vault_enabled = settings.use_credential_vault;
     let vault_actions = actions.clone();
-    let vault_card = settings_card(tokens).child(
+    let vault_card = settings_section(tokens).child(form_row(
+        t(locale, TextKey::CredentialVaultTitle),
+        Some(t(locale, TextKey::CredentialVaultDesc).into()),
         div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
+            .debug_selector(|| "net-vault-toggle".into())
+            .flex_none()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        Label::new(t(locale, TextKey::CredentialVaultTitle))
-                            .id("net-vault-heading")
-                            .text_size(px(TEXT_UI_PX))
-                            .text_color(tokens.text_primary),
-                    )
-                    .child(
-                        Label::new(t(locale, TextKey::CredentialVaultDesc))
-                            .id("net-vault-desc")
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_muted),
-                    ),
-            )
-            .child(
-                Button::new("net-vault-toggle")
-                    .label(if vault_enabled {
-                        t(locale, TextKey::EnabledLabel)
-                    } else {
-                        t(locale, TextKey::DisabledLabel)
-                    })
-                    .xsmall()
-                    .outline()
-                    .on_click(move |_, window, cx| {
+                AnimatedSwitch::new("net-vault-toggle")
+                    .accessibility_label(t(locale, TextKey::CredentialVaultTitle))
+                    .checked(vault_enabled)
+                    .on_change(move |checked, window, cx| {
                         if let Some(cb) = &vault_actions.toggle_credential_vault {
-                            cb(!vault_enabled, window, cx);
+                            cb(*checked, window, cx);
                         }
                     }),
             ),
-    );
-
+        tokens,
+        true,
+    ));
     div()
         .flex()
         .flex_col()
@@ -7197,15 +7189,15 @@ fn render_lan_webui(
                     tokens,
                 ))
                 .child(if webui_status.is_some() {
-                    Button::new("webui-stop-btn")
+                    super::controls::form_action(Button::new("webui-stop-btn"), tokens)
+                        .debug_selector(|| "webui-stop-btn".into())
                         .label(t(locale, TextKey::StopWebUi))
-                        .small()
                         .outline()
                         .on_click(move |_, window, cx| call(&stop_actions.stop_webui, window, cx))
                 } else {
-                    Button::new("webui-start-btn")
+                    super::controls::form_action(Button::new("webui-start-btn"), tokens)
+                        .debug_selector(|| "webui-start-btn".into())
                         .label(t(locale, TextKey::StartWebUi))
-                        .small()
                         .primary()
                         .on_click(move |_, window, cx| call(&start_actions.start_webui, window, cx))
                 }),
@@ -7228,15 +7220,19 @@ fn render_lan_webui(
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            Label::new(SharedString::from(status.url.clone()))
+                            div()
                                 .id("webui-pairing-url")
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(TEXT_MICRO_PX))
-                                .text_color(tokens.status_ok),
+                                .text_color(tokens.status_ok)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(status.url.clone()),
                         )
                         .child(
-                            Button::new("webui-copy-url")
+                            super::controls::form_action(Button::new("webui-copy-url"), tokens)
                                 .label(t(locale, TextKey::CopyPairingUrl))
-                                .xsmall()
                                 .outline()
                                 .on_click(move |_, window, cx| {
                                     if let Some(cb) = &copy_url_actions.copy_webui_url {
@@ -8693,66 +8689,41 @@ fn render_execution(
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut chips = div().flex().flex_row().gap(px(6.0));
+    let mut chips = segment_track(tokens);
     for (enabled, key) in [
         (true, TextKey::ComputerUseOn),
         (false, TextKey::ComputerUseOff),
     ] {
+        let cb = actions.set_computer_use.clone();
         let selected = enabled == settings.computer_use;
-        let actions_ref = actions.clone();
-        let hover_bg = tokens.hover;
-        let bg = if selected {
-            tokens.active
-        } else {
-            tokens.surface_deep
-        };
-        let border = if selected {
-            tokens.accent
-        } else {
-            tokens.border
-        };
         chips = chips.child(
-            div()
-                .id(SharedString::from(format!("settings-computer-{enabled}")))
-                .flex()
-                .items_center()
-                .h(px(30.0))
-                .px(px(12.0))
-                .rounded(px(PILL_RADIUS))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .hover(move |s| s.bg(hover_bg))
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &actions_ref.set_computer_use {
-                        cb(enabled, window, cx);
-                    }
-                })
-                .child(
-                    Label::new(t(locale, key))
-                        .id(SharedString::from(format!(
-                            "settings-computer-label-{enabled}"
-                        )))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(if selected {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_secondary
-                        }),
-                ),
+            segment_button(
+                Button::new(SharedString::from(format!("settings-computer-{enabled}")))
+                    .tab_stop(true)
+                    .label(t(locale, key)),
+                selected,
+                tokens,
+            )
+            .on_click(move |_, w, cx| {
+                if let Some(cb) = &cb {
+                    cb(enabled, w, cx);
+                }
+            }),
         );
     }
 
     // One row per built-in tool: its name on the left, the three policies on the right.
-    let mut permission_rows = div().flex().flex_col().gap(px(6.0)).w_full();
+    let mut permission_rows = div().flex().flex_col().w_full().min_w_0();
     for name in quench_core::builtin_tool_names() {
         let current = settings
             .tool_permissions
             .get(&name)
             .copied()
             .unwrap_or(ToolPermission::Ask);
-        let mut choices = div().flex().flex_row().flex_wrap().gap(px(6.0));
+        let mut choices = segment_track(tokens)
+            .h_auto()
+            .min_h(px(tokens.form_control_height()))
+            .flex_wrap();
         for (choice, key) in [
             (ToolPermission::Allow, TextKey::Allow),
             (ToolPermission::Ask, TextKey::PermissionAsk),
@@ -8760,58 +8731,47 @@ fn render_execution(
         ] {
             let actions_ref = actions.clone();
             let tool = name.clone();
-            choices = choices.child(tool_choice_chip(
-                SharedString::from(format!("settings-tool-{}-{}", name, choice.as_str())),
-                SharedString::from(t(locale, key)),
-                choice == current,
-                tokens,
-                move |window, cx| {
-                    if let Some(cb) = &actions_ref.set_tool_permission {
-                        cb(&tool, choice, window, cx);
-                    }
-                },
-            ));
-        }
-        permission_rows = permission_rows.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    Label::new(SharedString::from(name.clone()))
-                        .id(SharedString::from(format!("settings-tool-name-{name}")))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
+            choices = choices.child(
+                segment_button(
+                    Button::new(SharedString::from(format!(
+                        "settings-tool-{}-{}",
+                        name,
+                        choice.as_str()
+                    )))
+                    .tab_stop(true)
+                    .label(t(locale, key)),
+                    choice == current,
+                    tokens,
                 )
-                .child(choices),
-        );
+                .on_click(move |_, w, cx| {
+                    if let Some(cb) = &actions_ref.set_tool_permission {
+                        cb(&tool, choice, w, cx);
+                    }
+                }),
+            );
+        }
+        permission_rows = permission_rows.child(settings_row(
+            SharedString::from(name),
+            None,
+            choices,
+            tokens,
+        ));
     }
 
     div()
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(
-            actions
-                .focus
-                .mark(div(), &[TextKey::ComputerUseLabel], tokens)
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .p(px(12.0))
-                .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface_deep)
-                .child(
-                    Label::new(t(locale, TextKey::ComputerUseLabel))
-                        .id("settings-computer-use-label")
-                        .text_size(px(TEXT_UI_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .child(chips),
-        )
+        .child(actions.focus.mark(
+            settings_section(tokens).child(settings_row(
+                t(locale, TextKey::ComputerUseLabel),
+                None,
+                chips,
+                tokens,
+            )),
+            &[TextKey::ComputerUseLabel],
+            tokens,
+        ))
         .child(
             Label::new({
                 use quench_core::CuaDriverSource::*;
@@ -8886,13 +8846,12 @@ fn render_execution(
         .child(
             actions
                 .focus
-                .mark(div(), &[TextKey::ToolsPermissionsTitle], tokens)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(12.0))
-                .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface_deep)
+                .mark(
+                    settings_section(tokens),
+                    &[TextKey::ToolsPermissionsTitle],
+                    tokens,
+                )
+                .gap(px(6.))
                 .child(
                     Label::new(t(locale, TextKey::ToolsPermissionsTitle))
                         .id("settings-tool-permissions-title")
@@ -8916,66 +8875,102 @@ fn render_execution(
 fn render_subagent_depth(
     locale: Locale,
     subagent_depth: usize,
+    max_active: usize,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let mut depth_chips = div().flex().flex_row().gap(px(6.0));
-    for depth in 1..=4usize {
-        let actions_ref = actions.clone();
+    let mut depth_chips = segment_track(tokens)
+        .h_auto()
+        .min_h(px(tokens.form_control_height()))
+        .flex_wrap();
+    for depth in 0..=4usize {
+        let cb = actions.set_subagent_depth.clone();
         depth_chips = depth_chips.child(
-            tool_choice_chip(
-                SharedString::from(format!("settings-subagent-depth-{depth}")),
-                SharedString::from(depth.to_string()),
+            segment_button(
+                Button::new(("settings-subagent-depth", depth))
+                    .label(depth.to_string())
+                    .tab_stop(true),
                 depth == subagent_depth,
                 tokens,
-                move |window, cx| {
-                    if let Some(cb) = &actions_ref.set_subagent_depth {
-                        cb(depth, window, cx);
-                    }
-                },
             )
-            .debug_selector(|| format!("role-depth-{depth}")),
+            .min_w(px(32.))
+            .debug_selector(move || format!("role-depth-{depth}"))
+            .on_click(move |_, w, cx| {
+                if let Some(cb) = &cb {
+                    cb(depth, w, cx);
+                }
+            }),
         );
     }
-
-    actions
-        .focus
-        .mark(div(), &[TextKey::ToolsSubagentDepthTitle], tokens)
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.))
-        .items_center()
-        .justify_between()
-        .p(px(12.0))
-        .rounded(px(CARD_RADIUS))
-        .bg(tokens.surface_deep)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .flex_1()
-                .min_w(px(156.))
-                .child(
-                    Label::new(t(locale, TextKey::ToolsSubagentDepthTitle))
-                        .id("settings-subagent-depth-title")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .child(
-                    Label::new(model_copy(
-                        locale,
-                        "1 runs a direct child; 2 allows it to delegate once more.",
-                        "1 层仅直接委派；2 层允许子智能体再委派一次。",
-                        "1 層僅直接委派；2 層允許子智能體再委派一次。",
-                    ))
-                    .whitespace_normal()
-                    .text_size(px(TEXT_SMALL_PX))
-                    .text_color(tokens.text_secondary),
-                ),
-        )
-        .child(depth_chips)
+    let depth_hint = model_copy(
+        locale,
+        "0 disables delegation; 1 permits direct children; 2 permits one further level.",
+        "0 禁用委派，1 允许直接子智能体，2 允许再委派一层。",
+        "0 停用委派，1 允許直接子智慧體，2 允許再委派一層。",
+    );
+    let cap_title = model_copy(
+        locale,
+        "Concurrent subagent limit",
+        "并行子智能体上限",
+        "並行子智慧體上限",
+    );
+    let cap_hint = model_copy(
+        locale,
+        "Shared across the delegation tree. Resident workers keep their slots; decreases do not stop existing workers.",
+        "整个委派树共享上限。常驻工作智能体占用名额；降低上限不会停止已有任务。",
+        "整個委派樹共用上限。常駐工作智慧體佔用名額；降低上限不會停止既有任務。",
+    );
+    let select = actions.set_max_active_subagents.clone();
+    let cap = field_chrome(
+        Button::new("settings-subagent-active-cap")
+            .outline()
+            .tab_stop(true),
+        tokens,
+    )
+    .min_w(px(84.))
+    .child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(max_active.to_string())
+            .child(Icons::chevron_down(13., tokens.text_muted)),
+    )
+    .debug_selector(|| "role-active-cap".into())
+    .accessibility_label(format!("{cap_title}: {max_active}"))
+    .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+        for n in 1..=32usize {
+            let cb = select.clone();
+            menu = menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    div()
+                        .debug_selector(move || format!("role-active-cap-{n}"))
+                        .child(n.to_string())
+                })
+                .checked(n == max_active)
+                .on_click(move |_, w, cx| {
+                    if let Some(cb) = &cb {
+                        cb(n, w, cx);
+                    }
+                }),
+            );
+        }
+        menu
+    });
+    settings_section(tokens)
+        .child(actions.focus.mark(
+            settings_row(
+                t(locale, TextKey::ToolsSubagentDepthTitle),
+                Some(depth_hint.into()),
+                depth_chips,
+                tokens,
+            ),
+            &[TextKey::ToolsSubagentDepthTitle],
+            tokens,
+        ))
+        .child(settings_row(cap_title, Some(cap_hint.into()), cap, tokens))
 }
 
 fn render_storage_cleanup(
@@ -9002,49 +8997,26 @@ fn render_storage_cleanup(
     };
     let archived_count = storage_stats.map_or(0, |s| s.archived_count);
     let can_clear = archived_count > 0 || storage_stats.is_none();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .p(px(12.0))
-        .rounded(px(CARD_RADIUS))
-        .bg(tokens.surface_deep)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    Label::new(t(locale, TextKey::StorageCleanupTitle))
-                        .id("settings-storage-title")
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_primary),
-                )
-                .child(
-                    Label::new(SharedString::from(match storage_cleanup_feedback {
-                        Some(fb) => format!("{stats_line} · {fb}"),
-                        None => stats_line,
-                    }))
-                    .id("settings-storage-stats")
-                    .text_size(px(TEXT_MICRO_PX))
-                    .text_color(tokens.text_muted),
-                ),
-        )
-        .child(
-            Button::new("settings-clear-archived")
-                .label(t(locale, TextKey::ClearArchivedButton))
-                .small()
-                .outline()
-                .on_click(move |_, window, cx| {
-                    if can_clear {
-                        call(&clear_actions.clear_archived, window, cx);
-                    }
-                }),
-        )
+    let detail = match storage_cleanup_feedback {
+        Some(feedback) => format!("{stats_line} · {feedback}"),
+        None => stats_line,
+    };
+    settings_section(tokens).child(settings_row(
+        t(locale, TextKey::StorageCleanupTitle),
+        Some(detail.into()),
+        super::controls::form_action(Button::new("settings-clear-archived"), tokens)
+            .debug_selector(|| "settings-clear-archived".into())
+            .label(t(locale, TextKey::ClearArchivedButton))
+            .outline()
+            .disabled(!can_clear)
+            .on_click(move |_, window, cx| {
+                if can_clear {
+                    call(&clear_actions.clear_archived, window, cx);
+                }
+            }),
+        tokens,
+    ))
 }
-
 fn render_notifications(
     locale: Locale,
     desktop_notifications: bool,
@@ -9557,7 +9529,7 @@ fn form_row(
     // The switch is compact: do not spend a whole extra line on it.
     // Wider pickers stack before their label or value would be squeezed.
     let stacked = tokens.column_width
-        < (if switch_only { 190. } else { 432. }) * tokens.ui_font_scale.max(1.);
+        < (if switch_only { 220. } else { 500. }) * tokens.ui_font_scale.max(1.);
     let mut row = div()
         .flex()
         .w_full()
@@ -9581,7 +9553,8 @@ fn form_row(
             .items_start()
             .min_w_0()
             .when(!stacked, |el| el.flex_1())
-            .gap(px(2.))
+            .when(stacked, |el| el.w_full())
+            .gap(px(4.))
             .child(
                 Label::new(title.clone())
                     .id(SharedString::from(format!("settings-row-title-{title}")))
@@ -9606,6 +9579,7 @@ fn form_row(
             .items_center()
             .max_w_full()
             .flex_shrink_0()
+            .when(stacked, |el| el.w_full().flex_wrap())
             .child(control),
     )
 }
@@ -9626,20 +9600,23 @@ fn textarea_field(
         .child(
             Label::new(label)
                 .id(SharedString::from(format!("settings-field-{key}")))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_secondary),
+                .text_size(tokens.ui_text(TEXT_UI_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens.text_primary),
         )
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface)
+                .bg(tokens.inset_control_surface())
                 .border_1()
-                .border_color(tokens.border_subtle)
-                .px(px(8.0))
-                .py(px(6.0))
+                .border_color(tokens.border)
+                .px(px(10.))
+                .py(px(8.))
                 .child(
                     Textarea::new(input)
+                        .w_full()
                         .h(px(height_px))
                         .appearance(false)
                         .bordered(false),
@@ -9689,7 +9666,7 @@ pub(super) fn field_interactive(
                 .h(px(tokens.form_control_height()))
                 .w_full()
                 .child(field_chrome(
-                    Input::new(input).disabled(!enabled).when(
+                    Input::new(input).w_full().disabled(!enabled).when(
                         matches!(key, "mcp_new_url" | "mcp_new_args" | "mcp_credentials"),
                         |field| field.mask_toggle(),
                     ),
@@ -10007,6 +9984,7 @@ mod rail_keyboard_integration {
             let view = cx.weak_entity();
             let set = view.clone();
             let depth = view.clone();
+            let cap = view.clone();
             let edit = view.clone();
             let save = view.clone();
             let del = self.events.clone();
@@ -10029,6 +10007,12 @@ mod rail_keyboard_integration {
                         cx.notify()
                     });
                 })),
+                set_max_active_subagents: Some(Rc::new(move |limit, _, cx| {
+                    let _ = cap.update(cx, |f, cx| {
+                        f.settings.max_active_subagents = Some(limit);
+                        cx.notify();
+                    });
+                })),
                 edit_subagent: Some(Rc::new(move |id, _, cx| {
                     let _ = edit.update(cx, |f, cx| {
                         f.editor = true;
@@ -10048,6 +10032,8 @@ mod rail_keyboard_integration {
                 })),
                 ..Default::default()
             });
+            let mut tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+            tokens.column_width = 332.;
             div().w(px(332.)).child(render_subagents_tab(
                 Locale::ZhCn,
                 &self.settings,
@@ -10055,7 +10041,7 @@ mod rail_keyboard_integration {
                 self.editor,
                 &self.inputs,
                 &actions,
-                &ThemeTokens::for_mode(UiThemeMode::PiDark),
+                &tokens,
             ))
         }
     }
@@ -10110,6 +10096,24 @@ mod rail_keyboard_integration {
         assert_eq!(
             cx.update(|_, cx| form.read(cx).settings.max_subagent_depth),
             Some(4)
+        );
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        let zero = cx.debug_bounds("role-depth-0").unwrap();
+        cx.simulate_click(zero.center(), Default::default());
+        assert_eq!(
+            cx.update(|_, cx| form.read(cx).settings.max_subagent_depth),
+            Some(0)
+        );
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        let cap = cx.debug_bounds("role-active-cap").unwrap();
+        cx.simulate_click(cap.center(), Default::default());
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        let option = cx.debug_bounds("role-active-cap-2").expect("cap option");
+        cx.simulate_click(option.center(), Default::default());
+        cx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(
+            cx.update(|_, cx| form.read(cx).settings.max_active_subagents),
+            Some(2)
         );
         // Search the published description rather than the name/ID.
         let reviewer = quench_core::delegation::BUILTIN_ROLES
@@ -10261,6 +10265,10 @@ mod rail_keyboard_integration {
                     &[SkillSummary {
                         name: "Project notes".into(),
                         id: "team/project-notes".into(),
+                        toggle_key: "team/project-notes".into(),
+                        origin: crate::bridge::SkillOrigin::Quench,
+                        origin_root: "fixture/project/.quench/skills".into(),
+                        diagnostic: None,
                         managed: true,
                         description: "test fixture".into(),
                         path: "project/skills/project-notes.md".into(),
@@ -10327,14 +10335,28 @@ mod rail_keyboard_integration {
                 });
                 w.draw(cx).clear(cx)
             });
-            let toolbar = cx.debug_bounds("local-catalog-toolbar").unwrap();
-            let space = cx.debug_bounds("local-catalog-spacer").unwrap();
             let add = cx
                 .debug_bounds(button)
                 .expect("manual local resource creation");
-            // The former gallery launcher sat between this spacer and the add button.
-            assert!((add.left() - space.right() - px(8.)).abs() <= px(1.));
-            assert!((toolbar.right() - add.right()).abs() <= px(1.));
+            if tab == SettingsTab::Mcp {
+                let toolbar = cx.debug_bounds("local-catalog-toolbar").unwrap();
+                let space = cx.debug_bounds("local-catalog-spacer").unwrap();
+                // MCP retains its local-only single-toolbar layout.
+                assert!((add.left() - space.right() - px(8.)).abs() <= px(1.));
+                assert!((toolbar.right() - add.right()).abs() <= px(1.));
+            } else {
+                let search = cx
+                    .debug_bounds("skills-search")
+                    .expect("local skills search");
+                assert!(
+                    search.right() <= add.left()
+                        || search.bottom() <= add.top()
+                        || add.right() <= search.left()
+                        || add.bottom() <= search.top(),
+                    "skill search overlaps local creation"
+                );
+                assert!(add.size.height >= px(28.));
+            }
             assert!(
                 cx.debug_bounds(row).is_some(),
                 "actual configured item is listed"

@@ -32,8 +32,8 @@ use crate::i18n::{Locale, TextKey, t};
 use crate::icons::Icons;
 use crate::state::{QueuedPrompt, SlashCommand, matching_slash_commands_for_locale};
 use crate::theme::{
-    CARD_RADIUS, COMPOSER_BOTTOM_MARGIN, COMPOSER_TOOLBAR_HEIGHT, CONTENT_PX, ITEM_RADIUS,
-    PILL_RADIUS, SEND_BUTTON_SIZE, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens,
+    CARD_RADIUS, COMPOSER_BOTTOM_MARGIN, COMPOSER_TOOLBAR_HEIGHT, ITEM_RADIUS, PILL_RADIUS,
+    SEND_BUTTON_SIZE, TEXT_MICRO_PX, TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens,
 };
 use crate::views::top_bar::context_percent_label;
 
@@ -118,9 +118,24 @@ fn queue_rows_max_height(viewport_height: f32) -> f32 {
     (viewport_height * 0.22).clamp(64.0, 152.0)
 }
 
-/// A split command bar keeps every control reachable beside the work drawer.
-fn split_composer_toolbar(toolbar_width: f32, voice_visible: bool) -> bool {
-    toolbar_width < if voice_visible { 430. } else { 360. }
+/// Budget the idle mic in the compact row. Only extra controls such as
+/// Cancel recording, Stop, and Context require the larger breakpoint.
+fn split_composer_toolbar(
+    toolbar_width: f32,
+    control_height: f32,
+    voice_active: bool,
+    busy: bool,
+    context_visible: bool,
+) -> bool {
+    let button = control_height + 4.;
+    // Compact one-line controls omit the long action labels/chevrons; their
+    // actual minimum fits in 370px after the shared chat gutter is applied.
+    let required = 370.
+        + 5. * (control_height - 32.).max(0.)
+        + if voice_active { button } else { 0. }
+        + if busy { button } else { 0. }
+        + if context_visible { 48. } else { 0. };
+    toolbar_width < required
 }
 
 fn composer_submit_label(locale: Locale, busy: bool) -> &'static str {
@@ -246,7 +261,7 @@ pub fn subscribe(
     textarea: &Entity<TextareaState>,
     window: &Window,
     cx: &mut Context<crate::QuenchApp>,
-    on_intent: impl FnMut(&mut crate::QuenchApp, ComposerIntent, &mut Context<crate::QuenchApp>)
+    on_intent: impl FnMut(&mut crate::QuenchApp, ComposerIntent, &mut Context<crate::QuenchApp>) -> bool
     + 'static,
 ) -> Subscription {
     let mut on_intent = on_intent;
@@ -276,22 +291,20 @@ pub fn subscribe(
                     enter_intent(&text, blocked_mod, ime_composing)
                 };
                 if matches!(intent, ComposerIntent::Send(_)) {
-                    // A missing model or an unfinished session preview cannot consume
-                    // the draft or dispatch a send to a session that is not yet ready.
-                    if !submit_destination_ready(
-                        this.workbench().settings_onboarding,
-                        this.session_preview_pending()
-                            || this.attachments_loading()
-                            || this.workbench().execution_save_pending(),
-                    ) {
+                    // An unavailable destination or open IME never consumes the editor.
+                    // The actual queue/runtime acceptance decides whether to clear it.
+                    if !this.composer_submission_ready() {
                         return;
                     }
-                    state.update(cx, |state, cx| {
-                        state.set_value("", window, cx);
-                    });
-                    this.on_composer_text_changed("", cx);
+                    if on_intent(this, intent, cx) {
+                        state.update(cx, |state, cx| {
+                            state.set_value("", window, cx);
+                        });
+                        this.on_composer_text_changed("", cx);
+                    }
+                } else {
+                    on_intent(this, intent, cx);
                 }
-                on_intent(this, intent, cx);
             }
             InputEvent::Change => {
                 let text = state.read(cx).value().to_string();
@@ -373,12 +386,15 @@ type QueueHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
 /// Actions emitted by the floating composer capsule.
 #[derive(Clone, Default)]
 pub struct ComposerActions {
+    /// Reclaim native keyboard focus on a truthful editor click; preserve caret/selection.
+    pub focus_editor: Option<Handler>,
     /// Primary Send (idle) / Queue (busy) button click.
     pub primary: Option<Handler>,
     /// Stop button click while busy.
     pub stop: Option<Handler>,
     /// Live microphone voice recording toggle.
     pub toggle_voice: Option<Handler>,
+    pub cancel_voice: Option<Handler>,
     /// `[+]` file attachment picker button.
     pub attach_files: Option<Handler>,
     /// Native file drops use the same bridge validation as the file picker.
@@ -496,6 +512,7 @@ pub struct ComposerProps<'a> {
     /// True while live microphone voice recording is active.
     pub voice_enabled: bool,
     pub voice_recording: bool,
+    pub voice_transcribing: bool,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -630,6 +647,83 @@ fn composer_model_picker_layout(viewport_width: f32, has_profiles: bool) -> (boo
     (show_rail, width.min(viewport_width - 24.).max(100.))
 }
 
+/// One native scroll viewport per completion kind. Pointer scrolling never
+/// changes the highlighted keyboard row or gets pulled back on repaint.
+#[derive(Default)]
+struct CompletionListViewport {
+    scroll: gpui_kit::ScrollHandle,
+    previous: std::cell::RefCell<Option<(String, Vec<String>, usize)>>,
+}
+
+impl CompletionListViewport {
+    fn sync(&self, content: Option<(&str, Vec<String>, usize)>) {
+        let mut previous = self.previous.borrow_mut();
+        let Some((query, rows, highlight)) = content else {
+            if previous.take().is_some() {
+                self.scroll.set_offset(Default::default());
+                self.scroll.scroll_to_item(0);
+            }
+            return;
+        };
+        let highlight = highlight.min(rows.len().saturating_sub(1));
+        let changed_list = previous
+            .as_ref()
+            .is_none_or(|(old_query, old_rows, _)| old_query != query || *old_rows != rows);
+        let moved = previous
+            .as_ref()
+            .is_none_or(|(_, _, old)| *old != highlight);
+        if changed_list {
+            self.scroll.set_offset(Default::default());
+        }
+        if changed_list || moved {
+            // Child zero is the heading. Include it when returning to the
+            // first result; otherwise reveal only enough to show the full row.
+            self.scroll
+                .scroll_to_item(if highlight == 0 { 0 } else { highlight + 1 });
+        }
+        *previous = Some((query.to_owned(), rows, highlight));
+    }
+}
+
+/// The opaque, stationary hitbox wraps the inner native scroll viewport.
+/// Bubble scrolling reaches the inner viewport first and is then always
+/// consumed here, including when no further offset is possible.
+fn completion_surface(
+    id: &'static str,
+    animation: &'static str,
+    menu: impl IntoElement + Styled + 'static,
+    reduced_motion: bool,
+) -> gpui_kit::AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex()
+        .flex_row()
+        .justify_start()
+        .w_full()
+        .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(crate::motion::enter_in_place(
+            menu,
+            animation,
+            reduced_motion,
+        ))
+        .into_any_element()
+}
+
 fn completion_heading(
     id: &'static str,
     key: &'static str,
@@ -638,6 +732,7 @@ fn completion_heading(
     t: &ThemeTokens,
 ) -> impl IntoElement {
     div()
+        .flex_none()
         .w_full()
         .flex()
         .items_center()
@@ -799,6 +894,7 @@ fn thinking_level_accessibility(locale: Locale, level: ThinkingLevel) -> SharedS
 /// Footer hint shown under an open autocomplete panel: `Tab to accept · Esc to ignore`.
 fn completion_hint(locale: Locale, tokens: &ThemeTokens) -> impl IntoElement {
     div()
+        .flex_none()
         .flex()
         .flex_row()
         .items_center()
@@ -897,19 +993,29 @@ fn render_capsule(
         compact_toolbar,
         voice_enabled,
         voice_recording,
+        voice_transcribing,
     } = props;
 
     let keyboard_controls = window.last_input_was_keyboard();
     let actions = Rc::new(actions);
-    let toolbar_width = (tokens.column_width - 2. * CONTENT_PX)
-        .min(tokens.reading_width.min(crate::theme::COMPOSER_MAX_WIDTH))
-        - 22.;
-    let split_toolbar = split_composer_toolbar(toolbar_width, voice_enabled || voice_recording);
+    let content_width =
+        crate::theme::conversation_content_width(tokens.column_width, tokens.reading_width);
+    let toolbar_width = (content_width - 22.).max(0.);
+    // Picker cards are anchored to the capsule; a wide application window with
+    // a narrow split must not cause menus to expand outside that conversation.
+    let viewport_width = viewport_width.min(content_width + 24.);
     let reduced_motion = cx.reduce_motion();
     let compact_surface = toolbar_width < 500. || viewport_height < 440.;
     // Keep the editor above its controls at every width. Extra type scale gets
     // more hit area without making a default one-line draft needlessly tall.
     let control_height = (32. * tokens.ui_font_scale).clamp(32., COMPOSER_TOOLBAR_HEIGHT);
+    let split_toolbar = split_composer_toolbar(
+        toolbar_width,
+        control_height,
+        voice_recording || voice_transcribing,
+        busy,
+        show_context_pill,
+    );
     let action_height = control_height.min(SEND_BUTTON_SIZE);
     let row_height = control_height;
     // The native editor supplies its own text inset; avoid doubling the outer margin.
@@ -926,7 +1032,7 @@ fn render_capsule(
         toolbar_width >= 712.
     };
     let model_label_width = if split_toolbar {
-        composer_model_label_max_width(tokens.column_width, compact_toolbar)
+        composer_model_label_max_width(content_width, compact_toolbar)
     } else if toolbar_width < 510. {
         72.
     } else {
@@ -1184,14 +1290,49 @@ fn render_capsule(
     });
 
     // Anchored popovers above shell ────────────────────────────────────
+    let slash_viewport = window
+        .use_keyed_state("composer-slash-viewport-state", cx, |_, _| {
+            Rc::new(CompletionListViewport::default())
+        })
+        .read(cx)
+        .clone();
+    let mention_viewport = window
+        .use_keyed_state("composer-mention-viewport-state", cx, |_, _| {
+            Rc::new(CompletionListViewport::default())
+        })
+        .read(cx)
+        .clone();
+    slash_viewport.sync((!slash_matches.is_empty()).then(|| {
+        (
+            draft_text,
+            slash_matches
+                .iter()
+                .map(|cmd| cmd.name.to_owned())
+                .collect(),
+            slash_selected,
+        )
+    }));
+    mention_viewport.sync(show_mention_popover.then(|| {
+        (
+            mention_query.unwrap_or_default(),
+            mention_candidates
+                .iter()
+                .take(12)
+                .map(|row| row.path_token())
+                .collect(),
+            mention_selected,
+        )
+    }));
     let slash_popover = (!slash_matches.is_empty()).then(|| {
         let rows = slash_matches.len();
         let highlighted = slash_selected.min(rows - 1);
         let mut menu = div()
             .id("composer-slash-popover")
+            .debug_selector(|| "composer-slash-scroll-viewport".into())
             .max_h(px(menu_height))
             .max_w_full()
             .overflow_y_scroll()
+            .track_scroll(&slash_viewport.scroll)
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1218,6 +1359,8 @@ fn render_capsule(
             let cmd_name = cmd.name;
             let mut row = div()
                 .id(SharedString::from(format!("slash-{cmd_name}")))
+                .debug_selector(move || format!("slash-row-{idx}"))
+                .flex_none()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1258,27 +1401,25 @@ fn render_capsule(
         }
 
         menu = menu.child(completion_hint(locale, tokens));
-        div()
-            .flex()
-            .flex_row()
-            .justify_start()
-            .w_full()
-            .child(crate::motion::enter_in_place(
-                menu,
-                "composer-slash-popover-in",
-                reduced_motion,
-            ))
+        completion_surface(
+            "composer-slash-popup-surface",
+            "composer-slash-popover-in",
+            menu,
+            reduced_motion,
+        )
     });
 
     let mention_popover = show_mention_popover.then(|| {
         let mut menu = div()
             .id("composer-mention-popover")
+            .debug_selector(|| "composer-mention-scroll-viewport".into())
             .flex()
             .flex_col()
             .gap(px(2.0))
             .w_full()
             .max_h(px(menu_height.min(286.0)))
             .overflow_y_scroll()
+            .track_scroll(&mention_viewport.scroll)
             .p(px(6.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface)
@@ -1338,6 +1479,7 @@ fn render_capsule(
                     )))
                     .tooltip(SharedString::from(display.clone()))
                     .w_full()
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1379,16 +1521,12 @@ fn render_capsule(
         }
 
         menu = menu.child(completion_hint(locale, tokens));
-        div()
-            .flex()
-            .flex_row()
-            .justify_start()
-            .w_full()
-            .child(crate::motion::enter_in_place(
-                menu,
-                "composer-mention-popover-in",
-                reduced_motion,
-            ))
+        completion_surface(
+            "composer-mention-popup-surface",
+            "composer-mention-popover-in",
+            menu,
+            reduced_motion,
+        )
     });
 
     let permission_locked = permission_selection_locked || agent_mode == AgentMode::Goal;
@@ -2137,6 +2275,7 @@ fn render_capsule(
             keyboard_controls,
             if busy { "queue-prompt" } else { "send" },
         )
+        .debug_selector(|| "composer-submit-trigger".into())
         .small()
         .primary()
         .disabled(!can_submit)
@@ -2481,6 +2620,10 @@ fn render_capsule(
             .child(
                 div().debug_selector(||"composer-text-field".into()).min_w(px(0.))
                     .w_full().px(px(composer_inset))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, {
+                        let actions = actions.clone();
+                        move |_, window, cx| call(&actions.focus_editor, window, cx)
+                    })
                     .child(
                     Textarea::new(&textarea)
                         .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
@@ -2515,6 +2658,7 @@ fn render_capsule(
                             .child({
                                 let actions_ref = actions.clone();
                                 super::controls::action_button(keyboard_controls, "composer-attach-files")
+                                    .debug_selector(||"composer-attach-trigger".into())
                                     .tab_stop(true)
                                     .small()
                                     .ghost()
@@ -2528,10 +2672,11 @@ fn render_capsule(
                                         call(&actions_ref.attach_files, window, cx)
                                     })
                             })
-                            .when(voice_enabled || voice_recording, |bar| {
+                            .when(true, |bar| {
                                 bar.child({
                                     let actions_ref = actions.clone();
                                     let mut mic_btn = super::controls::action_button(keyboard_controls, "composer-voice-mic")
+                                        .debug_selector(||"composer-mic-trigger".into())
                                         .tab_stop(true)
                                         .small()
                                         .ghost()
@@ -2557,7 +2702,9 @@ fn render_capsule(
                                         .on_click(move |_, window, cx| {
                                             call(&actions_ref.toggle_voice, window, cx)
                                         });
-                                    if voice_recording {
+                                    if voice_transcribing {
+                                        mic_btn=mic_btn.disabled(true).icon(Icons::mic(13.0,tokens.text_secondary)).tooltip(if locale==Locale::ZhCn {"正在转录…"}else{"Transcribing…"});
+                                    } else if voice_recording {
                                         mic_btn = mic_btn
                                             .icon(Icons::mic_off(13.0, tokens.status_error))
                                             .bg(tokens.status_error.opacity(0.16))
@@ -2565,7 +2712,7 @@ fn render_capsule(
                                             .border_color(tokens.status_error.opacity(0.55));
                                     } else {
                                         mic_btn =
-                                            mic_btn.icon(Icons::mic(13.0, tokens.text_secondary));
+                                            mic_btn.icon(Icons::mic(13.0, if voice_enabled {tokens.text_secondary}else{tokens.text_muted}));
                                     }
                                     if voice_recording {
                                         div()
@@ -2580,6 +2727,15 @@ fn render_capsule(
                                     } else {
                                         div().flex_none().child(mic_btn).into_any_element()
                                     }
+                                })
+                                .when(voice_recording || voice_transcribing, |bar| {
+                                    let a=actions.clone();
+                                    bar.child(super::controls::action_button(keyboard_controls,"composer-voice-cancel")
+                                      .small().ghost().tab_stop(true).w(px(control_height)).h(px(control_height))
+                                      .icon(Icons::close(13.,tokens.text_muted))
+                                      .tooltip(if locale==Locale::ZhCn {"取消语音输入"}else{"Cancel voice input"})
+                                      .accessibility_label(if locale==Locale::ZhCn {"取消语音输入"}else{"Cancel voice input"})
+                                      .on_click(move|_,w,cx|call(&a.cancel_voice,w,cx)))
                                 })
                             })
                             .child({
@@ -2651,7 +2807,7 @@ fn render_capsule(
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
                                             .child(permission_icon(effective_perm, tokens.text_secondary))
-                                            .children((tokens.column_width >= 320.).then(|| {
+                                            .children((content_width >= 272.).then(|| {
                                                 Label::new(label).id("composer-perm-chip-label").max_w(px(76.))
                                                     .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary)
                                             }))
@@ -2734,7 +2890,7 @@ fn render_capsule(
     let floating_popover = slash_popover.or(mention_popover);
     let footer_height = composer_footer_height(f32::from(tokens.ui_text(TEXT_MICRO_PX)));
 
-    super::composer_lane()
+    super::composer_lane(tokens)
         .relative()
         .flex_none()
         .pt(px(6.0))
@@ -2803,7 +2959,9 @@ fn render_capsule(
                 .flex()
                 .items_center()
                 .justify_center()
-                .px(px(CONTENT_PX))
+                .px(px(crate::theme::conversation_content_gutter(
+                    tokens.column_width,
+                ) + crate::theme::CHAT_SCROLL_GUTTER))
                 .overflow_hidden()
                 .child(
                     Label::new(t(locale, TextKey::EscToStop))

@@ -448,7 +448,7 @@ async fn active_page_ws(configured: &str) -> Result<String, ToolError> {
     Ok(ws.to_string())
 }
 
-/// Creates the six deferred browser tools. The app-owned browser is the default;
+/// Creates the six native browser tools. The app-owned browser is the default;
 /// only the desktop process operator can opt in to the alternate endpoint.
 pub fn browser_automation_tools(
     requests: mpsc::UnboundedSender<BrowserCdpRequest>,
@@ -539,7 +539,7 @@ impl Tool for BrowserNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_navigate".to_string(),
-            description: "Open an http(s) URL or a local workspace file:/// HTML/SVG file directly in the app-owned browser without needing a local HTTP server.".to_string(),
+            description: "Preferred first step for browser debugging: open an http(s) dev-server URL or a workspace file:/// HTML/SVG file in Quench Browser (operator-configured CDP only when explicitly set). Then call browser_read_page or browser_console to inspect the result.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -731,7 +731,7 @@ impl Tool for BrowserClickTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_click".to_string(),
-            description: "Click a DOM element matching a CSS selector in the connected browser."
+            description: "Use this built-in action instead of shell-driven browser automation. Click a DOM element matching an evidenced CSS selector in the connected browser; inspect the page again to verify."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
@@ -822,7 +822,7 @@ impl Tool for BrowserTypeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_type".to_string(),
-            description: "Type text into an input or textarea matching a CSS selector.".to_string(),
+            description: "Use Quench browser input to type text into an input or textarea matching an evidenced CSS selector. Never use this to bypass security challenges.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -886,7 +886,7 @@ impl Tool for BrowserConsoleTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_console".to_string(),
-            description: "Read built-in page diagnostics (URL, title, readiness, link/form counts). Does not execute caller-supplied JavaScript.".to_string(),
+            description: "Preferred first-line frontend diagnostics (URL, title, readiness, link/form counts) without arbitrary JavaScript or external browser automation.".to_string(),
             parameters_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
         }
     }
@@ -923,6 +923,10 @@ impl Tool for BrowserConsoleTool {
 }
 
 struct BrowserScreenshotTool(BrowserBackend);
+
+pub(crate) fn is_native_browser_screenshot(tool: &dyn Tool) -> bool {
+    tool.type_id() == std::any::TypeId::of::<BrowserScreenshotTool>()
+}
 
 #[async_trait]
 impl Tool for BrowserScreenshotTool {
@@ -1003,7 +1007,8 @@ impl Tool for BrowserScreenshotTool {
                 bytes.len()
             ),
             is_error: false,
-            metadata: Some(json!({ "path": display, "bytes": bytes.len() })),
+            metadata: Some(json!({ "path": display, "bytes": bytes.len(),
+                "model_image_data_url": quench_tools::computer::bounded_png_data_url(&bytes) })),
         })
     }
 }
@@ -1046,6 +1051,266 @@ fn screenshot_clip(metrics: &Value) -> Result<Value, ToolError> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    struct NativeProbe {
+        requests: std::sync::Mutex<Vec<crate::LlmRequest>>,
+        url: String,
+    }
+    #[async_trait]
+    impl crate::LlmProvider for NativeProbe {
+        async fn stream(
+            &self,
+            req: crate::LlmRequest,
+            _: CancellationToken,
+            sink: mpsc::UnboundedSender<crate::LlmStreamEvent>,
+        ) -> Result<(), crate::LlmError> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(req);
+            let event = if requests.len() == 1 {
+                crate::LlmStreamEvent::ToolCall(crate::ToolCall::new(
+                    "native-nav",
+                    "browser_navigate",
+                    json!({"url":self.url}).to_string(),
+                ))
+            } else {
+                crate::LlmStreamEvent::TextDelta("fixture complete".into())
+            };
+            sink.send(event).unwrap();
+            sink.send(crate::LlmStreamEvent::Done).unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_model_request_prioritizes_native_browser_and_preserves_approval_and_denial() {
+        use crate::{
+            AgentConfig, AgentEvent, AgentRuntime, ApprovalDecision, PermissionMode,
+            ToolPermission, UserCommand,
+        };
+        for denied in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let html = workspace.path().join("fixture.html");
+            std::fs::write(&html, "<h1>fixture browser</h1>").unwrap();
+            let url = crate::browser::path_to_file_url(&html).unwrap();
+            let (requests, mut host) = mpsc::unbounded_channel();
+            let mut tools = quench_tools::ToolRegistry::with_builtin();
+            for tool in tools_for(BrowserBackend::Embedded(requests)) {
+                tools.register(tool);
+            }
+            // Only advertise these capabilities in the fixture, never operate a desktop.
+            for tool in quench_tools::computer_tools() {
+                tools.register(tool);
+            }
+            let mut config =
+                AgentConfig::new(workspace.path()).with_permission_mode(PermissionMode::Ask);
+            config.tool_budget.max_direct_tools = 1;
+            if denied {
+                config
+                    .tool_permissions
+                    .insert("browser_navigate".into(), ToolPermission::Deny);
+                config
+                    .tool_permissions
+                    .insert("click".into(), ToolPermission::Deny);
+            }
+            let provider = Arc::new(NativeProbe {
+                requests: std::sync::Mutex::new(vec![]),
+                url: url.clone(),
+            });
+            let (commands, cmd_rx) = mpsc::unbounded_channel();
+            let (event_tx, mut events) = mpsc::unbounded_channel();
+            let runtime = AgentRuntime::new(config, tools, provider.clone(), cmd_rx, event_tx);
+            let task = tokio::spawn(runtime.run());
+            commands
+                .send(UserCommand::SendComposerMessage {
+                    content: "Check the local frontend in the built-in browser.".into(),
+                    images: vec![],
+                })
+                .unwrap();
+            let mut got_approval = false;
+            let mut nav_success = None;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        AgentEvent::ApprovalPending { request } => {
+                            assert!(!denied);
+                            assert_eq!(request.call_id, "native-nav");
+                            assert!(host.try_recv().is_err());
+                            got_approval = true;
+                            commands
+                                .send(UserCommand::RespondApproval {
+                                    call_id: request.call_id,
+                                    decision: ApprovalDecision::Approve,
+                                })
+                                .unwrap();
+                            let cd = host.recv().await.unwrap();
+                            assert_eq!(cd.method, "Page.navigate");
+                            assert_eq!(cd.params["url"], url);
+                            cd.reply.send(Ok(json!({"url":url}))).unwrap();
+                        }
+                        AgentEvent::ToolCallFinished {
+                            call_id, is_error, ..
+                        } if call_id == "native-nav" => nav_success = Some(!is_error),
+                        AgentEvent::TurnCompleted { .. } => break,
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(got_approval, !denied);
+            assert_eq!(nav_success, Some(!denied));
+            assert!(host.try_recv().is_err());
+            {
+                let requests = provider.requests.lock().unwrap();
+                let first = &requests[0];
+                let offered = |name: &str| first.tools.iter().any(|s| s.name == name);
+                assert!(
+                    offered("browser_read_page")
+                        && offered("browser_console")
+                        && offered("list_windows")
+                );
+                assert_eq!(offered("browser_navigate"), !denied);
+                assert_eq!(offered("click"), !denied);
+                let system = first
+                    .messages
+                    .iter()
+                    .find(|m| m.role == crate::Role::System)
+                    .unwrap();
+                assert!(
+                    system
+                        .content
+                        .contains("Quench native interaction priority")
+                );
+                assert!(system.content.contains("Do not substitute shell scripts"));
+                assert!(system.content.contains("CAPTCHA/security challenge"));
+            }
+            commands.send(UserCommand::Shutdown).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    struct ScreenshotProbe(std::sync::Mutex<Vec<crate::LlmRequest>>);
+    #[async_trait]
+    impl crate::LlmProvider for ScreenshotProbe {
+        async fn stream(
+            &self,
+            req: crate::LlmRequest,
+            _: CancellationToken,
+            sink: mpsc::UnboundedSender<crate::LlmStreamEvent>,
+        ) -> Result<(), crate::LlmError> {
+            let mut requests = self.0.lock().unwrap();
+            requests.push(req);
+            let event = if requests.len() == 1 {
+                crate::LlmStreamEvent::ToolCall(crate::ToolCall::new(
+                    "capture",
+                    "browser_screenshot",
+                    "{}",
+                ))
+            } else {
+                crate::LlmStreamEvent::TextDelta("fixture done".into())
+            };
+            sink.send(event).unwrap();
+            sink.send(crate::LlmStreamEvent::Done).unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn native_screenshot_pixels_reach_only_compatible_current_turn_tool_result() {
+        use crate::{
+            AgentConfig, AgentEvent, AgentRuntime, AgentState, ProviderKind, ProviderModelMetadata,
+            Role, UserCommand,
+        };
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aV2sAAAAASUVORK5CYII=";
+        for (protocol, vision, expected) in [
+            (ProviderKind::Anthropic, Some(true), true),
+            (ProviderKind::OpenAiResponses, Some(true), true),
+            (ProviderKind::OpenAi, Some(true), false),
+            (ProviderKind::Anthropic, Some(false), false),
+            (ProviderKind::Anthropic, None, false),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let (requests, mut host) = mpsc::unbounded_channel();
+            let mut tools = quench_tools::ToolRegistry::new();
+            for tool in tools_for(BrowserBackend::Embedded(requests)) {
+                tools.register(tool);
+            }
+            let mut config = AgentConfig::new(workspace.path());
+            config.provider_kind = protocol;
+            config.model_request_policy.advertised.insert(
+                config.model.clone(),
+                ProviderModelMetadata {
+                    supports_vision: vision,
+                    ..Default::default()
+                },
+            );
+            let provider = Arc::new(ScreenshotProbe(std::sync::Mutex::new(vec![])));
+            let (commands, rx) = mpsc::unbounded_channel();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let runtime = AgentRuntime::new(config, tools, provider.clone(), rx, tx);
+            let task = tokio::spawn(runtime.run());
+            commands
+                .send(UserCommand::SendMessage {
+                    content: "Capture the fixture browser".into(),
+                    images: vec![],
+                })
+                .unwrap();
+            let capture = tokio::time::timeout(Duration::from_secs(5), host.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(capture.method, "Page.captureScreenshot");
+            capture.reply.send(Ok(json!({"data":png}))).unwrap();
+            for i in 0..2 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(event) = events.recv().await {
+                        if matches!(
+                            event,
+                            AgentEvent::StateChanged {
+                                state: AgentState::Idle
+                            }
+                        ) {
+                            break;
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                if i == 0 {
+                    commands
+                        .send(UserCommand::SendMessage {
+                            content: "Next turn without a capture".into(),
+                            images: vec![],
+                        })
+                        .unwrap();
+                }
+            }
+            {
+                let requests = provider.0.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                let result = requests[1]
+                    .messages
+                    .iter()
+                    .find(|m| m.tool_call_id.as_deref() == Some("capture"))
+                    .unwrap();
+                assert_eq!(result.role, Role::Tool);
+                assert_eq!(!result.images.is_empty(), expected);
+                if expected {
+                    assert_eq!(result.images[0], format!("data:image/png;base64,{png}"));
+                }
+                assert!(
+                    requests[1]
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == Role::User)
+                        .all(|m| m.images.is_empty())
+                );
+                assert!(requests[2].messages.iter().all(|m| m.images.is_empty()));
+            }
+            commands.send(UserCommand::Shutdown).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
 
     #[test]
     fn encodes_masked_rfc6455_text_frame() {

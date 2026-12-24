@@ -88,14 +88,28 @@ impl Render for Fixture {
         let effort = v.clone();
         let direct = v.clone();
         let mention_view = cx.weak_entity();
+        let slash_view = cx.weak_entity();
         let acts = ComposerActions {
+            run_slash_command: Some(Rc::new(move |command, window, cx| {
+                let _ = slash_view.update(cx, |f, cx| {
+                    f.textarea.update(cx, |ta, cx| {
+                        ta.set_value(format!("{command} "), window, cx);
+                        ta.focus(window, cx);
+                    });
+                    f.wb.dismiss_completion();
+                    cx.notify();
+                });
+            })),
             pick_mention: Some(Rc::new(move |candidate, window, cx| {
                 let _ = mention_view.update(cx, |f, cx| {
                     let text = crate::state::apply_at_mention(
                         &f.textarea.read(cx).value(),
                         &candidate.path_token(),
                     );
-                    f.textarea.update(cx, |t, cx| t.set_value(text, window, cx));
+                    f.textarea.update(cx, |t, cx| {
+                        t.set_value(text, window, cx);
+                        t.focus(window, cx);
+                    });
                     f.wb.clear_mentions();
                     cx.notify();
                 });
@@ -231,16 +245,17 @@ impl Render for Fixture {
             queued_prompts: self.wb.active_queued_prompts(),
             mention_query: self.wb.mention_query.as_deref(),
             mention_candidates: &self.wb.mention_candidates,
-            mention_selected: 0,
-            slash_selected: 0,
+            mention_selected: self.wb.mention_selected,
+            slash_selected: self.wb.slash_selected,
             show_context_pill: false,
             context_ratio: 0.,
             context_compaction_policy: self.wb.active_context_compaction_policy(),
             retrying: None,
-            completion_dismissed: false,
+            completion_dismissed: self.wb.completion_dismissed(),
             compact_toolbar: self.preview.is_none(),
             voice_enabled: false,
             voice_recording: false,
+            voice_transcribing: false,
         };
         div()
             .when(self.preview.is_some(), |r| {
@@ -460,6 +475,361 @@ fn session_reference_mention_picker_selects_other_same_project_chat_without_swit
     });
 }
 
+/// Live composer popup overlay mounted over the same virtual transcript
+/// scroller the desktop uses. No user data, real commands or external tools.
+struct CompletionTranscript {
+    scroller: Entity<crate::timeline_scroll::MessageScrollerState>,
+    clicks: Rc<std::cell::Cell<usize>>,
+}
+
+impl Render for CompletionTranscript {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.clicks.clone();
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(crate::timeline_scroll::render(
+                self.scroller.clone(),
+                811,
+                "Latest",
+                move |index, _, _| {
+                    let clicks = clicks.clone();
+                    div()
+                        .id(("synthetic-outer-row", index))
+                        .debug_selector(move || format!("synthetic-outer-row-{index}"))
+                        .w_full()
+                        .h(px(74.))
+                        .child(format!("Synthetic conversation row {index}"))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        .into_any_element()
+                },
+                window,
+                cx,
+            ))
+    }
+}
+
+#[gpui_kit::test]
+fn completion_popups_own_wheel_clicks_and_keyboard_reveal_without_moving_transcript(
+    cx: &mut TestAppContext,
+) {
+    use crate::timeline_scroll::MessageScrollerState;
+    use gpui_kit::{
+        Bounds, EntityInputHandler, Pixels, ScrollDelta, ScrollEvent, ScrollSource, point,
+    };
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    let session = SessionMeta::new(
+        SessionId::generate(),
+        "Popup fixture",
+        tmp.path(),
+        "fixture-model",
+    );
+    disk.save_meta(&session).unwrap();
+    let keep = Rc::new(std::cell::RefCell::new(None));
+    let captured = keep.clone();
+    let clicked = Rc::new(std::cell::Cell::new(0));
+    let backdrop_clicks = clicked.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let scroller = cx.new(|cx| MessageScrollerState::new(40, cx));
+        let timeline = cx.new(|_| CompletionTranscript {
+            scroller: scroller.clone(),
+            clicks: backdrop_clicks,
+        });
+        let f = cx.new(|cx| {
+            let mut wb = Fixture::restore(tmp.path(), &session.id);
+            wb.locale = Locale::ZhCn;
+            wb.apply_bridge_event(BridgeEvent::SessionOpened {
+                meta: session.clone(),
+                records: vec![],
+            });
+            Fixture {
+                wb,
+                root: tmp.path().into(),
+                textarea: cx.new(|cx| TextareaState::new(w, cx)),
+                search: cx.new(|cx| InputState::new(w, cx)),
+                slider: cx.new(|_| SliderState::new()),
+                supplements: vec![],
+                preview: Some((UiThemeMode::PiDark, timeline.into())),
+            }
+        });
+        captured.replace(Some((f.clone(), scroller)));
+        gpui_kit::base::Root::new(f, w, cx)
+    });
+    let (f, scroller) = keep.take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(921.), px(580.)));
+    let weak = f.downgrade();
+    let _keys = v.update(|_, cx| {
+        cx.intercept_keystrokes(move |event, w, cx| {
+            let moved = weak
+                .update(cx, |f, cx| {
+                    if !f.textarea.read(cx).focus_handle(cx).is_focused(w)
+                        || event.keystroke.modifiers.modified()
+                        || f.textarea.update(cx, |ta, cx| {
+                            EntityInputHandler::marked_text_range(ta, w, cx).is_some()
+                        })
+                    {
+                        return false;
+                    }
+                    let delta = match event.keystroke.key.as_str() {
+                        "up" => -1,
+                        "down" => 1,
+                        _ => return false,
+                    };
+                    let draft = f.textarea.read(cx).value().to_string();
+                    let busy = f.wb.active_state().is_some_and(|s| s.is_busy());
+                    let moved = f.wb.move_composer_completion(&draft, busy, delta);
+                    if moved {
+                        cx.notify();
+                    }
+                    moved
+                })
+                .unwrap_or(false);
+            if moved {
+                cx.stop_propagation();
+            }
+        })
+    });
+    macro_rules! paint {
+        () => {
+            for _ in 0..3 {
+                v.run_until_parked();
+                v.update(|w, cx| w.draw(cx).clear(cx));
+            }
+        };
+    }
+    let inside = |row: Bounds<Pixels>, pane: Bounds<Pixels>| {
+        row.top() >= pane.top() - px(1.) && row.bottom() <= pane.bottom() + px(1.)
+    };
+    paint!();
+    // Verify the transcript actually scrolls and underlying rows are clickable.
+    scroller.update(v, |s, cx| {
+        s.scroll_to_item(10, cx);
+    });
+    paint!();
+    let first_anchor = scroller.read_with(v, |s, _| s.logical_scroll_top());
+    let outside = v
+        .debug_bounds("synthetic-outer-row-11")
+        .expect("rendered backdrop")
+        .center();
+    v.simulate_click(outside, Default::default());
+    assert_eq!(
+        clicked.get(),
+        1,
+        "the backdrop really receives normal clicks"
+    );
+    clicked.set(0);
+    v.simulate_event(ScrollEvent {
+        position: outside,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-70.))),
+        source: ScrollSource::Pointer,
+        ..Default::default()
+    });
+    paint!();
+    assert_ne!(
+        scroller.read_with(v, |s, _| s.logical_scroll_top()),
+        first_anchor
+    );
+    let anchor = scroller.read_with(v, |s, _| s.logical_scroll_top());
+
+    for (prefix, kind, row_prefix) in [("@", "mention", "mention-row"), ("/", "slash", "slash-row")]
+    {
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                f.wb.clear_mentions();
+                f.wb.rearm_completion();
+                f.wb.active_state_mut().unwrap().agent_state = if kind == "mention" {
+                    quench_core::AgentState::Thinking
+                } else {
+                    quench_core::AgentState::Idle
+                };
+                if kind == "mention" {
+                    f.wb.set_mention_query(Some("".into()));
+                    f.wb.mention_candidates =
+                        (0..12).map(|i| format!("fixture-{i}.rs").into()).collect();
+                }
+                f.textarea.update(cx, |ta, cx| {
+                    ta.set_value(prefix, w, cx);
+                    ta.focus(w, cx);
+                });
+                cx.notify();
+            })
+        });
+        paint!();
+        let n = if kind == "mention" {
+            12
+        } else {
+            matching_slash_commands_for_locale(Locale::ZhCn, "/").len()
+        };
+        let pane_id: &'static str =
+            Box::leak(format!("composer-{kind}-scroll-viewport").into_boxed_str());
+        let surface_id: &'static str =
+            Box::leak(format!("composer-{kind}-popup-surface").into_boxed_str());
+        let pane = v.debug_bounds(pane_id).expect("completion viewport");
+        let surface = v.debug_bounds(surface_id).expect("opaque popup");
+        let first: &'static str = Box::leak(format!("{row_prefix}-0").into_boxed_str());
+        let last: &'static str = Box::leak(format!("{row_prefix}-{}", n - 1).into_boxed_str());
+        assert!(inside(v.debug_bounds(first).unwrap(), pane));
+        assert!(
+            !inside(v.debug_bounds(last).unwrap(), pane),
+            "{kind} must overflow"
+        );
+
+        // Physical mouse wheel, then another wheel at the lower boundary.
+        for _ in 0..2 {
+            v.simulate_event(ScrollEvent {
+                position: surface.center(),
+                delta: ScrollDelta::Lines(point(0., -40.)),
+                source: ScrollSource::Pointer,
+                ..Default::default()
+            });
+            paint!();
+            assert!(
+                inside(v.debug_bounds(last).unwrap(), pane),
+                "{kind} bottom not visible"
+            );
+            assert_eq!(scroller.read_with(v, |s, _| s.logical_scroll_top()), anchor);
+        }
+        // Narrowing a scrolled list resets its viewport, rather than leaving
+        // the results outside the clip. Restore the full query afterward.
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                f.wb.rearm_completion();
+                let query = if kind == "mention" {
+                    f.wb.set_mention_query(Some("fixture-1".into()));
+                    f.wb.mention_candidates = vec!["fixture-1.rs".into(), "fixture-10.rs".into()];
+                    "@fixture-1"
+                } else {
+                    "/set"
+                };
+                f.textarea.update(cx, |ta, cx| ta.set_value(query, w, cx));
+                cx.notify();
+            })
+        });
+        paint!();
+        let filtered = v.debug_bounds(pane_id).expect("filtered popup");
+        assert!(filtered.size.height < pane.size.height);
+        assert!(inside(v.debug_bounds(first).unwrap(), filtered));
+        assert_eq!(scroller.read_with(v, |s, _| s.logical_scroll_top()), anchor);
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                f.wb.rearm_completion();
+                if kind == "mention" {
+                    f.wb.set_mention_query(Some("".into()));
+                    f.wb.mention_candidates =
+                        (0..12).map(|i| format!("fixture-{i}.rs").into()).collect();
+                }
+                f.textarea.update(cx, |ta, cx| ta.set_value(prefix, w, cx));
+                cx.notify();
+            })
+        });
+        paint!();
+        assert!(inside(v.debug_bounds(first).unwrap(), pane));
+        // Pointer scrolling never jumps the keyboard highlight.
+        assert_eq!(
+            f.read_with(v, |f, _| if kind == "mention" {
+                f.wb.mention_selected
+            } else {
+                f.wb.slash_selected
+            }),
+            0
+        );
+        for _ in 0..2 {
+            v.simulate_event(ScrollEvent {
+                position: surface.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(4000.))),
+                source: ScrollSource::Pointer,
+                ..Default::default()
+            });
+            paint!();
+            assert!(inside(v.debug_bounds(first).unwrap(), pane));
+            assert_eq!(scroller.read_with(v, |s, _| s.logical_scroll_top()), anchor);
+        }
+
+        // A blank header click is contained and must not steal input focus.
+        v.simulate_click(
+            point(surface.left() + px(5.), surface.top() + px(5.)),
+            Default::default(),
+        );
+        paint!();
+        assert!(v.debug_bounds(surface_id).is_some());
+        assert_eq!(clicked.get(), 0);
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                assert!(f.textarea.read(cx).focus_handle(cx).is_focused(w))
+            })
+        });
+        // Keyboard navigation wraps and scrolls the selection into view.
+        v.simulate_keystrokes("up");
+        paint!();
+        assert!(
+            inside(v.debug_bounds(last).unwrap(), pane),
+            "{kind} Up wrap did not reveal last"
+        );
+        v.simulate_keystrokes("down");
+        paint!();
+        assert!(
+            inside(v.debug_bounds(first).unwrap(), pane),
+            "{kind} Down wrap did not reveal first"
+        );
+        for _ in 0..8 {
+            v.simulate_keystrokes("down");
+            paint!();
+        }
+        assert_eq!(
+            f.read_with(v, |f, _| if kind == "mention" {
+                f.wb.mention_selected
+            } else {
+                f.wb.slash_selected
+            }),
+            8
+        );
+        let chosen = v
+            .debug_bounds(Box::leak(format!("{row_prefix}-8").into_boxed_str()))
+            .unwrap();
+        assert!(inside(chosen, pane), "{kind} selected row clipped");
+        assert_eq!(scroller.read_with(v, |s, _| s.logical_scroll_top()), anchor);
+        // Hover another visible row without stealing the keyboard selection,
+        // then actually click that row rather than the keyboard-selected one.
+        let mouse_row = v
+            .debug_bounds(Box::leak(format!("{row_prefix}-7").into_boxed_str()))
+            .unwrap();
+        assert!(inside(mouse_row, pane));
+        v.simulate_mouse_move(mouse_row.center(), None, Default::default());
+        paint!();
+        assert_eq!(
+            f.read_with(v, |f, _| if kind == "mention" {
+                f.wb.mention_selected
+            } else {
+                f.wb.slash_selected
+            }),
+            8
+        );
+        v.simulate_click(mouse_row.center(), Default::default());
+        paint!();
+        assert_eq!(clicked.get(), 0, "completion click leaked behind menu");
+        assert!(v.debug_bounds(surface_id).is_none());
+        v.update(|w, cx| {
+            f.update(cx, |f, cx| {
+                assert!(f.textarea.read(cx).focus_handle(cx).is_focused(w));
+                let text = f.textarea.read(cx).value().to_string();
+                if kind == "mention" {
+                    assert!(text.contains("fixture-7.rs"), "{text}");
+                } else {
+                    let cmd = matching_slash_commands_for_locale(Locale::ZhCn, "/")[7];
+                    assert_eq!(text, format!("{} ", cmd.name));
+                }
+            })
+        });
+        assert_eq!(scroller.read_with(v, |s, _| s.logical_scroll_top()), anchor);
+    }
+}
+
 #[gpui_kit::test]
 fn compact_entry_grows_only_with_content_and_reclaims_the_space(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -505,8 +875,9 @@ fn compact_entry_grows_only_with_content_and_reclaims_the_space(cx: &mut TestApp
             let field = v.debug_bounds("composer-text-field").unwrap();
             let bar = v.debug_bounds("composer-command-toolbar").unwrap();
             let expected_width =
-                (width - 2. * crate::theme::CONTENT_PX).min(crate::theme::COMPOSER_MAX_WIDTH);
-            assert_eq!(shell.size.width, px(expected_width));
+                crate::theme::conversation_content_width(width, crate::theme::CONTENT_MAX_WIDTH);
+            // GPUI rounds fractional logical gutter lengths onto the pixel grid.
+            assert!((f32::from(shell.size.width) - expected_width).abs() <= 0.6);
             assert!((f32::from(shell.center().x) - width / 2.).abs() <= 1.);
             assert!(
                 bar.top() >= field.bottom(),
@@ -516,6 +887,34 @@ fn compact_entry_grows_only_with_content_and_reclaims_the_space(cx: &mut TestApp
                 field.size.width >= shell.size.width - px(4.),
                 "editor lost its full width"
             );
+            let mut controls: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = Vec::new();
+            for id in [
+                "composer-attach-trigger",
+                "composer-mic-trigger",
+                "composer-mode-trigger",
+                "composer-permission-trigger",
+                "composer-model-trigger",
+                "composer-submit-trigger",
+            ] {
+                let bounds = v.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+                assert!(
+                    bounds.left() >= shell.left()
+                        && bounds.right() <= shell.right()
+                        && bounds.top() >= bar.top()
+                        && bounds.bottom() <= bar.bottom(),
+                    "{id} is clipped at width {width}: {bounds:?}"
+                );
+                for (other_id, other) in controls.iter().copied() {
+                    assert!(
+                        bounds.right() <= other.left()
+                            || other.right() <= bounds.left()
+                            || bounds.bottom() <= other.top()
+                            || other.bottom() <= bounds.top(),
+                        "{id} overlaps {other_id} at width {width}"
+                    );
+                }
+                controls.push((id, bounds));
+            }
             (f32::from(shell.size.height), f32::from(field.size.height))
         };
         let blank = measure("");
@@ -719,6 +1118,93 @@ fn narrow_composer_clicks_persist_without_sending_and_restore_after_reopen(
         assert!(v.debug_bounds("composer-permission-trigger").is_some());
     }
     assert_eq!(disk.load_records(&a.id).unwrap().len(), 0);
+}
+
+#[gpui_kit::test]
+fn mounted_composer_preserves_ime_composition_and_accepts_post_modal_typing(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{EntityInputHandler, Focusable as _};
+    use quench_core::{AgentEvent, AgentState};
+    cx.update(gpui_kit::init);
+    let tmp = tempfile::tempdir().unwrap();
+    let disk = FileSessionStore::open(tmp.path()).unwrap();
+    let session = SessionMeta::new(
+        SessionId::generate(),
+        "IME fixture",
+        tmp.path(),
+        "fixture-model",
+    );
+    disk.save_meta(&session).unwrap();
+    let mut wb = Fixture::restore(tmp.path(), &session.id);
+    wb.apply_bridge_event(BridgeEvent::SessionOpened {
+        meta: session.clone(),
+        records: vec![],
+    });
+    wb.apply_bridge_event(BridgeEvent::Agent {
+        session_id: session.id,
+        event: AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        },
+    });
+    let keep = Rc::new(std::cell::RefCell::new(None));
+    let held = keep.clone();
+    let (_, v) = cx.add_window_view(|w, cx| {
+        let f = cx.new(|cx| Fixture {
+            wb,
+            root: tmp.path().into(),
+            textarea: cx.new(|cx| TextareaState::new(w, cx)),
+            search: cx.new(|cx| InputState::new(w, cx)),
+            slider: cx.new(|_| SliderState::new().min(0.).max(3.).step(1.)),
+            supplements: vec![],
+            preview: None,
+        });
+        held.replace(Some(f.clone()));
+        gpui_kit::base::Root::new(f, w, cx)
+    });
+    let f = keep.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(500.), px(580.)));
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    for key in [
+        "composer-permission-trigger",
+        "composer-choose-permission-2",
+        "composer-text-field",
+    ] {
+        let bounds = v
+            .debug_bounds(key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        v.simulate_click(bounds.center(), Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+    }
+    v.update(|w, cx| {
+        f.update(cx, |f, cx| {
+            assert!(f.textarea.read(cx).focus_handle(cx).is_focused(w));
+            f.textarea.update(cx, |ta, cx| {
+                EntityInputHandler::replace_and_mark_text_in_range(
+                    ta,
+                    None,
+                    "ni hao",
+                    Some(6..6),
+                    w,
+                    cx,
+                );
+                assert!(EntityInputHandler::marked_text_range(ta, w, cx).is_some());
+                assert!(matches!(
+                    enter_intent(ta.value().as_ref(), false, true),
+                    ComposerIntent::None
+                ));
+                EntityInputHandler::replace_text_in_range(ta, Some(0..6), "你好", w, cx);
+                EntityInputHandler::unmark_text(ta, w, cx);
+                assert!(EntityInputHandler::marked_text_range(ta, w, cx).is_none());
+            });
+        });
+    });
+    v.simulate_keystrokes("end shift-enter a");
+    f.update(v, |f, cx| {
+        assert_eq!(f.textarea.read(cx).value().as_str(), "你好\na");
+        assert!(f.supplements.is_empty());
+        assert!(f.wb.active_queued_prompts().is_empty());
+    });
 }
 
 #[gpui_kit::test]

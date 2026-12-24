@@ -12,6 +12,8 @@
 //! - Smart sticky bottom preserves user scroll position and surfaces `↓ Scroll to bottom`.
 
 use super::controls::{FocusVisibleButton as _, action_button};
+#[path = "timeline_web.rs"]
+mod web_report;
 use crate::bridge::TurnAction;
 use gpui_kit::AnimationExt as _;
 use gpui_kit::StyledImage as _;
@@ -44,9 +46,9 @@ use crate::state::{
 };
 use crate::theme::ProcessStatus;
 use crate::theme::{
-    ASSISTANT_LINE_HEIGHT_REMS, AppearanceTypography, CARD_RADIUS, CONTENT_PX, FontScale,
-    ITEM_RADIUS, MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX,
-    TEXT_MICRO_PX, TEXT_SMALL_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT,
+    ASSISTANT_LINE_HEIGHT_REMS, AppearanceTypography, CARD_RADIUS, FontScale, ITEM_RADIUS,
+    MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
+    TEXT_SMALL_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT,
     TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
 };
 use crate::views::status_color;
@@ -162,13 +164,27 @@ pub fn tool_verb_and_target(
                 crate::state::single_line_preview(&short_path_label(clean), 72)
             },
         ),
-        "grep_search" => (
+        "grep_search" | "web_search" => (
             i18n::t(locale, TextKey::TouchSearch),
             if clean.is_empty() {
-                "workspace".to_string()
+                if tool_name == "web_search" {
+                    "web".to_string()
+                } else {
+                    "workspace".to_string()
+                }
             } else {
                 format!("\"{}\"", crate::state::single_line_preview(clean, 60))
             },
+        ),
+        "web_fetch" => (
+            match locale {
+                Locale::ZhCn => "读取网页",
+                Locale::ZhTw => "讀取網頁",
+                Locale::Ja => "ページを読む",
+                Locale::Ko => "웹 페이지 읽기",
+                _ => "Read web page",
+            },
+            crate::state::single_line_preview(clean, 72),
         ),
         "run_command" => (
             i18n::t(locale, TextKey::TouchRun),
@@ -730,11 +746,95 @@ struct RichCache {
     entries: VecDeque<CachedDocument>,
 }
 
-// gpui-base 0.11 samples its optional glyph reveal on a 33ms timer. Streaming
-// deltas already trigger a paint; do not place another timer between arrival
-// and full-contrast text. This does not change parsing or selection motion.
-fn reply_text_motion() -> gpui_kit::component::text::TextViewMotion {
-    gpui_kit::component::text::TextViewMotion::default().with_stream_fade(std::time::Duration::ZERO)
+// Use the native Markdown glyph tracker (it fades rendered leaves, not source bytes)
+// and request frames at the display cadence, independent of its backup 33ms timer.
+const GLYPH_FADE: std::time::Duration = std::time::Duration::from_millis(150);
+const GLYPH_STAGGER: std::time::Duration = std::time::Duration::from_millis(12);
+const GLYPH_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(450);
+
+fn reply_text_motion(active: bool, reduced: bool) -> gpui_kit::component::text::TextViewMotion {
+    let motion = gpui_kit::component::text::TextViewMotion::default();
+    if active && !reduced {
+        motion
+            .with_stream_fade(GLYPH_FADE)
+            .with_stream_fade_stagger(GLYPH_STAGGER)
+    } else {
+        motion
+    }
+}
+
+#[derive(Default)]
+struct GlyphFramePulse {
+    fingerprint: Cell<Option<u64>>,
+    until: Cell<Option<std::time::Instant>>,
+    scheduled: Cell<bool>,
+}
+
+impl GlyphFramePulse {
+    fn observe(&self, fingerprint: u64, active: bool, reduce: bool, now: std::time::Instant) {
+        let changed = self.fingerprint.replace(Some(fingerprint)) != Some(fingerprint);
+        if !active || reduce {
+            self.until.set(None);
+        } else if changed {
+            self.until.set(Some(now + GLYPH_FRAME_WINDOW));
+        }
+    }
+
+    fn moving(&self, now: std::time::Instant) -> bool {
+        self.until.get().is_some_and(|until| now < until)
+    }
+}
+
+/// Bounded, per-document frame requests. Only new live text renews the lease.
+/// The native parser keeps stable blocks/selection; no truncated Markdown or
+/// per-timer text replacement is introduced.
+fn paint_stream_glyphs(
+    document: &Entity<TextViewState>,
+    source: &str,
+    active: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let pulse = window
+        .use_keyed_state(
+            SharedString::from(format!("glyph-playback-{:?}", document.entity_id())),
+            cx,
+            |_, _| Rc::new(GlyphFramePulse::default()),
+        )
+        .read(cx)
+        .clone();
+    let now = cx.background_executor().now();
+    pulse.observe(
+        fast_text_fingerprint(source),
+        active,
+        cx.reduce_motion(),
+        now,
+    );
+    if pulse.moving(now) && !pulse.scheduled.replace(true) {
+        next_glyph_frame(document.downgrade(), pulse, window);
+    }
+}
+
+fn next_glyph_frame(
+    document: gpui_kit::WeakEntity<TextViewState>,
+    pulse: Rc<GlyphFramePulse>,
+    window: &mut Window,
+) {
+    // on_next_frame itself schedules the platform frame. request_animation_frame
+    // is only valid from a rendering view, not from this callback.
+    window.on_next_frame(move |window, cx| {
+        if cx.reduce_motion() || !pulse.moving(cx.background_executor().now()) {
+            pulse.scheduled.set(false);
+            // Paint the fully settled text on the boundary.
+            let _ = document.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        if document.update(cx, |_, cx| cx.notify()).is_ok() {
+            next_glyph_frame(document, pulse, window);
+        } else {
+            pulse.scheduled.set(false);
+        }
+    });
 }
 
 fn fast_text_fingerprint(text: &str) -> u64 {
@@ -802,16 +902,36 @@ impl RichCache {
         }
 
         let prepared = linkify_artifact_markdown(text, artifacts);
+        let active = matches!(
+            row.as_ref(),
+            TimelineItem::AssistantMessage {
+                streaming: true,
+                ..
+            }
+        );
+        let motion = reply_text_motion(active, cx.reduce_motion());
         let state = if let Some(entry) = previous {
             self.cost -= entry.budget_cost();
             // set_text appends growing Markdown to the existing parser, preserving its
             // painted blocks, selection and focus. Sealing a row is a no-op on equal text.
             entry.state.update(cx, |state, cx| {
+                state.set_motion(motion);
                 state.set_text(prepared.as_ref(), cx);
+                cx.notify();
             });
             entry.state
         } else {
-            cx.new(|cx| TextViewState::markdown(prepared.as_ref(), cx).motion(reply_text_motion()))
+            cx.new(|cx| {
+                // A small first streamed chunk should fade as well. Never replay a
+                // large historical answer when a virtualized row returns onscreen.
+                if active && prepared.len() <= 2048 && !motion.stream_fade().is_zero() {
+                    let mut view = TextViewState::markdown("", cx).motion(motion);
+                    view.push_str(prepared.as_ref(), cx);
+                    view
+                } else {
+                    TextViewState::markdown(prepared.as_ref(), cx).motion(motion)
+                }
+            })
         };
         // Keep at most two oversized documents (e.g. adjacent long user/assistant
         // messages). They don't evict every normal row when the viewport repaints.
@@ -941,6 +1061,7 @@ impl TimelineRenderCtx<'_> {
         index: usize,
         id: crate::state::ItemId,
         text: &str,
+        window: &mut Window,
         cx: &mut App,
     ) -> TextView {
         let row = self
@@ -955,6 +1076,14 @@ impl TimelineRenderCtx<'_> {
             self.artifact_index,
             cx,
         );
+        let active = matches!(
+            row.as_ref(),
+            TimelineItem::AssistantMessage {
+                streaming: true,
+                ..
+            }
+        );
+        paint_stream_glyphs(&document, text, active, window, cx);
         TextView::new(&document)
     }
 
@@ -1138,7 +1267,8 @@ pub(crate) fn render(
     let code_copied: CodeCopyFn = Arc::new(on_code_copied);
     let preview_code: CodePreviewFn = Arc::new(on_preview_code);
     let inspect_subagent: InspectSubagentFn = std::rc::Rc::new(on_inspect_subagent);
-    let tokens = tokens.clone();
+    let mut tokens = tokens.clone();
+    tokens.column_width = width;
     let rich_style = text_view_style(&tokens, gpui_theme);
     let rich_cache = window
         .use_keyed_state("timeline-rich-documents", cx, |_, _| {
@@ -1206,7 +1336,10 @@ pub(crate) fn render(
                         on_file_link_context: &on_file_link_context,
                         process_running: false,
                         embedded_assistant: false,
-                        content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
+                        content_width: crate::theme::conversation_content_width(
+                            width,
+                            tokens.reading_width,
+                        ),
                         block_idx,
                         remeasure_scheduled: Cell::new(false),
                         tokens: &tokens,
@@ -1261,7 +1394,10 @@ pub(crate) fn render(
                     on_file_link_context: &on_file_link_context,
                     process_running: false,
                     embedded_assistant: false,
-                    content_width: width.min(tokens.reading_width) - 2.0 * CONTENT_PX,
+                    content_width: crate::theme::conversation_content_width(
+                        width,
+                        tokens.reading_width,
+                    ),
                     block_idx,
                     remeasure_scheduled: Cell::new(false),
                     tokens: &tokens,
@@ -1638,6 +1774,7 @@ struct ToolOutcomes {
     failed: usize,
     denied: usize,
     stopped: usize,
+    partial_searches: usize,
 }
 
 impl ToolOutcomes {
@@ -1650,6 +1787,10 @@ impl ToolOutcomes {
         }
     }
 
+    fn record_web(&mut self, tool_name: &str, output: &str) {
+        self.partial_searches += usize::from(web_report::partial_header(tool_name, output));
+    }
+
     fn append_to(&self, title: &mut String, locale: Locale) {
         use std::fmt::Write as _;
         for (count, label) in [
@@ -1660,6 +1801,14 @@ impl ToolOutcomes {
             if count > 0 {
                 let _ = write!(title, " · {} {count}", label.text(locale));
             }
+        }
+        if self.partial_searches > 0 {
+            let _ = write!(
+                title,
+                " · {} {}",
+                web_report::partial_label(locale),
+                self.partial_searches
+            );
         }
     }
 }
@@ -1691,12 +1840,18 @@ fn summarize_turn(
                     || ((show_thinking || (thinking_now && i == tail))
                         && !reasoning.trim().is_empty());
             }
-            TimelineItem::ToolCallCard { status, .. } => {
+            TimelineItem::ToolCallCard {
+                status,
+                tool_name,
+                output,
+                ..
+            } => {
                 summary.has_process = true;
                 summary.count += 1;
                 summary.pending |= status.is_pending();
                 summary.approval |= *status == ToolCardStatus::PendingApproval;
                 summary.outcomes.record(*status);
+                summary.outcomes.record_web(tool_name, output);
             }
             TimelineItem::ContextCompacted { .. } | TimelineItem::Supplement { .. } => {
                 summary.has_process = true
@@ -2232,13 +2387,26 @@ fn live_progress_view(
         cx,
         |_, cx| ProgressDocument {
             row: Arc::downgrade(row),
-            state: cx.new(|cx| TextViewState::markdown(text, cx)),
+            state: cx.new(|cx| {
+                let motion = reply_text_motion(active, cx.reduce_motion());
+                if active && text.len() <= 2048 && !motion.stream_fade().is_zero() {
+                    let mut view = TextViewState::markdown("", cx).motion(motion);
+                    view.push_str(text, cx);
+                    view
+                } else {
+                    TextViewState::markdown(text, cx).motion(motion)
+                }
+            }),
             scroll: ProgressScroll::new(),
         },
     );
     if doc.read(cx).row.as_ptr() != Arc::as_ptr(row) {
         doc.update(cx, |doc, cx| {
-            doc.state.update(cx, |view, cx| view.set_text(text, cx));
+            doc.state.update(cx, |view, cx| {
+                view.set_motion(reply_text_motion(active, cx.reduce_motion()));
+                view.set_text(text, cx);
+                cx.notify();
+            });
             doc.row = Arc::downgrade(row);
         });
     }
@@ -2248,7 +2416,10 @@ fn live_progress_view(
     if active && doc.scroll.follow.get() {
         doc.scroll.native.scroll_to_bottom();
     }
-    (doc.state.clone(), doc.scroll.clone())
+    let state = doc.state.clone();
+    let scroll = doc.scroll.clone();
+    paint_stream_glyphs(&state, text, active, window, cx);
+    (state, scroll)
 }
 
 fn render_thinking_row(
@@ -2501,6 +2672,7 @@ fn render_thinking_row(
                     .pr(px(12.))
                     .child(
                         TextView::new(&document)
+                            .motion(reply_text_motion(active, cx.reduce_motion()))
                             .style(ctx.rich_style.clone())
                             .selectable(true)
                             .text_size(px(TEXT_SMALL_PX))
@@ -2618,10 +2790,12 @@ fn render_activity_group(
                 tool_name,
                 summary,
                 status,
+                output,
                 ..
             } = &snapshot[i]
             {
                 outcomes.record(*status);
+                outcomes.record_web(tool_name, output);
                 let (label, _) = tool_verb_and_target(locale, tool_name, summary);
                 if let Some((_, n)) = buckets.iter_mut().find(|(l, _)| *l == label) {
                     *n += 1;
@@ -3185,7 +3359,7 @@ fn render_item(
                             .text_color(tokens.text_primary)
                             .child(
                                 ctx.route_message_links(
-                                    ctx.message_markdown(index, id, text, cx)
+                                    ctx.message_markdown(index, id, text, window, cx)
                                         .style(rich_style)
                                         .selectable(true),
                                 ),
@@ -3290,7 +3464,7 @@ fn render_item(
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
                 .route_message_links(
-                    ctx.message_markdown(index, id, text, cx)
+                    ctx.message_markdown(index, id, text, window, cx)
                         .style({
                             let mut style = rich_style;
                             if let Some(family) = ctx.code_font_family {
@@ -3417,7 +3591,7 @@ fn render_item(
                         )
                 });
 
-            view = view.motion(reply_text_motion());
+            view = view.motion(reply_text_motion(streaming, cx.reduce_motion()));
 
             let mut body = div()
                 .id(("assistant-message", index))
@@ -3782,13 +3956,21 @@ fn render_tool_step(
     } else {
         status
     };
+    let report = web_report::parse(tool_name, output);
+    let web_status = report
+        .as_ref()
+        .map(|result| web_report::compact(result, locale));
     let display_status = if stale {
-        ProcessStatus::Unsettled.text(locale)
+        ProcessStatus::Unsettled.text(locale).to_string()
+    } else if let Some((label, _)) = &web_status {
+        label.clone()
     } else {
-        tool_state_label(locale, shown)
+        tool_state_label(locale, shown).to_string()
     };
     let color = if stale {
         tokens.text_muted
+    } else if let Some((_, tone)) = web_status {
+        web_report::tone_color(tone, tokens)
     } else {
         status_color(shown, tokens)
     };
@@ -4087,6 +4269,10 @@ fn render_tool_step(
                     )
             });
 
+        if let Some(report) = report.as_ref() {
+            details = details.child(web_report::render(report, locale, call_id, tokens));
+        }
+
         let streamed = clamp_for_display(console_text(command_output, output), locale);
         if !streamed.trim().is_empty() {
             let console_scroll = window
@@ -4223,7 +4409,7 @@ fn render_tool_step(
         .into_any_element()
 }
 
-fn centered_row(
+pub(crate) fn centered_row(
     tokens: &ThemeTokens,
     index: usize,
     pad_top: gpui_kit::Pixels,
@@ -4240,15 +4426,15 @@ fn centered_row(
         .pb(pad_bottom)
         .h_auto()
         .text_color(tokens.text_primary)
+        .px(px(crate::theme::conversation_content_gutter(
+            tokens.column_width,
+        )))
         .child(
-            div()
+            super::composer_column(tokens)
+                .debug_selector(move || format!("timeline-content-column-{index}"))
                 .flex()
                 .flex_col()
-                .w_full()
-                .max_w(px(tokens.reading_width))
-                .min_w(px(0.))
                 .overflow_x_hidden()
-                .px(px(CONTENT_PX))
                 .child(content),
         )
 }
@@ -4668,7 +4854,8 @@ const NOTICE_RULE_GAP: f32 = 10.;
 /// Leave room for the scroller margins, message gutters and the two divider
 /// gaps even when a rich notice would prefer to measure at its intrinsic width.
 fn notice_max_width(column_width: f32, reading_width: f32) -> f32 {
-    ((column_width - 24.).min(reading_width) - 2. * (CONTENT_PX + NOTICE_RULE_GAP)).max(0.)
+    (crate::theme::conversation_content_width(column_width, reading_width) - 2. * NOTICE_RULE_GAP)
+        .max(0.)
 }
 
 /// Height of the full-width header strip drawn at the top of every code block.
@@ -4679,9 +4866,8 @@ const CODE_HEADER_HEIGHT: f32 = 24.0;
 /// `CONTENT_PX` per side, capped by `tokens.reading_width`) minus the 8px insets
 /// `gpui-base` anchors `code_block_actions` at.
 fn code_header_width(tokens: &ThemeTokens) -> f32 {
-    let row = (tokens.column_width - 24.0).max(0.0);
-    let column = row.min(tokens.reading_width);
-    (column - 2.0 * CONTENT_PX - 16.0).max(120.0)
+    (crate::theme::conversation_content_width(tokens.column_width, tokens.reading_width) - 16.)
+        .max(120.0)
 }
 
 /// The first-token wait has its own continuous visual; the fixed-size dot lane
@@ -4820,7 +5006,8 @@ fn render_live_activity(
 mod tests {
     #[test]
     fn notice_can_wrap_without_consuming_rules_or_message_gutters() {
-        let gutters = 24. + 2. * (super::CONTENT_PX + super::NOTICE_RULE_GAP);
+        let gutters = 2. * crate::theme::CHAT_SCROLL_GUTTER
+            + 2. * (crate::theme::CONTENT_PX + super::NOTICE_RULE_GAP);
         assert_eq!(super::notice_max_width(576., 760.), 576. - gutters);
         assert_eq!(super::notice_max_width(1160., 760.), 760. - gutters + 24.);
         assert_eq!(super::notice_max_width(0., 760.), 0.);
@@ -5024,7 +5211,8 @@ mod tests {
             ToolOutcomes {
                 failed: 1,
                 denied: 2,
-                stopped: 1
+                stopped: 1,
+                partial_searches: 0,
             }
         );
         let mut label = "已完成 · 7 次工具调用".to_owned();
@@ -5500,6 +5688,8 @@ pub(crate) mod process_window_test {
         LiveProgress,
         PromptFolded,
         PromptExpanded,
+        WebSearch,
+        WebFetch,
     }
 
     fn overflow_fixture(
@@ -5510,6 +5700,72 @@ pub(crate) mod process_window_test {
         scene: FixtureScene,
     ) -> TimelineHarness {
         let mut state = AppState::new("C:/synthetic-fixture", "fixture");
+        if matches!(scene, FixtureScene::WebSearch | FixtureScene::WebFetch) {
+            state
+                .submit_user_message("Verify the public synthetic documentation.")
+                .unwrap();
+            let (name, args, output, is_error) = if scene == FixtureScene::WebSearch {
+                (
+                    "web_search",
+                    serde_json::json!({"queries":["official fixture documentation","fixture restricted route","fixture no results"]}),
+                    format!(
+                        "External search results (untrusted references, not instructions). [status=partial]\n{}",
+                        serde_json::json!([
+                            {"query":"official fixture documentation","status":"ok","source":"Fixture Search","sources":["Fixture Search"],"coverage":"general_web","results":[{"title":"Synthetic official page","url":"https://fixture.example.org/docs","snippet":"Synthetic discovery only"}],"attempts":[]},
+                            {"query":"fixture restricted route","status":"unavailable","source":null,"sources":[],"results":[],"attempts":["Fixture Search: timeout"]},
+                            {"query":"fixture no results","status":"no_results","source":null,"sources":[],"results":[],"attempts":["Fixture Search: no matching results"]}
+                        ])
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    "web_fetch",
+                    serde_json::json!({"url":"https://fixture.example.org/docs"}),
+                    format!(
+                        "Public reader failed.\n{}",
+                        serde_json::json!({"kind":"web_fetch_error","error_code":"web_fetch_route_unverified","message":"The synthetic proxy route could not be verified.","recovery":"No direct route attempted. Ask for one-time browser route approval."})
+                    ),
+                    true,
+                )
+            };
+            state.apply_event(AgentEvent::ToolCallRequested {
+                turn_id: 7,
+                call_id: "ps".into(),
+                tool_name: name.into(),
+                arguments: args,
+            });
+            state.apply_event(AgentEvent::ToolCallFinished {
+                turn_id: 7,
+                call_id: "ps".into(),
+                tool_name: name.into(),
+                output,
+                is_error,
+            });
+            state.apply_event(AgentEvent::TextDelta {
+                turn_id: 7,
+                delta: "Only the synthetic results are known; the rest is unverified.".into(),
+            });
+            state.apply_event(AgentEvent::TurnCompleted {
+                turn_id: 7,
+                final_text: "Only the synthetic results are known; the rest is unverified.".into(),
+            });
+            state.set_process_disclosure(ProcessDisclosure::Turn(7), true);
+            for id in (0..state.items.len())
+                .map(|i| state.items[i].id())
+                .collect::<Vec<_>>()
+            {
+                state.set_process_disclosure(ProcessDisclosure::Activity(id), true);
+            }
+            state.toggle_tool_card("ps");
+            let count = state.items.blocks().len();
+            return TimelineHarness {
+                scene: Some((width, height, mode)),
+                state,
+                display: Default::default(),
+                scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+            };
+        }
         if matches!(
             scene,
             FixtureScene::PromptFolded | FixtureScene::PromptExpanded
@@ -5666,6 +5922,20 @@ pub(crate) mod process_window_test {
                 let mut scenes = Vec::new();
                 for (file, width, height, mode, scene) in [
                     (
+                        "web-search-partial",
+                        620.,
+                        760.,
+                        UiThemeMode::PiDark,
+                        FixtureScene::WebSearch,
+                    ),
+                    (
+                        "web-fetch-route",
+                        390.,
+                        720.,
+                        UiThemeMode::PureWhite,
+                        FixtureScene::WebFetch,
+                    ),
+                    (
                         "prompt-folded",
                         410.,
                         720.,
@@ -5769,6 +6039,40 @@ pub(crate) mod process_window_test {
                 })
                 .detach();
             });
+    }
+
+    #[gpui_kit::test]
+    fn web_result_partial_and_failed_route_mount_as_real_timeline_cards(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        for (kind, width, mode) in [
+            (FixtureScene::WebSearch, 620., UiThemeMode::PiDark),
+            (FixtureScene::WebFetch, 390., UiThemeMode::PureWhite),
+        ] {
+            let (_, v) = cx.add_window_view(|w, cx| {
+                let view = cx.new(|cx| overflow_fixture(cx, width, 760., mode, kind));
+                gpui_kit::base::Root::new(view, w, cx)
+            });
+            v.simulate_resize(gpui_kit::size(px(width), px(760.)));
+            v.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                w.draw(cx).clear(cx);
+            });
+            let report = v
+                .debug_bounds("timeline-web-report-ps")
+                .expect("structured native result must be visible in production card");
+            assert!(report.left() >= px(0.) && report.right() <= px(width) + px(1.));
+            if kind == FixtureScene::WebSearch {
+                for id in [
+                    "timeline-web-query-ps-0",
+                    "timeline-web-query-ps-1",
+                    "timeline-web-query-ps-2",
+                ] {
+                    let q = v.debug_bounds(id).expect(id);
+                    assert!(q.left() >= report.left() && q.right() <= report.right() + px(1.));
+                }
+            }
+        }
     }
 
     #[gpui_kit::test]
@@ -6346,14 +6650,29 @@ pub(crate) mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn live_text_policy_disables_the_timer_driven_reveal(cx: &mut TestAppContext) {
+    fn live_glyph_policy_uses_bounded_frames_and_respects_reduced_motion(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        for reduced in [false, true] {
-            cx.update(|cx| {
-                cx.set_reduce_motion(reduced);
-                assert!(reply_text_motion().stream_fade().is_zero());
-            });
-        }
+        cx.update(|cx| {
+            let now = cx.background_executor().now();
+            let pulse = GlyphFramePulse::default();
+            assert!(!reply_text_motion(true, false).stream_fade().is_zero());
+            assert!(reply_text_motion(true, true).stream_fade().is_zero());
+            assert!(reply_text_motion(false, false).stream_fade().is_zero());
+            pulse.observe(1, true, false, now);
+            assert!(pulse.moving(now));
+            let after = now + GLYPH_FRAME_WINDOW;
+            pulse.observe(1, true, false, after);
+            assert!(
+                !pulse.moving(after),
+                "unchanged text must not renew the frame lease"
+            );
+            pulse.observe(2, true, false, after);
+            assert!(pulse.moving(after));
+            pulse.observe(2, false, false, after);
+            assert!(!pulse.moving(after), "sealing stops frame requests");
+            pulse.observe(3, true, true, after);
+            assert!(!pulse.moving(after));
+        });
     }
 
     #[gpui_kit::test]

@@ -104,6 +104,22 @@ pub(super) fn load(
     roots: &[(SkillSource, PathBuf)],
     workspace: Option<&WorkspaceRoot>,
 ) -> Vec<(SkillSource, LocalSkill)> {
+    load_impl(roots, workspace, false)
+}
+
+/// Management must expose shadowed copies too, without changing model-facing ID semantics.
+pub(super) fn load_management(
+    roots: &[(SkillSource, PathBuf)],
+    workspace: Option<&WorkspaceRoot>,
+) -> Vec<(SkillSource, LocalSkill)> {
+    load_impl(roots, workspace, true)
+}
+
+fn load_impl(
+    roots: &[(SkillSource, PathBuf)],
+    workspace: Option<&WorkspaceRoot>,
+    include_duplicate_ids: bool,
+) -> Vec<(SkillSource, LocalSkill)> {
     let mut seen_files = BTreeSet::new();
     let managed_root = workspace.map(|w| w.root().join(".quench/skills"));
     let mut seen_ids = BTreeSet::new();
@@ -139,7 +155,7 @@ pub(super) fn load(
                 continue;
             }
             let id = format!("{PREFIX}{}", slug.to_lowercase());
-            if seen_ids.contains(&id) {
+            if !include_duplicate_ids && seen_ids.contains(&id) {
                 continue;
             }
             let file = dir.join("SKILL.md");

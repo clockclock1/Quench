@@ -131,19 +131,41 @@ impl SkillScope {
             }
             let key = format!("{prefix}{id}");
             let enable = format!("+{key}");
-            disabled.contains(&enable)
-                || !(disabled.contains(&key) || disabled.iter().any(|s| s == id))
+            if disabled.contains(&enable) {
+                return true;
+            }
+            if disabled.contains(&key) {
+                return false;
+            }
+            // Legacy model-ID settings remain effective until an exact package
+            // override is explicitly saved.
+            let base_id = id.split_once("|package:").map_or(id, |(base, _)| base);
+            let base_key = format!("{prefix}{base_id}");
+            disabled.contains(&format!("+{base_key}"))
+                || !(disabled.contains(&base_key) || disabled.iter().any(|s| s == base_id))
         }
     }
     /// Toggle this one package. A legacy disabled ID still applies in every other scope.
     pub fn toggle_in(&self, workspace: &Path, disabled: &mut Vec<String>, id: &str) {
         let enabled = self.enabled_in(workspace, disabled, id);
+        self.set_enabled_in(workspace, disabled, id, !enabled);
+    }
+
+    /// Apply the requested state (not a blind toggle) to exactly one identity.
+    /// Existing scope and legacy ID choices are preserved for other packages.
+    pub fn set_enabled_in(
+        &self,
+        workspace: &Path,
+        disabled: &mut Vec<String>,
+        id: &str,
+        enabled: bool,
+    ) {
         let key = self.local_key(workspace, id);
         let enable = format!("+{key}");
         disabled.retain(|s| s != &key && s != &enable);
-        if enabled {
+        if !enabled {
             disabled.push(key);
-        } else if disabled.iter().any(|s| s == id) {
+        } else if !self.enabled_in(workspace, disabled, id) {
             disabled.push(enable);
         }
     }
@@ -215,7 +237,7 @@ impl SkillSet {
                 .cloned()
                 .collect(),
         };
-        let mut records = standalone::load(&roots, Some(workspace));
+        let mut records = standalone::load_management(&roots, Some(workspace));
         for (_, s) in &mut records {
             s.managed = native
                 .as_deref()
@@ -251,7 +273,7 @@ impl SkillSet {
         ] {
             let enabled = scope.enabled_checker(workspace.root(), disabled);
             for (source, skill) in Self::management_at(workspace, &scope, home, roots).records {
-                if enabled(&skill.id) && seen.insert(skill.id.clone()) {
+                if enabled(&skill.management_key()) && seen.insert(skill.id.clone()) {
                     records.push((source, skill));
                 }
             }
@@ -268,7 +290,9 @@ pub fn read_scoped_skill(
 ) -> Result<(LocalSkill, String), ToolError> {
     let set = SkillSet::for_management(workspace, scope);
     let skill = set
-        .skill(id)
+        .skill_records()
+        .map(|(_, skill)| skill)
+        .find(|skill| skill.management_key() == id || skill.id == id)
         .cloned()
         .ok_or_else(|| ToolError::InvalidInput("Unknown skill in selected library".into()))?;
     if skill.managed {
@@ -282,13 +306,20 @@ pub fn read_scoped_skill(
 }
 
 fn managed(base: &WorkspaceRoot, native: &Path, id: &str) -> Result<LocalSkill, ToolError> {
-    standalone::load(&[(SkillSource::Workspace, native.to_owned())], Some(base))
-        .into_iter()
-        .map(|(_, s)| s)
-        .find(|s| s.id == id)
-        .ok_or_else(|| {
-            ToolError::InvalidInput("Unknown or read-only skill in selected library".into())
-        })
+    let mut matching =
+        standalone::load_management(&[(SkillSource::Workspace, native.to_owned())], Some(base))
+            .into_iter()
+            .map(|(_, s)| s)
+            .filter(|s| s.management_key() == id || s.id == id);
+    let found = matching.next().ok_or_else(|| {
+        ToolError::InvalidInput("Unknown or read-only skill in selected library".into())
+    })?;
+    if matching.next().is_some() {
+        return Err(ToolError::InvalidInput(
+            "Ambiguous skill ID; reload and choose the exact package".into(),
+        ));
+    }
+    Ok(found)
 }
 /// Create/edit only Quench-owned Markdown packages in the selected library.
 pub fn save_scoped_skill(

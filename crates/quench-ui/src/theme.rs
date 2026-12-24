@@ -90,8 +90,29 @@ pub const TOOL_DRAWER_MAX_HEIGHT: f32 = 420.0;
 pub const TOOL_CONSOLE_MAX_HEIGHT: f32 = 260.0;
 /// Corner radii.
 pub const COMPOSER_RADIUS: f32 = 22.;
-/// Maximum width of the centered command surface regardless of viewport width.
-pub const COMPOSER_MAX_WIDTH: f32 = 736.;
+/// The virtual transcript keeps a narrow fixed scroll gutter on each side.
+/// All chat-attached surfaces reserve exactly the same lane.
+pub const CHAT_SCROLL_GUTTER: f32 = 12.;
+
+/// Content padding smoothly contracts on narrow chat columns, even while a
+/// sidebar is being resized. It is shared by transcript rows and the composer.
+pub fn conversation_content_gutter(column_width: f32) -> f32 {
+    let progress = ((column_width - 320.) / 200.).clamp(0., 1.);
+    12. + progress * (CONTENT_PX - 12.)
+}
+
+/// Width cap after excluding the shared inner insets from the stored reading preference.
+pub fn conversation_content_cap(column_width: f32, reading_width: f32) -> f32 {
+    (reading_width - 2. * conversation_content_gutter(column_width)).max(0.)
+}
+
+/// Actual width of a chat card, not the padded reading-width preference.
+/// This is the one geometric contract for layout, toolbar budgeting and menus.
+pub fn conversation_content_width(column_width: f32, reading_width: f32) -> f32 {
+    (column_width - 2. * (CHAT_SCROLL_GUTTER + conversation_content_gutter(column_width)))
+        .max(0.)
+        .min(conversation_content_cap(column_width, reading_width))
+}
 pub const MODAL_RADIUS: f32 = 16.0;
 pub const USER_BUBBLE_RADIUS: f32 = 20.0;
 pub const CARD_RADIUS: f32 = 12.0;
@@ -1284,6 +1305,32 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_content_width_tracks_visible_split_and_reading_preference() {
+        use super::{CONTENT_MAX_WIDTH, conversation_content_width};
+        use crate::motion::Layout;
+        assert_eq!(conversation_content_width(1600., 1200.), 1152.);
+        assert_eq!(conversation_content_width(1600., CONTENT_MAX_WIDTH), 712.);
+        assert_eq!(conversation_content_width(320., 1400.), 272.);
+        assert_eq!(conversation_content_width(420., 1400.), 360.);
+        let unsplit = Layout::fit(1600., 0., 0.);
+        let split = Layout::fit(1600., 240., 360.);
+        let wider_dock = Layout::fit(1600., 240., 500.);
+        let reading = 1400.;
+        let actual = |layout: Layout| conversation_content_width(layout.column(), reading);
+        assert!(actual(unsplit) > actual(split));
+        assert!(actual(split) > actual(wider_dock));
+        for viewport in [320., 520., 900., 1338., 1600.] {
+            for (left, right) in [(0., 0.), (240., 0.), (240., 360.), (0., 800.)] {
+                let column = Layout::fit(viewport, left, right).column();
+                for reading in [480., 760., 1400.] {
+                    let w = conversation_content_width(column, reading);
+                    assert!(w >= 0. && w <= column && w <= reading);
+                }
+            }
+        }
+    }
+
     #[test]
     fn pure_palettes_keep_exact_canvas_and_round_trip_their_saved_keys() {
         assert_eq!(palette_hex(UiThemeMode::PureBlack).canvas, 0x000000);

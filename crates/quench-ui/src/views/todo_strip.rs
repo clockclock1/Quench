@@ -906,7 +906,7 @@ pub(crate) fn render(
         }
     }
     Some(
-        super::composer_lane()
+        super::composer_lane(tokens)
             .flex_none()
             .pb(px(2.))
             .overflow_x_hidden()

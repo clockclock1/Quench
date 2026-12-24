@@ -166,6 +166,8 @@ impl ThinkingLevel {
 
 /// Default cap on nested `task` (sub-agent) depth; the main agent is depth 0.
 pub const DEFAULT_MAX_SUBAGENT_DEPTH: usize = 2;
+/// Root-shared active child capacity; idle resident workers count until released.
+pub const DEFAULT_MAX_ACTIVE_SUBAGENTS: usize = 8;
 
 /// Wire protocol spoken by a provider endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -388,6 +390,10 @@ pub struct AgentConfig {
     pub provider_kind: ProviderKind,
     /// Maximum nested `task` depth; the main agent is depth 0 and children add one each.
     pub max_subagent_depth: usize,
+    /// Active capacity shared by all descendants of one root conversation.
+    pub max_active_subagents: usize,
+    /// Internal opt-in for durable worker live-rate telemetry.
+    pub(crate) report_generation_pulses: bool,
     /// Saved optional personas in addition to Quench's built-in roles.
     pub custom_subagents: Vec<crate::settings::CustomSubagent>,
     /// Built-in delegation roles the user explicitly turned off.
@@ -436,6 +442,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("computer_use", &self.computer_use)
             .field("provider_kind", &self.provider_kind)
             .field("max_subagent_depth", &self.max_subagent_depth)
+            .field("max_active_subagents", &self.max_active_subagents)
             .field("tool_permissions", &self.tool_permissions)
             .field(
                 "headers",
@@ -485,6 +492,8 @@ impl AgentConfig {
             computer_use: false,
             provider_kind: ProviderKind::OpenAi,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
+            max_active_subagents: DEFAULT_MAX_ACTIVE_SUBAGENTS,
+            report_generation_pulses: false,
             custom_subagents: Vec::new(),
             disabled_builtin_subagents: Vec::new(),
             tool_permissions: std::collections::BTreeMap::new(),
@@ -601,6 +610,35 @@ impl AgentConfig {
         self
     }
 
+    /// Child model selection stays on this parent's provider and credential route.
+    /// A model change without an explicit effort uses the selected model's configured default.
+    pub(crate) fn for_child_model(
+        &self,
+        model: &str,
+        effort: Option<ThinkingLevel>,
+    ) -> Result<Self, String> {
+        if model.trim().is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
+            return Err("INVALID_MODEL: select a nonempty model ID on the current provider".into());
+        }
+        let mut child = self.clone();
+        if child.model != model {
+            child.model = model.to_owned();
+            child.thinking_level_explicit = false;
+            child.thinking_level = ThinkingLevel::Off;
+        }
+        if let Some(effort) = effort {
+            child = child.with_thinking_level(effort);
+            if child.effective_thinking_level() != effort {
+                return Err(
+                    "UNSUPPORTED_EFFORT: selected model does not advertise that reasoning tier"
+                        .into(),
+                );
+            }
+        }
+        child.goal_auto_approve = false;
+        Ok(child)
+    }
+
     /// Builder helper: overrides the API base URL.
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
         self.api_base = api_base.into();
@@ -702,9 +740,15 @@ impl AgentConfig {
         self
     }
 
-    /// Builder helper: caps nested sub-agent depth, clamped to `1..=4`.
+    /// Builder helper: caps nested sub-agent depth (`0` disables delegation).
     pub fn with_max_subagent_depth(mut self, depth: usize) -> Self {
-        self.max_subagent_depth = depth.clamp(1, 4);
+        self.max_subagent_depth = depth.min(4);
+        self
+    }
+
+    /// Builder helper: caps active descendants across a root tree (1–32).
+    pub fn with_max_active_subagents(mut self, capacity: usize) -> Self {
+        self.max_active_subagents = capacity.clamp(1, 32);
         self
     }
 

@@ -14,10 +14,12 @@ use gpui_kit::{
     AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use quench_core::{SessionId, WorkPhase, WorkSnapshot, WorkTraceKind};
+use quench_core::{
+    GENERATION_STALE_AFTER, GenerationState, SessionId, WorkPhase, WorkSnapshot, WorkTraceKind,
+};
 use std::{
     rc::Rc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "agent_run_index.rs"]
@@ -26,6 +28,110 @@ use run_index::{Related, Section};
 
 type Select = Rc<dyn Fn(Option<SessionId>, &mut Window, &mut App)>;
 type Manage = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Child transcript view is intentionally not an editable top-level composer.
+pub(crate) fn worker_transcript_notice(
+    locale: Locale,
+    open_parent: Option<Manage>,
+    t: &ThemeTokens,
+) -> AnyElement {
+    let (title, desc, button) = match locale {
+        Locale::ZhCn => (
+            "子智能体记录 · 只读",
+            "请在父会话的智能体面板继续、取消或释放此智能体。",
+            "返回父会话",
+        ),
+        Locale::ZhTw => (
+            "子智能體記錄 · 唯讀",
+            "請在父會話的智能體面板繼續、取消或釋放此智能體。",
+            "返回父會話",
+        ),
+        Locale::Ja => (
+            "サブエージェント記録 · 読み取り専用",
+            "親の会話からこのエージェントを操作してください。",
+            "親の会話へ",
+        ),
+        Locale::Ko => (
+            "하위 에이전트 기록 · 읽기 전용",
+            "상위 대화에서 에이전트를 제어하세요.",
+            "상위 대화",
+        ),
+        Locale::De => (
+            "Agentenverlauf · Nur lesen",
+            "Steuere den Agenten in der übergeordneten Unterhaltung.",
+            "Zur Unterhaltung",
+        ),
+        Locale::Es => (
+            "Registro del agente · Solo lectura",
+            "Controla el agente desde la conversación principal.",
+            "Volver al principal",
+        ),
+        Locale::Fr => (
+            "Historique de l’agent · Lecture seule",
+            "Contrôlez l’agent depuis la conversation parente.",
+            "Conversation parente",
+        ),
+        Locale::PtBr => (
+            "Histórico do agente · Somente leitura",
+            "Controle o agente na conversa principal.",
+            "Voltar à conversa",
+        ),
+        Locale::En => (
+            "Worker transcript · Read-only",
+            "Control, continue, cancel or release this worker from its parent conversation.",
+            "Open parent",
+        ),
+    };
+    super::composer_lane(t)
+        .flex_none()
+        .py(px(10.))
+        .child(
+            super::composer_column(t)
+                .debug_selector(|| "worker-transcript-read-only".into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .rounded(px(CARD_RADIUS))
+                .border_1()
+                .border_color(t.border_subtle)
+                .bg(t.surface)
+                .p(px(12.))
+                .child(
+                    div()
+                        .min_w(px(120.))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(t.ui_text(TEXT_SMALL_PX))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(t.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.ui_text(TEXT_MICRO_PX))
+                                .whitespace_normal()
+                                .text_color(t.text_secondary)
+                                .child(desc),
+                        ),
+                )
+                .children(open_parent.map(|open| {
+                    Button::new("worker-transcript-parent")
+                        .debug_selector(|| "worker-transcript-parent".into())
+                        .small()
+                        .outline()
+                        .label(button)
+                        .on_click(move |_, w, cx| open(w, cx))
+                        .keyboard_focus_ring()
+                })),
+        )
+        .into_any_element()
+}
 #[derive(Clone, Default)]
 pub(crate) struct AgentRunActions {
     pub select: Option<Select>,
@@ -363,12 +469,143 @@ fn meta(j: &WorkSnapshot) -> String {
     .join(" · ")
 }
 
+/// A separate stable badge per run. Rates are explicitly estimated, since the
+/// provider's exact token accounting arrives at request completion, not per delta.
+fn generation_label(
+    locale: Locale,
+    j: &WorkSnapshot,
+    age: Option<Duration>,
+    t: &ThemeTokens,
+) -> Option<(String, Hsla)> {
+    if j.phase != WorkPhase::Running {
+        return None;
+    }
+    let labels = match locale {
+        Locale::En => [
+            "Waiting for output",
+            "Output rate unknown",
+            "Output paused",
+            "Running tool",
+            "Retrying",
+            "Rate unknown",
+        ],
+        Locale::ZhCn => [
+            "等待输出",
+            "速率未知",
+            "输出暂缓",
+            "执行工具",
+            "重试中",
+            "速率未知",
+        ],
+        Locale::ZhTw => [
+            "等待輸出",
+            "速率未知",
+            "輸出暫停",
+            "執行工具",
+            "重試中",
+            "速率未知",
+        ],
+        Locale::Ja => [
+            "出力待ち",
+            "速度不明",
+            "出力停止中",
+            "ツール実行中",
+            "再試行中",
+            "速度不明",
+        ],
+        Locale::Ko => [
+            "출력 대기",
+            "속도 미확인",
+            "출력 일시 중지",
+            "도구 실행 중",
+            "재시도 중",
+            "속도 미확인",
+        ],
+        Locale::De => [
+            "Warte auf Ausgabe",
+            "Rate unbekannt",
+            "Ausgabe pausiert",
+            "Werkzeug läuft",
+            "Neuer Versuch",
+            "Rate unbekannt",
+        ],
+        Locale::Es => [
+            "Esperando salida",
+            "Velocidad desconocida",
+            "Salida en pausa",
+            "Ejecutando herramienta",
+            "Reintentando",
+            "Velocidad desconocida",
+        ],
+        Locale::Fr => [
+            "En attente de sortie",
+            "Débit inconnu",
+            "Sortie en pause",
+            "Outil en cours",
+            "Nouvel essai",
+            "Débit inconnu",
+        ],
+        Locale::PtBr => [
+            "Aguardando saída",
+            "Velocidade desconhecida",
+            "Saída em pausa",
+            "Executando ferramenta",
+            "Tentando novamente",
+            "Velocidade desconhecida",
+        ],
+    };
+    let Some(pulse) = j.details.generation else {
+        return Some((labels[5].into(), t.text_muted));
+    };
+    if age.is_none() {
+        return Some((labels[5].into(), t.text_muted));
+    }
+    Some(match pulse.state {
+        GenerationState::Waiting => (labels[0].into(), t.text_muted),
+        GenerationState::Tool => (labels[3].into(), t.text_secondary),
+        GenerationState::Retrying => (labels[4].into(), t.status_approval),
+        GenerationState::Streaming if age.is_some_and(|age| age >= GENERATION_STALE_AFTER) => {
+            (labels[2].into(), t.status_approval)
+        }
+        GenerationState::Streaming => match pulse.estimated_milli_tokens_per_sec {
+            Some(rate) => (format!("≈ {:.1} tok/s", rate as f64 / 1000.), t.accent),
+            None => (labels[1].into(), t.text_muted),
+        },
+    })
+}
+
+fn generation_note(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => {
+            "Estimated from this run's streamed text and reasoning, not provider billing tokens."
+        }
+        Locale::ZhCn => "根据本智能体实时文本与推理估算，不是服务商结算 Token。",
+        Locale::ZhTw => "根據本智能體即時文字與推理估算，非供應商計費 Token。",
+        Locale::Ja => {
+            "この実行の本文と推論のストリームから推定した速度です。課金トークン数ではありません。"
+        }
+        Locale::Ko => "이 실행의 텍스트와 추론 스트림에서 계산한 추정치이며 청구 토큰이 아닙니다.",
+        Locale::De => "Aus dem Text- und Denkstrom dieses Laufs geschätzt, keine Abrechnungstoken.",
+        Locale::Es => {
+            "Estimado a partir del texto y razonamiento de esta ejecución, no tokens de facturación."
+        }
+        Locale::Fr => {
+            "Estimé à partir du texte et du raisonnement de cette exécution, hors jetons facturés."
+        }
+        Locale::PtBr => {
+            "Estimado a partir do texto e raciocínio desta execução, não tokens de cobrança."
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row(
     locale: Locale,
     w: &Words,
     turn: u64,
     j: &WorkSnapshot,
     now: u64,
+    generation_age: Option<Duration>,
     select: Option<Select>,
     t: &ThemeTokens,
 ) -> AnyElement {
@@ -380,6 +617,8 @@ fn row(
     let ph = format!("agent-phase-{key}-{:?}", j.phase);
     let trail = duration(j, now).map_or_else(|| p.to_owned(), |d| format!("{p} · {d}"));
     let subtitle = meta(j);
+    let speed = generation_label(locale, j, generation_age, t);
+    let speed_key = key.clone();
     let brief = run_index::preview(j, w);
     let badge = match j.phase {
         WorkPhase::Running => Icons::play(11., color),
@@ -428,8 +667,31 @@ fn row(
                 ),
         )
         .child(
-            clipped(metadata, t.text_secondary, TEXT_MICRO_PX)
-                .debug_selector(move || format!("agent-model-{model_key}")),
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    clipped(metadata, t.text_secondary, TEXT_MICRO_PX)
+                        .flex_1()
+                        .debug_selector(move || format!("agent-model-{model_key}")),
+                )
+                .children(speed.as_ref().map(|(label, color)| {
+                    let label = label.clone();
+                    div()
+                        .flex_none()
+                        .max_w(px(118.))
+                        .min_w_0()
+                        .rounded(px(4.))
+                        .px(px(4.))
+                        .bg(color.opacity(0.08))
+                        .child(
+                            clipped(label.clone(), *color, TEXT_MICRO_PX)
+                                .debug_selector(move || format!("agent-speed-{speed_key}")),
+                        )
+                })),
         );
     if let Some(preview) = brief {
         let preview_id = j.id.clone();
@@ -467,8 +729,19 @@ fn row(
         .h(px(if has_preview { 66. } else { 48. }))
         .px(px(8.))
         .rounded(px(6.))
-        .accessibility_label(format!("{} · {} · {}", j.title, subtitle, trail))
-        .tooltip(j.title.clone())
+        .accessibility_label(format!(
+            "{} · {} · {}{}",
+            j.title,
+            subtitle,
+            trail,
+            speed
+                .as_ref()
+                .map_or_else(String::new, |(label, _)| format!(" · {label}"))
+        ))
+        .tooltip(speed.as_ref().map_or_else(
+            || j.title.clone(),
+            |(label, _)| format!("{} · {label}\n{}", j.title, generation_note(locale)),
+        ))
         .child(body)
         .on_click(move |_, w, c| {
             if let Some(f) = &select {
@@ -479,12 +752,14 @@ fn row(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detail(
     locale: Locale,
     w: &Words,
     (turn, j): (u64, &WorkSnapshot),
     related: Related<'_>,
     now: u64,
+    generation_age: Option<Duration>,
     actions: &AgentRunActions,
     t: &ThemeTokens,
 ) -> AnyElement {
@@ -569,6 +844,22 @@ fn detail(
     let metadata = meta(j);
     if !metadata.is_empty() {
         summary = summary.child(heading(metadata, t.text_secondary));
+    }
+    if let Some((label, color)) = generation_label(locale, j, generation_age, t) {
+        let speed_key = key.clone();
+        summary = summary.child(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(Icons::clock(13., color))
+                .child(
+                    heading(label, color)
+                        .debug_selector(move || format!("agent-detail-speed-{speed_key}")),
+                ),
+        );
     }
     if d.started_at_ms.is_some() || !d.trace.is_empty() {
         let metric = |v: u32, name: &str| {
@@ -769,6 +1060,10 @@ pub(crate) fn render_with_legacy(
 ) -> AnyElement {
     let w = words(locale);
     let now = now_ms();
+    let monotonic_now = Instant::now();
+    let generation_age = |turn, job: &WorkSnapshot| {
+        state.and_then(|s| s.work_generation_age(turn, job, monotonic_now))
+    };
     let all: Vec<_> = state
         .into_iter()
         .flat_map(|s| s.work_runs.iter().rev())
@@ -783,6 +1078,7 @@ pub(crate) fn render_with_legacy(
             (turn, j),
             Related::find(j, &all),
             now,
+            generation_age(turn, j),
             &actions,
             t,
         );
@@ -870,7 +1166,16 @@ pub(crate) fn render_with_legacy(
                 .child(div().flex_1().h(px(1.)).bg(t.border_subtle)),
         );
         for (turn, j) in group {
-            list = list.child(row(locale, &w, turn, j, now, actions.select.clone(), t));
+            list = list.child(row(
+                locale,
+                &w,
+                turn,
+                j,
+                now,
+                generation_age(turn, j),
+                actions.select.clone(),
+                t,
+            ));
         }
     }
     if let Some(legacy) = legacy {

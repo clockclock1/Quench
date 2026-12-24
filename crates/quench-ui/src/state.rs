@@ -481,6 +481,19 @@ pub fn extract_file_target(tool_name: &str, arguments: &Value) -> Option<(String
 /// Prefers the fields that identify the target of the call (`path`, `command`, `pattern`, ...)
 /// and falls back to a compact JSON rendering of the whole object.
 pub fn summarize_arguments(tool_name: &str, arguments: &Value) -> String {
+    if tool_name == "web_search"
+        && let Some(queries) = arguments.get("queries").and_then(Value::as_array)
+    {
+        let joined = queries
+            .iter()
+            .filter_map(Value::as_str)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
     const KEYS: [&str; 6] = ["path", "command", "pattern", "file_path", "query", "url"];
     if let Value::Object(map) = arguments {
         for key in KEYS {
@@ -820,6 +833,9 @@ pub struct AppState {
     /// Selected delegation only within this parent conversation.
     pub(crate) selected_work_run: Option<SessionId>,
     pub(crate) work_runs: std::collections::BTreeMap<TurnId, Vec<quench_core::WorkSnapshot>>,
+    /// Local monotonic receipt of each job's latest distinct transient pulse. Never
+    /// restored from disk or refreshed by unrelated trace revisions.
+    pub(crate) work_generation_seen: std::collections::HashMap<(TurnId, SessionId), (u64, Instant)>,
     todo_min_turn: Option<TurnId>,
     todos_auto_folded: bool,
     /// Latest per-turn snapshot summary `(turn_id, files_changed, insertions, deletions)`.
@@ -879,6 +895,7 @@ impl AppState {
             todo_manual: None,
             selected_work_run: None,
             work_runs: Default::default(),
+            work_generation_seen: Default::default(),
             todo_min_turn: None,
             todos_auto_folded: false,
             latest_snapshot_summary: None,
@@ -1089,13 +1106,43 @@ impl AppState {
 
     fn apply_work(&mut self, turn: TurnId, job: quench_core::WorkSnapshot) {
         let rows = self.work_runs.entry(turn).or_default();
-        if let Some(old) = rows.iter_mut().find(|j| j.id == job.id) {
-            if !old.phase.settled() && job.details.revision >= old.details.revision {
-                *old = job
+        let existing = rows.iter().position(|j| j.id == job.id);
+        if existing.is_some_and(|i| {
+            rows[i].phase.settled() || job.details.revision < rows[i].details.revision
+        }) {
+            return;
+        }
+        let key = (turn, job.id.clone());
+        if job.phase == quench_core::WorkPhase::Running
+            && let Some(pulse) = job.details.generation
+        {
+            let entry = self
+                .work_generation_seen
+                .entry(key)
+                .or_insert((pulse.sequence, Instant::now()));
+            if entry.0 < pulse.sequence {
+                *entry = (pulse.sequence, Instant::now());
             }
+        } else {
+            self.work_generation_seen.remove(&key);
+        }
+        if let Some(i) = existing {
+            rows[i] = job;
         } else {
             rows.push(job);
         }
+    }
+    pub(crate) fn work_generation_age(
+        &self,
+        turn: TurnId,
+        job: &quench_core::WorkSnapshot,
+        now: Instant,
+    ) -> Option<std::time::Duration> {
+        let pulse = job.details.generation?;
+        self.work_generation_seen
+            .get(&(turn, job.id.clone()))
+            .filter(|(seq, _)| *seq == pulse.sequence)
+            .map(|(_, received)| now.saturating_duration_since(*received))
     }
     fn start_todo_turn(&mut self, minimum: Option<TurnId>) {
         // A new prompt owns the next write, not a new empty checklist.
@@ -1428,7 +1475,9 @@ impl AppState {
                     }
                 }
                 SessionRecord::WorkUpdated { turn_id, job, .. } => {
-                    state.apply_work(*turn_id, job.clone())
+                    let mut historical = job.clone();
+                    historical.details.generation = None;
+                    state.apply_work(*turn_id, historical)
                 }
                 SessionRecord::TodosUpdated {
                     turn_id,
@@ -2364,6 +2413,9 @@ impl AppState {
                 self.apply_work(turn_id, job);
                 ReduceEffect::REPAINT
             }
+            // The durable worker monitor transforms its own raw pulse into an
+            // identity-bound WorkUpdated; the main runtime's speed is separate.
+            AgentEvent::GenerationPulse { .. } => ReduceEffect::NONE,
             AgentEvent::TodosUpdated {
                 turn_id,
                 revision,
@@ -5006,6 +5058,13 @@ pub struct WorkbenchState {
     pub file_manager_status: Option<(bool, String)>,
     /// Whether live microphone voice recording is currently active.
     pub voice_recording: bool,
+    pub voice_transcribing: bool,
+    pub voice_deploy_busy: bool,
+    pub voice_deploy_bytes: u64,
+    pub voice_deploy_error: Option<String>,
+    pub voice_remove_confirm: bool,
+    pub voice_test_busy: bool,
+    pub voice_test_result: Option<Result<(), String>>,
     /// Latest live-voice error message, if any.
     pub voice_error: Option<String>,
     /// User-customized ordering of right-hand Work Panel tabs.
@@ -5031,6 +5090,10 @@ pub struct WorkbenchState {
     pub mcp_raw_json_open: bool,
     /// Discovered user & workspace skills for Settings -> Skills.
     pub discovered_skills: Vec<SkillSummary>,
+    /// Generation used to reject stale rendered skill actions.
+    pub skill_catalog_revision: u64,
+    /// At most one preference transaction is pending; UI never toggles optimistically.
+    pub skill_preferences_pending: bool,
     /// Management scope currently displayed by the Skills pane.
     pub skill_scope: quench_core::SkillScope,
     /// Feedback `(ok, message)` after creating/saving a skill.
@@ -5272,6 +5335,13 @@ impl WorkbenchState {
             preview_revision: 0,
             file_manager_status: None,
             voice_recording: false,
+            voice_transcribing: false,
+            voice_deploy_busy: false,
+            voice_deploy_bytes: 0,
+            voice_deploy_error: None,
+            voice_remove_confirm: false,
+            voice_test_busy: false,
+            voice_test_result: None,
             voice_error: None,
             drawer_tab_order: Vec::new(),
             session_drawer_tabs: HashMap::new(),
@@ -5285,6 +5355,8 @@ impl WorkbenchState {
             mcp_test_status: HashMap::new(),
             mcp_raw_json_open: false,
             discovered_skills: Vec::new(),
+            skill_catalog_revision: 0,
+            skill_preferences_pending: false,
             skill_scope: quench_core::SkillScope::Workspace,
             skill_save_feedback: None,
             lightbox_image: None,
@@ -5448,7 +5520,8 @@ impl WorkbenchState {
         text: &str,
         send: impl FnOnce(BridgeCommand) -> bool,
     ) -> bool {
-        if text.trim().is_empty()
+        if self.active_worker_parent().is_some()
+            || text.trim().is_empty()
             || self.execution_save_pending()
             || self.active_session_id.as_ref() != Some(session)
             || self
@@ -5680,10 +5753,18 @@ impl WorkbenchState {
         self.session_meta(self.active_session_id.as_ref()?)
     }
 
+    /// Worker transcripts keep their specialized runtime under the parent.
+    pub(crate) fn active_worker_parent(&self) -> Option<&SessionId> {
+        self.active_meta()?.parent_session_id.as_ref()
+    }
+
     /// Opens the in-place Rewind & Edit confirmation prompt for zero-based user turn `turn`.
     ///
     /// Returns the active [`SessionId`] so the caller can refresh its turn snapshots on the bridge.
     pub fn open_rewind_prompt(&mut self, turn: usize) -> Option<SessionId> {
+        if self.active_worker_parent().is_some() {
+            return None;
+        }
         let session_id = self.active_session_id.clone()?;
         let state = self.states.get(&session_id)?;
         if state.is_busy() {
@@ -6426,12 +6507,16 @@ impl WorkbenchState {
             return ComposerCompletion::None;
         }
         let picker_open = self.model_menu_open || self.mode_menu_open || self.permission_menu_open;
-        if picker_open || busy {
+        if picker_open {
             return ComposerCompletion::None;
         }
-        let slash_rows = matching_slash_commands_for_locale(locale, draft).len();
-        if slash_rows > 0 {
-            return ComposerCompletion::Slash { rows: slash_rows };
+        // Slash commands are idle-only, but @ references also belong to
+        // queued drafts and supplements while a turn is running.
+        if !busy {
+            let slash_rows = matching_slash_commands_for_locale(locale, draft).len();
+            if slash_rows > 0 {
+                return ComposerCompletion::Slash { rows: slash_rows };
+            }
         }
         if self.mention_query.is_some() {
             return ComposerCompletion::Mention {
@@ -6464,6 +6549,22 @@ impl WorkbenchState {
         self.reset_completion_selection();
     }
 
+    /// The keyboard navigation path shared by the desktop input and mounted
+    /// completion tests; selection uses exactly the rendered candidate count.
+    pub(crate) fn move_composer_completion(
+        &mut self,
+        draft: &str,
+        busy: bool,
+        delta: isize,
+    ) -> bool {
+        match self.composer_completion(self.locale, draft, busy) {
+            ComposerCompletion::Slash { rows } => self.move_slash_selection(delta, rows),
+            ComposerCompletion::Mention { .. } => self.move_mention_selection(delta),
+            ComposerCompletion::None => return false,
+        }
+        true
+    }
+
     /// Moves the highlighted `@` mention row by `delta`, wrapping at both ends.
     pub fn move_mention_selection(&mut self, delta: isize) {
         self.mention_selected =
@@ -6483,7 +6584,8 @@ impl WorkbenchState {
 
     /// The `@` path under the highlight, when the popover has rows.
     pub fn selected_mention(&self) -> Option<&MentionCandidate> {
-        self.mention_candidates.get(self.mention_selected)
+        let last = self.mention_row_count().checked_sub(1)?;
+        self.mention_candidates.get(self.mention_selected.min(last))
     }
 
     /// Updates the sidebar project filter query.
@@ -8318,6 +8420,7 @@ impl WorkbenchState {
                             state.apply_work(*turn, job.clone());
                         }
                     }
+                    state.work_generation_seen = live.work_generation_seen.clone();
                 }
                 self.hydrate_session_budget(&mut state, Some(&meta));
                 let activate = self
@@ -8776,10 +8879,30 @@ impl WorkbenchState {
             } => {
                 if workspace == self.active_workspace_path() && scope == self.skill_scope {
                     self.discovered_skills = skills;
+                    self.skill_catalog_revision = self.skill_catalog_revision.wrapping_add(1);
                     WorkbenchEffect::REPAINT
                 } else {
                     WorkbenchEffect::NONE
                 }
+            }
+            BridgeEvent::SkillPreferencesSaved {
+                workspace,
+                scope,
+                revision,
+                disabled,
+                error,
+            } => {
+                self.skill_preferences_pending = false;
+                if let Some(disabled) = disabled {
+                    self.settings.disabled_skills = disabled;
+                }
+                let current =
+                    workspace == self.active_workspace_path() && scope == self.skill_scope;
+                if current && revision == self.skill_catalog_revision {
+                    self.skill_save_feedback = error.map(|message| (false, message));
+                    self.skill_catalog_revision = self.skill_catalog_revision.wrapping_add(1);
+                }
+                WorkbenchEffect::REPAINT
             }
             BridgeEvent::SkillSaved {
                 workspace,
@@ -8977,6 +9100,27 @@ impl WorkbenchState {
             }
             BridgeEvent::RemoteHostProbed { result } => {
                 self.remote_probes.insert(result.host_id.clone(), result);
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceConnectionTestFinished(error) => {
+                if self.voice_test_busy {
+                    self.voice_test_busy = false;
+                    self.voice_test_result = Some(error.map_or(Ok(()), Err));
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceTranscriptionState(active) => {
+                self.voice_transcribing = active;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceDeploymentProgress(bytes) => {
+                self.voice_deploy_bytes = bytes;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceDeploymentFinished { removed: _, error } => {
+                self.voice_deploy_busy = false;
+                self.voice_remove_confirm = false;
+                self.voice_deploy_error = error;
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::VoiceRecordingState { recording, error } => {
@@ -9405,7 +9549,10 @@ impl WorkbenchState {
     }
 
     pub(crate) fn next_queued_command(&mut self, id: &SessionId) -> Option<BridgeCommand> {
-        if self.states.get(id)?.is_busy()
+        if self
+            .session_meta(id)
+            .is_some_and(|meta| meta.parent_session_id.is_some())
+            || self.states.get(id)?.is_busy()
             || self.pending_execution_saves.contains_key(id)
             || self.queued_permission_holds.contains_key(id)
         {
@@ -9422,7 +9569,11 @@ impl WorkbenchState {
         text: &str,
         images: Vec<String>,
     ) -> Option<BridgeCommand> {
-        if self.pending_execution_saves.contains_key(&session_id) {
+        if self
+            .session_meta(&session_id)
+            .is_some_and(|meta| meta.parent_session_id.is_some())
+            || self.pending_execution_saves.contains_key(&session_id)
+        {
             return None;
         }
         let command = self

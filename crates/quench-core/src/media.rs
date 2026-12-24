@@ -350,21 +350,71 @@ pub async fn transcribe_audio_with_config(
     voice: &VoiceConfig,
 ) -> Result<String, CoreError> {
     if voice.use_local_whisper {
-        if voice.local_model_path.trim().is_empty() {
+        if !voice.use_managed_whisper && voice.local_model_path.trim().is_empty() {
             return Err(CoreError::Config(
                 "Set a local Whisper model in Settings > Voice (audio was not uploaded)".into(),
             ));
         }
         return crate::voice::transcribe_with_local_whisper(voice, &audio_bytes).await;
     }
-    if audio_bytes.is_empty() {
-        return Err(CoreError::Config("recorded audio is empty".into()));
+    if profile.kind != crate::ProviderKind::OpenAi {
+        return Err(CoreError::Config(
+            "Choose an OpenAI-compatible speech endpoint in Settings > Voice".into(),
+        ));
     }
-    let client = build_http_client(proxy, Some(Duration::from_secs(60)))
-        .map_err(|e| CoreError::Config(e.to_string()))?;
+    if audio_bytes.is_empty() || audio_bytes.len() > 25 * 1024 * 1024 {
+        return Err(CoreError::Config("Audio is empty or exceeds 25 MiB".into()));
+    }
+    let client = crate::llm::build_http_client_builder(proxy, Some(Duration::from_secs(120)))
+        .map_err(|_| CoreError::Config("Invalid transcription network settings".into()))?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| CoreError::Config("Invalid transcription HTTP client".into()))?;
     let base = profile.api_base.trim().trim_end_matches('/');
-    let url = format!("{base}/audio/transcriptions");
+    let url = if base.ends_with("/audio/transcriptions") {
+        base.to_owned()
+    } else {
+        format!("{base}/audio/transcriptions")
+    };
+    let endpoint = reqwest::Url::parse(&url)
+        .map_err(|_| CoreError::Config("Invalid transcription endpoint URL".into()))?;
+    if (endpoint.scheme() != "https"
+        && !(endpoint.scheme() == "http"
+            && endpoint
+                .host_str()
+                .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "[::1]"))))
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(CoreError::Config("Remote speech endpoints require HTTPS (HTTP only on loopback); use the provider key field".into()));
+    }
 
+    let mime = if audio_bytes.len() >= 12
+        && &audio_bytes[..4] == b"RIFF"
+        && &audio_bytes[8..12] == b"WAVE"
+    {
+        "audio/wav"
+    } else if audio_bytes.starts_with(b"ID3")
+        || audio_bytes
+            .get(..2)
+            .is_some_and(|b| b[0] == 0xff && b[1] & 0xe0 == 0xe0)
+    {
+        "audio/mpeg"
+    } else if audio_bytes.get(4..8) == Some(b"ftyp") {
+        "audio/mp4"
+    } else if audio_bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        "audio/webm"
+    } else if audio_bytes.starts_with(b"OggS") {
+        "audio/ogg"
+    } else if audio_bytes.starts_with(b"fLaC") {
+        "audio/flac"
+    } else {
+        return Err(CoreError::Config(
+            "Unsupported or invalid audio file".into(),
+        ));
+    };
     let model = if voice.stt_model.trim().is_empty() {
         DEFAULT_STT_MODEL
     } else {
@@ -372,7 +422,7 @@ pub async fn transcribe_audio_with_config(
     };
     let file_part = reqwest::multipart::Part::bytes(audio_bytes)
         .file_name(filename.to_string())
-        .mime_str("audio/wav")
+        .mime_str(mime)
         .map_err(|err| CoreError::Config(format!("failed to build audio upload: {err}")))?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", model.to_string())
@@ -389,13 +439,11 @@ pub async fn transcribe_audio_with_config(
     let resp = req
         .send()
         .await
-        .map_err(|err| CoreError::Config(format!("audio transcription request failed: {err}")))?;
+        .map_err(|_| CoreError::Config("Audio transcription connection failed".into()))?;
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         return Err(CoreError::Config(format!(
-            "transcription failed ({status}): {}",
-            body.chars().take(240).collect::<String>()
+            "Transcription failed ({status}); check the endpoint, model and credentials"
         )));
     }
     let payload: Value = resp
@@ -405,8 +453,90 @@ pub async fn transcribe_audio_with_config(
     let text = payload
         .get("text")
         .and_then(Value::as_str)
-        .unwrap_or_default()
+        .ok_or_else(|| {
+            CoreError::Config("Transcription response is missing the text field".into())
+        })?
         .trim()
         .to_string();
     Ok(text)
+}
+
+#[cfg(test)]
+mod voice_wire_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[tokio::test]
+    async fn transcription_uses_configured_endpoint_model_and_wav() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let len = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                })
+                .unwrap();
+            while request.len() < header_end + len {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+            }
+            assert!(headers.starts_with("POST /custom/audio/transcriptions HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer dummy-token")
+            );
+            let body = String::from_utf8_lossy(&request[header_end..]);
+            assert!(body.contains("fixture-stt"));
+            assert!(body.contains("name=\"model\""));
+            assert!(body.contains("audio/wav"));
+            assert!(body.contains("RIFF"));
+            assert!(body.contains("WAVE"));
+            let payload = b"{\"text\":\"fixture transcript\"}";
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",payload.len()).unwrap();
+            stream.write_all(payload).unwrap();
+        });
+        let profile = ProviderProfile {
+            id: "speech".into(),
+            name: "Speech".into(),
+            kind: crate::ProviderKind::OpenAi,
+            api_base: format!("http://{addr}/custom/audio/transcriptions"),
+            model: "unrelated-chat".into(),
+            api_key: "dummy-token".into(),
+            available_models: Vec::new(),
+        };
+        let proxy = NetworkProxyConfig {
+            direct: true,
+            ..Default::default()
+        };
+        let config = VoiceConfig {
+            stt_model: "fixture-stt".into(),
+            ..VoiceConfig::default()
+        };
+        let wav = crate::voice::encode_pcm16_wav(&[0; 160], 16000);
+        let text =
+            transcribe_audio_with_config(&profile, Some(&proxy), wav, "fixture.wav", &config)
+                .await
+                .unwrap();
+        assert_eq!(text, "fixture transcript");
+        server.join().unwrap();
+    }
 }

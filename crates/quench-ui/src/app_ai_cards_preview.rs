@@ -211,8 +211,25 @@ fn card_focus_probe(
     use gpui_kit::{
         KeyDownEvent, Keystroke, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
     };
-    let row = point(px(150.), px(346.));
-    let outside = point(px(18.), px(110.));
+    // Recorded by the option's own no-paint canvas during real native prepaint;
+    // no hard-coded click coordinates that drift when density/layout changes.
+    let row_bounds = q.read(cx).native_probe_rows.clone();
+    let first = *row_bounds
+        .borrow()
+        .get(&(0, 0))
+        .ok_or("missing first option bounds")?;
+    let second = *row_bounds
+        .borrow()
+        .get(&(0, 1))
+        .ok_or("missing second option bounds")?;
+    // The prepaint canvas sits inside the one-pixel border on both sides.
+    if first.origin.y + first.size.height > second.origin.y || first.size.height < px(34.) {
+        return Err(format!(
+            "invalid compact native rows: {first:?}; {second:?}"
+        ));
+    }
+    let row = second.center();
+    let outside = point(first.origin.x - px(8.), first.origin.y - px(10.));
     let mut edges = Vec::new();
     let mut fills = Vec::new();
     let label = if mode == UiThemeMode::PiDark {
@@ -268,20 +285,34 @@ fn card_focus_probe(
         w.draw(cx).clear(cx);
         w.draw(cx).clear(cx);
         let image = w.render_to_image().map_err(|e| e.to_string())?;
-        let scale = image.width() as f32 / 1120.;
+        let scale = image.width() as f32 / f32::from(w.viewport_size().width);
         let at = |x: f32, y: f32| {
             image
                 .get_pixel((x * scale).round() as u32, (y * scale).round() as u32)
                 .0
         };
-        // In this fixed-size gallery, x=57 is the left edge, x=61 the fill of each row.
-        let contrast = |y| {
-            let a = at(57., y);
-            let b = at(61., y);
-            (0..3).map(|k| a[k].abs_diff(b[k]) as u16).sum::<u16>()
+        // Sample a small strip straddling the actual left border (canvas may be
+        // positioned just inside the reserved one-pixel border).
+        let contrast = |b: Bounds<gpui_kit::Pixels>| {
+            let x = f32::from(b.origin.x);
+            let y = f32::from(b.center().y);
+            let fill = at(x + 5., y);
+            [-1., 0., 1.]
+                .into_iter()
+                .map(|dx| {
+                    let edge = at(x + dx, y);
+                    (0..3)
+                        .map(|k| edge[k].abs_diff(fill[k]) as u16)
+                        .sum::<u16>()
+                })
+                .max()
+                .unwrap_or(0)
         };
-        edges.push((contrast(296.), contrast(346.)));
-        fills.push(at(65., 346.));
+        edges.push((contrast(first), contrast(second)));
+        fills.push(at(
+            f32::from(second.origin.x) + 5.,
+            f32::from(second.center().y),
+        ));
         if matches!(stage, "hover" | "keyboard" | "selected") {
             image
                 .save(output.join(format!("option-{label}-{stage}.png")))
@@ -297,11 +328,11 @@ fn card_focus_probe(
         return Err("native click did not select exactly the second option".into());
     }
     eprintln!("{label}: option-edge distances {edges:?} fills {fills:?}");
-    if !edges
+    if edges
         .iter()
         .enumerate()
-        .all(|(i, (a, b))| i == 4 || (*a < 28 && *b < 28))
-        || edges[4].0 < 48
+        .any(|(i, (a, b))| i != 4 && (*a >= 28 || *b >= 28))
+        || edges[4].0 < edges[3].0.saturating_add(25)
         || fills[0] == fills[1]
     {
         return Err(format!(

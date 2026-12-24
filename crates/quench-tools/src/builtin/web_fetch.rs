@@ -28,11 +28,18 @@ pub const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WEB_FETCH_MAX_REDIRECTS: usize = 5;
 /// Public text reader respecting system routing and per-origin approvals.
 pub struct WebFetchTool;
-struct ExplicitDirectWebFetchTool;
+struct RoutedWebFetchTool(fetch_policy::RoutePolicy);
 impl WebFetchTool {
     /// Use only when the user explicitly selected Direct in application network settings.
     pub fn with_direct_route() -> impl Tool {
-        ExplicitDirectWebFetchTool
+        RoutedWebFetchTool(fetch_policy::RoutePolicy::Direct)
+    }
+
+    /// Honor a configured proxy without authorizing remote DNS or a direct fallback.
+    pub fn with_proxy_route(proxy: &str, no_proxy: &str) -> Result<impl Tool, ToolError> {
+        Ok(RoutedWebFetchTool(fetch_policy::custom_route(
+            proxy, no_proxy,
+        )?))
     }
 }
 /// Validate the URL before DNS resolution. Actual connections also check resolved addresses.
@@ -478,12 +485,29 @@ fn redirect_limit(preparation: &ToolPreparation) -> usize {
         _ => 0,
     }
 }
+// Decode only the fixed, internally generated network error envelope. External
+// content never becomes an internal route error.
+fn route_failure_output(err: ToolError) -> Result<ToolOutput, ToolError> {
+    if let ToolError::Execution(message) = &err {
+        if let Some(data) = message.strip_prefix("Public reader failed.\n") {
+            if let Ok(meta) = serde_json::from_str::<Value>(data) {
+                return Ok(ToolOutput {
+                    content: message.clone(),
+                    is_error: true,
+                    metadata: Some(meta),
+                });
+            }
+        }
+    }
+    Err(err)
+}
+
 #[async_trait]
 impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Read one public HTTP(S) URL as untrusted text. No browser, scripts, credentials, cookies or binary document conversion. Only same-origin redirects are followed. Cross-origin targets require a separate approval.".into(),
+            description: "Read one public HTTP(S) URL as untrusted text. No browser, scripts, credentials, cookies or binary document conversion. Only same-origin redirects are followed. Cross-origin targets require a separate approval. Uses validated public IP addresses; if the configured network route cannot be safely used, no direct fallback is attempted.".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -519,14 +543,15 @@ impl Tool for WebFetchTool {
             &ctx.cancel,
             WEB_FETCH_TIMEOUT,
             redirect_limit(&preparation),
-            |url| fetch_policy::public_get(url, false),
+            |url| fetch_policy::public_get(url, fetch_policy::RoutePolicy::System),
         )
         .await
+        .or_else(route_failure_output)
     }
 }
 
 #[async_trait]
-impl Tool for ExplicitDirectWebFetchTool {
+impl Tool for RoutedWebFetchTool {
     fn spec(&self) -> ToolSpec {
         WebFetchTool.spec()
     }
@@ -549,9 +574,10 @@ impl Tool for ExplicitDirectWebFetchTool {
             &ctx.cancel,
             WEB_FETCH_TIMEOUT,
             redirect_limit(&preparation),
-            |url| fetch_policy::public_get(url, true),
+            |url| fetch_policy::public_get(url, self.0.clone()),
         )
         .await
+        .or_else(route_failure_output)
     }
 }
 
@@ -563,6 +589,171 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    // Synthetic trusted proxy never contacts an external destination. It accepts a
+    // numeric CONNECT and records the two HTTP hops with no real network settings.
+    async fn read_fixture_headers(peer: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 16384);
+            bytes.push(peer.read_u8().await.unwrap());
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_proxy_pins_address_preserves_host_and_keeps_credentials_on_proxy_hop() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let connect = read_fixture_headers(&mut peer).await;
+            assert!(connect.starts_with("CONNECT 8.8.8.8:80 HTTP/1.1\r\nHost: 8.8.8.8:80\r\n"));
+            assert!(connect.contains("Proxy-Authorization: Basic dTpw"));
+            peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let request = read_fixture_headers(&mut peer).await;
+            assert!(request.starts_with("GET /article?x=1 HTTP/1.1\r\n"));
+            assert!(request.to_ascii_lowercase().contains("host: 8.8.8.8\r\n"));
+            assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nfixture text").await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let tool = WebFetchTool::with_proxy_route(&format!("http://u:p@{addr}"), "").unwrap();
+        let args = json!({"url":"http://8.8.8.8/article?x=1"});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        assert!(matches!(
+            prep,
+            ToolPreparation::NeedsExecutionApproval { .. }
+        ));
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("fixture text"));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_requests_checked_numeric_ip_without_proxy_dns() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            let mut hello = [0; 3];
+            peer.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 1, 0]);
+            peer.write_all(&[5, 0]).await.unwrap();
+            let mut connect = [0; 10];
+            peer.read_exact(&mut connect).await.unwrap();
+            assert_eq!(connect, [5, 1, 0, 1, 8, 8, 8, 8, 0, 80]);
+            peer.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let request = read_fixture_headers(&mut peer).await;
+            assert!(request.starts_with("GET /article HTTP/1.1\r\n"));
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nfixture text").await.unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let tool = WebFetchTool::with_proxy_route(&format!("socks5://{addr}"), "").unwrap();
+        let args = json!({"url":"http://8.8.8.8/article"});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("fixture text"));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_closes_stalled_pinned_proxy_transport() {
+        let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        let cancel = ctx.cancel.clone();
+        let fixture = tokio::spawn(async move {
+            let (mut peer, _) = server.accept().await.unwrap();
+            assert!(
+                read_fixture_headers(&mut peer)
+                    .await
+                    .starts_with("CONNECT 8.8.8.8:80 ")
+            );
+            peer.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = read_fixture_headers(&mut peer).await;
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
+            // Give the client time to receive headers and enter its body-read.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+            let mut byte = [0; 1];
+            match tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {}
+                other => panic!("cancel did not close proxy stream: {other:?}"),
+            }
+        });
+        let tool = WebFetchTool::with_proxy_route(&format!("http://{addr}"), "").unwrap();
+        let args = json!({"url":"http://8.8.8.8/"});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        assert!(matches!(
+            tool.execute(args, prep, &ctx).await,
+            Err(ToolError::Cancelled)
+        ));
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_failures_and_redirects_never_attempt_a_new_or_private_destination() {
+        for (reply, expected) in [
+            (
+                "HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+                "web_fetch_proxy_auth",
+            ),
+            ("HTTP/1.1 403 Forbidden\r\n\r\n", "web_fetch_proxy_refused"),
+            (
+                "HTTP/1.1 200 Connection Established\r\n\r\n",
+                "public Internet addresses",
+            ),
+        ] {
+            let server = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let fixture = tokio::spawn(async move {
+                let (mut peer, _) = server.accept().await.unwrap();
+                assert!(
+                    read_fixture_headers(&mut peer)
+                        .await
+                        .starts_with("CONNECT 8.8.8.8:80 ")
+                );
+                peer.write_all(reply.as_bytes()).await.unwrap();
+                if reply.contains("200 Connection") {
+                    let _ = read_fixture_headers(&mut peer).await;
+                    peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), server.accept())
+                        .await
+                        .is_err()
+                );
+            });
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = context(dir.path());
+            let tool = WebFetchTool::with_proxy_route(&format!("http://{addr}"), "").unwrap();
+            let args = json!({"url":"http://8.8.8.8/"});
+            let prep = tool.prepare(&args, &ctx).await.unwrap();
+            let result = tool.execute(args, prep, &ctx).await;
+            let message = match result {
+                Ok(out) => {
+                    assert!(out.is_error);
+                    out.content
+                }
+                Err(e) => e.to_string(),
+            };
+            assert!(message.contains(expected), "{message}");
+            fixture.await.unwrap();
+        }
+        assert!(WebFetchTool::with_proxy_route("socks5h://127.0.0.1:1080", "").is_err());
+    }
+
     async fn bounded<F, Fut>(
         url: Url,
         max: usize,

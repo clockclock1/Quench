@@ -21,9 +21,8 @@ use crate::i18n::{self, Locale, TextKey};
 use crate::icons::Icons;
 use crate::state::{DiffLine, DiffLineKind, parse_unified_diff};
 use crate::theme::{
-    APPROVAL_ACCENT_BAR_WIDTH, APPROVAL_MAX_BODY_HEIGHT, CARD_RADIUS, CONTENT_MAX_WIDTH,
-    CONTENT_PX, ITEM_RADIUS, MONO_LINE_HEIGHT_REMS, TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens,
-    text_view_style,
+    APPROVAL_ACCENT_BAR_WIDTH, APPROVAL_MAX_BODY_HEIGHT, CARD_RADIUS, ITEM_RADIUS,
+    MONO_LINE_HEIGHT_REMS, TEXT_MONO_PX, TEXT_SMALL_PX, ThemeTokens, text_view_style,
 };
 
 /// Longest diff rendered before the list is truncated for display.
@@ -220,6 +219,9 @@ fn browser_destination<'a>(
 
     // The browser tool creates this summary after normalization and validation.
     // Don't show the raw model input as if it were the effective destination.
+    let summary = summary
+        .strip_prefix(quench_core::BROWSER_ROUTE_REVIEW_PREFIX)
+        .unwrap_or(summary);
     summary.strip_prefix("Navigate browser to ").filter(|url| {
         (url.starts_with("http://") || url.starts_with("https://"))
             && !url.chars().any(char::is_whitespace)
@@ -243,6 +245,36 @@ pub(crate) fn render(
 ) -> impl IntoElement {
     let rich_style = text_view_style(tokens, gpui_theme);
     let interactive = frame.interactive;
+    let browser_route_review = matches!(&request.kind, ApprovalKind::ToolExecution {tool_name,summary,..} if tool_name=="browser_navigate" && summary.starts_with(quench_core::BROWSER_ROUTE_REVIEW_PREFIX));
+    let browser_route_warning = match locale {
+        Locale::ZhCn => {
+            "浏览器使用独立的网络线路，可能不同于当前读取器的代理设置。请确认目标和线路；仅本次导航授权。"
+        }
+        Locale::ZhTw => {
+            "瀏覽器使用獨立網路線路，可能與目前讀取器的代理設定不同。請確認目標與線路；僅授權本次導覽。"
+        }
+        Locale::Ja => {
+            "ブラウザーは読取ツールと異なるネットワーク経路を使う場合があります。宛先と経路を確認してください。この許可は今回だけです。"
+        }
+        Locale::Ko => {
+            "브라우저 경로는 리더의 프록시 설정과 다를 수 있습니다. 대상과 경로를 확인하세요. 이번 탐색에만 허용합니다."
+        }
+        Locale::De => {
+            "Der Browser nutzt eine eigene Route, die vom Reader-Proxy abweichen kann. Ziel und Route prüfen; nur einmalige Freigabe."
+        }
+        Locale::Es => {
+            "El navegador usa su propia ruta, que puede diferir del proxy del lector. Confirma el destino y la ruta; permiso solo una vez."
+        }
+        Locale::Fr => {
+            "Le navigateur utilise sa propre route, qui peut différer du proxy du lecteur. Vérifiez la destination et la route ; accord unique."
+        }
+        Locale::PtBr => {
+            "O navegador usa rota própria, que pode diferir do proxy do leitor. Confira destino e rota; autorização apenas uma vez."
+        }
+        Locale::En => {
+            "The browser uses its own network route, which may differ from the reader proxy settings. Review the destination and route; this approval is for this navigation only."
+        }
+    };
 
     let (action_kind_label, header_detail, counts_badge, open_target, body) = match &request.kind {
         ApprovalKind::RecoveredToolBatch { proposals } => {
@@ -403,6 +435,18 @@ pub(crate) fn render(
                         .p(px(10.0))
                         .rounded(px(ITEM_RADIUS))
                         .bg(tokens.diff_surface)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .children(browser_route_review.then(|| {
+                            div()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.status_approval)
+                                .debug_selector(|| "approval-browser-route-warning".into())
+                                .child(browser_route_warning)
+                        }))
                         .child(
                             Label::new(SharedString::from(destination.to_owned()))
                                 .id("approval-destination-value")
@@ -672,10 +716,11 @@ pub(crate) fn render(
                                         .keyboard_focus_ring(),
                                 )
                                 .when(
-                                    !matches!(
-                                        &request.kind,
-                                        ApprovalKind::RecoveredToolBatch { .. }
-                                    ),
+                                    !browser_route_review
+                                        && !matches!(
+                                            &request.kind,
+                                            ApprovalKind::RecoveredToolBatch { .. }
+                                        ),
                                     |el| {
                                         el.child(
                                             super::controls::form_action(
@@ -728,13 +773,7 @@ pub(crate) fn render(
             .bottom_0()
             .left_0(),
         )
-        .child(
-            div()
-                .w_full()
-                .max_w(px(CONTENT_MAX_WIDTH))
-                .px(px(CONTENT_PX))
-                .child(card),
-        );
+        .child(super::composer_lane(tokens).child(super::composer_column(tokens).child(card)));
     let outer = div()
         .flex_none()
         .flex()
@@ -769,14 +808,26 @@ mod recovered_batch_window_tests {
         mode: crate::state::UiThemeMode,
         input: Entity<InputState>,
         once: Rc<Cell<usize>>,
+        route_review: bool,
     }
     impl Render for Scene {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let req = ApprovalRequest {
                 turn_id: 1,
                 call_id: "recovered-call".into(),
-                kind: ApprovalKind::RecoveredToolBatch {
-                    proposals: serde_json::json!([{"name":"read_file","arguments":{"path":"literal.md"}}]),
+                kind: if self.route_review {
+                    ApprovalKind::ToolExecution {
+                        tool_name: "browser_navigate".into(),
+                        summary: format!(
+                            "{}Navigate browser to https://fixture.example.org/source",
+                            quench_core::BROWSER_ROUTE_REVIEW_PREFIX
+                        ),
+                        arguments: serde_json::json!({"url":"https://fixture.example.org/source"}),
+                    }
+                } else {
+                    ApprovalKind::RecoveredToolBatch {
+                        proposals: serde_json::json!([{"name":"read_file","arguments":{"path":"literal.md"}}]),
+                    }
                 },
             };
             let session = quench_core::SessionId::new("fixture").unwrap();
@@ -817,6 +868,7 @@ mod recovered_batch_window_tests {
                     once,
                     width,
                     mode,
+                    route_review: false,
                 });
                 gpui_kit::base::Root::new(v, w, cx)
             });
@@ -850,6 +902,29 @@ mod recovered_batch_window_tests {
                 ..
             })
         ));
+    }
+    #[gpui_kit::test]
+    fn browser_route_review_warns_and_only_approves_once(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let clicks = Rc::new(Cell::new(0));
+        let once = clicks.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            let input = cx.new(|cx| InputState::new(w, cx));
+            let view = cx.new(|_| Scene {
+                input,
+                once,
+                width: 400.,
+                mode: crate::state::UiThemeMode::PiDark,
+                route_review: true,
+            });
+            gpui_kit::base::Root::new(view, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("approval-browser-route-warning").is_some());
+        assert!(v.debug_bounds("approval-session").is_none());
+        let hit = v.debug_bounds("approval-once").unwrap().center();
+        v.simulate_click(hit, Default::default());
+        assert_eq!(clicks.get(), 1);
     }
 }
 

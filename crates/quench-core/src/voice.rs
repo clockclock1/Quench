@@ -13,6 +13,8 @@ use tokio::process::Command;
 
 use crate::error::CoreError;
 
+pub mod managed;
+
 /// Default OpenAI-compatible speech-to-text model name.
 pub const DEFAULT_STT_MODEL: &str = "whisper-1";
 /// Subdirectory under `<data_root>` where local whisper.cpp models are stored.
@@ -36,6 +38,9 @@ pub struct VoiceConfig {
     /// When `true`, prefer local `whisper-cli` / `whisper.cpp` over remote API.
     #[serde(default)]
     pub use_local_whisper: bool,
+    /// Use the app-managed pinned runtime/model, leaving manual paths untouched.
+    #[serde(default)]
+    pub use_managed_whisper: bool,
     /// Path to local `whisper-cli` executable (defaults to `whisper-cli` on `PATH`).
     #[serde(default)]
     pub local_whisper_bin: String,
@@ -56,6 +61,7 @@ impl Default for VoiceConfig {
             stt_model: default_stt_model(),
             language: String::new(),
             use_local_whisper: false,
+            use_managed_whisper: false,
             local_whisper_bin: String::new(),
             local_model_path: String::new(),
         }
@@ -147,6 +153,7 @@ pub fn pcm16_rms_level(samples: &[i16]) -> f32 {
 /// Active live-microphone recording session.
 pub struct LiveVoiceRecorder {
     temp_wav: PathBuf,
+    _temp_dir: tempfile::TempDir,
     #[cfg(not(windows))]
     child: Option<std::process::Child>,
 }
@@ -184,24 +191,36 @@ mod win_mci {
 impl LiveVoiceRecorder {
     /// Starts capturing live microphone audio into a temporary WAV file.
     pub fn start() -> Result<Self, CoreError> {
-        let stamp = crate::scheduler::now_epoch_ms();
-        let temp_wav = std::env::temp_dir().join(format!("quench-voice-{stamp}.wav"));
+        let temp_dir = tempfile::tempdir()
+            .map_err(|_| CoreError::Config("Cannot allocate private audio directory".into()))?;
+        let temp_wav = temp_dir.path().join("voice.wav");
 
         #[cfg(windows)]
         {
             let _ = win_mci::send("close quenchmic");
             win_mci::send("open new type waveaudio alias quenchmic").map_err(CoreError::Config)?;
-            let _ = win_mci::send(
+            if let Err(err) = win_mci::send(
                 "set quenchmic time format ms bitspersample 16 channels 1 samplespersec 16000",
-            );
-            win_mci::send("record quenchmic").map_err(CoreError::Config)?;
-            Ok(Self { temp_wav })
+            ) {
+                let _ = win_mci::send("close quenchmic");
+                return Err(CoreError::Config(err));
+            }
+            if let Err(err) = win_mci::send("record quenchmic") {
+                let _ = win_mci::send("close quenchmic");
+                return Err(CoreError::Config(err));
+            }
+            Ok(Self {
+                temp_wav,
+                _temp_dir: temp_dir,
+            })
         }
 
         #[cfg(not(windows))]
         {
             let child = std::process::Command::new("arecord")
-                .args(["-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav"])
+                .args([
+                    "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "wav", "-d", "300",
+                ])
                 .arg(&temp_wav)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -210,6 +229,7 @@ impl LiveVoiceRecorder {
                     std::process::Command::new("rec")
                         .args(["-q", "-r", "16000", "-c", "1", "-b", "16"])
                         .arg(&temp_wav)
+                        .args(["trim", "0", "300"])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .spawn()
@@ -221,6 +241,7 @@ impl LiveVoiceRecorder {
                 })?;
             Ok(Self {
                 temp_wav,
+                _temp_dir: temp_dir,
                 child: Some(child),
             })
         }
@@ -246,6 +267,11 @@ impl LiveVoiceRecorder {
             }
         }
 
+        if std::fs::metadata(&self.temp_wav).map_or(true, |m| m.len() > 25 * 1024 * 1024) {
+            return Err(CoreError::Config(
+                "Audio is missing or exceeds 25 MiB".into(),
+            ));
+        }
         let bytes = std::fs::read(&self.temp_wav).map_err(|e| {
             CoreError::Config(format!(
                 "failed to read recorded audio `{}`: {e}",
@@ -279,22 +305,39 @@ pub async fn transcribe_with_local_whisper(
     config: &VoiceConfig,
     wav_bytes: &[u8],
 ) -> Result<String, CoreError> {
-    if wav_bytes.is_empty() {
-        return Err(CoreError::Config("recorded audio is empty".into()));
+    if wav_bytes.len() < 44
+        || wav_bytes.len() > 25 * 1024 * 1024
+        || &wav_bytes[..4] != b"RIFF"
+        || &wav_bytes[8..12] != b"WAVE"
+    {
+        return Err(CoreError::Config(
+            "Local Whisper requires a valid WAV file of at most 25 MiB".into(),
+        ));
     }
-    let model = config.local_model_path.trim();
+    let managed = if config.use_managed_whisper {
+        Some(managed::paths(&crate::paths::data_root()?)?)
+    } else {
+        None
+    };
+    let model = managed
+        .as_ref()
+        .map(|(_, model)| model.as_os_str())
+        .unwrap_or_else(|| std::ffi::OsStr::new(config.local_model_path.trim()));
     if model.is_empty() {
         return Err(CoreError::Config(
             "local whisper model path is not configured".into(),
         ));
     }
-    let bin = if config.local_whisper_bin.trim().is_empty() {
-        "whisper-cli"
+    let bin = if let Some((bin, _)) = managed.as_ref() {
+        bin.as_os_str()
+    } else if config.local_whisper_bin.trim().is_empty() {
+        std::ffi::OsStr::new("whisper-cli")
     } else {
-        config.local_whisper_bin.trim()
+        std::ffi::OsStr::new(config.local_whisper_bin.trim())
     };
-    let stamp = crate::scheduler::now_epoch_ms();
-    let wav_path = std::env::temp_dir().join(format!("quench-local-stt-{stamp}.wav"));
+    let temp_dir = tempfile::tempdir()
+        .map_err(|_| CoreError::Config("Cannot allocate private audio directory".into()))?;
+    let wav_path = temp_dir.path().join("audio.wav");
     std::fs::write(&wav_path, wav_bytes)
         .map_err(|e| CoreError::Config(format!("failed to write temp wav: {e}")))?;
 
@@ -305,10 +348,14 @@ pub async fn transcribe_with_local_whisper(
         .arg("-f")
         .arg(&wav_path)
         .arg("--no-timestamps");
-    if !config.language.trim().is_empty() {
-        cmd.arg("-l").arg(config.language.trim());
-    }
-    let res = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await;
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.arg("-l").arg(if config.language.trim().is_empty() {
+        "auto"
+    } else {
+        config.language.trim()
+    });
+    let res = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
     let _ = std::fs::remove_file(&wav_path);
 
     match res {
@@ -319,9 +366,11 @@ pub async fn transcribe_with_local_whisper(
             "local whisper failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))),
-        Ok(Err(e)) => Err(CoreError::Config(format!("failed to launch `{bin}`: {e}"))),
+        Ok(Err(_)) => Err(CoreError::Config(
+            "failed to launch local Whisper runtime".into(),
+        )),
         Err(_) => Err(CoreError::Config(
-            "local whisper transcription timed out after 60s".into(),
+            "local whisper transcription timed out after 180s".into(),
         )),
     }
 }
@@ -342,6 +391,37 @@ mod tests {
         let rms = pcm16_rms_level(&samples);
         assert!(rms > 0.4 && rms < 0.5, "unexpected rms: {rms}");
         assert_eq!(pcm16_rms_level(&[]), 0.0);
+    }
+
+    #[tokio::test]
+    async fn local_whisper_fixture_returns_text_without_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("fixture.bin");
+        std::fs::write(&model, b"fixture model").unwrap();
+        #[cfg(windows)]
+        let bin = dir.path().join("fixture.cmd");
+        #[cfg(unix)]
+        let bin = dir.path().join("fixture.sh");
+        #[cfg(windows)]
+        std::fs::write(&bin, b"@echo off\r\necho fixture transcription\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&bin, b"#!/bin/sh\nprintf 'fixture transcription\\n'\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = VoiceConfig {
+            use_local_whisper: true,
+            local_whisper_bin: bin.to_string_lossy().into_owned(),
+            local_model_path: model.to_string_lossy().into_owned(),
+            ..VoiceConfig::default()
+        };
+        assert_eq!(
+            transcribe_with_local_whisper(&cfg, &encode_pcm16_wav(&[0; 160], 16000))
+                .await
+                .unwrap(),
+            "fixture transcription"
+        );
     }
 
     #[test]

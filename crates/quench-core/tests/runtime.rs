@@ -245,6 +245,8 @@ fn tool_call_response(call: ToolCall) -> Vec<LlmStreamEvent> {
 
 #[path = "fixtures/parallel_dispatch.rs"]
 mod parallel_dispatch;
+#[path = "fixtures/web_recovery.rs"]
+mod web_recovery;
 
 fn write_file_call(arguments: serde_json::Value) -> ToolCall {
     ToolCall::new("call_write", "write_file", arguments.to_string())

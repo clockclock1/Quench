@@ -119,6 +119,9 @@ fn add(dst: &mut Option<u64>, value: Option<u64>) {
 }
 
 impl TurnMetrics {
+    pub(crate) fn request_pending(&self) -> bool {
+        self.request_pending
+    }
     pub(crate) fn advance(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
