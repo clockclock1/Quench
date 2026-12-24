@@ -310,6 +310,29 @@ fn has_action_hint(request: &Value) -> bool {
         })
 }
 
+// The subprocesses probe PowerShell separately. A slow version probe can change
+// only the dialect note (known PowerShell 7 vs conservatively unknown version).
+// Normalize precisely these two notes, retaining every other field and schema.
+fn comparable_advisory_tools(request: &Value) -> Value {
+    let mut tools = request["tools"].clone();
+    for tool in tools.as_array_mut().unwrap() {
+        let function = &mut tool["function"];
+        if function["name"] == "run_command" {
+            let description = function["description"].as_str().unwrap();
+            function["description"] = json!(description
+                .replace(
+                    "PowerShell: Get-Location; use $env:NAME, not %NAME% or shell export.",
+                    "[PowerShell dialect note]"
+                )
+                .replace(
+                    "PowerShell: Get-Location; use $env:NAME. Do not assume &&/||; use if ($?) for conditional chaining.",
+                    "[PowerShell dialect note]"
+                ));
+        }
+    }
+    tools
+}
+
 #[test]
 fn action_advisory_wire_is_off_by_default_and_stable_only_at_first_read_frontier() {
     let root = tempfile::tempdir().unwrap();
@@ -337,7 +360,10 @@ fn action_advisory_wire_is_off_by_default_and_stable_only_at_first_read_frontier
                 .is_some_and(|text| text.contains("Current-step recovery attempt"))
     }));
     for (left, right) in control.iter().zip(&on) {
-        assert_eq!(left["tools"], right["tools"]);
+        assert_eq!(
+            comparable_advisory_tools(left),
+            comparable_advisory_tools(right)
+        );
         assert_eq!(right["tool_choice"], "auto");
         assert!(right.get("reasoning_effort").is_none());
         assert!(right.get("max_tokens").is_none());

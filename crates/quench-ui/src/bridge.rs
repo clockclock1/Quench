@@ -2829,10 +2829,10 @@ impl Worker {
         }
         // An Option alone is not liveness. Dispose a stopped same-owner worker
         // and invalidate late events before starting a replacement.
-        if let Some(host) = self.browser.take() {
+        if self.browser.is_some() {
             self.host_epoch
                 .store(0, std::sync::atomic::Ordering::Release);
-            drop(host);
+            self.browser = None;
             self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
         }
         self.browser_materialized.clear();
@@ -3099,10 +3099,10 @@ impl Worker {
         if last {
             // The UI keeps a blank backing ID, not a visible phantom page.
             // Do not keep an empty native host with a destroyed active HWND.
-            if let Some(host) = self.browser.take() {
+            if self.browser.is_some() {
                 self.host_epoch
                     .store(0, std::sync::atomic::Ordering::Release);
-                drop(host);
+                self.browser = None;
             }
             self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
         } else if let Some(host) = &self.browser {
