@@ -690,7 +690,14 @@ fn chinese_mcp_lookup_preserves_auto_session_permissions_after_protocol_repair()
         b.shutdown();
         script.stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
-        assert_eq!(retries, usize::from(script.repair), "{case:?}");
+        // A persistently unknown tool exhausts both bounded repair attempts.
+        // No invalid batch is allowed to dispatch its valid-looking sibling.
+        let expected_retries = if case == Scenario::UnknownRepair {
+            2
+        } else {
+            usize::from(script.repair)
+        };
+        assert_eq!(retries, expected_retries, "{case:?}");
         let wire = script.wire.lock().unwrap();
         match case {
             Scenario::AskRepair | Scenario::EditsRepair => {

@@ -150,6 +150,95 @@ async fn all_four_protocols_preserve_managed_gateway_interruption_and_use_one_co
     }
 }
 #[tokio::test]
+async fn output_limit_without_a_tool_batch_allows_recovery_across_providers() {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::GoogleGemini,
+        ProviderKind::OpenAiResponses,
+    ] {
+        let limited = match kind {
+            ProviderKind::OpenAi => {
+                sse(
+                    json!({"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":8}}),
+                ) + "data: [DONE]\n\n"
+            }
+            ProviderKind::Anthropic => {
+                sse(
+                    json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}),
+                ) + &sse(json!({"type":"message_stop"}))
+            }
+            ProviderKind::GoogleGemini => sse(
+                json!({"candidates":[{"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":8}}),
+            ),
+            ProviderKind::OpenAiResponses => sse(
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[],"usage":{"input_tokens":10,"output_tokens":8}}}),
+            ),
+        };
+        let (hits, events) = run(kind, vec![(200, limited), (200, ok(kind))]).await;
+        assert_eq!(hits, 2, "{kind:?}: {events:?}");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "ok")
+            ),
+            "{kind:?}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolCallRequested { .. })),
+            "{kind:?}: truncated stream dispatched a tool"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_output_limit_with_buffered_tool_fragments_recovers_without_dispatch() {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::Anthropic,
+        ProviderKind::GoogleGemini,
+        ProviderKind::OpenAiResponses,
+    ] {
+        let limited = match kind {
+            ProviderKind::OpenAi => {
+                sse(
+                    json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"write_file","arguments":"{"}}]},"finish_reason":"length"}]}),
+                ) + "data: [DONE]\n\n"
+            }
+            ProviderKind::Anthropic => {
+                sse(
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_a","name":"write_file","input":{}}}),
+                ) + &sse(
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+                ) + &sse(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}))
+                    + &sse(json!({"type":"message_stop"}))
+            }
+            ProviderKind::GoogleGemini => sse(
+                json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"write_file","args":{"path":"should-not-exist","content":"bad"}}}]},"finishReason":"MAX_TOKENS"}]}),
+            ),
+            ProviderKind::OpenAiResponses => sse(
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"call_a","name":"write_file","arguments":"{","status":"incomplete"}]}}),
+            ),
+        };
+        let (hits, events) = run(kind, vec![(200, limited), (200, ok(kind))]).await;
+        assert_eq!(hits, 2, "{kind:?}: {events:?}");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "ok")
+            ),
+            "{kind:?}: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolCallRequested { .. })),
+            "{kind:?}: cap-limited batch dispatched a tool"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cutoff_does_not_complete_or_dispatch_a_buffered_tool_then_allows_safe_retry() {
     let partial = sse(
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"write_file","arguments":"{\"path\":\"bad\",\"content\":\"should not run\"}"}}]}}]}),

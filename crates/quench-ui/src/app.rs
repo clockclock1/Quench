@@ -24,6 +24,13 @@ mod ask_card;
 #[path = "app_conversation_width_preview.rs"]
 mod conversation_width_preview;
 
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_browser_diagnostic_probe.rs"]
+mod browser_diagnostic_probe;
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_drawer_resize_probe.rs"]
+mod drawer_resize_probe;
+
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -817,6 +824,7 @@ pub struct QuenchApp {
     highlight_epoch: u64,
     /// Active drag-to-resize boundary, if the user is dragging the sidebar or right drawer edge.
     dragging_pane: Option<ResizePane>,
+    drawer_grab_inset: f32,
     /// Transient bottom-right feedback toast (`(serial, message)`).
     toast: Option<(u64, SharedString)>,
     toast_serial: u64,
@@ -832,33 +840,47 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build::<true>(config, owns_data_directory, browser_archive, window, cx)
+    }
+
+    // The native UI regression test mounts this exact window without starting a runtime,
+    // inspecting existing sessions, installing a tray icon, or persisting window state.
+    fn build<const DESKTOP_IO: bool>(
+        config: AgentConfig,
+        owns_data_directory: bool,
+        browser_archive: crate::browser_workspace::Archive,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
         workbench.browser_archive = browser_archive;
         workbench.active_context_window_tokens = config.effective_context_window_tokens();
         apply_to_gpui(workbench.theme_mode, cx);
-        let desktop_root = quench_core::data_root().ok();
-        let (bridge, events, startup_error) = match TokioAgentBridge::start(config.clone()) {
-            Ok((bridge, events)) => {
-                if let Err(error) = bridge.send(BridgeCommand::LoadSettings) {
-                    tracing::warn!(%error, "failed to request the settings");
+        let desktop_root = DESKTOP_IO.then(|| quench_core::data_root().ok()).flatten();
+        let (bridge, events, startup_error) =
+            match DESKTOP_IO.then(|| TokioAgentBridge::start(config.clone())) {
+                None => (None, None, None),
+                Some(Ok((bridge, events))) => {
+                    if let Err(error) = bridge.send(BridgeCommand::LoadSettings) {
+                        tracing::warn!(%error, "failed to request the settings");
+                    }
+                    if let Err(error) = bridge.send(BridgeCommand::LoadProjects) {
+                        tracing::warn!(%error, "failed to request projects");
+                    }
+                    let load_sessions = BridgeCommand::LoadDesktopSessions {
+                        marker_root: desktop_root.clone(),
+                        prune: owns_data_directory,
+                    };
+                    if let Err(error) = bridge.send(load_sessions) {
+                        tracing::warn!(%error, "failed to request the session list");
+                    }
+                    (Some(bridge), Some(events), None)
                 }
-                if let Err(error) = bridge.send(BridgeCommand::LoadProjects) {
-                    tracing::warn!(%error, "failed to request projects");
+                Some(Err(error)) => {
+                    let message = format!("failed to start the agent runtime: {error}");
+                    (None, None, Some(message))
                 }
-                let load_sessions = BridgeCommand::LoadDesktopSessions {
-                    marker_root: desktop_root.clone(),
-                    prune: owns_data_directory,
-                };
-                if let Err(error) = bridge.send(load_sessions) {
-                    tracing::warn!(%error, "failed to request the session list");
-                }
-                (Some(bridge), Some(events), None)
-            }
-            Err(error) => {
-                let message = format!("failed to start the agent runtime: {error}");
-                (None, None, Some(message))
-            }
-        };
+            };
 
         let locale = workbench.locale;
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
@@ -999,7 +1021,7 @@ impl QuenchApp {
         window.on_next_frame(move |window, cx| {
             let _ = initial.update(cx, |app, cx| app.record_placement(window, cx));
         });
-        let native_hwnd = window_parent_hwnd(window);
+        let native_hwnd = DESKTOP_IO.then(|| window_parent_hwnd(window)).flatten();
         #[cfg(windows)]
         if let Some(hwnd) = native_hwnd {
             crate::window_placement::enable_native_window_transitions(hwnd);
@@ -1436,6 +1458,7 @@ impl QuenchApp {
             highlighted_block: None,
             highlight_epoch: 0,
             dragging_pane: None,
+            drawer_grab_inset: 0.,
             toast: None,
             toast_serial: 0,
             agent_run_tick_pending: false,
@@ -1815,11 +1838,6 @@ impl QuenchApp {
                 self.pending_browser_new_tab_url = Some(url.clone());
                 cx.notify();
                 return;
-            }
-            BridgeEvent::BrowserFailed { ref message, .. }
-                if self.workbench.browser_panel_visible() =>
-            {
-                self.notify_error_text(message.clone(), cx);
             }
             BridgeEvent::SettingsSaveFailed { ref message } if self.workbench.settings_open => {
                 self.provider_save_pending = None;
@@ -8363,33 +8381,23 @@ impl QuenchApp {
             .record_active_session_drawer_layout(self.layout.width);
         self.persist_layout(cx);
         let tab_id = self.workbench.active_browser_tab_id;
-        match self.workbench.submit_browser_address(address) {
-            Some(url) => {
-                self.browser_address_baseline = address.to_owned();
-                let command = if first_page {
-                    BridgeCommand::BrowserOpenTab {
-                        tab_id,
-                        address: Some(url),
-                        activate: true,
-                        parent,
-                    }
-                } else {
-                    BridgeCommand::BrowserNavigate {
-                        tab_id: Some(tab_id),
-                        address: url,
-                        parent,
-                    }
-                };
-                self.dispatch(command, cx);
-            }
-            None => {
-                let message = self
-                    .workbench
-                    .browser_error
-                    .clone()
-                    .unwrap_or_else(|| "unsupported browser address".to_string());
-                self.notify_error_text(message, cx);
-            }
+        if let Some(url) = self.workbench.submit_browser_address(address) {
+            self.browser_address_baseline = address.to_owned();
+            let command = if first_page {
+                BridgeCommand::BrowserOpenTab {
+                    tab_id,
+                    address: Some(url),
+                    activate: true,
+                    parent,
+                }
+            } else {
+                BridgeCommand::BrowserNavigate {
+                    tab_id: Some(tab_id),
+                    address: url,
+                    parent,
+                }
+            };
+            self.dispatch(command, cx);
         }
         cx.notify();
     }
@@ -8434,12 +8442,6 @@ impl QuenchApp {
             .record_active_session_drawer_layout(self.layout.width);
         self.persist_layout(cx);
         let Some(normalized) = self.workbench.submit_browser_address(url) else {
-            let message = self
-                .workbench
-                .browser_error
-                .clone()
-                .unwrap_or_else(|| "unsupported browser address".to_string());
-            self.notify_error_text(message, cx);
             self.remember_browser();
             cx.notify();
             return;
@@ -8622,6 +8624,63 @@ impl QuenchApp {
         }
     }
 
+    fn resize_pane_at(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_pane_drag(cx);
+            return;
+        }
+        let Some(pane) = self.dragging_pane else {
+            return;
+        };
+        let x = f32::from(event.position.x);
+        match pane {
+            ResizePane::Reading => {
+                let desired = ((x - self.layout.center()).abs() * 2. - 12.
+                    + 2. * crate::theme::conversation_content_gutter(self.layout.column()))
+                .clamp(480., self.layout.column().clamp(480., 1400.));
+                self.workbench.settings.reading_width = Some(desired.round() as u16);
+            }
+            ResizePane::Sidebar => self.workbench.set_sidebar_width(x),
+            ResizePane::Drawer => {
+                let win_w = f32::from(window.viewport_size().width);
+                self.workbench
+                    .set_drawer_width_for_viewport(win_w - x + self.drawer_grab_inset, win_w);
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_pane_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.dragging_pane.take() else {
+            return;
+        };
+        self.set_browser_mouse_passthrough(false, cx);
+        if pane == ResizePane::Drawer {
+            self.scroller.read(cx).end_divider_drag();
+        } else if pane == ResizePane::Reading {
+            // The list's outer width didn't change; the reading-column width did.
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure(cx));
+        }
+        if matches!(pane, ResizePane::Reading | ResizePane::Drawer) {
+            self.persist_layout(cx);
+        }
+        cx.notify();
+    }
+
+    fn drawer_grip_width(&self) -> f32 {
+        if self.layout.overlay || self.layout.drawer_maximized {
+            0.
+        } else {
+            self.layout.right.clamp(0., 8.)
+        }
+    }
+
     /// Keeps the native WRY child window aligned with the right browser viewport frame.
     ///
     /// During splitter drags the WebView stays **visible and live-resizing** while Win32 mouse
@@ -8703,7 +8762,7 @@ impl QuenchApp {
                 crate::motion::browser_host_rect(
                     f32::from(viewport.width),
                     f32::from(viewport.height),
-                    self.layout.right,
+                    self.layout.right - self.drawer_grip_width(),
                     [
                         crate::views::worktree_drawer::browser_panel_top(tab_in_titlebar),
                         crate::views::worktree_drawer::BROWSER_PANEL_SIDE,
@@ -8752,8 +8811,7 @@ impl QuenchApp {
         }
         match key {
             TimelineToggleKey::Tool(call_id) => {
-                if state.tool_card(&call_id).is_some() {
-                    state.toggle_tool_card(&call_id);
+                if state.toggle_tool_at(index, &call_id) {
                     cx.notify();
                 }
             }
@@ -12485,6 +12543,7 @@ impl QuenchApp {
             WorkDrawerTab::Browser | WorkDrawerTab::Terminal => self.layout.right,
             _ => self.right_dock.render_width(),
         };
+        let rendered_width = (rendered_width - self.drawer_grip_width()).max(0.);
         let worktree_view = self.workbench.active_meta().and_then(|meta| {
             let branch = meta.worktree_branch.clone()?;
             let base_branch = meta
@@ -12688,6 +12747,7 @@ impl QuenchApp {
                     terminal_actions,
                     browser_loading: self.workbench.browser_loading,
                     browser_title: self.workbench.browser_title.as_deref(),
+                    browser_error: self.workbench.browser_error.as_deref(),
                     browser_zoom: self.workbench.browser_zoom,
                     browser_tabs: &self.workbench.browser_tabs,
                 },
@@ -13040,6 +13100,12 @@ impl Render for QuenchApp {
             now,
             instant,
         );
+        if (self.layout.column() - layout.column()).abs() > f32::EPSILON {
+            self.scroller.read(cx).prepare_width_change();
+        }
+        if self.dragging_pane != Some(ResizePane::Drawer) {
+            self.scroller.read(cx).end_divider_drag();
+        }
         self.layout = layout;
         let (left, right) = (layout.left, layout.right);
         let dock_moving = self.left_dock.moving()
@@ -14486,26 +14552,6 @@ impl Render for QuenchApp {
                 shell
             }
         });
-        let worktree_panel = worktree_panel.map(|panel| {
-            let shell = div()
-                .flex_none()
-                .w(px(right))
-                .h_full()
-                .overflow_hidden()
-                .bg(tokens.surface)
-                .opacity(self.right_dock.fraction())
-                .child(panel);
-            if layout.overlay {
-                shell
-                    .absolute()
-                    .right_0()
-                    .top_0()
-                    .shadow(tokens.shadow_dialog())
-                    .occlude()
-            } else {
-                shell
-            }
-        });
         let sidebar_resize_handle = (sidebar_visible && !layout.overlay).then(|| {
             let drag_h = weak.clone();
             let dragging = self.dragging_pane == Some(ResizePane::Sidebar);
@@ -14538,17 +14584,20 @@ impl Render for QuenchApp {
             let hover_bar = tokens.accent.opacity(0.45);
             div()
                 .id("drawer-resize-handle")
-                .flex_none()
-                .w(px(8.0))
+                .debug_selector(|| "drawer-resize-handle".into())
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(self.drawer_grip_width()))
                 .h_full()
-                .ml(px(-4.0))
-                .mr(px(-4.0))
+                .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_col_resize()
                 .group("drawer-resize-grip")
                 .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                    cx.stop_propagation();
                     let _ = drag_h.update(cx, |app, cx| {
                         if event.click_count == 2 {
                             app.dragging_pane = None;
@@ -14561,6 +14610,9 @@ impl Render for QuenchApp {
                             cx.notify();
                             return;
                         }
+                        app.drawer_grab_inset =
+                            f32::from(event.position.x) - (app.layout.width - app.layout.right);
+                        app.scroller.read(cx).begin_divider_drag();
                         app.dragging_pane = Some(ResizePane::Drawer);
                         app.set_browser_mouse_passthrough(true, cx);
                         cx.notify();
@@ -14575,6 +14627,29 @@ impl Render for QuenchApp {
                 )
         });
 
+        let worktree_panel = worktree_panel.map(|panel| {
+            let shell = div()
+                .relative()
+                .pl(px(self.drawer_grip_width()))
+                .flex_none()
+                .w(px(right))
+                .h_full()
+                .overflow_hidden()
+                .bg(tokens.surface)
+                .opacity(self.right_dock.fraction())
+                .child(panel)
+                .children(drawer_resize_handle);
+            if layout.overlay {
+                shell
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .shadow(tokens.shadow_dialog())
+                    .occlude()
+            } else {
+                shell
+            }
+        });
         let mut handles = Vec::new();
         if !self.workbench.drawer_is_maximized()
             && !self.pane_motion.focus_transitioning()
@@ -14634,11 +14709,33 @@ impl Render for QuenchApp {
                         .child(main_area),
                 )
             })
-            .children(drawer_resize_handle)
             .children(handles)
             .children(overlay_scrim)
             .children(sidebar)
-            .children(worktree_panel);
+            .children(worktree_panel)
+            .when(self.dragging_pane == Some(ResizePane::Drawer), |row| {
+                // Keep subsequent diagonal moves/releases with the original drag,
+                // even above a chat thumb, nested scroll pane, or control.
+                let resize = weak.clone();
+                let release = weak.clone();
+                row.child(
+                    div()
+                        .id("drawer-drag-shield")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor_col_resize()
+                        .on_mouse_move(move |event, window, cx| {
+                            cx.stop_propagation();
+                            let _ =
+                                resize.update(cx, |app, cx| app.resize_pane_at(event, window, cx));
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = release.update(cx, |app, cx| app.finish_pane_drag(cx));
+                        }),
+                )
+            });
 
         // Complete the click on a topmost transparent shield, rather than merely
         // reacting to bubbling mouse-down (which children can stop and which can
@@ -14966,6 +15063,7 @@ impl Render for QuenchApp {
         let dismiss_h = weak.clone();
         let move_h = weak.clone();
         let up_h = weak.clone();
+        let active_resize = self.dragging_pane.is_some();
         div()
             .id("quench-root")
             .when(tokens.ui_font_scale != 1., |root| {
@@ -14993,59 +15091,22 @@ impl Render for QuenchApp {
             .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
                 // Ordinary hover does not need a mutable borrow of the entire workbench.
                 if event.pressed_button != Some(MouseButton::Left) {
+                    // A release outside the native window can be delivered as a
+                    // pointer re-entry without buttons. Don't strand the shield.
+                    if active_resize {
+                        let _ = move_h.update(cx, |app, cx| app.finish_pane_drag(cx));
+                    }
                     return;
                 }
-                let _ = move_h.update(cx, |app, cx| {
-                    let Some(pane) = app.dragging_pane else {
-                        return;
-                    };
-                    let x = f32::from(event.position.x);
-                    match pane {
-                        ResizePane::Reading => {
-                            let desired = ((x - app.layout.center()).abs() * 2. - 12.
-                                + 2. * crate::theme::conversation_content_gutter(
-                                    app.layout.column(),
-                                ))
-                            .clamp(480., app.layout.column().clamp(480., 1400.));
-                            app.workbench.settings.reading_width = Some(desired.round() as u16);
-                        }
-                        ResizePane::Sidebar => app.workbench.set_sidebar_width(x),
-                        ResizePane::Drawer => {
-                            let win_w = f32::from(window.viewport_size().width);
-                            app.workbench
-                                .set_drawer_width_for_viewport(win_w - x, win_w);
-                        }
-                    }
-                    cx.notify();
-                });
+                let _ = move_h.update(cx, |app, cx| app.resize_pane_at(event, window, cx));
             })
             .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _window, cx| {
-                let _ = up_h.update(cx, |app, cx| {
-                    if let Some(pane) = app.dragging_pane.take() {
-                        app.set_browser_mouse_passthrough(false, cx);
-                        if matches!(pane, ResizePane::Reading | ResizePane::Drawer) {
-                            app.scroller
-                                .update(cx, |scroller, cx| scroller.remeasure(cx));
-                            app.persist_layout(cx);
-                        }
-                        cx.notify();
-                    }
-                });
+                let _ = up_h.update(cx, |app, cx| app.finish_pane_drag(cx));
             })
             .on_mouse_up_out(MouseButton::Left, {
                 let up_out_h = cx.entity().downgrade();
                 move |_: &MouseUpEvent, _window, cx| {
-                    let _ = up_out_h.update(cx, |app, cx| {
-                        if let Some(pane) = app.dragging_pane.take() {
-                            app.set_browser_mouse_passthrough(false, cx);
-                            if matches!(pane, ResizePane::Reading | ResizePane::Drawer) {
-                                app.scroller
-                                    .update(cx, |scroller, cx| scroller.remeasure(cx));
-                                app.persist_layout(cx);
-                            }
-                            cx.notify();
-                        }
-                    });
+                    let _ = up_out_h.update(cx, |app, cx| app.finish_pane_drag(cx));
                 }
             })
             .on_action(move |_: &CancelTurn, window, cx| {

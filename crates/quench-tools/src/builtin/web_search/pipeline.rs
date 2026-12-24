@@ -122,6 +122,104 @@ fn relevance(terms: &[String], hit: &WebSearchHit) -> (usize, usize) {
     (score, matches)
 }
 
+/// Handle mixed scripts without equating generic price words with a named vendor.
+/// Keep results in another language if they match important Latin names.
+fn useful_multilingual(
+    terms: &[String],
+    han_groups: &[Vec<String>],
+    hit: &WebSearchHit,
+    overlap: usize,
+) -> bool {
+    let latin = terms.iter().filter(|t| {
+        t.is_ascii()
+            && t.bytes().any(|b| b.is_ascii_alphabetic())
+            && !matches!(
+                t.as_str(),
+                "vps"
+                    | "cpu"
+                    | "ram"
+                    | "gb"
+                    | "usd"
+                    | "eur"
+                    | "ssd"
+                    | "sata"
+                    | "nvme"
+                    | "cloud"
+                    | "server"
+                    | "hosting"
+                    | "price"
+                    | "pricing"
+                    | "official"
+                    | "website"
+                    | "linux"
+                    | "windows"
+                    | "plans"
+                    | "plan"
+                    | "ipv4"
+                    | "ipv6"
+                    | "http"
+                    | "https"
+                    | "com"
+                    | "net"
+            )
+    });
+    let mut has_latin = false;
+    for term in latin {
+        has_latin = true;
+        if relevance(std::slice::from_ref(term), hit).1 > 0 {
+            return true;
+        }
+    }
+    if has_latin || overlap < if terms.len() >= 4 { 2 } else { 1 } {
+        return false;
+    }
+    // Two overlapping bigrams from the same city name are only one concept.
+    han_groups.len() < 2
+        || han_groups
+            .iter()
+            .filter(|g| relevance(g, hit).1 > 0)
+            .take(2)
+            .count()
+            >= 2
+}
+
+/// Separate adjacent scripts without dropping entities, regions, units, negations
+/// or operators. This is a bounded format fallback, not a machine translation.
+pub(super) fn segmented_query(q: &str) -> Option<String> {
+    if !q.chars().any(han)
+        || q.chars()
+            .any(|c| !c.is_alphanumeric() && !c.is_whitespace())
+    {
+        return None;
+    }
+    let original = q;
+    let q = [
+        "请帮我查询",
+        "請幫我查詢",
+        "请帮我搜索",
+        "請幫我搜索",
+        "请查询",
+        "請查詢",
+    ]
+    .iter()
+    .find_map(|prefix| q.strip_prefix(prefix))
+    .map(str::trim_start)
+    .filter(|body| body.chars().count() >= 4)
+    .unwrap_or(q);
+    let mut out = String::new();
+    let mut last = None;
+    for c in q.chars() {
+        if last.is_some_and(|p: char| {
+            (han(p) && c.is_ascii_alphanumeric()) || (han(c) && p.is_ascii_alphanumeric())
+        }) {
+            out.push(' ');
+        }
+        out.push(c);
+        last = Some(c);
+    }
+    (out != original).then_some(out)
+}
+
 fn canonical(hit: &WebSearchHit) -> Option<(String, String)> {
     let url = reqwest::Url::parse(&hit.url).ok()?;
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
@@ -148,7 +246,19 @@ pub(super) fn rank(
     domain: Option<&str>,
     automatic: bool,
 ) -> Vec<Candidate> {
+    let han_groups: Vec<_> =
+        if automatic && q.chars().any(han) && q.chars().all(|c| han(c) || c.is_whitespace()) {
+            q.split_whitespace()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(terms)
+                .filter(|group| !group.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
     let terms = terms(q);
+    let check_multilingual = automatic && q.chars().any(han) && !terms.is_empty();
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in raw {
@@ -159,6 +269,12 @@ pub(super) fn rank(
             continue;
         };
         let (score, overlap) = relevance(&terms, &hit);
+        if check_multilingual
+            && matches!(engine, Engine::Ddg | Engine::Lite)
+            && !useful_multilingual(&terms, &han_groups, &hit, overlap)
+        {
+            continue;
+        }
         // Narrow fallback indexes can return loosely related/dated entries.
         // In automatic mode, never present purely unrelated hits as evidence;
         // general search and user-chosen vertical indexes keep native ranking.
@@ -283,7 +399,7 @@ pub(super) fn allocate(
                 }
                 coverage_names.insert(coverage(r.engine));
                 json!({"title":r.hit.title,"url":r.hit.url,"snippet":r.hit.snippet,
-                "source":r.engine.label(),"coverage":coverage(r.engine)})
+                "source":r.engine.label(),"coverage":coverage(r.engine),"evidence":"search_reference_not_page_verification"})
             })
             .collect::<Vec<_>>();
         let status = if !results.is_empty() {
@@ -342,6 +458,51 @@ mod tests {
             snippet: String::new(),
         }
     }
+    #[test]
+    fn mixed_product_queries_preserve_entities_and_local_constraints() {
+        assert_eq!(
+            segmented_query("请查询ExampleCorp云主机2GB新加坡月价").unwrap(),
+            "ExampleCorp 云主机 2GB 新加坡月价"
+        );
+        assert!(segmented_query("ExampleCorp -测试").is_none());
+        assert!(segmented_query("云主机 \"指定词\"").is_none());
+        let rows = rank(
+            "ExampleCorp 新加坡 VPS 月付价格",
+            Engine::Ddg,
+            vec![
+                hit("另一家 VPS 新加坡 月付价格", "https://other.example.com/"),
+                hit(
+                    "ExampleCorp VPS plans",
+                    "https://examplecorp.example.org/pricing",
+                ),
+            ],
+            None,
+            true,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hit.title, "ExampleCorp VPS plans");
+        assert!(
+            rank(
+                "新加坡 云主机 价格",
+                Engine::Ddg,
+                vec![hit("新加坡城市旅游", "https://noise.example.org/")],
+                None,
+                true
+            )
+            .is_empty()
+        );
+        assert!(
+            rank(
+                "新加坡 云服务器 月付价格",
+                Engine::Ddg,
+                vec![hit("郁金香的价格", "https://noise.example.org/")],
+                None,
+                true
+            )
+            .is_empty()
+        );
+    }
+
     #[test]
     fn lexical_ranking_deduplicates_tracks_and_keeps_distinct_query_values() {
         let rows = rank(

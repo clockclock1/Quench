@@ -80,6 +80,51 @@ const MAX_BYTES: usize = 64 * 1024;
 /// Maximum lines handed back to the model.
 const MAX_LINES: usize = 500;
 
+/// Model-visible content and its actual represented line range. Empty lines still
+/// count; an omitted line or a separator alone must not advance the range.
+struct RenderedWindow {
+    content: String,
+    shown_lines: usize,
+    last_line_partial: bool,
+    byte_truncated: bool,
+}
+
+fn render_window(bytes: &[u8]) -> RenderedWindow {
+    let decoded = String::from_utf8_lossy(bytes);
+    let mut out = RenderedWindow {
+        content: String::new(),
+        shown_lines: 0,
+        last_line_partial: false,
+        byte_truncated: false,
+    };
+    for line in decoded.lines() {
+        let separator = usize::from(out.shown_lines != 0);
+        let remaining = MAX_BYTES - out.content.len();
+        if remaining < separator {
+            out.byte_truncated = true;
+            break;
+        }
+        let (prefix, clipped) = truncate_bytes(line, remaining - separator);
+        // Do not emit a newline which would claim an unseen next line. A truly
+        // empty line, on the other hand, is a represented line.
+        if clipped && prefix.is_empty() {
+            out.byte_truncated = true;
+            break;
+        }
+        if separator != 0 {
+            out.content.push('\n');
+        }
+        out.content.push_str(&prefix);
+        out.shown_lines += 1;
+        if clipped {
+            out.last_line_partial = true;
+            out.byte_truncated = true;
+            break;
+        }
+    }
+    out
+}
+
 /// Reads a UTF-8 (lossily decoded) text file with optional 1-based line range.
 pub struct ReadFileTool;
 
@@ -124,8 +169,18 @@ impl Tool for ReadFileTool {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let raw_path = required_str(&input, "path")?.to_owned();
-        let start_line = optional_u64(&input, "start_line")?.unwrap_or(1).max(1) as usize;
-        let requested_end = optional_u64(&input, "end_line")?.map(|v| v as usize);
+        let start_line =
+            usize::try_from(optional_u64(&input, "start_line")?.unwrap_or(1).max(1))
+                .map_err(|_| ToolError::InvalidInput("`start_line` is too large".into()))?;
+        let requested_end = optional_u64(&input, "end_line")?
+            .map(usize::try_from)
+            .transpose()
+            .map_err(|_| ToolError::InvalidInput("`end_line` is too large".into()))?;
+        if requested_end.is_some_and(|end| end < start_line) {
+            return Err(ToolError::InvalidInput(
+                "`end_line` must be greater than or equal to `start_line`".into(),
+            ));
+        }
         let slots = file_slots();
         let permit = tokio::select! {biased;_=ctx.cancel.cancelled()=>return Err(ToolError::Cancelled),r=slots.acquire_owned()=>r.map_err(|_|ToolError::Cancelled)?};
         let workspace = ctx.workspace.clone();
@@ -161,11 +216,6 @@ impl Tool for ReadFileTool {
         }
 
         let end_line = requested_end.unwrap_or(total_lines);
-        if end_line < start_line {
-            return Err(ToolError::InvalidInput(
-                "`end_line` must be greater than or equal to `start_line`".to_string(),
-            ));
-        }
         if start_line > total_lines {
             return Ok(ToolOutput {
                 content: format!(
@@ -179,28 +229,36 @@ impl Tool for ReadFileTool {
         }
 
         let end_line = end_line.min(total_lines);
-        let mut count = end_line - start_line + 1;
-        let mut truncated = false;
-        if count > MAX_LINES {
-            count = MAX_LINES;
-            truncated = true;
+        let requested_lines = end_line - start_line + 1;
+        let line_truncated = requested_lines > MAX_LINES;
+        let mut rendered = render_window(&bytes);
+        // The raw-window cap includes normalization slack, but if it ever cuts
+        // inside the last represented line, do not advertise continuation past
+        // that line just because all retained bytes fit the rendered budget.
+        if clipped && !rendered.byte_truncated && !bytes.ends_with(b"\n") {
+            rendered.last_line_partial = true;
         }
-
-        let mut content = String::from_utf8_lossy(&bytes)
-            .lines()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (capped, byte_truncated) = truncate_bytes(&content, MAX_BYTES);
-        content = capped;
-        truncated |= clipped || byte_truncated;
+        let byte_truncated = clipped || rendered.byte_truncated;
+        let truncated = line_truncated || byte_truncated;
+        let shown_end = start_line + rendered.shown_lines.saturating_sub(1);
+        let mut content = rendered.content;
+        let next_start_line = if truncated && !rendered.last_line_partial && shown_end < end_line {
+            Some(shown_end + 1)
+        } else {
+            None
+        };
 
         if truncated {
             content.push_str(&format!(
-                "\n[truncated: showing lines {}-{} of {}; narrow the range or increase limits by reading in slices]",
-                start_line,
-                start_line + count - 1,
-                total_lines
+                "\n[truncated: showing lines {}-{} of {}",
+                start_line, shown_end, total_lines
             ));
+            if rendered.last_line_partial {
+                content.push_str("; last line is partial; narrow the range or use byte-oriented tools for the rest");
+            } else if let Some(next) = next_start_line {
+                content.push_str(&format!("; continue with start_line={next}"));
+            }
+            content.push(']');
         }
 
         Ok(ToolOutput {
@@ -209,9 +267,13 @@ impl Tool for ReadFileTool {
             metadata: Some(json!({
                 "path": ctx.workspace.display_path(&resolved),
                 "start_line": start_line,
-                "end_line": start_line + count - 1,
+                "end_line": shown_end,
                 "total_lines": total_lines,
                 "truncated": truncated,
+                "line_truncated": line_truncated,
+                "byte_truncated": byte_truncated,
+                "last_line_partial": rendered.last_line_partial,
+                "next_start_line": next_start_line,
             })),
         })
     }

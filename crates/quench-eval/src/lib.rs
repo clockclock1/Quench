@@ -4,7 +4,9 @@
 //! isolated temporary copy of its project with automatic approval of pending
 //! tool calls, then verifies the result with a command plus declarative checks.
 
+mod action_nudge;
 pub mod cli;
+mod controls;
 pub mod report;
 pub mod runner;
 pub mod task;

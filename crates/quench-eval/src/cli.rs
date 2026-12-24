@@ -132,7 +132,19 @@ pub fn help_text() -> String {
          \x20 --help              Show this help\n\
          \n\
          Environment:\n\
-         \x20 QUENCH_API_BASE, QUENCH_API_KEY, QUENCH_MODEL\n",
+         \x20 QUENCH_API_BASE, QUENCH_API_KEY, QUENCH_MODEL\n\
+         \x20 QUENCH_EVAL_ACP=on|off (optional; unset uses native default)\n\
+         \x20 QUENCH_EVAL_THINKING_LEVEL=off|minimal|low|medium|high|xhigh|max\n\
+         \x20   Optional requested effort; provider compatibility is not guaranteed.\n\
+         \x20   On generic gateways, off may omit the effort field, not disable thinking.\n\
+         \x20 QUENCH_EVAL_MAX_OUTPUT_TOKENS=<positive integer> (optional ceiling)\n\
+         \x20   At most 16000000; never raises a lower request/model/context ceiling.\n\
+         \x20   Unset keeps the existing output policy; server enforcement may vary.\n\
+         \x20 QUENCH_EVAL_DYNAMIC_OUTPUT_CAP=<base+1..16384> (optional, default off)\n\
+         \x20   Requires explicit base cap. At most one higher request per parent turn\n\
+         \x20   after an explicit output-limit interruption; no higher retries.\n\
+         \x20 QUENCH_EVAL_ACTION_NUDGE=on|off (experimental, default off)\n\
+         \x20   Conditional advisory after substantial paired read-only evidence; grants no authority.\n",
         quench_core::DEFAULT_MAX_STEPS,
         DEFAULT_TIMEOUT_SECS
     )

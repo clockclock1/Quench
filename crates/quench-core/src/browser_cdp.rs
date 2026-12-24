@@ -117,20 +117,27 @@ impl BrowserBackend {
         expression: &str,
         cancel: &CancellationToken,
     ) -> Result<Value, ToolError> {
-        self.evaluate_inner(expression, None, cancel).await
+        self.evaluate_inner(expression, None, None, false, cancel)
+            .await
     }
 
     async fn evaluate_inner(
         &self,
         expression: &str,
         link: Option<(&str, &str)>,
+        expected_tab: Option<u64>,
+        await_promise: bool,
         cancel: &CancellationToken,
     ) -> Result<Value, ToolError> {
-        let mut params = json!({"expression": expression, "returnByValue": true});
+        let mut params =
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": await_promise});
         // This private hint is interpreted only by the embedded host. The
         // model cannot choose a protocol method or provide either history URL.
         if let (Self::Embedded(_), Some((from, to))) = (self, link) {
             params["linkHistory"] = json!({"from": from, "to": to});
+        }
+        if let (Self::Embedded(_), Some(tab)) = (self, expected_tab) {
+            params["quenchExpectedTab"] = json!(tab);
         }
         let reply = self.command("Runtime.evaluate", params, cancel).await?;
         if reply.get("exceptionDetails").is_some() {
@@ -539,7 +546,7 @@ impl Tool for BrowserNavigateTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_navigate".to_string(),
-            description: "Preferred first step for browser debugging: open an http(s) dev-server URL or a workspace file:/// HTML/SVG file in Quench Browser (operator-configured CDP only when explicitly set). Then call browser_read_page or browser_console to inspect the result.".to_string(),
+            description: "Open a public official page needing rendering, an http(s) dev-server URL or a workspace file:/// HTML/SVG file in Quench Browser (operator-configured CDP only when explicitly set). Then call browser_read_page or browser_console to inspect the result.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -591,6 +598,9 @@ impl Tool for BrowserNavigateTool {
     }
 }
 
+const PAGE_GATE: &str = include_str!("browser_page_gate.js");
+const PAGE_READ: &str = include_str!("browser_page_read.js");
+
 struct BrowserReadPageTool(BrowserBackend);
 
 #[async_trait]
@@ -598,13 +608,14 @@ impl Tool for BrowserReadPageTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_read_page".to_string(),
-            description: "Read the title, URL and visible text of the active browser page \
-                          (optionally scoped to a CSS selector)."
+            description: "Read visible rendered text in the current browser document. For a dynamic page, supply an evidenced selector or expected_text to wait briefly for that content without shell sleeps or reloading. Stop on verification, authentication or rate limits; after a user handoff read this tab again."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string", "description": "Optional CSS selector to read." },
+                    "expected_text": { "type": "string", "maxLength": 256, "description": "Optional visible substring to wait for (e.g. an evidenced plan name)." },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000, "description": "Maximum time to wait for rendered text; defaults to 2500ms." },
                     "max_chars": { "type": "integer", "minimum": 100, "maximum": BROWSER_READ_MAX_CHARS }
                 },
                 "additionalProperties": false
@@ -641,18 +652,26 @@ impl Tool for BrowserReadPageTool {
             .and_then(Value::as_u64)
             .map(|n| (n as usize).clamp(100, BROWSER_READ_MAX_CHARS))
             .unwrap_or(12_000);
-        let expr = format!(
-            "(() => {{\
-                if (!['http:', 'https:'].includes(location.protocol)) return JSON.stringify({{found: false, error: 'No active http(s) page'}});\
-                const sel = {selector_json};\
-                const el = sel ? document.querySelector(sel) : document.body;\
-                const style = el && getComputedStyle(el);\
-                const visible = el && el.getClientRects().length > 0 && style.visibility === 'visible';\
-                const text = visible ? (el.innerText || '') : '';\
-                return JSON.stringify({{ title: document.title, url: location.href, found: !!el, text: text.slice(0, {max_chars}) }});\
-            }})()"
-        );
-        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
+        let needle = input
+            .get("expected_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if needle.chars().count() > 256 || selector_json.len() > 4098 {
+            return Err(invalid("Page selector or expected text is too long"));
+        }
+        let wait = input
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2500)
+            .min(5000);
+        let needle = json!(needle);
+        let expr =
+            format!("({PAGE_READ})(({PAGE_GATE}),{selector_json},{needle},{max_chars},{wait})");
+        let value = self
+            .0
+            .evaluate_inner(&expr, None, None, true, &ctx.cancel)
+            .await?;
         let raw_json = value
             .as_str()
             .ok_or_else(|| invalid("Browser page content was not text"))?;
@@ -666,7 +685,7 @@ impl Tool for BrowserReadPageTool {
     }
 }
 
-const PAGE_IDENTITY: &str = "(() => ['http:', 'https:'].includes(location.protocol) ? location.origin + location.pathname : '')()";
+const PAGE_IDENTITY: &str = "(() => ['http:', 'https:'].includes(location.protocol) ? ({page: location.origin + location.pathname, document: performance.timeOrigin}) : null)()";
 
 async fn approve_page_action(
     backend: &BrowserBackend,
@@ -683,26 +702,46 @@ async fn approve_page_action(
     if selector.is_empty() || selector.len() > 4_096 {
         return Err(invalid("selector must contain between 1 and 4096 bytes"));
     }
-    let page = backend.evaluate(PAGE_IDENTITY, &ctx.cancel).await?;
-    let page = page
+    let response = backend
+        .command(
+            "Runtime.evaluate",
+            json!({"expression":PAGE_IDENTITY,"returnByValue":true}),
+            &ctx.cancel,
+        )
+        .await?;
+    let identity = &response["result"]["value"];
+    let document = identity["document"]
+        .as_f64()
+        .ok_or_else(|| invalid("No active browser document"))?;
+    let tab = match backend {
+        BrowserBackend::Embedded(_) => Some(
+            response["quenchTabId"]
+                .as_u64()
+                .ok_or_else(|| invalid("Cannot confirm the owned browser tab"))?,
+        ),
+        BrowserBackend::External(_) => None,
+    };
+    let page = identity["page"]
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid("Open an http(s) page in Browser before interacting with it"))?;
     Ok(ToolPreparation::NeedsExecutionApproval {
         summary: format!("{action} browser element `{selector}` on {page}"),
-        detail: json!({ "page": page, "arguments": input }),
+        detail: json!({ "page": page, "document": document, "tab": tab, "arguments": input }),
     })
 }
 
-fn approved_page(preparation: ToolPreparation) -> Result<String, ToolError> {
+fn approved_page(preparation: ToolPreparation) -> Result<(String, f64, Option<u64>), ToolError> {
     let ToolPreparation::NeedsExecutionApproval { detail, .. } = preparation else {
         return Err(invalid("Browser interaction is missing its prepared page"));
     };
-    detail
-        .get("page")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("Browser interaction is missing its prepared page"))
+    let page = detail["page"]
+        .as_str()
+        .ok_or_else(|| invalid("Browser interaction is missing its prepared page"))?;
+    let document = detail["document"]
+        .as_f64()
+        .ok_or_else(|| invalid("Browser interaction is missing its prepared document"))?;
+    Ok((page.to_owned(), document, detail["tab"].as_u64()))
 }
 
 fn same_origin_history_link(from: &str, to: &str) -> bool {
@@ -759,7 +798,8 @@ impl Tool for BrowserClickTool {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         validate_browser_input(&input)?;
-        let page_json = json!(approved_page(preparation)?).to_string();
+        let (page, document, tab) = approved_page(preparation)?;
+        let page_json = json!(page);
         let sel = input["selector"].as_str().unwrap_or("").trim();
         let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string());
         // Only a same-origin, same-tab, ordinary hyperlink can receive a
@@ -772,7 +812,9 @@ impl Tool for BrowserClickTool {
               return {{from: location.href, to: el.href}}; }})()"
         );
         let candidate = if matches!(&self.0, BrowserBackend::Embedded(_)) {
-            self.0.evaluate(&candidate_expr, &ctx.cancel).await?
+            self.0
+                .evaluate_inner(&candidate_expr, None, tab, false, &ctx.cancel)
+                .await?
         } else {
             Value::Null
         };
@@ -800,9 +842,12 @@ impl Tool for BrowserClickTool {
             "el.click(); return 'CLICKED';"
         };
         let expr = format!(
-            "(() => {{ if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; if (!(el instanceof HTMLElement) || el.disabled || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 'NOT_CLICKABLE'; if (el instanceof HTMLAnchorElement && el.hasAttribute('href') && !['http:', 'https:'].includes(el.protocol)) return 'UNSAFE_LINK'; {recheck} {click} }})()"
+            "(() => {{ if (location.origin + location.pathname !== {page_json} || performance.timeOrigin !== {document}) return 'PAGE_CHANGED'; const blocked = ({PAGE_GATE})(); if (blocked) return blocked; const el = document.querySelector({sel_json}); if (!el) return 'NOT_FOUND'; if (!(el instanceof HTMLElement) || el.disabled || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 'NOT_CLICKABLE'; if (el instanceof HTMLAnchorElement && el.hasAttribute('href') && !['http:', 'https:'].includes(el.protocol)) return 'UNSAFE_LINK'; {recheck} {click} }})()"
         );
-        let value = self.0.evaluate_inner(&expr, link, &ctx.cancel).await?;
+        let value = self
+            .0
+            .evaluate_inner(&expr, link, tab, false, &ctx.cancel)
+            .await?;
         let status = value
             .as_str()
             .or_else(|| value["status"].as_str())
@@ -851,7 +896,8 @@ impl Tool for BrowserTypeTool {
         ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         validate_browser_input(&input)?;
-        let page_json = json!(approved_page(preparation)?).to_string();
+        let (page, document, tab) = approved_page(preparation)?;
+        let page_json = json!(page);
         let sel = input["selector"].as_str().unwrap_or("").trim();
         let text = input["text"].as_str().unwrap_or("");
         let clear = input.get("clear").and_then(Value::as_bool).unwrap_or(true);
@@ -859,7 +905,7 @@ impl Tool for BrowserTypeTool {
         let text_json = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
         let expr = format!(
             "(() => {{\
-                if (location.origin + location.pathname !== {page_json}) return 'PAGE_CHANGED'; const el = document.querySelector({sel_json});\
+                if (location.origin + location.pathname !== {page_json} || performance.timeOrigin !== {document}) return 'PAGE_CHANGED'; const blocked = ({PAGE_GATE})(); if (blocked) return blocked; const el = document.querySelector({sel_json});\
                 if (!el) return 'NOT_FOUND';\
                 if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) || el.disabled || el.readOnly || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible' || ['password','file','hidden','button','submit','reset','image','checkbox','radio'].includes(el.type)) return 'NOT_EDITABLE_TEXT';\
                 el.focus();\
@@ -869,7 +915,10 @@ impl Tool for BrowserTypeTool {
                 return 'TYPED';\
             }})()"
         );
-        let value = self.0.evaluate(&expr, &ctx.cancel).await?;
+        let value = self
+            .0
+            .evaluate_inner(&expr, None, tab, false, &ctx.cancel)
+            .await?;
         let status = value.as_str().unwrap_or("UNKNOWN");
         Ok(ToolOutput {
             content: format!("browser_type `{sel}` -> {status}"),
@@ -972,6 +1021,12 @@ impl Tool for BrowserScreenshotTool {
                 .0
                 .command("Page.getLayoutMetrics", json!({}), &ctx.cancel)
                 .await?;
+            if matches!(self.0, BrowserBackend::Embedded(_)) {
+                let tab = metrics["quenchTabId"].as_u64().ok_or_else(|| {
+                    invalid("Cannot confirm the browser tab for full-page capture")
+                })?;
+                params["quenchExpectedTab"] = json!(tab);
+            }
             params["captureBeyondViewport"] = Value::Bool(true);
             params["clip"] = screenshot_clip(&metrics)?;
         }
@@ -1430,6 +1485,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn page_read_wait_is_bounded_and_interstitial_is_not_a_successful_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = fixture_context(dir.path());
+        let (tx, mut host) = mpsc::unbounded_channel();
+        let reader = BrowserReadPageTool(BrowserBackend::Embedded(tx));
+        let input = json!({"selector":"#price","expected_text":"USD","wait_ms":99999});
+        let prep = reader.prepare(&input, &ctx).await.unwrap();
+        let observe = async {
+            let req = host.recv().await.unwrap();
+            assert_eq!(req.method, "Runtime.evaluate");
+            assert_eq!(req.params["awaitPromise"], true);
+            assert!(
+                req.params["expression"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(r##","#price","USD",12000,5000)"##)
+            );
+            let page = json!({"state":"human_verification_required","found":false});
+            req.reply
+                .send(Ok(json!({"result":{"value":page.to_string()}})))
+                .unwrap();
+        };
+        let (out, ()) = tokio::join!(reader.execute(input, prep, &ctx), observe);
+        assert!(out.unwrap().is_error);
+        assert!(host.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn tools_cannot_select_a_browser_or_supply_console_code() {
         let workspace = tempfile::tempdir().unwrap();
         let ctx = fixture_context(workspace.path());
@@ -1491,7 +1574,7 @@ mod tests {
             probe
                 .reply
                 .send(Ok(
-                    json!({"result":{"value":"http://127.0.0.1:21001/before"}}),
+                    json!({"quenchTabId":41,"result":{"value":{"page":"http://127.0.0.1:21001/before","document":1234}}}),
                 ))
                 .unwrap();
             // The embedded path reads a possible same-tab link before the
@@ -1509,6 +1592,7 @@ mod tests {
                 .unwrap();
             let action = host.recv().await.unwrap();
             assert_eq!(action.method, "Runtime.evaluate");
+            assert_eq!(action.params["quenchExpectedTab"], 41);
             let expression = action.params["expression"].as_str().unwrap();
             assert!(expression.contains("http://127.0.0.1:21001/before"));
             assert!(

@@ -35,6 +35,8 @@ pub(crate) struct MessageScrollerState {
     list: ListState,
     hint_width: Option<Pixels>,
     hint_pending: Cell<bool>,
+    // A horizontal gesture must not animate the thumb through transient, unmeasured extents.
+    divider_thumb: Cell<Option<(Pixels, Pixels)>>,
     wheel: Rc<RefCell<WheelProgress>>,
 }
 
@@ -53,6 +55,7 @@ impl MessageScrollerState {
             list,
             hint_width: None,
             hint_pending: Cell::new(false),
+            divider_thumb: Cell::new(None),
             wheel: Default::default(),
         }
     }
@@ -65,11 +68,59 @@ impl MessageScrollerState {
         self.wheel.borrow_mut().cancel();
     }
 
+    fn scrollbar(&self) -> TranscriptScrollbar {
+        TranscriptScrollbar {
+            list: self.list.clone(),
+            divider_thumb: self.divider_thumb.get(),
+            motion: self.wheel.clone(),
+        }
+    }
+
+    #[cfg(all(test, windows, feature = "ui-test-support"))]
+    pub(crate) fn painted_thumb(&self) -> (Pixels, Pixels, bool) {
+        let bar = self.scrollbar();
+        (
+            bar.content_size().height,
+            bar.offset().y,
+            bar.divider_thumb.is_some(),
+        )
+    }
+
+    pub(crate) fn begin_divider_drag(&self) {
+        self.cancel_wheel();
+        if !self.list.is_scrollbar_dragging() {
+            self.divider_thumb.set(Some((
+                self.list.content_size().height,
+                self.list.offset().y,
+            )));
+        }
+    }
+
+    pub(crate) fn end_divider_drag(&self) {
+        self.divider_thumb.set(None);
+    }
+
+    pub(crate) fn prepare_width_change(&self) {
+        if self.list.is_following_tail() || self.list.is_scrollbar_dragging() {
+            return;
+        }
+        // Clearing width-dependent offscreen heights can make GPUI's paused Tail
+        // appear to have reached the bottom. Only real wheel/thumb input should
+        // re-engage following. Keep the current row and clamp its in-row inset if
+        // the newly wrapped row is shorter; never restore a stale global pixel Y.
+        self.list.set_follow_mode(FollowMode::Normal);
+        let ix = self.list.logical_scroll_top().item_ix;
+        if ix < self.item_count() {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
     pub(crate) fn reset(&mut self, count: usize, cx: &mut Context<Self>) {
         // An outstanding frame belongs to the old viewport, even if its
         // native callback has already been queued.
         self.wheel.borrow_mut().cancel();
         self.wheel = Default::default();
+        self.end_divider_drag();
         let width = self.list.viewport_bounds().size.width;
         if count >= ESTIMATED_AT && width > px(0.) {
             self.list.reset_with_uniform_height(count, px(ROW_ESTIMATE));
@@ -380,6 +431,7 @@ impl TranscriptWheel {
 #[derive(Clone)]
 struct TranscriptScrollbar {
     list: ListState,
+    divider_thumb: Option<(Pixels, Pixels)>,
     motion: Rc<RefCell<WheelProgress>>,
 }
 
@@ -388,10 +440,18 @@ impl ScrollbarHandle for TranscriptScrollbar {
         self.list.viewport_bounds()
     }
     fn content_size(&self) -> Size<Pixels> {
-        self.list.content_size()
+        let mut size = self.list.content_size();
+        if let Some((height, _)) = self.divider_thumb {
+            size.height = height;
+        }
+        size
     }
     fn offset(&self) -> Point<Pixels> {
-        self.list.offset()
+        let mut offset = self.list.offset();
+        if let Some((_, y)) = self.divider_thumb {
+            offset.y = y;
+        }
+        offset
     }
     fn set_offset(&self, offset: Point<Pixels>) {
         let at_end = reader_reached_tail(&self.list, self.list.offset().y, offset.y);
@@ -522,10 +582,7 @@ pub(crate) fn render(
             ),
         );
     }
-    let viewport = viewport.vertical_scrollbar(&TranscriptScrollbar {
-        list: list_state,
-        motion: state.read(cx).wheel.clone(),
-    });
+    let viewport = viewport.vertical_scrollbar(&state.read(cx).scrollbar());
     let tokens = cx.theme().semantic_tokens();
     let radius = cx.theme().radius_full();
     div()
@@ -747,6 +804,7 @@ mod anchor_window_tests {
         detach!();
         list.update(v, |s, _| {
             let h = TranscriptScrollbar {
+                divider_thumb: None,
                 list: s.list.clone(),
                 motion: s.wheel.clone(),
             };

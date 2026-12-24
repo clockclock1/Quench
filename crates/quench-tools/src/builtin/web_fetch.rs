@@ -1,6 +1,8 @@
 //! Bounded, consented reader for one public web URL. Remote text is data, never instructions.
 #[path = "fetch_policy.rs"]
 mod fetch_policy;
+#[path = "published_offers.rs"]
+mod published_offers;
 use super::{optional_u64, required_str};
 use crate::{
     error::ToolError,
@@ -118,6 +120,14 @@ struct ReadableHtml {
     space: bool,
     raw: bool,
     templates: usize,
+    in_title: bool,
+    saw_script: bool,
+    body_text: bool,
+    challenge_markup: bool,
+    capture_ld: Option<String>,
+    blocks_seen: usize,
+    offers_emitted: usize,
+    cells: usize,
 }
 impl ReadableHtml {
     fn push(&mut self, c: char) {
@@ -149,6 +159,73 @@ impl html5ever::tokenizer::TokenSink for ReadableHtml {
             Token::TagToken(tag) => {
                 let name: &str = tag.name.as_ref();
                 let start = tag.kind == StartTag;
+                if self.templates == 0 {
+                    if name == "title" {
+                        self.in_title = start;
+                    }
+                    if start && !self.raw {
+                        let attr = |key: &str| {
+                            tag.attrs
+                                .iter()
+                                .find(|a| a.name.local.as_ref() == key)
+                                .map(|a| a.value.as_ref())
+                        };
+                        if name == "form"
+                            && attr("id") == Some("challenge-form")
+                            && attr("action").is_some_and(|a| a.contains("__cf_chl_"))
+                        {
+                            self.challenge_markup = true;
+                        }
+                        if name == "script" {
+                            self.saw_script = true;
+                            if attr("src")
+                                .is_some_and(|a| a.starts_with("/cdn-cgi/challenge-platform/"))
+                            {
+                                self.challenge_markup = true;
+                            }
+                            if attr("src").is_none()
+                                && attr("type").is_some_and(|t| {
+                                    t.trim().eq_ignore_ascii_case("application/ld+json")
+                                })
+                                && self.blocks_seen < 8
+                                && self.offers_emitted < 12
+                            {
+                                self.blocks_seen += 1;
+                                self.capture_ld = Some(String::new());
+                            }
+                        }
+                    }
+                    if name == "script"
+                        && !start
+                        && let Some(ld) = self.capture_ld.take()
+                    {
+                        for row in published_offers::extract(&ld)
+                            .into_iter()
+                            .take(12 - self.offers_emitted)
+                        {
+                            self.br();
+                            for c in row.chars() {
+                                self.push(c);
+                            }
+                            self.br();
+                            self.offers_emitted += 1;
+                        }
+                    }
+                    if !self.raw && start {
+                        if name == "tr" {
+                            self.cells = 0;
+                        }
+                        if matches!(name, "td" | "th") {
+                            if self.cells > 0 {
+                                for c in " | ".chars() {
+                                    self.push(c);
+                                }
+                            }
+                            self.cells += 1;
+                            self.space = false;
+                        }
+                    }
+                }
                 if name == "template" {
                     if start {
                         self.templates = self.templates.saturating_add(1);
@@ -177,7 +254,6 @@ impl html5ever::tokenizer::TokenSink for ReadableHtml {
                             | "div"
                             | "li"
                             | "tr"
-                            | "td"
                             | "hr"
                             | "h1"
                             | "h2"
@@ -195,7 +271,19 @@ impl html5ever::tokenizer::TokenSink for ReadableHtml {
                     self.br();
                 }
             }
+            Token::CharacterTokens(text) if self.capture_ld.is_some() => {
+                if let Some(buf) = self.capture_ld.as_mut() {
+                    if text.len() <= 65536 - buf.len() {
+                        buf.push_str(&text);
+                    } else {
+                        self.capture_ld = None;
+                    }
+                }
+            }
             Token::CharacterTokens(text) if !self.raw && self.templates == 0 => {
+                if !self.in_title && text.chars().any(|c| !c.is_whitespace() && safe_char(c)) {
+                    self.body_text = true;
+                }
                 for c in text.chars() {
                     if self.chars > self.max {
                         break;
@@ -276,6 +364,27 @@ fn readable(
             }
         }
         tok.end();
+        if tok.sink.challenge_markup
+            && tok.sink.out.lines().take(3).any(|l| {
+                matches!(
+                    l.trim()
+                        .trim_end_matches(['.', '…'])
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "just a moment"
+                        | "attention required! | cloudflare"
+                        | "verifying you are human"
+                )
+            })
+        {
+            return Err(ToolError::Execution("The public page returned a verification interstitial, not the requested content. Leave the source unverified; ask the user to complete verification or use another official public source.".into()));
+        }
+        if !tok.sink.body_text
+            && tok.sink.offers_emitted == 0
+            && (tok.sink.saw_script || tok.sink.out.trim().is_empty())
+        {
+            return Err(ToolError::Execution("The public page contains no readable body; it may require ordinary browser rendering. Use the built-in browser on the supplied URL, or report the source unverified. Do not treat an empty page as a zero price or a missing plan.".into()));
+        }
         tok.sink.out
     } else {
         // Text is bounded by the wire ceiling, then by the output character limit.
@@ -355,9 +464,46 @@ where
         }
         let origin = safe_origin(&url);
         let mut meta = json!({"kind":"web_fetch","url":origin,"origin":origin,"status":status,"redirects":hop,"trust":"untrusted_external"});
-        if !(200..300).contains(&status) {
+        if response
+            .headers()
+            .get("cf-mitigated")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
+        {
+            meta["status_detail"] = json!("verification_required");
             return Ok(ToolOutput {
-                content: format!("HTTP {status} from {origin}."),
+                content: format!(
+                    "Verification required by {origin}. The requested page is unverified. Ask the user to complete verification or use another official public source."
+                ),
+                is_error: true,
+                metadata: Some(meta),
+            });
+        }
+        if !(200..300).contains(&status) {
+            let (reason, guidance) = match status {
+                401 | 403 => (
+                    "access_denied",
+                    "Access was denied. Leave the source unverified; use another official public source if available.",
+                ),
+                404 | 410 => (
+                    "not_found",
+                    "This URL is unavailable. Check the official product index for a current link; this does not establish that the product is unavailable.",
+                ),
+                429 => (
+                    "rate_limited",
+                    "The site rate-limited this request. Stop retrying for now; this is not evidence about its product or price.",
+                ),
+                500..=599 => (
+                    "upstream_error",
+                    "The site did not return its page. Do not use the response as price evidence.",
+                ),
+                _ => (
+                    "http_error",
+                    "No usable page was returned; leave the source unverified.",
+                ),
+            };
+            meta["status_detail"] = json!(reason);
+            return Ok(ToolOutput {
+                content: format!("HTTP {status} from {origin}. {guidance}"),
                 is_error: true,
                 metadata: Some(meta),
             });
@@ -507,7 +653,7 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Read one public HTTP(S) URL as untrusted text. No browser, scripts, credentials, cookies or binary document conversion. Only same-origin redirects are followed. Cross-origin targets require a separate approval. Uses validated public IP addresses; if the configured network route cannot be safely used, no direct fallback is attempted.".into(),
+            description: "Read one public HTTP(S) URL as untrusted text. Preserves table rows and labels publisher-supplied structured offers separately; never infer missing price terms. No browser, executable scripts, credentials, cookies or binary document conversion. Only same-origin redirects are followed. Cross-origin targets require a separate approval. Uses validated public IP addresses; if the configured network route cannot be safely used, no direct fallback is attempted.".into(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -834,6 +980,114 @@ mod tests {
             requests
         });
         (addr, server)
+    }
+    #[test]
+    fn pricing_html_preserves_rows_and_only_accepts_typed_published_metadata() {
+        let html = r#"<table><tr><th>Plan</th><th>Monthly USD</th></tr><tr><td>Basic</td><td>6.25</td></tr></table>
+            <script>alert("never-executed")</script>
+            <script type="application/ld+json">{"@graph":[{"@type":"Product","name":"Standard","offers":{"@type":"Offer","priceSpecification":{"@type":"UnitPriceSpecification","price":8,"priceCurrency":"USD","unitText":"month"},"availability":"InStock","eligibleRegion":"SG"}},{"@type":"Product","offers":{"@type":"Offer","price":"unexpected amount","priceCurrency":"USD"}}]}</script>
+            <script type="application/json">{"price":999,"key":"never-leak"}</script>
+            <template><script type="application/ld+json">{"@type":"Offer","price":666,"priceCurrency":"USD"}</script></template>"#;
+        let (text, cut) = readable(
+            html.as_bytes(),
+            "text/html",
+            4000,
+            &CancellationToken::new(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(!cut && text.contains("Plan | Monthly USD\nBasic | 6.25"));
+        assert!(
+            text.contains("Standard | 8 USD | unit: month | region: SG | availability: InStock")
+        );
+        for s in ["never-executed", "never-leak", "666", "unexpected amount"] {
+            assert!(!text.contains(s));
+        }
+    }
+    #[tokio::test]
+    async fn public_reader_distinguishes_verification_and_missing_source_from_pricing() {
+        for (status, additional, reason) in [
+            (
+                "200 OK",
+                "cf-mitigated: challenge\r\n",
+                "verification_required",
+            ),
+            ("404 Not Found", "", "not_found"),
+            ("429 Too Many Requests", "", "rate_limited"),
+        ] {
+            let body = "999 USD";
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{additional}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (addr, server) = serve(vec![response.into_bytes()]).await;
+            let out = bounded(
+                at(addr),
+                1000,
+                &CancellationToken::new(),
+                Duration::from_secs(5),
+                |u| fetch_policy::fixture_get(u, addr),
+            )
+            .await
+            .unwrap();
+            assert!(out.is_error && !out.content.contains("999 USD"));
+            assert_eq!(out.metadata.unwrap()["status_detail"], reason);
+            assert_eq!(server.await.unwrap().len(), 1);
+        }
+    }
+    #[test]
+    fn refuses_incomplete_or_oversize_offer_data_without_losing_visible_text() {
+        for json in [
+            format!(
+                r#"{{"@type":"Offer","price":"1","priceCurrency":"USD","padding":"{}"}}"#,
+                "x".repeat(66000)
+            ),
+            r#"{"@type":"Offer","price":"0","priceCurrency":"usd"}"#.into(),
+            r#"{"@type":"Offer","price":"12","priceCurrency":"EUR""#.into(),
+        ] {
+            let html = format!(
+                r#"<script type="application/ld+json">{json}</script><p>ordinary visible plan</p>"#
+            );
+            let (text, cut) = readable(
+                html.as_bytes(),
+                "text/html",
+                200,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(3),
+            )
+            .unwrap();
+            assert_eq!(text, "ordinary visible plan");
+            assert!(!cut);
+        }
+    }
+    #[test]
+    fn verification_page_and_app_shell_are_not_successful_reads() {
+        for html in [
+            "<title>Just a moment...</title><script src='/cdn-cgi/challenge-platform/a'></script><p>Please wait</p>",
+            "<title>Price list</title><div id='app'></div><script src='/bundle.js'></script>",
+        ] {
+            let err = readable(
+                html.as_bytes(),
+                "text/html",
+                500,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("unverified"));
+        }
+        let guide =
+            "<title>How verification works</title><p>Just a moment... is a common message.</p>";
+        assert!(
+            readable(
+                guide.as_bytes(),
+                "text/html",
+                500,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(2)
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn mime_and_whitespace_are_strict() {

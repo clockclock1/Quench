@@ -84,7 +84,7 @@ mod imp {
         CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE,
         SW_SHOWNA, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WS_CLIPCHILDREN, WS_POPUP,
     };
-    use windows::core::{BOOL, HSTRING, PWSTR, w};
+    use windows::core::{BOOL, HSTRING, Interface, PWSTR, w};
     use wry::WebViewExtWindows as _;
     use wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
     use wry::raw_window_handle::{
@@ -395,6 +395,7 @@ mod imp {
         webview: WebView,
         core_webview: ICoreWebView2,
         pending: PendingNavigation,
+        automation_block: Rc<RefCell<Option<String>>>,
         history: SharedHistory,
         loading: Arc<std::sync::atomic::AtomicBool>,
         popup_enabled: Arc<std::sync::atomic::AtomicBool>,
@@ -581,7 +582,15 @@ mod imp {
             let core_webview = webview.webview();
             let pending = Rc::new(RefCell::new(None));
             let history = Rc::new(RefCell::new(LinkHistory::default()));
-            bind_navigation_events(tab_id, &core_webview, &self.emit, &pending, &history)?;
+            let automation_block = Rc::new(RefCell::new(None));
+            bind_navigation_events(
+                tab_id,
+                &core_webview,
+                &self.emit,
+                &pending,
+                &history,
+                &automation_block,
+            )?;
 
             let mut slot = TabSlot {
                 loading,
@@ -589,6 +598,7 @@ mod imp {
                 id: tab_id,
                 webview,
                 core_webview,
+                automation_block,
                 pending,
                 history,
                 parent: None,
@@ -1153,6 +1163,45 @@ mod imp {
         emit(BrowserHostEvent::NavigationFailed { tab_id, message });
     }
 
+    // WebView2 WebErrorStatus is a transport enum, NOT an HTTP status. An
+    // interrupted 200 can leave a readable partial document; it is not verified.
+    fn navigation_failure(success: bool, http: Option<i32>, status: i32) -> Option<String> {
+        if let Some(code @ 400..=599) = http {
+            let action = match code {
+                401 | 407 => {
+                    "Authentication is required. Leave this tab for the user; do not retry."
+                }
+                403 => {
+                    "Access was refused. Stop; if the site offers verification, leave it for the user."
+                }
+                429 => "Rate limited. Stop here; do not retry or switch routes.",
+                404 | 410 => "This page was not found. Use another official source if available.",
+                _ => "This page is unavailable; do not treat its content as verified.",
+            };
+            return Some(format!("HTTP {code}: {action}"));
+        }
+        if success {
+            return None;
+        }
+        let explanation = match status {
+            0 => "Navigation failed for an unknown reason",
+            1..=5 => "Certificate validation failed; do not bypass the warning",
+            7 => "The connection timed out",
+            8 => "The server returned an invalid response",
+            9 => "Loading was interrupted; a partial document may remain in this tab",
+            10 => "The connection was reset",
+            11 => "The network disconnected",
+            12 => "Could not connect to the server",
+            13 => "The host name could not be resolved",
+            14 => "Navigation was cancelled or superseded",
+            15 => "The redirect failed",
+            17 | 18 => "Authentication is required; leave this tab for the user",
+            _ => "The browser could not complete navigation",
+        };
+        let http = http.map(|s| format!(", HTTP {s}")).unwrap_or_default();
+        Some(format!("{explanation} (WebView2 {status}{http})."))
+    }
+
     fn end_agent_navigation(pending: &PendingNavigation, message: &str) {
         if let Some(request) = pending.borrow_mut().take() {
             let _ = request.reply.send(Err(message.to_owned()));
@@ -1166,7 +1215,10 @@ mod imp {
         emit: &EventSink,
         pending: &PendingNavigation,
         history: &SharedHistory,
+        automation_block: &Rc<RefCell<Option<String>>>,
     ) -> Result<(), String> {
+        let completion_block = automation_block.clone();
+        let start_block = automation_block.clone();
         let latest = Rc::new(std::cell::Cell::new(None::<u64>));
         let start_latest = latest.clone();
         let start_pending = pending.clone();
@@ -1178,17 +1230,31 @@ mod imp {
             };
             let mut id = 0;
             let mut uri = PWSTR::null();
+            let mut redirected = BOOL(0);
             unsafe {
+                args.IsRedirected(&mut redirected)?;
                 args.NavigationId(&mut id)?;
                 args.Uri(&mut uri)?;
             }
             let uri = take_pwstr(uri);
+            if redirected.as_bool() && start_latest.get().is_some_and(|active| active != id) {
+                // An old redirect cannot regain ownership of a newer document.
+                unsafe {
+                    args.SetCancel(true)?;
+                }
+                return Ok(());
+            }
+            *start_block.borrow_mut() = Some(
+                "Navigation is still in progress; do not inspect the preceding document.".into(),
+            );
             start_latest.set(Some(id));
             start_history.borrow_mut().starting(id, &uri);
             let mut pending = start_pending.borrow_mut();
             if let Some(request) = pending.as_mut() {
                 match request.id {
-                    None => request.id = Some(id),
+                    None if request.requested_address == uri => request.id = Some(id),
+                    // Ignore a delayed start from about:blank or an earlier page.
+                    None => {}
                     Some(current) if current != id => {
                         if let Some(request) = pending.take() {
                             let _ = request.reply.send(Err("Navigation was superseded.".into()));
@@ -1226,8 +1292,25 @@ mod imp {
                 args.IsSuccess(&mut success)?;
                 let _ = args.WebErrorStatus(&mut error_status);
             }
+            // Completion callbacks for overlapping navigations can arrive out of order.
+            // Reading Source now would attach the new document's URL to the old failure.
+            if latest.get() != Some(id) {
+                return Ok(());
+            }
+            let http_status = args
+                .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                .ok()
+                .and_then(|details| {
+                    let mut status = 0;
+                    unsafe { details.HttpStatusCode(&mut status) }
+                        .ok()
+                        .map(|_| status)
+                })
+                .filter(|status| *status > 0);
             let current = source(&sender);
-            let succeeded = success.as_bool();
+            let message = navigation_failure(success.as_bool(), http_status, error_status.0);
+            let succeeded = message.is_none();
+            *completion_block.borrow_mut() = message.clone();
             finish_history(
                 tab_id,
                 &sender,
@@ -1237,12 +1320,6 @@ mod imp {
                 current.as_deref(),
                 succeeded,
             );
-            let message = (!succeeded).then(|| {
-                format!(
-                    "Could not load the embedded browser page (WebView2 status {}).",
-                    error_status.0
-                )
-            });
             let mut pending = completion_pending.borrow_mut();
             if pending
                 .as_ref()
@@ -1251,7 +1328,9 @@ mod imp {
             {
                 let response = match &message {
                     Some(error) => Err(error.clone()),
-                    None => Ok(json!({"url": current, "navigationId": id})),
+                    None => {
+                        Ok(json!({"url": current, "navigationId": id, "httpStatus": http_status}))
+                    }
                 };
                 let _ = request.reply.send(response);
             }
@@ -1337,6 +1416,7 @@ mod imp {
     }
 
     fn call_page_method(
+        tab_id: u64,
         webview: &ICoreWebView2,
         method: String,
         params: Value,
@@ -1367,8 +1447,17 @@ mod imp {
                 let result = status
                     .map_err(|error| format!("Embedded browser operation failed: {error}"))
                     .and_then(|()| {
-                        serde_json::from_str(&output)
+                        serde_json::from_str::<Value>(&output)
                             .map_err(|_| "Embedded browser returned invalid JSON.".to_owned())
+                            .and_then(|mut data| {
+                                data.as_object_mut()
+                                    .ok_or_else(|| {
+                                        "Embedded browser returned an invalid operation result."
+                                            .to_owned()
+                                    })?
+                                    .insert("quenchTabId".into(), json!(tab_id));
+                                Ok(data)
+                            })
                     });
                 let reply = callback_reply.borrow_mut().take();
                 if let Some(done) = callback_done.borrow_mut().take() {
@@ -1513,6 +1602,24 @@ mod imp {
                 Ok(HostCommand::DevTools(method, mut params, reply)) => {
                     let active_id = host.active_tab;
                     if let Some(slot) = host.tab_mut(None) {
+                        // Controls prepared on another tab cannot act, even at the same URL.
+                        if let Some(expected) = params
+                            .as_object_mut()
+                            .and_then(|p| p.remove("quenchExpectedTab"))
+                            && expected.as_u64() != Some(active_id)
+                        {
+                            let _ = reply.send(Err(
+                                "Browser tab changed; inspect the current tab before acting."
+                                    .into(),
+                            ));
+                            continue;
+                        }
+                        // Do not read a stale document or an error page after navigation failed.
+                        // A successful user-driven main frame navigation clears this per-tab gate.
+                        if let Some(reason) = slot.automation_block.borrow().as_ref() {
+                            let _ = reply.send(Err(reason.clone()));
+                            continue;
+                        }
                         let core_webview = slot.core_webview.clone();
                         let history = slot.history.clone();
                         let mut done = None::<Box<dyn FnOnce(bool)>>;
@@ -1548,7 +1655,7 @@ mod imp {
                                 );
                             }));
                         }
-                        call_page_method(&core_webview, method, params, reply, done);
+                        call_page_method(active_id, &core_webview, method, params, reply, done);
                     } else {
                         let _ = reply.send(Err("No active browser tab is open.".into()));
                     }
@@ -1780,6 +1887,120 @@ mod imp {
                 .expect("WebView2 callback")
                 .expect("response sender")
                 .expect("fixture evaluation")
+        }
+
+        #[test]
+        fn native_navigation_distinguishes_transport_http_and_user_intervention() {
+            assert!(
+                navigation_failure(false, None, 0)
+                    .unwrap()
+                    .contains("unknown")
+            );
+            assert!(
+                navigation_failure(false, Some(200), 9)
+                    .unwrap()
+                    .contains("interrupted")
+            );
+            assert!(
+                navigation_failure(false, None, 14)
+                    .unwrap()
+                    .contains("cancelled")
+            );
+            assert!(
+                navigation_failure(true, Some(403), 0)
+                    .unwrap()
+                    .contains("refused")
+            );
+            assert!(
+                navigation_failure(false, Some(429), 0)
+                    .unwrap()
+                    .contains("Rate limited")
+            );
+            assert!(navigation_failure(true, None, 0).is_none());
+        }
+
+        /// The fixture only serves loopback HTML to its own hidden disposable profile.
+        /// No OS clicks, outside network requests, or real challenges.
+        #[tokio::test]
+        #[ignore = "requires installed Windows WebView2 runtime"]
+        async fn hidden_webview_prices_verification_and_tab_identity() {
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", local.local_addr().unwrap());
+            let serving = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = local.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let (status, body) = if req.starts_with("GET /verify ") {
+                            (
+                                "200 OK",
+                                "<title>Just a moment</title><h1>Verify you are human</h1>",
+                            )
+                        } else if req.starts_with("GET /prices ") {
+                            (
+                                "200 OK",
+                                "<title>Demo</title><p>Loading...</p><script>setTimeout(()=>document.querySelector('p').textContent='Synthetic plan: USD 7 per month',500)</script>",
+                            )
+                        } else {
+                            ("429 Too Many Requests", "<h1>Too many requests</h1>")
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            let profile = tempfile::tempdir().unwrap();
+            let host = BrowserHost::spawn_with_profile(
+                7,
+                "about:blank",
+                profile.path().join("wv"),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+            const READ: &str = include_str!("../../quench-core/src/browser_page_read.js");
+            const GATE: &str = include_str!("../../quench-core/src/browser_page_gate.js");
+            let expr = format!("({READ})(({GATE}), '', 'USD 7', 1000, 3500)");
+            let read = |target: u64| {
+                let (tx, rx) = oneshot::channel();
+                host.call_devtools("Runtime.evaluate".into(),json!({"expression":expr,"returnByValue":true,"awaitPromise":true,"quenchExpectedTab":target}),tx);
+                rx
+            };
+            let nav = |path: &str| {
+                let (tx, rx) = oneshot::channel();
+                host.navigate_for_agent(format!("{origin}/{path}"), tx);
+                rx
+            };
+            nav("verify").await.unwrap().unwrap();
+            let result = read(7).await.unwrap().unwrap();
+            assert_eq!(result["quenchTabId"], 7);
+            let blocked: Value =
+                serde_json::from_str(result["result"]["value"].as_str().unwrap()).unwrap();
+            assert_eq!(blocked["state"], "human_verification_required");
+            assert_eq!(blocked["found"], false);
+            assert!(blocked.get("text").is_none());
+            assert!(read(8).await.unwrap().unwrap_err().contains("tab changed"));
+            assert!(
+                nav("limited")
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("HTTP 429")
+            );
+            assert!(read(7).await.unwrap().unwrap_err().contains("HTTP 429"));
+            // A fresh, ordinary top-level navigation resumes normal reading. This never
+            // drives the verification interstitial.
+            nav("prices").await.unwrap().unwrap();
+            let result = read(7).await.unwrap().unwrap();
+            let rendered: Value =
+                serde_json::from_str(result["result"]["value"].as_str().unwrap()).unwrap();
+            assert_eq!(rendered["state"], "visible_text");
+            assert_eq!(rendered["text"], "Synthetic plan: USD 7 per month");
+            drop(host);
+            serving.abort();
         }
 
         /// This test creates only a hidden, disposable WebView2 profile and a

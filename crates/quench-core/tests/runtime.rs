@@ -32,6 +32,9 @@ struct ScriptedProvider {
     image_counts: Mutex<Vec<usize>>,
     model_budget: Mutex<Vec<(Option<u32>, quench_core::ThinkingLevel)>>,
     stall: Mutex<bool>,
+    output_limit_requests: Vec<usize>,
+    stalled_requests: Vec<usize>,
+    recovery_leases: Mutex<Vec<bool>>,
 }
 
 impl ScriptedProvider {
@@ -43,7 +46,29 @@ impl ScriptedProvider {
             image_counts: Mutex::new(Vec::new()),
             model_budget: Mutex::new(Vec::new()),
             stall: Mutex::new(false),
+            output_limit_requests: Vec::new(),
+            stalled_requests: Vec::new(),
+            recovery_leases: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_output_limit_requests(mut self, requests: Vec<usize>) -> Self {
+        self.output_limit_requests = requests;
+        self
+    }
+
+    fn with_stalled_requests(mut self, requests: Vec<usize>) -> Self {
+        self.stalled_requests = requests;
+        self
+    }
+
+    fn output_caps(&self) -> Vec<Option<u32>> {
+        self.model_budget
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(cap, _)| *cap)
+            .collect()
     }
 
     fn stall_forever(self) -> Self {
@@ -68,10 +93,12 @@ impl LlmProvider for ScriptedProvider {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
-        self.requests
-            .lock()
-            .expect("lock")
-            .push(request.messages.iter().map(|m| m.content.clone()).collect());
+        let request_index = {
+            let mut requests = self.requests.lock().expect("lock");
+            requests.push(request.messages.iter().map(|m| m.content.clone()).collect());
+            requests.len()
+        };
+        let output_limited = self.output_limit_requests.contains(&request_index);
         self.models
             .lock()
             .expect("lock")
@@ -84,7 +111,18 @@ impl LlmProvider for ScriptedProvider {
             .lock()
             .expect("lock")
             .push((request.max_output_tokens, request.thinking_level));
-        if *self.stall.lock().expect("lock") {
+        self.recovery_leases
+            .lock()
+            .unwrap()
+            .push(AgentRuntime::dynamic_output_recovery_active());
+        if AgentRuntime::dynamic_output_recovery_active() {
+            assert!(
+                !tokio::spawn(async { AgentRuntime::dynamic_output_recovery_active() })
+                    .await
+                    .unwrap()
+            );
+        }
+        if *self.stall.lock().expect("lock") || self.stalled_requests.contains(&request_index) {
             cancel.cancelled().await;
             return Err(LlmError::Cancelled);
         }
@@ -105,11 +143,15 @@ impl LlmProvider for ScriptedProvider {
                 return Ok(());
             }
             if done {
-                return Ok(());
+                break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Ok(())
+        if output_limited {
+            Err(LlmError::OutputLimit)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -156,11 +198,39 @@ impl Harness {
         build: impl FnOnce(&std::path::Path) -> AgentConfig,
         tools: ToolRegistry,
     ) -> Self {
+        Self::start_with_dynamic(provider, build, tools, false)
+    }
+
+    fn start_dynamic(provider: Arc<ScriptedProvider>, max_steps: usize) -> Self {
+        Self::start_with_dynamic(
+            provider,
+            |workspace| {
+                AgentConfig::new(workspace)
+                    .with_model("mock-model")
+                    .with_max_steps(max_steps)
+                    .with_context_window_tokens(131_072)
+            },
+            ToolRegistry::with_builtin(),
+            true,
+        )
+    }
+
+    fn start_with_dynamic(
+        provider: Arc<ScriptedProvider>,
+        build: impl FnOnce(&std::path::Path) -> AgentConfig,
+        tools: ToolRegistry,
+        dynamic: bool,
+    ) -> Self {
         let temp = TempDir::new().expect("temp dir");
         let config = build(temp.path());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let runtime = AgentRuntime::new(config, tools, provider.clone(), cmd_rx, event_tx);
+        let runtime = if dynamic {
+            runtime.with_dynamic_output_cap(8192, 16384).unwrap()
+        } else {
+            runtime
+        };
         let runtime = tokio::spawn(runtime.run());
         Self {
             temp,
@@ -804,7 +874,454 @@ async fn retries_transient_empty_response_after_tool_call() {
         "the tool output must stay in the retried request: {:#?}",
         requests[2]
     );
+    assert_ne!(
+        requests[1][0], requests[2][0],
+        "recovery must change strategy"
+    );
+    assert!(requests[2][0].contains("exactly one small tool call"));
 
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn exhausted_empty_responses_interrupt_without_false_completion() {
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        vec![
+            LlmStreamEvent::ReasoningDelta("unfinished reasoning".into()),
+            LlmStreamEvent::Done,
+        ],
+        vec![LlmStreamEvent::Done],
+        vec![LlmStreamEvent::TextDelta("  ".into()), LlmStreamEvent::Done],
+        text_response("resumed from checkpoint"),
+    ]));
+    let mut harness = Harness::start(provider.clone(), 20);
+    harness.send(UserCommand::SendMessage {
+        content: "original task".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(|e| matches!(
+        e, AgentEvent::ModelInterrupted { partial_text, had_reasoning: true, exhausted: true, .. }
+            if partial_text.is_empty()
+    )));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::Error { message, .. } if message.contains("recovery exhausted"))
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_ne!(requests[0][0], requests[1][0]);
+    assert_ne!(requests[1][0], requests[2][0]);
+    assert_eq!(requests[0].len(), requests[2].len());
+    harness.wait_for_state(AgentState::Idle).await;
+
+    harness.send(UserCommand::SendMessage {
+        content: "continue".into(),
+        images: vec![],
+    });
+    let resumed = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(resumed.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "resumed from checkpoint")));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].iter().any(|m| m == "original task"));
+    assert!(!requests[3][0].contains("Current-step recovery attempt"));
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_consumes_step_budget_and_keeps_committed_tool_result() {
+    let call = ToolCall::new(
+        "already_read",
+        "read_file",
+        json!({"path":"note.txt"}).to_string(),
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_call_response(call),
+        vec![LlmStreamEvent::Done],
+        text_response("continued"),
+    ]));
+    let mut harness = Harness::start(provider.clone(), 2);
+    std::fs::write(harness.path("note.txt"), "verified note").unwrap();
+    harness.send(UserCommand::SendMessage {
+        content: "read then answer".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ModelInterrupted {
+            exhausted: true,
+            ..
+        }
+    )));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::Error { message, .. } if message.contains("maximum of 2 steps"))
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+    assert_eq!(
+        provider.requests().len(),
+        2,
+        "exhausted turn must not request a third response"
+    );
+    assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolCallFinished { call_id, .. } if call_id == "already_read")).count(), 1);
+    harness.wait_for_state(AgentState::Idle).await;
+
+    harness.send(UserCommand::SendMessage {
+        content: "continue from the read result".into(),
+        images: vec![],
+    });
+    let resumed = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(resumed.iter().any(
+        |e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "continued")
+    ));
+    assert!(
+        provider.requests()[2]
+            .iter()
+            .any(|m| m.contains("verified note"))
+    );
+    assert!(!resumed.iter().any(
+        |e| matches!(e, AgentEvent::ToolCallRequested { call_id, .. } if call_id == "already_read")
+    ));
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn reasoning_only_output_limit_retries_with_smaller_strategy_and_counts_usage() {
+    let call = ToolCall::new(
+        "read_before_limit",
+        "read_file",
+        json!({"path":"note.txt"}).to_string(),
+    );
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            tool_call_response(call),
+            vec![
+                LlmStreamEvent::ReasoningDelta("capped reasoning".into()),
+                LlmStreamEvent::Usage {
+                    prompt_tokens: 101,
+                    completion_tokens: 8192,
+                },
+            ],
+            text_response("small successful answer"),
+        ])
+        .with_output_limit_requests(vec![2]),
+    );
+    let mut harness = Harness::start(provider.clone(), 3);
+    std::fs::write(harness.path("note.txt"), "verified note").unwrap();
+    harness.send(UserCommand::SendMessage {
+        content: "read and answer".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "small successful answer")));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                AgentEvent::UsageUpdated {
+                    prompt_tokens: 101,
+                    completion_tokens: 8192,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolCallFinished { call_id, .. } if call_id == "read_before_limit")).count(), 1);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].len(), requests[2].len());
+    assert_ne!(requests[1][0], requests[2][0]);
+    assert!(requests[2][0].contains("output token limit"));
+    assert!(requests[2].iter().any(|m| m.contains("verified note")));
+    assert!(!requests[2].iter().any(|m| m.contains("capped reasoning")));
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn output_limit_after_visible_text_interrupts_without_regenerating_prefix() {
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            vec![LlmStreamEvent::TextDelta("visible partial answer".into())],
+            text_response("continuation"),
+        ])
+        .with_output_limit_requests(vec![1]),
+    );
+    let mut harness = Harness::start(provider.clone(), 10);
+    harness.send(UserCommand::SendMessage {
+        content: "long answer".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ModelInterrupted { partial_text, exhausted: false, .. } if partial_text == "visible partial answer")));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+    assert_eq!(provider.requests().len(), 1);
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.send(UserCommand::SendMessage {
+        content: "continue the answer".into(),
+        images: vec![],
+    });
+    let resumed = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(resumed.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "continuation")));
+    assert!(
+        provider.requests()[1]
+            .iter()
+            .any(|m| m == "visible partial answer")
+    );
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_output_cap_uses_one_high_request_across_multiple_tool_batches() {
+    let read = |id| {
+        tool_call_response(ToolCall::new(
+            id,
+            "read_file",
+            json!({"path":"note.txt"}).to_string(),
+        ))
+    };
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            read("first"),
+            vec![LlmStreamEvent::ReasoningDelta("capped".into())],
+            read("second"),
+            vec![LlmStreamEvent::ReasoningDelta("capped again".into())],
+            text_response("finished"),
+        ])
+        .with_output_limit_requests(vec![2, 4]),
+    );
+    let mut harness = Harness::start_dynamic(provider.clone(), 6);
+    std::fs::write(harness.path("note.txt"), "verified note").unwrap();
+    harness.send(UserCommand::SendMessage {
+        content: "read and answer".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "finished")
+    ));
+    assert_eq!(
+        provider.output_caps(),
+        vec![Some(8192), Some(8192), Some(16384), Some(8192), Some(8192)]
+    );
+    assert_eq!(
+        *provider.recovery_leases.lock().unwrap(),
+        vec![false, false, true, false, false]
+    );
+    for id in ["first", "second"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| matches!(e, AgentEvent::ToolCallFinished { call_id, .. } if call_id == id)
+                )
+                .count(),
+            1
+        );
+    }
+    assert!(
+        provider.requests()[2]
+            .iter()
+            .any(|m| m.contains("verified note"))
+    );
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_output_cap_never_dispatches_incomplete_batch_and_exhausts() {
+    let unsafe_call = write_file_call(json!({"path":"never.txt","content":"unsafe"}));
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            vec![LlmStreamEvent::ToolCall(unsafe_call)],
+            vec![LlmStreamEvent::ReasoningDelta("capped high".into())],
+            vec![LlmStreamEvent::ReasoningDelta("capped low".into())],
+        ])
+        .with_output_limit_requests(vec![1, 2, 3]),
+    );
+    let mut harness = Harness::start_dynamic(provider.clone(), 10);
+    harness.send(UserCommand::SendMessage {
+        content: "write file".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+            )
+        })
+        .await;
+    assert_eq!(
+        provider.output_caps(),
+        vec![Some(8192), Some(16384), Some(8192)]
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ModelInterrupted {
+            exhausted: true,
+            ..
+        }
+    )));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnCompleted { .. }
+            | AgentEvent::ApprovalPending { .. }
+            | AgentEvent::ToolCallFinished { .. }
+    )));
+    assert!(!harness.path("never.txt").exists());
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_output_cap_does_not_grant_approval_and_cancel_stops_high_request() {
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            vec![LlmStreamEvent::ReasoningDelta("capped".into())],
+            tool_call_response(write_file_call(
+                json!({"path":"rejected.txt","content":"never"}),
+            )),
+            text_response("understood"),
+        ])
+        .with_output_limit_requests(vec![1]),
+    );
+    let mut harness = Harness::start_dynamic(provider.clone(), 6);
+    harness.send(UserCommand::SendMessage {
+        content: "write file".into(),
+        images: vec![],
+    });
+    let events = harness
+        .until(Duration::from_secs(5), |e| diff_of(e).is_some())
+        .await;
+    let call_id = events.iter().find_map(diff_of).unwrap().call_id.clone();
+    assert_eq!(provider.output_caps(), vec![Some(8192), Some(16384)]);
+    assert!(!harness.path("rejected.txt").exists());
+    harness.send(UserCommand::RespondApproval {
+        call_id,
+        decision: ApprovalDecision::Reject {
+            reason: Some("no".into()),
+        },
+    });
+    harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(e, AgentEvent::TurnCompleted { .. })
+        })
+        .await;
+    assert_eq!(
+        provider.output_caps(),
+        vec![Some(8192), Some(16384), Some(8192)]
+    );
+    assert!(!harness.path("rejected.txt").exists());
+    harness.wait_for_state(AgentState::Idle).await;
+    harness.shutdown().await;
+
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![vec![LlmStreamEvent::ReasoningDelta("capped".into())]])
+            .with_output_limit_requests(vec![1])
+            .with_stalled_requests(vec![2]),
+    );
+    let mut harness = Harness::start_dynamic(provider.clone(), 6);
+    harness.send(UserCommand::SendMessage {
+        content: "think".into(),
+        images: vec![],
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider.output_caps().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    harness.send(UserCommand::CancelCurrentTurn);
+    let events = harness
+        .until(Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                AgentEvent::TurnCancelled { .. } | AgentEvent::TurnCompleted { .. }
+            )
+        })
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCancelled { .. }))
+    );
+    assert_eq!(provider.output_caps(), vec![Some(8192), Some(16384)]);
     harness.wait_for_state(AgentState::Idle).await;
     harness.shutdown().await;
 }

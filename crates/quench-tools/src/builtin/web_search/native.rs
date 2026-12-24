@@ -1475,6 +1475,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn off_topic_mixed_search_tries_lite_and_does_not_verify_a_price_from_snippets() {
+        let (ddg, a, t1) = server(vec![(
+            "200 OK",
+            r#"<a class='result__a' href='https://noise.example.org/'>VPS 新加坡 月付价格</a>"#
+                .into(),
+        )])
+        .await;
+        let (lite,b,t2)=server(vec![("200 OK",r#"<a class='result-link' href='https://examplecorp.example.org/plans'>ExampleCorp Cloud plans</a>"#.into())]).await;
+        let tool = fixture(
+            WebSearchBackend::DuckDuckGo,
+            &[(Engine::Ddg, ddg), (Engine::Lite, lite)],
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = context(tmp.path());
+        let args = json!({"query":"ExampleCorp新加坡VPS月付价格","max_results":1});
+        let prep = tool.prepare(&args, &ctx).await.unwrap();
+        let out = tool.execute(args, prep, &ctx).await.unwrap();
+        assert!(
+            !out.is_error
+                && out
+                    .content
+                    .contains("search_reference_not_page_verification")
+        );
+        assert!(
+            out.content
+                .contains("https://examplecorp.example.org/plans")
+                && !out.content.contains("noise.example.org")
+        );
+        assert_eq!((a.load(Ordering::SeqCst), b.load(Ordering::SeqCst)), (1, 1));
+        t1.abort();
+        t2.abort();
+    }
+    #[tokio::test]
     async fn html_format_fallback_does_not_evade_denial_and_noise_is_discarded() {
         let (ddg, ddg_calls, t1) = server(vec![(
             "200 OK",

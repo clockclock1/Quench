@@ -345,6 +345,7 @@ struct GeminiStream {
     candidates_tokens: Option<u32>,
     thoughts_tokens: Option<u32>,
     finished: bool,
+    output_limited: bool,
 }
 
 impl GeminiStream {
@@ -496,8 +497,15 @@ impl GeminiStream {
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             match reason {
                 "STOP" => self.finished = true,
-                "MAX_TOKENS" if self.calls.is_empty() => self.finished = true,
-                "MAX_TOKENS" | "MALFORMED_FUNCTION_CALL"
+                "MAX_TOKENS"
+                    if !candidate["safetyRatings"]
+                        .as_array()
+                        .is_some_and(|rs| rs.iter().any(|r| r["blocked"] == true)) =>
+                {
+                    self.output_limited = true;
+                    self.finished = true;
+                }
+                "MALFORMED_FUNCTION_CALL"
                     if !self
                         .parts
                         .iter()
@@ -506,6 +514,9 @@ impl GeminiStream {
                             .as_array()
                             .is_some_and(|rs| rs.iter().any(|r| r["blocked"] == true)) =>
                 {
+                    if let Some(usage) = self.usage.reported() {
+                        let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
+                    }
                     return Err(LlmError::InvalidToolBatch(
                         "Incomplete Gemini tool batch".into(),
                     ));
@@ -534,6 +545,12 @@ impl GeminiStream {
             return Err(LlmError::Stream(
                 "Gemini stream ended without finishReason".into(),
             ));
+        }
+        if self.output_limited {
+            if let Some(usage) = self.usage.reported() {
+                let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
+            }
+            return Err(LlmError::OutputLimit);
         }
         if !self.calls.is_empty()
             || self
@@ -1156,6 +1173,49 @@ mod tests {
                 .is_err()
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn max_tokens_without_calls_preserves_usage_but_never_completes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut parser = GeminiStream::default();
+        parser.push(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking\",\"thought\":true}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n", &tx).unwrap();
+        parser.push(b"data: {\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":0,\"thoughtsTokenCount\":8}}\n\n", &tx).unwrap();
+        assert!(matches!(
+            parser.finish("fixture", "gemini-fixture", &tx),
+            Err(LlmError::OutputLimit)
+        ));
+        assert_eq!(rx.try_recv().unwrap(), LlmStreamEvent::OutputStarted);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LlmStreamEvent::UsageSnapshot(ProviderUsage {
+                prompt_tokens: Some(12),
+                completion_tokens: Some(8),
+                cache_read_tokens: None,
+            })
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn max_tokens_with_buffered_call_reports_usage_without_dispatch() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut parser = GeminiStream::default();
+        parser.push(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"echo\",\"args\":{}}}]}}]}\n\n", &tx).unwrap();
+        parser.push(b"data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":8}}\n\n", &tx).unwrap();
+        assert!(matches!(
+            parser.finish("fixture", "gemini-fixture", &tx),
+            Err(LlmError::OutputLimit)
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LlmStreamEvent::UsageSnapshot(ProviderUsage {
+                prompt_tokens: Some(12),
+                completion_tokens: Some(8),
+                cache_read_tokens: None,
+            })
+        );
+        assert!(rx.try_recv().is_err(), "no ToolCall, continuation or Done");
     }
 
     #[test]

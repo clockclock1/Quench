@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-24
+
+### Added
+
+- Optional evaluation-only bounded dynamic output recovery: allow one higher-cap request after an explicit, safely recoverable output limit, then return to the base cap. Disabled unless explicitly configured; the product defaults do not change.
+- Opt-in OpenAI-compatible numeric wire diagnostics report actual JSON composition, repeated read-only payload size bounds and reported usage/cache metrics without changing requests or logging their contents.
+- Reproducible offline evaluation diagnostics cover cumulative generated-token accounting and persisted source changes at model-request boundaries.
+
+### Fixed
+
+- Explicit output-limit interruptions across supported model protocols preserve committed tool results, reject incomplete tool batches and cannot silently complete with an empty answer.
+- ACP compression rejects incomplete, in-flight or protected tool-call batches before folding; sibling tool results cannot silently disappear from both the projection and archive.
+- File reads expose precise truncation ranges; shell output preserves head/tail and diagnostics within a bounded combined output budget; ACP recovery avoids redundant standing rules.
+- Browser navigation errors, verification pages and stale documents are distinguished from successful page reads. Diagnostics are tab-scoped; prepared controls cannot act on a different tab, and delayed navigation events cannot take over a newer document.
+- Native search handles mixed-language product queries and bounded format fallbacks while retaining important entities and constraints. Public page reads preserve table rows and label bounded, typed publisher offer metadata without executing scripts or treating snippets as verified prices.
+- Drawer resizing and transcript scroll anchoring remain stable across horizontal/diagonal drags. Tool cards with reused provider call IDs are associated with their originating turn.
+
+### 中文摘要
+
+- 新增默认关闭的有界动态输出升档及无损数值诊断；工具调用截断时保留已提交结果，不处理不完整批次。
+- 修复 ACP 压缩部分工具批次时遗漏其他工具结果的问题；未完成或受保护批次拒绝压缩。
+- 增强文件读取截断与命令输出诊断，新增脱敏离线评测工具。
+- 改善浏览器导航隔离、验证页处理、混合语言搜索与发布方报价元数据读取；修复抽屉拖动、聊天滚动锚点和复用工具调用 ID 的归属问题。
+
+
 ## [0.18.0] - 2026-12-24
 
 ### 简体中文

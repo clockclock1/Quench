@@ -241,6 +241,8 @@ pub struct DrawerExtras<'a> {
     pub browser_loading: bool,
     /// Latest page `<title>` reported by the embedded WRY browser.
     pub browser_title: Option<&'a str>,
+    /// Per-tab diagnostic, shown in the omnibox rather than as a conversation divider.
+    pub browser_error: Option<&'a str>,
     /// Current zoom scale (`0.5..=2.0`) applied to the embedded WRY browser.
     pub browser_zoom: f64,
     /// Open page tabs inside the embedded WRY browser.
@@ -463,6 +465,7 @@ pub fn render(
             browser_address,
             extras.browser_loading,
             extras.browser_title,
+            extras.browser_error,
             extras.browser_zoom,
             &actions,
             tokens,
@@ -1500,6 +1503,7 @@ fn render_browser_tab(
     address: Entity<InputState>,
     browser_loading: bool,
     browser_title: Option<&str>,
+    browser_error: Option<&str>,
     browser_zoom: f64,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
@@ -1550,9 +1554,16 @@ fn render_browser_tab(
     let zoom_pct = (browser_zoom * 100.0).round() as i32;
     let show_zoom_steppers = drawer_width >= 540.0 && actions.browser_zoom_in.is_some();
     let show_zoom_badge = zoom_pct != 100 && actions.browser_zoom_reset.is_some();
-    let show_status_icon = drawer_width >= 340.0 || browser_loading;
+    let show_status_icon = drawer_width >= 340.0 || browser_loading || browser_error.is_some();
     let show_copy_button = drawer_width >= 380.0;
-    let status_tip = if browser_loading {
+    let status_tip = if let Some(error) = browser_error {
+        let hint = match locale {
+            Locale::ZhCn => "点击复制错误详情",
+            Locale::ZhTw => "點選複製錯誤詳情",
+            _ => "Click to copy error details",
+        };
+        format!("{error}\n{hint}")
+    } else if browser_loading {
         match locale {
             Locale::ZhCn => "正在加载页面…".to_string(),
             Locale::ZhTw => "正在載入頁面…".to_string(),
@@ -1648,21 +1659,39 @@ fn render_browser_tab(
         .border_1()
         .border_color(tokens.border_subtle)
         .when(show_status_icon, |el| {
+            let error = browser_error.map(str::to_owned);
+            let icon = if error.is_some() {
+                Icons::alert(13., tokens.status_error)
+            } else {
+                Icons::globe(
+                    12.0,
+                    if browser_loading {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
+                )
+            };
             el.child(
                 Button::new("drawer-browser-status-icon")
-                    .icon(Icons::globe(
-                        12.0,
-                        if browser_loading {
-                            tokens.accent
-                        } else {
-                            tokens.text_muted
-                        },
-                    ))
+                    .when(error.is_some(), |b| {
+                        b.debug_selector(|| "browser-tab-diagnostic".into())
+                    })
+                    .icon(icon)
                     .xsmall()
                     .ghost()
                     .w(px(20.0))
                     .h(px(20.0))
-                    .tooltip(status_tip),
+                    .tab_stop(error.is_some())
+                    .accessibility_label(status_tip.clone())
+                    .tooltip(status_tip)
+                    .when_some(error, |button, error| {
+                        button.on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
+                                error.clone(),
+                            ));
+                        })
+                    }),
             )
         })
         .child(
@@ -5143,6 +5172,7 @@ mod tests {
                                 580.,
                                 self.address.clone(),
                                 false,
+                                None,
                                 None,
                                 1.,
                                 &actions,

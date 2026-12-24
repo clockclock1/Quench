@@ -47,10 +47,14 @@ pub enum AnthropicEvent {
     Text(String),
     /// Hidden reasoning delta (`thinking_delta`).
     Reasoning(String),
-    /// Fully assembled `tool_use` block, emitted when the block closes.
+    /// Fully assembled `tool_use` block, emitted after a successful terminal message.
     ToolCall(ToolCall),
     /// Final normalized token accounting, emitted immediately before termination.
     Usage(ProviderUsage),
+    /// Explicit max_tokens stop; no tool from the response may execute.
+    OutputLimit,
+    /// Explicit provider refusal.
+    ContentFiltered,
     /// The server reported an `error` event.
     Error(String),
     /// The `message_stop` event, or the end of an unterminated stream.
@@ -89,17 +93,21 @@ impl ToolUseBuilder {
 /// Incremental decoder for Anthropic `text/event-stream` Messages responses.
 ///
 /// Text and reasoning deltas are emitted as soon as they arrive; `tool_use` blocks are
-/// buffered per content-block `index` and emitted as whole [`ToolCall`]s on
-/// `content_block_stop` (or when the stream ends without one).
+/// buffered per content-block `index`. Closed blocks are held until a
+/// successful `message_stop` so a later max_tokens/refusal cannot release calls.
 #[derive(Debug, Default)]
 pub struct AnthropicStreamParser {
     pending: Vec<u8>,
     /// One entry per content-block index; `Some` marks a `tool_use` block.
     blocks: BTreeMap<u64, Option<ToolUseBuilder>>,
+    /// Complete calls in the order their blocks closed; not executable yet.
+    completed_calls: Vec<ToolCall>,
     input: Option<u32>,
     cache_creation: Option<u32>,
     usage: ProviderUsage,
     output_started: bool,
+    output_limited: bool,
+    filtered: bool,
     done: bool,
     failed: bool,
 }
@@ -165,7 +173,8 @@ impl AnthropicStreamParser {
         events
     }
 
-    /// On EOF without message_stop, report the interruption without finalizing open blocks.
+    /// On EOF preserve an explicitly known incomplete cause; otherwise report interruption.
+    /// Never finalize buffered tool calls without a successful message_stop.
     pub fn finish(&mut self) -> Vec<AnthropicEvent> {
         let mut events = Vec::new();
         if !self.pending.is_empty() {
@@ -173,6 +182,12 @@ impl AnthropicStreamParser {
             events.extend(self.push_line(&String::from_utf8_lossy(&raw)));
         }
         if self.done {
+            return events;
+        }
+        if self.filtered || self.output_limited {
+            // The provider already disclosed an explicit terminal reason. This
+            // path only emits the error/usage and discards all buffered calls.
+            self.terminate(&mut events);
             return events;
         }
         self.done = true;
@@ -271,11 +286,14 @@ impl AnthropicStreamParser {
                 let index = block_index(chunk);
                 if let Some(Some(tool)) = self.blocks.remove(&index) {
                     if let Some(call) = tool.into_call(index) {
-                        events.push(AnthropicEvent::ToolCall(call));
+                        self.completed_calls.push(call);
                     }
                 }
             }
             "message_delta" => {
+                let reason = chunk.pointer("/delta/stop_reason").and_then(Value::as_str);
+                self.output_limited |= reason == Some("max_tokens");
+                self.filtered |= reason == Some("refusal");
                 if let Some(usage) = chunk.get("usage").filter(|usage| !usage.is_null()) {
                     self.absorb_usage(usage);
                 }
@@ -308,8 +326,26 @@ impl AnthropicStreamParser {
         });
     }
 
-    /// Flushes open blocks, emits the accumulated usage, then `Done`.
+    /// Flushes open blocks only after a non-truncated terminal response.
     fn terminate(&mut self, events: &mut Vec<AnthropicEvent>) {
+        if self.filtered || self.output_limited {
+            self.blocks.clear();
+            self.completed_calls.clear();
+            self.failed = true;
+            self.done = true;
+            if let Some(usage) = self.usage.reported() {
+                events.push(AnthropicEvent::Usage(usage));
+            }
+            events.push(if self.filtered {
+                AnthropicEvent::ContentFiltered
+            } else {
+                AnthropicEvent::OutputLimit
+            });
+            return;
+        }
+        for call in std::mem::take(&mut self.completed_calls) {
+            events.push(AnthropicEvent::ToolCall(call));
+        }
         let open = std::mem::take(&mut self.blocks);
         for (index, block) in open {
             if let Some(tool) = block {
@@ -778,6 +814,8 @@ fn forward(
         AnthropicEvent::Done => {
             let _ = sink.send(LlmStreamEvent::Done);
         }
+        AnthropicEvent::OutputLimit => return Err(LlmError::OutputLimit),
+        AnthropicEvent::ContentFiltered => return Err(LlmError::ContentFiltered),
         AnthropicEvent::Error(message) => return Err(LlmError::Api(message)),
     }
     Ok(())
@@ -929,6 +967,80 @@ mod tests {
             unknown.push_line(r#"data: {"type":"message_stop"}"#),
             vec![AnthropicEvent::Done]
         );
+    }
+
+    #[test]
+    fn explicit_max_tokens_stop_never_finishes_normally_or_flushes_open_tool() {
+        for (with_tool, closed) in [(false, false), (true, false), (true, true)] {
+            let mut parser = AnthropicStreamParser::new();
+            if with_tool {
+                parser.push_line(r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_a","name":"read_file","input":{}}}"#);
+                if closed {
+                    assert!(
+                        parser
+                            .push_line(r#"data: {"type":"content_block_stop","index":0}"#)
+                            .is_empty(),
+                        "closed tool waits for terminal stop reason"
+                    );
+                } else {
+                    parser.push_line(r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}"#);
+                }
+            } else {
+                parser.push_line(r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thinking"}}"#);
+            }
+            assert!(parser.push_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}"#).is_empty());
+            let events = parser.push_line(r#"data: {"type":"message_stop"}"#);
+            assert!(parser.has_failed());
+            assert!(parser.is_done());
+            assert!(matches!(events.first(), Some(AnthropicEvent::Usage(_))));
+            assert_eq!(events.last().cloned(), Some(AnthropicEvent::OutputLimit));
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AnthropicEvent::ToolCall(_) | AnthropicEvent::Done
+                ))
+            );
+            let (sink, mut rx) = mpsc::unbounded_channel();
+            let mut result = Ok(());
+            for event in events {
+                result = forward(&sink, event);
+            }
+            assert!(matches!(result, Err(LlmError::OutputLimit)));
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(LlmStreamEvent::UsageSnapshot(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn eof_preserves_known_limit_and_never_releases_closed_tool_blocks() {
+        let mut parser = AnthropicStreamParser::new();
+        parser.push_line(r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_a","name":"read_file","input":{"path":"fixture"}}}"#);
+        assert!(
+            parser
+                .push_line(r#"data: {"type":"content_block_stop","index":0}"#)
+                .is_empty()
+        );
+        let events = parser.finish();
+        assert!(matches!(events.as_slice(), [AnthropicEvent::Error(_)]));
+        assert!(parser.has_failed());
+        assert!(
+            parser
+                .push_line(r#"data: {"type":"message_stop"}"#)
+                .is_empty()
+        );
+
+        let mut parser = AnthropicStreamParser::new();
+        parser.push_line(r#"data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}"#);
+        let events = parser.finish();
+        assert!(matches!(
+            events.as_slice(),
+            [AnthropicEvent::Usage(_), AnthropicEvent::OutputLimit]
+        ));
+        assert!(parser.has_failed());
+        assert!(parser.finish().is_empty());
     }
 
     #[test]

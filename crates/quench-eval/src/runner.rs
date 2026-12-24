@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::controls::EvalControls;
 use crate::task::Task;
 use crate::verify::{CheckOutcome, VerifyOutcome, verify_task};
 
@@ -137,6 +138,8 @@ pub async fn run_task_with<F>(
 where
     F: Fn(&AgentConfig) -> Arc<dyn LlmProvider>,
 {
+    // Reject invalid experiment controls before creating a provider or starting work.
+    let controls = EvalControls::from_env()?;
     let started = Instant::now();
     let tempdir = tempfile::Builder::new()
         .prefix("quench-eval-")
@@ -155,7 +158,8 @@ where
     if !options.model.trim().is_empty() {
         config.model = options.model.clone();
     }
-    let provider = factory(&config);
+    let config = controls.apply_config(config)?;
+    let provider = controls.wrap_provider(factory(&config), &config, &task.prompt);
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UserCommand>();
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -164,7 +168,8 @@ where
     let mut tools = quench_tools::builtin_registry();
     tools.remove("web_search");
     tools.remove("web_fetch");
-    let runtime = AgentRuntime::new(config, tools, provider, cmd_rx, event_tx);
+    let runtime =
+        controls.configure_runtime(AgentRuntime::new(config, tools, provider, cmd_rx, event_tx))?;
     let runtime_task: JoinHandle<_> = tokio::spawn(runtime.run());
 
     let mut tracker = TurnTracker::default();

@@ -414,7 +414,6 @@ async fn run_job(
         while let Ok(e) = events.try_recv() {
             consume(e);
         }
-        drop(consume);
         if let Some(l) = lease.as_deref_mut() {
             l.stream_waiting();
         }

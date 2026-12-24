@@ -18,7 +18,7 @@ use super::ccr::{
 use super::decompress::execute_decompress;
 use super::nudge::{STALL_HARVEST_RATIO, decide_nudge};
 use super::parse::parse_compress_args;
-use super::prune::{is_rendered_summary_message, prune};
+use super::prune::{base_id_of, is_rendered_summary_message, prune};
 use super::recommend::{build_recommendation, compute_protected_refs};
 use super::refs::{assign_refs, render_visible_refs_with_snapshot, strip_echoed_acp_tags};
 use super::report::{StatusScope, build_status_report};
@@ -303,6 +303,19 @@ impl AcpKernel {
             if effective_set.is_empty() {
                 errors.push(format!(
                     "range {}..{}: no compressible messages found (already covered or protected)",
+                    spec.start_ref, spec.end_ref
+                ));
+                continue;
+            }
+
+            // Prune covers every core sharing an original assistant base ID.
+            // A pair-only fold must therefore never strand an unselected sibling
+            // result or assistant text outside both the visible projection and
+            // the block archive. Reject rather than expanding a model-authored
+            // summary to messages it may not have summarized.
+            if !compression_closes_tool_batches(messages, &effective_set, &protected_refs, state) {
+                errors.push(format!(
+                    "range {}..{}: compression must include the whole completed assistant tool batch and every matching result; leave partial, in-flight, or protected batches visible",
                     spec.start_ref, spec.end_ref
                 ));
                 continue;
@@ -726,6 +739,132 @@ pub fn core_to_quench_messages(
     }
 
     wire
+}
+
+/// A Quench assistant message can project into several cores sharing one base ID.
+/// Prune removes all those cores if even one is covered. Before committing a
+/// new block, require the selected effective set to close every touched batch,
+/// including assistant text and all tool results. This deliberately refuses
+/// partial ranges instead of silently claiming unselected siblings.
+fn compression_closes_tool_batches(
+    messages: &[CoreMessage],
+    selected: &BTreeSet<String>,
+    protected_refs: &BTreeSet<String>,
+    state: &CompressionState,
+) -> bool {
+    let mut assistant_groups: BTreeMap<&str, Vec<(usize, &CoreMessage)>> = BTreeMap::new();
+    let mut call_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut results_by_call: BTreeMap<&str, Vec<(usize, &CoreMessage)>> = BTreeMap::new();
+    let mut selected_tool_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for (index, message) in messages.iter().enumerate() {
+        if message.role == CoreRole::Assistant {
+            assistant_groups
+                .entry(base_id_of(&message.id))
+                .or_default()
+                .push((index, message));
+        }
+        if message.content_type == CoreContentType::ToolCall {
+            if let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) {
+                *call_counts.entry(id).or_default() += 1;
+                if selected.contains(&message.id) {
+                    selected_tool_ids.insert(id);
+                }
+            } else if selected.contains(&message.id) {
+                return false;
+            }
+        } else if message.content_type == CoreContentType::ToolResult {
+            if let Some(id) = message.tool_call_id.as_deref().filter(|id| !id.is_empty()) {
+                results_by_call
+                    .entry(id)
+                    .or_default()
+                    .push((index, message));
+                if selected.contains(&message.id) {
+                    selected_tool_ids.insert(id);
+                }
+            } else if selected.contains(&message.id) {
+                return false;
+            }
+        }
+    }
+
+    // An orphaned or ambiguous selected result cannot form a closed batch.
+    if selected_tool_ids
+        .iter()
+        .any(|id| call_counts.get(id).copied() != Some(1))
+    {
+        return false;
+    }
+
+    // The block-boundary exception used by distillation does not grant
+    // permission to sweep a newly visible protected tool batch into a block.
+    // Already covered nested content is excluded from protected_refs.
+    let can_cover = |message: &CoreMessage| {
+        selected.contains(&message.id)
+            && !state
+                .message_refs
+                .by_raw
+                .get(&message.id)
+                .is_some_and(|reference| protected_refs.contains(reference))
+    };
+
+    for group in assistant_groups.values() {
+        let calls: Vec<_> = group
+            .iter()
+            .filter(|(_, message)| message.content_type == CoreContentType::ToolCall)
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        let touched = group
+            .iter()
+            .any(|(_, message)| selected.contains(&message.id))
+            || calls.iter().any(|(_, call)| {
+                call.tool_call_id
+                    .as_deref()
+                    .is_some_and(|id| selected_tool_ids.contains(id))
+            });
+        if !touched {
+            continue;
+        }
+        if group.iter().any(|(_, message)| !can_cover(message)) {
+            return false;
+        }
+        let last_assistant_index = group.last().expect("nonempty assistant group").0;
+        let mut result_indices = BTreeSet::new();
+        for (_, call) in &calls {
+            let Some(id) = call.tool_call_id.as_deref().filter(|id| !id.is_empty()) else {
+                return false;
+            };
+            if call_counts.get(id).copied() != Some(1) {
+                return false;
+            }
+            let Some(results) = results_by_call.get(id) else {
+                return false;
+            };
+            if results.len() != 1 {
+                return false;
+            }
+            let (result_index, result) = results[0];
+            if result_index <= last_assistant_index || !can_cover(result) {
+                return false;
+            }
+            result_indices.insert(result_index);
+        }
+        // Real Quench projections carry source_index. Their tool results must
+        // be the direct contiguous answer batch, not a later/interleaved one.
+        // Generic standalone CoreMessage callers without a source index still
+        // require all unique matching halves to be present and selected.
+        if group
+            .iter()
+            .any(|(_, message)| message.source_index.is_some())
+            && !(last_assistant_index + 1..last_assistant_index + 1 + calls.len())
+                .all(|index| result_indices.contains(&index))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn expand_tool_pairs(

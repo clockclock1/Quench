@@ -53,6 +53,10 @@ pub enum LlmError {
     /// Explicit provider stop; never a transient transport failure.
     #[error("Provider content filter stopped the response; no tools were run")]
     ContentFiltered,
+    /// The provider exhausted its output budget without a complete response.
+    /// This is not a transport retry or permission to execute partial tools.
+    #[error("Provider reached its output token limit without a complete response")]
+    OutputLimit,
     /// The request could not be sent or the response could not be read at the transport layer.
     #[error("http error: {0}")]
     Http(String),

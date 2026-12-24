@@ -5,7 +5,7 @@ use super::recommend::active_block_spans;
 use super::refs::ordered_ref_pair;
 use super::rules::{
     COMPRESS_PHILOSOPHY, HOW_TO_COMPRESS_RULES, ONE_CALL_HINT, TIER2_DISTILL_RULES,
-    TIER3_CONDENSE_RULES,
+    TIER3_CONDENSE_RULES, build_compress_system_prompt,
 };
 use super::tokenize::{default_count_tokens, format_tokens_k};
 use super::types::{
@@ -336,6 +336,33 @@ fn format_block_map(spans: &[BlockSpan]) -> String {
 
 /// Renders a [`NudgeDecision`] into the exact prompt block injected into the outbound request.
 pub fn render_nudge_text(decision: &NudgeDecision) -> String {
+    render_nudge_text_impl(decision, true)
+}
+
+/// Renders an injected nudge for a request that carries the given system prompt.
+/// Only Tier 1 can omit redundant rule text, and only if the complete canonical
+/// standing ACP section for this CCR configuration is in the same request.
+/// Standalone/kernel callers and incomplete standing prompts keep the full text.
+pub(crate) fn render_nudge_for_system(
+    decision: &NudgeDecision,
+    system_prompt: &str,
+    ccr_enabled: bool,
+) -> Option<String> {
+    let full = decision.rendered_text.as_ref()?;
+    if decision.should_inject
+        && decision.tier == Some(CompressionTier::T1)
+        && system_prompt.contains(&build_compress_system_prompt(ccr_enabled))
+    {
+        Some(render_nudge_text_impl(decision, false))
+    } else {
+        Some(full.clone())
+    }
+}
+
+const STANDING_RULES_REMINDER: &str =
+    "Follow the standing Compression Philosophy and HOW TO COMPRESS rules above.";
+
+fn render_nudge_text_impl(decision: &NudgeDecision, include_standing_rules: bool) -> String {
     let breakdown = format_breakdown(&decision.context_breakdown);
     let ranges = format_ranges(&decision.compressible_ranges, &decision.protected_ranges);
     let block_map = format_block_map(&decision.active_block_spans);
@@ -397,13 +424,19 @@ pub fn render_nudge_text(decision: &NudgeDecision) -> String {
     }
 
     let header = if decision.is_emergency {
-        format!(
-            "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs.\n\n{COMPRESS_PHILOSOPHY}"
-        )
+        "⚠️ Context limit reached — compress now. Prioritize consumed tool outputs."
     } else {
-        format!(
-            "This is an efficiency nudge to compress early and keep context lean — not an overflow warning.\n\n{COMPRESS_PHILOSOPHY}"
-        )
+        "This is an efficiency nudge to compress early and keep context lean — not an overflow warning."
+    };
+    let philosophy = if include_standing_rules {
+        format!("\n\n{COMPRESS_PHILOSOPHY}")
+    } else {
+        String::new()
+    };
+    let how_to = if include_standing_rules {
+        HOW_TO_COMPRESS_RULES
+    } else {
+        STANDING_RULES_REMINDER
     };
     let map_line = if block_map.is_empty() {
         String::new()
@@ -411,6 +444,125 @@ pub fn render_nudge_text(decision: &NudgeDecision) -> String {
         format!("\n{block_map}")
     };
     format!(
-        "[ACP Context Nudge]\n{header}\n\n{breakdown}{map_line}\n\n{ranges}\n\n{ONE_CALL_HINT}\nNever mention internal message refs (`mNNNNN`), block IDs (`bN`), or `<acp>` tags in replies to the user.\n\n{HOW_TO_COMPRESS_RULES}"
+        "[ACP Context Nudge]\n{header}{philosophy}\n\n{breakdown}{map_line}\n\n{ranges}\n\n{ONE_CALL_HINT}\nNever mention internal message refs (`mNNNNN`), block IDs (`bN`), or `<acp>` tags in replies to the user.\n\n{how_to}"
     )
+}
+
+#[cfg(test)]
+mod standing_rule_tests {
+    use super::*;
+
+    fn decision(tier: CompressionTier, emergency: bool) -> NudgeDecision {
+        let mut decision = NudgeDecision {
+            should_inject: true,
+            reason: "test".into(),
+            voice: if emergency {
+                NudgeVoice::Emergency
+            } else {
+                NudgeVoice::Gentle
+            },
+            tier: Some(tier),
+            context_usage: 0.8,
+            is_emergency: emergency,
+            compressible_ranges: vec![CompressibleRange {
+                start_ref: "m00001".into(),
+                end_ref: "m00003".into(),
+                start_index: 0,
+                end_index: 2,
+                count: 3,
+                tokens: 4000,
+                user_msgs: 1,
+                tool_pct: 60,
+                text_pct: 40,
+            }],
+            protected_ranges: vec![ProtectedRange {
+                start_ref: "m00004".into(),
+                end_ref: "m00005".into(),
+                start_index: 3,
+                end_index: 4,
+                count: 2,
+                tokens: 100,
+                tools: vec!["read_file".into()],
+            }],
+            tier_target_blocks: Vec::new(),
+            active_block_spans: Vec::new(),
+            context_breakdown: ContextBreakdown {
+                system: 500,
+                tool: 4000,
+                growth: 1000,
+                ..Default::default()
+            },
+            rendered_text: None,
+        };
+        decision.rendered_text = Some(render_nudge_text(&decision));
+        decision
+    }
+
+    #[test]
+    fn full_standing_t1_removes_only_two_duplicate_rules_and_keeps_a_reminder() {
+        for emergency in [false, true] {
+            for ccr in [false, true] {
+                let decision = decision(CompressionTier::T1, emergency);
+                let full = decision.rendered_text.as_deref().unwrap();
+                let system = format!(
+                    "Respect the user's constraints.\n\n{}\n\nOther native rules",
+                    build_compress_system_prompt(ccr)
+                );
+                let compact = render_nudge_for_system(&decision, &system, ccr).unwrap();
+                // Byte-exact expected delta: preserve dynamic urgency, ranges,
+                // protection, breakdown, one-call/visibility rules and all other text.
+                let expected = full
+                    .replace(&format!("\n\n{COMPRESS_PHILOSOPHY}"), "")
+                    .replace(HOW_TO_COMPRESS_RULES, STANDING_RULES_REMINDER);
+                assert_eq!(compact, expected);
+                assert!(full.contains(COMPRESS_PHILOSOPHY) && full.contains(HOW_TO_COMPRESS_RULES));
+                assert!(
+                    system.contains(COMPRESS_PHILOSOPHY) && system.contains(HOW_TO_COMPRESS_RULES)
+                );
+                assert!(
+                    compact.contains(ONE_CALL_HINT) && compact.contains("PROTECTED: read_file")
+                );
+                assert!(compact.contains("Never mention internal message refs"));
+                assert!(compact.contains("m00001–m00003"));
+                assert_eq!(
+                    full.len() - compact.len(),
+                    2 + COMPRESS_PHILOSOPHY.len() + HOW_TO_COMPRESS_RULES.len()
+                        - STANDING_RULES_REMINDER.len()
+                );
+                assert!(default_count_tokens(full) - default_count_tokens(&compact) > 600);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_partial_standing_and_higher_tiers_keep_original_render() {
+        let decision = decision(CompressionTier::T1, false);
+        let full = decision.rendered_text.as_ref().unwrap();
+        let system = build_compress_system_prompt(true);
+        let incomplete = system.replace(HOW_TO_COMPRESS_RULES, "");
+        let constants_only = format!("{COMPRESS_PHILOSOPHY}\n{HOW_TO_COMPRESS_RULES}");
+        let other_ccr = build_compress_system_prompt(false);
+        for partial in [
+            "",
+            incomplete.as_str(),
+            constants_only.as_str(),
+            other_ccr.as_str(),
+        ] {
+            assert_eq!(
+                render_nudge_for_system(&decision, partial, true).as_ref(),
+                Some(full)
+            );
+        }
+        for tier in [CompressionTier::T2, CompressionTier::T3] {
+            let higher = self::decision(tier, true);
+            assert_eq!(
+                render_nudge_for_system(&higher, &system, true),
+                higher.rendered_text
+            );
+        }
+        let mut absent = decision;
+        absent.should_inject = false;
+        absent.rendered_text = None;
+        assert!(render_nudge_for_system(&absent, &system, true).is_none());
+    }
 }

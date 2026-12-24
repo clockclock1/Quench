@@ -1,0 +1,43 @@
+{
+  "live_artifact_sha256": {
+    "vm_bench_budget_observer.py": "49d2c9ab59f42b172705aed55169c596b81cd3d47ec42fa69c97b61972992783",
+    "test_budget_observer_offline.py": "f29084690b44e7a0698538c43f7e88f2db86c11ce66ccb1a5ba83188bbdebc25",
+    "source_delta_observer.py": "ed774fa697ebd41f36b09bb93e3e0e15e445dbec9972efbc80b4ac02834f1fbe",
+    "test_source_delta_observer.py": "f6bc01bd1fbc196672966a31d09eda86e22bd3af4a9b85579ac1ddca0c33811f",
+    "source_delta.py": "ed774fa697ebd41f36b09bb93e3e0e15e445dbec9972efbc80b4ac02834f1fbe",
+    "quench-eval": "523dca07c23d9489ada56ff964ea93fb32bb4936e9bd0c6a4b81adf102a89720",
+    "source_zip": "6658dd58096c0488c90a8b3fa2872a71fa7c2c289f5d2dac87a0a64c013bf20c",
+    "public_wrapper": "3e110f029d9a7530bdf0be57be8bc265fbf3c79f332fdb22fd3a928de7ee19cd",
+    "public_scheduler": "7a1ab7430339a0451c965d7b7d15a240da48252839af7dced69c6f4de9d7fc0f"
+  },
+  "delivered_sanitized_sha256": {
+    "vm_bench_budget_observer.py": "31711a6b15fcc562ed7b35b13a7bfb8475c4737f4b9af265855ab8c473b55cd7",
+    "test_budget_observer_offline.py": "f29084690b44e7a0698538c43f7e88f2db86c11ce66ccb1a5ba83188bbdebc25",
+    "source_delta_observer.py": "ed774fa697ebd41f36b09bb93e3e0e15e445dbec9972efbc80b4ac02834f1fbe",
+    "test_source_delta_observer.py": "f6bc01bd1fbc196672966a31d09eda86e22bd3af4a9b85579ac1ddca0c33811f",
+    "source_delta.py": "ed774fa697ebd41f36b09bb93e3e0e15e445dbec9972efbc80b4ac02834f1fbe"
+  },
+  "redactions": [
+    "External provider address and port removed",
+    "Live direct mode explicitly disabled; local fake/no-API modes remain",
+    "source_delta.py identical alias of independently tested source_delta_observer.py"
+  ],
+  "budget": {
+    "requested_effort": "low",
+    "ACP": "native on",
+    "action_hint": "unset",
+    "per_call_caps": [
+      8192,
+      16384
+    ],
+    "cumulative_charged_output_tokens": 163840,
+    "max_forwarded_attempts": 20,
+    "wall_seconds": 1200
+  },
+  "observer_scope": "actual candidate retained source, pre-forward and terminal, numeric only; scan unknown on unsafe identity/symlink/hardlink/limits, no exact mutation time claim",
+  "validation": "Ledger actual broker and mocked HTTPConnection tests passed, external scanner 6/6, both public and four private original-task read/write fake gates passed with exact native caps/low and next-forward delta. No upstream from offline tests.",
+  "run_offline": [
+    "python3 -B test_budget_observer_offline.py",
+    "python3 -B -m unittest -v test_source_delta_observer.py"
+  ]
+}

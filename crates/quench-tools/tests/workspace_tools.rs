@@ -543,6 +543,81 @@ async fn read_file_supports_ranges_and_announces_truncation() {
     );
 }
 
+#[tokio::test]
+async fn read_file_byte_cap_reports_actual_partial_line_and_late_range() {
+    let temp = TempDir::new().expect("temp dir");
+    // A giant multibyte line spans both the raw read chunks and the byte cap.
+    let fixture = format!(
+        "header\r\n{}\r\nlast-diagnostic\r\n\r\n",
+        "界".repeat(30_000)
+    );
+    std::fs::write(temp.path().join("wide.txt"), fixture).unwrap();
+    let ctx = context(&workspace_of(&temp));
+    let reader = tool("read_file");
+    let input = json!({"path":"wide.txt","start_line":2,"end_line":4});
+    let prep = reader.prepare(&input, &ctx).await.unwrap();
+    let output = reader.execute(input, prep, &ctx).await.unwrap();
+    assert!(!output.is_error);
+    let metadata = output.metadata.as_ref().unwrap();
+    assert_eq!(metadata["start_line"], 2);
+    assert_eq!(metadata["end_line"], 2);
+    assert_eq!(metadata["total_lines"], 4);
+    assert_eq!(metadata["truncated"], true);
+    assert_eq!(metadata["byte_truncated"], true);
+    assert_eq!(metadata["last_line_partial"], true);
+    assert!(metadata["next_start_line"].is_null());
+    assert!(!output.content.contains("last-diagnostic"));
+    let (payload, note) = output.content.split_once("\n[truncated:").unwrap();
+    assert!(payload.len() <= 64 * 1024);
+    assert!(payload.chars().all(|c| c == '界'));
+    assert!(note.contains("lines 2-2") && note.contains("partial"));
+
+    let input = json!({"path":"wide.txt","start_line":3,"end_line":4});
+    let prep = reader.prepare(&input, &ctx).await.unwrap();
+    let late = reader.execute(input, prep, &ctx).await.unwrap();
+    assert_eq!(late.content, "last-diagnostic\n");
+    let metadata = late.metadata.as_ref().unwrap();
+    assert_eq!(metadata["start_line"], 3);
+    assert_eq!(metadata["end_line"], 4);
+    assert_eq!(metadata["truncated"], false);
+}
+
+#[tokio::test]
+async fn read_file_exact_byte_boundary_does_not_claim_an_omitted_line() {
+    let temp = TempDir::new().expect("temp dir");
+    std::fs::write(
+        temp.path().join("edge.txt"),
+        format!("{}\nnext-line\n", "x".repeat(64 * 1024)),
+    )
+    .unwrap();
+    let ctx = context(&workspace_of(&temp));
+    let reader = tool("read_file");
+    let input = json!({"path":"edge.txt"});
+    let prep = reader.prepare(&input, &ctx).await.unwrap();
+    let output = reader.execute(input, prep, &ctx).await.unwrap();
+    let metadata = output.metadata.as_ref().unwrap();
+    assert_eq!(metadata["start_line"], 1);
+    assert_eq!(metadata["end_line"], 1);
+    assert_eq!(metadata["last_line_partial"], false);
+    assert_eq!(metadata["next_start_line"], 2);
+    assert_eq!(metadata["byte_truncated"], true);
+    assert!(!output.content.contains("next-line"));
+}
+
+#[tokio::test]
+async fn read_file_rejects_reversed_ranges_even_for_empty_files() {
+    let temp = TempDir::new().expect("temp dir");
+    std::fs::write(temp.path().join("empty.txt"), b"").unwrap();
+    let ctx = context(&workspace_of(&temp));
+    let reader = tool("read_file");
+    let input = json!({"path":"empty.txt","start_line":3,"end_line":2});
+    let prep = reader.prepare(&input, &ctx).await.unwrap();
+    assert!(matches!(
+        reader.execute(input, prep, &ctx).await,
+        Err(ToolError::InvalidInput(_))
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // run_command
 // ---------------------------------------------------------------------------
@@ -625,6 +700,58 @@ async fn run_command_tolerates_invalid_utf8_bytes() {
         "valid bytes must survive lossy decoding: {}",
         output.content
     );
+}
+
+#[tokio::test]
+async fn run_command_combined_budget_preserves_both_stream_ends_and_exit_status() {
+    let temp = TempDir::new().expect("temp dir");
+    let ctx = context(&workspace_of(&temp));
+    #[cfg(windows)]
+    let command = "[Console]::Write('OUT-BEGIN'); [Console]::Write(('x' * 40000)); [Console]::Write('OUT-END'); [Console]::Error.Write('ERR-BEGIN'); [Console]::Error.Write(('y' * 40000)); [Console]::Error.Write('ERR-END'); exit 7";
+    #[cfg(not(windows))]
+    let command = "printf OUT-BEGIN; printf '%040000d' 0; printf OUT-END; printf ERR-BEGIN >&2; printf '%040000d' 0 >&2; printf ERR-END >&2; exit 7";
+    let output = run_command(&ctx, json!({"command":command})).await.unwrap();
+    let meta = output.metadata.as_ref().unwrap();
+    assert!(output.is_error);
+    assert_eq!(meta["exit_code"], 7);
+    assert_eq!(meta["success"], false);
+    assert_eq!(meta["truncated"], true);
+    assert_eq!(meta["stdout_truncated"], true);
+    assert_eq!(meta["stderr_truncated"], true);
+    assert!(meta["stdout_bytes"].as_u64().unwrap() > 40_000);
+    assert!(meta["stderr_bytes"].as_u64().unwrap() > 40_000);
+    for marker in [
+        "OUT-BEGIN",
+        "OUT-END",
+        "ERR-BEGIN",
+        "ERR-END",
+        "[exit status: 7]",
+    ] {
+        assert!(output.content.contains(marker), "missing {marker}");
+    }
+    let payload = output.content.split_once("\n[truncated:").unwrap().0;
+    assert!(payload.len() <= 64 * 1024, "combined output is too large");
+}
+
+#[tokio::test]
+async fn run_command_retains_late_diagnostic_from_large_stderr() {
+    let temp = TempDir::new().expect("temp dir");
+    let ctx = context(&workspace_of(&temp));
+    #[cfg(windows)]
+    let command = "[Console]::Write('short-stdout'); [Console]::Error.Write('log-start'); [Console]::Error.Write(('y' * 160000)); [Console]::Error.Write('critical-final-diagnostic'); exit 3";
+    #[cfg(not(windows))]
+    let command = "printf short-stdout; printf log-start >&2; printf '%0160000d' 0 >&2; printf critical-final-diagnostic >&2; exit 3";
+    let output = run_command(&ctx, json!({"command":command})).await.unwrap();
+    let meta = output.metadata.as_ref().unwrap();
+    assert_eq!(meta["exit_code"], 3);
+    assert_eq!(meta["stdout_truncated"], false);
+    assert_eq!(meta["stderr_truncated"], true);
+    assert!(meta["stderr_bytes"].as_u64().unwrap() > 160_000);
+    assert!(output.content.contains("short-stdout"));
+    assert!(output.content.contains("log-start"));
+    assert!(output.content.contains("critical-final-diagnostic"));
+    assert!(output.content.contains("[exit status: 3]"));
+    assert!(output.content.split_once("\n[truncated:").unwrap().0.len() <= 64 * 1024);
 }
 
 #[tokio::test]

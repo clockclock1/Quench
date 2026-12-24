@@ -502,7 +502,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                 // The correction hint is request-local; no existing tool or user history changes.
                 let system = expected_messages[0]["content"].as_str().unwrap();
                 expected_messages[0]["content"] = json!(format!(
-                    "{system}\nProvider format correction: return a complete response. Do not repeat completed operations. Any new action outside the user's current public search requires review."
+                    "{system}\nProvider format correction: return one complete, small tool call with bounded arguments, or a useful concise text answer. Do not repeat completed operations or send a large tool batch. Any new action outside the user's current public search requires review."
                 ));
             }
             assert_eq!(

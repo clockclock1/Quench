@@ -1,5 +1,6 @@
 //! `run_command` — sandboxed subprocess execution with streaming output, timeout and kill-tree.
 
+use std::collections::VecDeque;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
-use super::{optional_str, optional_u64_or, required_str};
+use super::{optional_str, optional_u64_or, required_str, truncate_bytes};
 use crate::error::ToolError;
 #[cfg(windows)]
 use crate::shell_env::hide_console_window;
@@ -54,7 +55,7 @@ fn spec_for_host(env: &HostEnvironment) -> ToolSpec {
     ToolSpec {
         name: "run_command".into(),
         description: format!(
-            "Run one command in a fresh shell in the workspace, independent of terminal tabs. Default when shell is omitted: {}. The command must already use that shell's syntax. Returns combined stdout/stderr (64 KiB). Default timeout 60s.",
+            "Run one command in a fresh shell in the workspace, independent of terminal tabs. Default when shell is omitted: {}. The command must already use that shell's syntax. Returns combined stdout/stderr (64 KiB; keeps beginning and end when truncated) and the actual shell exit status. For pipelines or compound commands, preserve the failing command's exit status in that shell. Default timeout 60s.",
             env.command_dialect(env.default_tool_shell())
         ),
         parameters_schema: json!({
@@ -207,8 +208,8 @@ impl Tool for RunCommandTool {
                 }
             }
         };
-        let (stdout_text, stdout_cut) = out.finish();
-        let (stderr_text, stderr_cut) = err.finish();
+        let stdout_output = out.finish();
+        let stderr_output = err.finish();
         let (status, output_incomplete) = match outcome {
             Ok(exit) => exit,
             Err(e) => {
@@ -217,6 +218,22 @@ impl Tool for RunCommandTool {
             }
         };
 
+        let stdout_bytes = stdout_output.bytes_seen;
+        let stderr_bytes = stderr_output.bytes_seen;
+        // Count the separator too, so the combined model-visible command output
+        // really fits the advertised cap. Control/status notes are appended below.
+        let budget = MAX_OUTPUT_BYTES.saturating_sub(if stderr_bytes != 0 {
+            "--- stderr ---\n".len() + 1
+        } else {
+            0
+        });
+        let (stdout_budget, stderr_budget) = split_output_budget(
+            stdout_output.desired_len(),
+            stderr_output.desired_len(),
+            budget,
+        );
+        let (stdout_text, stdout_cut) = stdout_output.render(stdout_budget);
+        let (stderr_text, stderr_cut) = stderr_output.render(stderr_budget);
         let truncated = stdout_cut || stderr_cut;
         let mut content = String::new();
         if !stdout_text.is_empty() {
@@ -234,7 +251,8 @@ impl Tool for RunCommandTool {
         }
         if truncated {
             content.push_str(&format!(
-                "\n[truncated: output exceeded {MAX_OUTPUT_BYTES} bytes]"
+                "\n[truncated: combined output limited to {MAX_OUTPUT_BYTES} bytes; \
+                 captured stdout {stdout_bytes} bytes, stderr {stderr_bytes} bytes]"
             ));
         }
 
@@ -267,6 +285,10 @@ impl Tool for RunCommandTool {
                 "exit_code": code,
                 "success": success,
                 "truncated": truncated,
+                "stdout_truncated": stdout_cut,
+                "stderr_truncated": stderr_cut,
+                "stdout_bytes": stdout_bytes,
+                "stderr_bytes": stderr_bytes,
                 "output_incomplete": output_incomplete,
             })),
         })
@@ -351,13 +373,120 @@ async fn read_pipe<R: CommandPipe>(reader: &mut R, buf: &mut [u8]) -> std::io::R
     reader.read(buf).await
 }
 
+/// Bound retained bytes even for very large subprocess output while retaining
+/// diagnostics at the end. The UI streaming path is independent of this buffer.
+#[derive(Default)]
+struct CaptureBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    bytes_seen: usize,
+}
+
+impl CaptureBuffer {
+    fn push(&mut self, bytes: &[u8]) {
+        let head_cap = MAX_OUTPUT_BYTES / 2;
+        let tail_cap = MAX_OUTPUT_BYTES - head_cap;
+        self.bytes_seen = self.bytes_seen.saturating_add(bytes.len());
+        let keep = bytes.len().min(head_cap.saturating_sub(self.head.len()));
+        self.head.extend_from_slice(&bytes[..keep]);
+        let rest = &bytes[keep..];
+        if rest.len() >= tail_cap {
+            self.tail.clear();
+            self.tail.extend(&rest[rest.len() - tail_cap..]);
+        } else {
+            let discard = (self.tail.len() + rest.len()).saturating_sub(tail_cap);
+            drop(self.tail.drain(..discard));
+            self.tail.extend(rest);
+        }
+    }
+
+    fn finish(mut self) -> CapturedOutput {
+        let tail = self.tail.make_contiguous();
+        let text = if self.bytes_seen <= MAX_OUTPUT_BYTES {
+            // Decode complete output once, including UTF-8 sequences crossing the
+            // internal head/tail storage boundary.
+            self.head.extend_from_slice(tail);
+            CapturedText::Full(String::from_utf8_lossy(&self.head).into_owned())
+        } else {
+            CapturedText::Ends {
+                head: String::from_utf8_lossy(&self.head).into_owned(),
+                tail: String::from_utf8_lossy(tail).into_owned(),
+            }
+        };
+        CapturedOutput {
+            text,
+            bytes_seen: self.bytes_seen,
+        }
+    }
+}
+
+enum CapturedText {
+    Full(String),
+    Ends { head: String, tail: String },
+}
+
+struct CapturedOutput {
+    text: CapturedText,
+    bytes_seen: usize,
+}
+
+/// Reserve half the shared budget for each nonempty stream and give unused
+/// capacity to the other. Neither a noisy stdout nor stderr can starve the other.
+fn split_output_budget(stdout: usize, stderr: usize, budget: usize) -> (usize, usize) {
+    let mut out = stdout.min(budget / 2);
+    let mut err = stderr.min(budget - budget / 2);
+    let mut spare = budget - out - err;
+    let extra_out = spare.min(stdout - out);
+    out += extra_out;
+    spare -= extra_out;
+    err += spare.min(stderr - err);
+    (out, err)
+}
+
+fn suffix_bytes(text: &str, budget: usize) -> &str {
+    let mut start = text.len().saturating_sub(budget);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+impl CapturedOutput {
+    fn desired_len(&self) -> usize {
+        match &self.text {
+            CapturedText::Full(text) => text.len(),
+            CapturedText::Ends { .. } => MAX_OUTPUT_BYTES + 1,
+        }
+    }
+
+    fn render(&self, budget: usize) -> (String, bool) {
+        let (head, tail) = match &self.text {
+            CapturedText::Full(text) if text.len() <= budget => return (text.clone(), false),
+            CapturedText::Full(text) => (text.as_str(), text.as_str()),
+            CapturedText::Ends { head, tail } => (head.as_str(), tail.as_str()),
+        };
+        const GAP: &str = "\n[... middle omitted; showing beginning and end ...]\n";
+        // UTF-8 replacement bytes can expand the rendered text, so enforce the
+        // budget after lossy decoding too, on valid character boundaries.
+        if budget <= GAP.len() {
+            return (suffix_bytes(tail, budget).to_string(), true);
+        }
+        let remaining = budget - GAP.len();
+        let (prefix, _) = truncate_bytes(head, remaining / 2);
+        let suffix = suffix_bytes(tail, remaining - prefix.len());
+        let mut text = prefix;
+        text.push_str(GAP);
+        text.push_str(suffix);
+        (text, true)
+    }
+}
+
 struct PipeCapture<'a> {
     stream: OutputStream,
     call_id: &'a str,
     tx: Option<&'a UnboundedSender<CommandOutputChunk>>,
-    bytes: Vec<u8>,
+    capture: CaptureBuffer,
     pending: Vec<u8>,
-    truncated: bool,
 }
 
 impl<'a> PipeCapture<'a> {
@@ -366,9 +495,8 @@ impl<'a> PipeCapture<'a> {
             stream,
             call_id: &ctx.call_id,
             tx: ctx.output_tx.as_ref(),
-            bytes: Vec::new(),
+            capture: CaptureBuffer::default(),
             pending: Vec::new(),
-            truncated: false,
         }
     }
 
@@ -401,9 +529,7 @@ impl<'a> PipeCapture<'a> {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            let keep = n.min(MAX_OUTPUT_BYTES.saturating_sub(self.bytes.len()));
-            self.bytes.extend_from_slice(&scratch[..keep]);
-            self.truncated |= keep < n;
+            self.capture.push(&scratch[..n]);
             if self.tx.is_some() {
                 self.pending.extend_from_slice(&scratch[..n]);
                 if self.pending.len() >= FLUSH_BYTES {
@@ -454,12 +580,58 @@ impl<'a> PipeCapture<'a> {
         }
     }
 
-    fn finish(mut self) -> (String, bool) {
+    fn finish(mut self) -> CapturedOutput {
         self.flush(true);
-        (
-            String::from_utf8_lossy(&self.bytes).into_owned(),
-            self.truncated,
-        )
+        self.capture.finish()
+    }
+}
+
+#[cfg(test)]
+mod bounded_capture_tests {
+    use super::*;
+
+    #[test]
+    fn full_capture_decodes_utf8_once_across_storage_boundary() {
+        let mut data = vec![b'a'; MAX_OUTPUT_BYTES / 2 - 1];
+        data.extend_from_slice("界\nlast".as_bytes());
+        let mut capture = CaptureBuffer::default();
+        for chunk in data.chunks(7) {
+            capture.push(chunk);
+        }
+        let output = capture.finish();
+        assert_eq!(output.bytes_seen, data.len());
+        let (text, truncated) = output.render(MAX_OUTPUT_BYTES);
+        assert!(!truncated);
+        assert_eq!(text.as_bytes(), data);
+    }
+
+    #[test]
+    fn lossy_capture_is_bounded_and_keeps_the_last_diagnostic() {
+        let mut capture = CaptureBuffer::default();
+        capture.push(b"first\n");
+        for _ in 0..40 {
+            capture.push(&[0xff; 4096]);
+        }
+        capture.push("\n错误 warning-at-end".as_bytes());
+        let output = capture.finish();
+        assert!(output.bytes_seen > MAX_OUTPUT_BYTES);
+        let (text, truncated) = output.render(MAX_OUTPUT_BYTES);
+        assert!(truncated);
+        assert!(text.len() <= MAX_OUTPUT_BYTES);
+        assert!(text.starts_with("first\n"));
+        assert!(text.ends_with("错误 warning-at-end"));
+        assert!(text.contains("middle omitted"));
+    }
+
+    #[test]
+    fn shared_budget_preserves_both_streams_and_reallocates_unused_capacity() {
+        assert_eq!(
+            split_output_budget(40_000, 40_000, 65_536),
+            (32_768, 32_768)
+        );
+        assert_eq!(split_output_budget(200, 100_000, 65_536), (200, 65_336));
+        assert_eq!(split_output_budget(100_000, 200, 65_536), (65_336, 200));
+        assert_eq!(split_output_budget(3, 5, 65_536), (3, 5));
     }
 }
 

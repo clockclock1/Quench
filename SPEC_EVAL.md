@@ -10,7 +10,7 @@
 ## 2. `crates/quench-eval` 架构与契约
 
 目录建议：
-- `crates/quench-eval/Cargo.toml`（`[[bin]] name = "quench-eval"`, `[lib]` 供单测/集成测试复用；依赖 `anyhow`, `quench-core`, `quench-tools`, `serde`, `serde_json`, `tempfile`, `tokio`, `tokio-util`, `tracing`, `tracing-subscriber` 全部 `.workspace = true`；`[dev-dependencies]` 可含 `async-trait.workspace = true`）
+- `crates/quench-eval/Cargo.toml`（`[[bin]] name = "quench-eval"`, `[lib]` 供单测/集成测试复用；依赖 `anyhow`, `async-trait`, `quench-core`, `quench-tools`, `serde`, `serde_json`, `tempfile`, `tokio`, `tokio-util`, `tracing`, `tracing-subscriber` 全部 `.workspace = true`）
 - `crates/quench-eval/src/{lib.rs, main.rs, cli.rs, task.rs, runner.rs, verify.rs, report.rs}`
 - `crates/quench-eval/tests/eval_framework.rs`
 
@@ -42,6 +42,14 @@
 - `--timeout <secs>`：覆盖单题默认超时秒数（默认 180）
 - `--tasks-dir <path>`：自定义题目目录（默认自动定位工作区下的 `evals/tasks`）
 - `--list`：仅列出所有已加载题目（不请求 API）
+
+可选评测环境变量（未设置时不改变原始默认行为，仅影响 `quench-eval`）：
+- `QUENCH_EVAL_ACP=on|off`：显式覆盖本次评测的 ACP 开关。
+- `QUENCH_EVAL_THINKING_LEVEL=off|minimal|low|medium|high|xhigh|max`：请求推理档位。通用 OpenAI 兼容网关未必支持该字段；`off` 可能仅省略 `reasoning_effort`，并不保证服务端关闭思考。
+- `QUENCH_EVAL_MAX_OUTPUT_TOKENS=<正整数>`：最大请求输出 token 上限（1–16000000），不会抬高已存在的较低请求、模型或上下文上限；仍由原生 provider 按协议序列化，服务端是否遵守需另行验证。无效取值在模型调用前报错。 对照实验应分别记录请求配置与实际出站字段，不应仅凭设置推断服务器行为。
+- `QUENCH_EVAL_DYNAMIC_OUTPUT_CAP=<正整数>`：默认未设置（关闭）。仅在显式设置 `QUENCH_EVAL_MAX_OUTPUT_TOKENS` 时可用，要求 0 < 基础上限 < 升档上限 ≤ 16384，且不得超过模型/上下文有效上限。每个父级 turn 最多允许一次较高上限请求，仅在明确的输出上限中断、当前流尚未提交且没有可见答案或不透明 continuation 时触发；其后立即回落，不为高档请求增加原生传输/协议重试。普通空回复、其他子任务和压缩调用不升档；仍消耗原有步数/恢复预算并保留权限、已提交工具回执与安全约束。例：基础 8192、升档 16384。实际出站上限、累计输出预算和服务端 usage 需独立记录。
+- `QUENCH_OPENAI_WIRE_DIAGNOSTICS=1`：OpenAI 兼容适配器的可选数值诊断，默认关闭（创建 provider 时读取）。通过 tracing target `quench::openai_wire_diagnostics`（warn）记录逻辑请求 JSON 正文字节、消息/推理/工具结构组成、完整旧工具批次中重复只读结果的潜在字节上界及上游实际 usage/缓存统计。诊断不改变请求正文，不记录原始内容、工具参数、ID、URL、哈希或密钥。未知缓存计量保持未知；字节潜力不是安全删除或计费节省保证。
+- `QUENCH_EVAL_ACTION_NUDGE=on|off`：默认关闭的评测实验。收到至少八个可信已配对原生只读工具结果，任务仍在探索、未观察到明确编辑时，仅对本次任务的该证据前沿给出条件提醒；不识别任意 Shell 为只读、不强制工具调用、不授予编辑权限、不修改审批或安全机制。
 
 ### 2.3 打分体系与成绩单（`report.rs`）
 - 每题权重 `10` 分（10 题总分 100）：`score = earned_points * 100.0 / max_points`，`pass_rate = passed * 100.0 / total`。

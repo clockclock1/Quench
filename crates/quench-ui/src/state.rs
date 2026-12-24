@@ -1380,9 +1380,9 @@ impl AppState {
                         legacy_todos.insert((*turn_id, call_id.as_str()), arguments);
                     }
                     if timestamp != 0 {
-                        call_times.insert(call_id.as_str(), timestamp);
+                        call_times.insert((*turn_id, call_id.as_str()), timestamp);
                     }
-                    call_cards.insert(call_id.as_str(), before);
+                    call_cards.insert((*turn_id, call_id.as_str()), before);
                     turn_cards.entry(*turn_id).or_default().push(before);
                     let (file_path, line) = match extract_file_target(tool_name, arguments) {
                         Some((path, line)) => (Some(path), line),
@@ -1422,7 +1422,7 @@ impl AppState {
                         }
                         ApprovalDecision::Reject { .. } => ToolCardStatus::Rejected,
                     };
-                    if let Some(&index) = call_cards.get(call_id.as_str())
+                    if let Some(&index) = call_cards.get(&(*turn_id, call_id.as_str()))
                         && let TimelineItem::ToolCallCard {
                             status: card_status,
                             started_at,
@@ -1456,7 +1456,7 @@ impl AppState {
                     } else {
                         ToolCardStatus::Succeeded
                     };
-                    if let Some(&index) = call_cards.get(call_id.as_str())
+                    if let Some(&index) = call_cards.get(&(*turn_id, call_id.as_str()))
                         && let TimelineItem::ToolCallCard {
                             status: card_status,
                             output: card_output,
@@ -1467,9 +1467,13 @@ impl AppState {
                         if *card_status != ToolCardStatus::Rejected {
                             *card_status = status;
                         }
-                        *duration_ms = call_times.remove(call_id.as_str()).and_then(|start| {
-                            (timestamp != 0).then(|| u128::from(timestamp.saturating_sub(start)))
-                        });
+                        *duration_ms =
+                            call_times
+                                .remove(&(*turn_id, call_id.as_str()))
+                                .and_then(|start| {
+                                    (timestamp != 0)
+                                        .then(|| u128::from(timestamp.saturating_sub(start)))
+                                });
                         card_output.clone_from(output);
                         state.record_rows.insert(record_index, index);
                     }
@@ -1943,6 +1947,15 @@ impl AppState {
         )
     }
 
+    /// Provider call IDs can repeat on a later turn (including custom providers).
+    fn turn_tool_card_index(&self, turn: TurnId, call_id: &str) -> Option<usize> {
+        self.items.iter().rposition(|row| {
+            matches!(row, TimelineItem::ToolCallCard {
+            turn_id, call_id: id, ..
+        } if *turn_id == turn && id == call_id)
+        })
+    }
+
     /// Cached until the next measured checkpoint; independent of model selection and occupancy.
     pub(crate) fn session_stats(&self) -> &quench_core::metrics::SessionStats {
         self.session_stats_cache
@@ -2118,8 +2131,13 @@ impl AppState {
                 self.pending_approval = Some(request);
                 ReduceEffect::UPDATED
             }
-            AgentEvent::CommandOutput { call_id, chunk, .. } => {
-                let Some(index) = self.tool_card_index(&call_id) else {
+            AgentEvent::CommandOutput {
+                turn_id,
+                call_id,
+                chunk,
+                ..
+            } => {
+                let Some(index) = self.turn_tool_card_index(turn_id, &call_id) else {
                     return ReduceEffect::NONE;
                 };
                 // Output does not affect block boundaries, turn positions, or touched
@@ -2158,19 +2176,19 @@ impl AppState {
                 }
             }
             AgentEvent::ToolCallFinished {
+                turn_id,
                 call_id,
                 output,
                 is_error,
                 ..
             } => {
-                let matches_pending = self
-                    .pending_approval
-                    .as_ref()
-                    .is_some_and(|request| request.call_id == call_id);
+                let matches_pending = self.pending_approval.as_ref().is_some_and(|request| {
+                    request.turn_id == turn_id && request.call_id == call_id
+                });
                 if matches_pending {
                     self.pending_approval = None;
                 }
-                let Some(index) = self.tool_card_index(&call_id) else {
+                let Some(index) = self.turn_tool_card_index(turn_id, &call_id) else {
                     return if matches_pending {
                         ReduceEffect::REPAINT
                     } else {
@@ -2511,6 +2529,19 @@ impl AppState {
             }
             None => false,
         }
+    }
+
+    /// Toggle the exact clicked row rather than a later occurrence of a provider's call ID.
+    pub(crate) fn toggle_tool_at(&mut self, index: usize, expected: &str) -> bool {
+        if let Some(TimelineItem::ToolCallCard {
+            call_id, expanded, ..
+        }) = self.items.row_mut(index)
+            && call_id == expected
+        {
+            *expanded = !*expanded;
+            return true;
+        }
+        false
     }
 
     /// Whether the tool card for `call_id` is expanded.
@@ -4695,6 +4726,8 @@ pub struct BrowserTabState {
     pub url: Option<String>,
     /// Latest document `<title>` reported by the page.
     pub title: Option<String>,
+    /// Latest diagnostic for this tab only. Ephemeral; never written into the conversation.
+    pub error: Option<String>,
     /// Whether this tab's main frame is currently loading.
     pub loading: bool,
     /// Whether this tab has a native back entry.
@@ -4712,6 +4745,7 @@ impl BrowserTabState {
             id,
             url: None,
             title: None,
+            error: None,
             loading: false,
             can_go_back: false,
             can_go_forward: false,
@@ -7135,16 +7169,13 @@ impl WorkbenchState {
     /// Returns the URL the host should load, or an error message stored in
     /// [`Self::browser_error`] when the input is not a loadable address.
     pub fn submit_browser_address(&mut self, raw: &str) -> Option<String> {
-        match quench_core::browser::normalize_browser_address(raw) {
-            Ok(url) => {
-                self.browser_error = None;
-                Some(url)
-            }
-            Err(error) => {
-                self.browser_error = Some(error.to_string());
-                None
-            }
+        let result = quench_core::browser::normalize_browser_address(raw);
+        self.browser_error = result.as_ref().err().map(ToString::to_string);
+        let error = self.browser_error.clone();
+        if let Some(tab) = self.browser_tab_mut(self.active_browser_tab_id) {
+            tab.error = error;
         }
+        result.ok()
     }
 
     /// Whether the drawer currently shows the embedded browser panel.
@@ -7171,6 +7202,7 @@ impl WorkbenchState {
             self.active_browser_tab_id = tab.id;
             self.browser_current = tab.url;
             self.browser_title = tab.title;
+            self.browser_error = tab.error;
             self.browser_loading = tab.loading;
             self.browser_can_go_back = tab.can_go_back;
             self.browser_can_go_forward = tab.can_go_forward;
@@ -8306,7 +8338,6 @@ impl WorkbenchState {
                     tab.can_go_forward = can_go_forward;
                 }
                 if tab_id == self.active_browser_tab_id {
-                    self.browser_error = None;
                     self.sync_active_browser_tab_mirrors();
                 }
                 WorkbenchEffect::REPAINT
@@ -8314,6 +8345,9 @@ impl WorkbenchState {
             BridgeEvent::BrowserLoading { tab_id, loading } => {
                 if let Some(tab) = self.browser_tab_mut(tab_id) {
                     tab.loading = loading;
+                    if loading {
+                        tab.error = None;
+                    }
                 }
                 if tab_id == self.active_browser_tab_id {
                     self.sync_active_browser_tab_mirrors();
@@ -8334,14 +8368,16 @@ impl WorkbenchState {
             }
             BridgeEvent::BrowserNewTabRequested { .. } => WorkbenchEffect::REPAINT,
             BridgeEvent::BrowserFailed { tab_id, message } => {
-                if let Some(id) = tab_id
-                    && let Some(tab) = self.browser_tab_mut(id)
-                {
+                // The tool receives its own reply through ToolCallFinished. Native events have
+                // no call ID and may come from a manual or background tab; never manufacture
+                // chat rows for them. Repeated notifications replace one tab-local diagnostic.
+                let id = tab_id.unwrap_or(self.active_browser_tab_id);
+                if let Some(tab) = self.browser_tab_mut(id) {
                     tab.loading = false;
-                }
-                if tab_id.is_none() || tab_id == Some(self.active_browser_tab_id) {
-                    self.browser_loading = false;
-                    self.browser_error = Some(message);
+                    tab.error = Some(message);
+                    if id == self.active_browser_tab_id {
+                        self.sync_active_browser_tab_mirrors();
+                    }
                 }
                 WorkbenchEffect::REPAINT
             }
@@ -9996,6 +10032,68 @@ mod tests {
         );
         assert!(!work.browser_can_go_back);
         assert!(work.browser_can_go_forward);
+    }
+
+    #[test]
+    fn browser_diagnostics_are_tab_scoped_and_clear_on_new_navigation_only() {
+        let mut w = WorkbenchState::new("fixture", "fixture");
+        let a = w.active_browser_tab_id;
+        let b = w.open_browser_tab(true).unwrap();
+        let failed = |id, s: &str| BridgeEvent::BrowserFailed {
+            tab_id: Some(id),
+            message: s.into(),
+        };
+        w.apply_bridge_event(failed(a, "network failure"));
+        w.apply_bridge_event(failed(a, "network failure"));
+        assert!(w.browser_error.is_none());
+        w.select_browser_tab(a);
+        assert_eq!(w.browser_error.as_deref(), Some("network failure"));
+        w.apply_bridge_event(BridgeEvent::BrowserState {
+            tab_id: a,
+            address: None,
+            can_go_back: false,
+            can_go_forward: false,
+        });
+        w.apply_bridge_event(BridgeEvent::BrowserLoading {
+            tab_id: a,
+            loading: false,
+        });
+        assert_eq!(w.browser_error.as_deref(), Some("network failure"));
+        w.apply_bridge_event(BridgeEvent::BrowserLoading {
+            tab_id: a,
+            loading: true,
+        });
+        assert!(w.browser_error.is_none());
+        w.close_browser_tab(a);
+        w.apply_bridge_event(failed(a, "late notification after close"));
+        assert_eq!(w.active_browser_tab_id, b);
+        assert!(w.browser_error.is_none());
+    }
+
+    #[test]
+    fn delayed_tool_error_with_recycled_provider_id_stays_on_its_own_turn() {
+        let mut chat = AppState::new("fixture", "fixture");
+        for turn_id in 1..=2 {
+            chat.apply_event(AgentEvent::ToolCallRequested {
+                turn_id,
+                call_id: "0".into(),
+                tool_name: "browser_navigate".into(),
+                arguments: json!({"url":"https://example.invalid/"}),
+            });
+        }
+        chat.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 1,
+            call_id: "0".into(),
+            tool_name: "browser_navigate".into(),
+            output: "first tab failed".into(),
+            is_error: true,
+        });
+        assert!(
+            matches!(&chat.items[0], TimelineItem::ToolCallCard { turn_id:1, status: ToolCardStatus::Failed, output, .. } if output=="first tab failed")
+        );
+        assert!(
+            matches!(&chat.items[1], TimelineItem::ToolCallCard { turn_id:2, status: ToolCardStatus::Running, output, .. } if output.is_empty())
+        );
     }
 
     #[test]

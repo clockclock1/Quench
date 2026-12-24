@@ -456,6 +456,118 @@ impl LlmProvider for RecordingProvider {
 }
 
 #[tokio::test]
+async fn runtime_t1_nudge_deduplicates_only_when_full_standing_section_is_on_wire() {
+    use quench_core::acp::{
+        COMPRESS_PHILOSOPHY, HOW_TO_COMPRESS_RULES, ONE_CALL_HINT, build_compress_system_prompt,
+    };
+    use quench_core::{Message, Role};
+
+    let dir = TempDir::new().expect("tempdir");
+    let provider = Arc::new(RecordingProvider::new(vec![vec![
+        LlmStreamEvent::TextDelta("ok".into()),
+        LlmStreamEvent::Done,
+    ]]));
+    let mut acp_cfg = AcpConfig::default_for_window(20_000);
+    acp_cfg.preserve_recent_messages = 1;
+    acp_cfg.preserve_recent_tokens = 10;
+    acp_cfg.compress.min_compress_range = 500;
+    // Deterministic pressure with old consumed output, far below fallback compaction.
+    acp_cfg.nudge.min_context_limit_pct = 0.05;
+    acp_cfg.nudge.max_context_limit_pct = 0.10;
+    acp_cfg.ccr.enabled = false;
+    let config = AgentConfig::new(dir.path())
+        .with_context_window_tokens(20_000)
+        .with_system_prompt("Project rule: preserve interfaces")
+        .with_acp(acp_cfg);
+    let mut history = Conversation::new("Project rule: preserve interfaces");
+    let prior_call = ToolCall::new("old", "run_command", r#"{"command":"cargo test"}"#);
+    history.push(Message::user("Read the consumed compiler log."));
+    history.push(Message::assistant("", vec![prior_call.clone()]));
+    history.push(Message::tool(
+        &prior_call,
+        "consumed output from compiler\n".repeat(500),
+    ));
+    history.push(Message::assistant(
+        "The error was diagnosed; continue to the fix.",
+        Vec::new(),
+    ));
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let runtime = AgentRuntime::new_with_session(
+        config,
+        ToolRegistry::new(),
+        provider.clone(),
+        cmd_rx,
+        ev_tx,
+        history,
+        None,
+    );
+    let task = tokio::spawn(runtime.run());
+    let prompt = "Fix the error, keep the public API stable, and avoid unrelated changes.";
+    cmd_tx
+        .send(UserCommand::SendMessage {
+            content: prompt.into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("channel open");
+        if matches!(ev, AgentEvent::TurnCompleted { .. }) {
+            break;
+        }
+    }
+    let _ = cmd_tx.send(UserCommand::Shutdown);
+    let _ = task.await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.messages[0].role, Role::System);
+    let system = &request.messages[0].content;
+    assert!(system.contains("Project rule: preserve interfaces"));
+    assert!(system.contains(&build_compress_system_prompt(false)));
+    let nudge = &request.messages.last().expect("nudge").content;
+    assert!(
+        nudge.starts_with("[ACP Context Nudge]"),
+        "nudge should fire: {nudge}"
+    );
+    assert!(nudge.contains("Context limit reached"));
+    assert!(nudge.contains(ONE_CALL_HINT));
+    assert!(
+        nudge.contains(
+            "Follow the standing Compression Philosophy and HOW TO COMPRESS rules above."
+        )
+    );
+    assert!(!nudge.contains(COMPRESS_PHILOSOPHY));
+    assert!(!nudge.contains(HOW_TO_COMPRESS_RULES));
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|m| m.role == Role::User && m.content.ends_with(prompt))
+    );
+    // Tool pairing and actual schemas are not altered by shortening the advisory.
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|m| m.tool_calls.contains(&prior_call))
+    );
+    assert!(
+        request
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("old"))
+    );
+    for tool in ["compress", "decompress", "search_context", "acp_status"] {
+        assert!(request.tools.iter().any(|spec| spec.name == tool));
+    }
+}
+
+#[tokio::test]
 async fn agent_runtime_natively_executes_acp_compress_search_decompress_and_persists() {
     let dir = TempDir::new().expect("tempdir");
     let store_dir = TempDir::new().expect("store dir");

@@ -539,29 +539,21 @@ impl LlmProvider for OpenAiResponsesProvider {
                         });
                     }
                     Some("response.incomplete") => {
+                        if let Some(usage) = response_usage(&frame["response"]["usage"]) {
+                            let _ = sink.send(LlmStreamEvent::UsageSnapshot(usage));
+                        }
                         if saw_refusal
                             || frame["response"]["incomplete_details"]["reason"] == "content_filter"
                         {
                             return Err(LlmError::ContentFiltered);
                         }
                         if frame["response"]["incomplete_details"]["reason"] == "max_output_tokens"
-                            && plain_function_output(&frame["response"])
                         {
-                            return Err(LlmError::InvalidToolBatch(
-                                "Responses tool batch reached its output limit".into(),
-                            ));
+                            return Err(LlmError::OutputLimit);
                         }
-                        let explanation =
-                            match frame["response"]["incomplete_details"]["reason"].as_str() {
-                                Some("max_output_tokens") => {
-                                    "Responses reached the maximum output token limit"
-                                }
-                                Some("content_filter") => {
-                                    "Responses was stopped by the provider content filter"
-                                }
-                                _ => "Responses provider ended the generation before completion",
-                            };
-                        return Err(LlmError::Api(explanation.into()));
+                        return Err(LlmError::Api(
+                            "Responses provider ended the generation before completion".into(),
+                        ));
                     }
                     Some("response.failed" | "error") => {
                         if saw_refusal {

@@ -61,8 +61,157 @@ impl RequestMeasurements {
 }
 use crate::session::{SessionId, SessionRecord, SessionStore};
 
-/// Maximum number of consecutive empty assistant responses tolerated before a turn gives up.
+/// Maximum number of new model steps used to recover consecutive unusable outputs.
+/// Unlike a transport replay, each strategy-changing retry counts against the turn budget.
 const MAX_EMPTY_RETRIES: usize = 2;
+
+// The lease is scoped to a single provider call, not inherited by spawned child tasks.
+// Evaluation wrappers may inspect it to retain their ordinary low cap for all other calls.
+tokio::task_local! {
+    static DYNAMIC_OUTPUT_RECOVERY_ACTIVE: bool;
+}
+
+const MAX_DYNAMIC_OUTPUT_CAP: u32 = 16_384;
+
+#[derive(Clone, Copy)]
+struct DynamicOutputCaps {
+    base: u32,
+    high: u32,
+}
+
+impl DynamicOutputCaps {
+    fn bounded(self, config: &AgentConfig) -> Self {
+        let ceiling = config
+            .effective_context_window_tokens()
+            .saturating_sub(1)
+            .min(config.effective_max_output_tokens().unwrap_or(u32::MAX));
+        Self {
+            base: self.base.min(ceiling),
+            high: self.high.min(ceiling),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DynamicOutputRecovery {
+    used: bool,
+    next_high: bool,
+}
+
+impl DynamicOutputRecovery {
+    fn schedule(&mut self, caps: Option<DynamicOutputCaps>) -> bool {
+        if self.used || !caps.is_some_and(|caps| caps.high > caps.base && caps.base > 0) {
+            return false;
+        }
+        self.used = true;
+        self.next_high = true;
+        true
+    }
+
+    fn take_high(&mut self) -> bool {
+        std::mem::take(&mut self.next_high)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UnusableOutput {
+    Empty,
+    OutputLimit,
+}
+
+impl UnusableOutput {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Empty => "assistant returned neither a useful answer nor a tool call",
+            Self::OutputLimit => {
+                "provider reached its output token limit without a complete response"
+            }
+        }
+    }
+}
+
+/// Only the current uncommitted model step is retried; previously executed calls remain in
+/// the conversation. Never persist these temporary instructions as user/assistant messages.
+#[derive(Default)]
+struct OutputRecovery {
+    attempts: usize,
+    had_reasoning: bool,
+    last: Option<UnusableOutput>,
+}
+
+impl OutputRecovery {
+    fn observe(&mut self, kind: UnusableOutput, reasoning: &str) {
+        self.had_reasoning |= !reasoning.is_empty();
+        self.last = Some(kind);
+    }
+
+    fn retry(&mut self, step: &mut usize, limit: Option<usize>) -> bool {
+        if self.attempts >= MAX_EMPTY_RETRIES
+            || limit.is_some_and(|limit| step.saturating_add(1) >= limit)
+        {
+            return false;
+        }
+        self.attempts += 1;
+        *step = step.saturating_add(1);
+        true
+    }
+
+    fn nudge(&self) -> Option<String> {
+        let kind = self.last?;
+        let smaller = if self.attempts > 1 {
+            "The previous smaller-action recovery was still unusable. Use an even smaller action: one narrow read, one local edit, or one short check. Do not generate a large batch or a full solution in one response."
+        } else {
+            "Use the existing verified results. If work remains, return exactly one small tool call with only necessary arguments; defer other work to subsequent steps. Avoid long reasoning and large code dumps."
+        };
+        Some(format!(
+            "\nCurrent-step recovery attempt {}: {}. {} Never repeat an already executed operation. Only finish with a concise useful answer if the task is complete or genuinely blocked.",
+            self.attempts,
+            kind.description(),
+            smaller,
+        ))
+    }
+
+    fn interruption(
+        &self,
+        partial_text: String,
+        reasoning: &str,
+        exhausted: bool,
+        exhausted_step_limit: Option<usize>,
+    ) -> TurnOutcome {
+        let cause = self
+            .last
+            .map(UnusableOutput::description)
+            .unwrap_or("incomplete model response");
+        let message = match (exhausted, exhausted_step_limit) {
+            (true, Some(limit)) => {
+                format!("{cause}; maximum of {limit} steps reached during recovery")
+            }
+            (true, None) => format!("{cause}; recovery exhausted"),
+            (false, _) => format!("{cause}; interrupted with the current checkpoint preserved"),
+        };
+        TurnOutcome::Interrupted {
+            message,
+            partial_text: if partial_text.trim().is_empty() {
+                String::new()
+            } else {
+                partial_text
+            },
+            had_reasoning: self.had_reasoning || !reasoning.is_empty(),
+            exhausted,
+        }
+    }
+
+    fn cancelled(&self, partial_text: String, reasoning: &str) -> TurnOutcome {
+        TurnOutcome::CancelledAtCheckpoint {
+            partial_text: if partial_text.trim().is_empty() {
+                String::new()
+            } else {
+                partial_text
+            },
+            had_reasoning: self.had_reasoning || !reasoning.is_empty(),
+        }
+    }
+}
 
 use crate::llm::MAX_STEP_RETRIES;
 
@@ -179,7 +328,10 @@ enum ToolOutcome {
 
 /// Terminal outcome of one turn.
 enum TurnOutcome {
-    CancelledAtCheckpoint(crate::llm::ReplayPrefix),
+    CancelledAtCheckpoint {
+        partial_text: String,
+        had_reasoning: bool,
+    },
     Completed(String),
     Cancelled,
     Failed(String),
@@ -194,7 +346,10 @@ enum TurnOutcome {
 
 fn cancelled_checkpoint(repairing: bool, prefix: Option<crate::llm::ReplayPrefix>) -> TurnOutcome {
     if repairing && let Some(p) = prefix {
-        return TurnOutcome::CancelledAtCheckpoint(p);
+        return TurnOutcome::CancelledAtCheckpoint {
+            partial_text: p.answer,
+            had_reasoning: !p.reasoning.is_empty(),
+        };
     }
     TurnOutcome::Cancelled
 }
@@ -269,6 +424,7 @@ struct TurnRunner {
     metrics: TurnMetrics,
     cancel: CancellationToken,
     config: Arc<AgentConfig>,
+    dynamic_output_caps: Option<DynamicOutputCaps>,
     // Only permission_mode can change in this snapshot during an accepted turn.
     permission_config: tokio::sync::watch::Receiver<Arc<AgentConfig>>,
     // At most one bounded, real screenshot for the next model request. Never stored
@@ -473,12 +629,15 @@ impl TurnRunner {
                     },
                 );
             }
-            TurnOutcome::CancelledAtCheckpoint(prefix) => {
-                if !prefix.answer.is_empty() {
+            TurnOutcome::CancelledAtCheckpoint {
+                partial_text,
+                had_reasoning,
+            } => {
+                if !partial_text.is_empty() {
                     self.conversation
                         .lock()
                         .await
-                        .push(Message::assistant(prefix.answer.clone(), vec![]));
+                        .push(Message::assistant(partial_text.clone(), vec![]));
                 }
                 // At this checkpoint every earlier call already has its result. Do not roll them back.
                 persist(
@@ -486,8 +645,8 @@ impl TurnRunner {
                     SessionRecord::ModelInterrupted {
                         timestamp_ms: timestamp_ms(),
                         turn_id: self.turn_id,
-                        partial_text: prefix.answer.clone(),
-                        had_reasoning: !prefix.reasoning.is_empty(),
+                        partial_text: partial_text.clone(),
+                        had_reasoning,
                         exhausted: false,
                     },
                 );
@@ -495,8 +654,8 @@ impl TurnRunner {
                     &self.events,
                     AgentEvent::ModelInterrupted {
                         turn_id: self.turn_id,
-                        partial_text: prefix.answer,
-                        had_reasoning: !prefix.reasoning.is_empty(),
+                        partial_text,
+                        had_reasoning,
                         exhausted: false,
                     },
                 );
@@ -701,13 +860,23 @@ impl TurnRunner {
         if self.cancel.is_cancelled() {
             return TurnOutcome::Cancelled;
         }
-        let mut empty_retries: usize = 0;
+        let mut output_recovery = OutputRecovery::default();
+        // Unlike consecutive empty recovery attempts, the high-cap opportunity is
+        // consumed once for the whole accepted parent turn, even across tool batches.
+        let caps = self
+            .dynamic_output_caps
+            .map(|caps| caps.bounded(&self.config));
+        let mut dynamic_output = DynamicOutputRecovery::default();
         let mut reported_hidden_tool = false;
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
-        while step_limit.is_none_or(|limit| step < limit) {
+        'steps: while step_limit.is_none_or(|limit| step < limit) {
             if self.cancel.is_cancelled() {
-                return TurnOutcome::Cancelled;
+                return if output_recovery.attempts > 0 {
+                    output_recovery.cancelled(String::new(), "")
+                } else {
+                    TurnOutcome::Cancelled
+                };
             }
             emit(
                 &self.events,
@@ -749,11 +918,16 @@ impl TurnRunner {
                 if let Some(escape) = &processed.terminal_escape {
                     tracing::warn!(turn_id = self.turn_id, message = %escape.message, "ACP terminal escape");
                 }
+                let nudge = crate::acp::nudge::render_nudge_for_system(
+                    &processed.nudge,
+                    &effective_system_prompt,
+                    acp_cfg.ccr.enabled,
+                );
                 crate::acp::core_to_quench_messages(
                     effective_system_prompt.clone(),
                     &raw_messages,
                     &processed.messages,
-                    processed.nudge.rendered_text.as_deref(),
+                    nudge.as_deref(),
                 )
             } else {
                 let mut messages = raw_messages;
@@ -802,16 +976,29 @@ impl TurnRunner {
                 .cloned()
                 .collect();
             let active_specs = lazy_tools.active_specs(&step_specs);
+            if let Some(nudge) = output_recovery.nudge() {
+                if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
+                    system.content.push_str(&nudge);
+                } else {
+                    messages.insert(0, Message::system(nudge));
+                }
+            }
+            let high_request = dynamic_output.take_high();
+            let output_cap = caps
+                .map(|caps| if high_request { caps.high } else { caps.base })
+                .or_else(|| self.config.effective_max_output_tokens());
             let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
                 .with_thinking_level(self.config.effective_thinking_level())
-                .with_max_output_tokens(self.config.effective_max_output_tokens());
+                .with_max_output_tokens(output_cap);
             if !self.config.allows_model_image_input() {
                 request.omit_image_parts();
             }
             self.metrics.step();
             let measured_context = crate::metrics::RequestContext::measure(&request);
             let mut stream_retries: u32 = 0;
-            let mut retry_limit = MAX_STEP_RETRIES;
+            // One higher-budget provider request, not one high step with many retries.
+            // Native provider setup retries honor the same task-local remaining budget.
+            let mut retry_limit = if high_request { 0 } else { MAX_STEP_RETRIES };
             let mut repairing = false;
             let mut text_only_correction = false;
             let mut replay: Option<crate::llm::ReplayPrefix> = None;
@@ -846,9 +1033,13 @@ impl TurnRunner {
                 let mut measurement = RequestMeasurements::default();
                 let mut stream_rate = crate::progress::GenerationMeter::new();
                 let llm_task = tokio::spawn(async move {
-                    crate::llm::REMAINING_RETRIES
-                        .scope(remaining, provider.stream(step_request, llm_cancel, llm_tx))
-                        .await
+                    let stream = crate::llm::REMAINING_RETRIES
+                        .scope(remaining, provider.stream(step_request, llm_cancel, llm_tx));
+                    if high_request {
+                        DYNAMIC_OUTPUT_RECOVERY_ACTIVE.scope(true, stream).await
+                    } else {
+                        stream.await
+                    }
                 });
 
                 loop {
@@ -868,7 +1059,11 @@ impl TurnRunner {
                                 }
                             }
                             self.finish_request(measurement, elapsed_us(start)).await;
-                            return cancelled_checkpoint(repairing,replay.take());
+                            return if output_recovery.attempts > 0 && replay.is_none() {
+                                output_recovery.cancelled(text, &reasoning)
+                            } else {
+                                cancelled_checkpoint(repairing,replay.take())
+                            };
                         }
                         event = llm_rx.recv() => match event.inspect(|event| {
                             if replay.is_some() && !crate::llm::charge_replay(event,&mut candidate_budget){too_large=true;}
@@ -1192,14 +1387,57 @@ impl TurnRunner {
                         break (text, reasoning, continuation, tool_calls);
                     }
                     Err(error) if error.is_cancelled() => {
-                        return cancelled_checkpoint(repairing, replay.take());
+                        return if output_recovery.attempts > 0 && replay.is_none() {
+                            output_recovery.cancelled(text, &reasoning)
+                        } else {
+                            cancelled_checkpoint(repairing, replay.take())
+                        };
+                    }
+                    Err(crate::error::LlmError::OutputLimit) => {
+                        output_recovery.observe(UnusableOutput::OutputLimit, &reasoning);
+                        // The incomplete stream is uncommitted. A changed prompt cannot safely
+                        // regenerate an already visible answer or an opaque provider continuation.
+                        if let Some(prefix) = replay.take() {
+                            return interrupted(
+                                prefix,
+                                false,
+                                Some("Provider reached its output token limit"),
+                            );
+                        }
+                        if !text.trim().is_empty() || opaque_continuation {
+                            return output_recovery.interruption(text, &reasoning, false, None);
+                        }
+                        if output_recovery.retry(&mut step, step_limit) {
+                            // This stream's tool calls are buffered, never dispatched;
+                            // prior committed tool results stay in the same checkpoint.
+                            // A plain empty response never schedules elevation.
+                            let elevated = dynamic_output.schedule(caps);
+                            let reason = if elevated {
+                                "Output token limit; switching to a smaller action with one bounded higher output request"
+                            } else {
+                                "Output token limit; switching to a smaller action"
+                            };
+                            self.publish_model_retry(
+                                output_recovery.attempts as u32,
+                                MAX_EMPTY_RETRIES as u32,
+                                0,
+                                reason.into(),
+                            );
+                            continue 'steps;
+                        }
+                        return output_recovery.interruption(
+                            text,
+                            &reasoning,
+                            true,
+                            step_limit.filter(|limit| step.saturating_add(1) >= *limit),
+                        );
                     }
                     Err(error)
                         if matches!(error, crate::error::LlmError::InvalidToolBatch(_))
                             || error.retry_label().is_some() =>
                     {
                         let protocol = matches!(error, crate::error::LlmError::InvalidToolBatch(_));
-                        if protocol && !repairing {
+                        if protocol && !repairing && !high_request {
                             repairing = true;
                             retry_limit = MAX_STEP_RETRIES.min(stream_retries.saturating_add(2));
                             if let Some(system) = request
@@ -1207,7 +1445,7 @@ impl TurnRunner {
                                 .first_mut()
                                 .filter(|m| m.role == Role::System)
                             {
-                                system.content.push_str("\nProvider format correction: return a complete response. Do not repeat completed operations. Any new action outside the user's current public search requires review.");
+                                system.content.push_str("\nProvider format correction: return one complete, small tool call with bounded arguments, or a useful concise text answer. Do not repeat completed operations or send a large tool batch. Any new action outside the user's current public search requires review.");
                             }
                         }
                         // Tool calls in THIS stream have only been buffered. Drop them on error:
@@ -1242,7 +1480,11 @@ impl TurnRunner {
                                 )
                                 .await
                             {
-                                return cancelled_checkpoint(repairing, replay.take());
+                                return if output_recovery.attempts > 0 && replay.is_none() {
+                                    output_recovery.cancelled(String::new(), "")
+                                } else {
+                                    cancelled_checkpoint(repairing, replay.take())
+                                };
                             }
                         } else {
                             let prefix = replay.take().unwrap_or(crate::llm::ReplayPrefix {
@@ -1268,16 +1510,14 @@ impl TurnRunner {
                         let cause = format!("llm request failed: {error}");
                         // This error came from a model request, before any new tool dispatch. Never
                         // roll back previously committed operations just because (e.g.) a key expired.
-                        if step > 0 {
-                            return interrupted(
-                                crate::llm::ReplayPrefix {
-                                    answer: text,
-                                    reasoning,
-                                    cause,
-                                },
-                                false,
-                                None,
-                            );
+                        if step > 0 || output_recovery.attempts > 0 {
+                            return TurnOutcome::Interrupted {
+                                message: cause,
+                                partial_text: text,
+                                had_reasoning: output_recovery.had_reasoning
+                                    || !reasoning.is_empty(),
+                                exhausted: false,
+                            };
                         }
                         return TurnOutcome::Failed(cause);
                     }
@@ -1285,20 +1525,31 @@ impl TurnRunner {
             };
 
             if tool_calls.is_empty() && text.trim().is_empty() {
-                if empty_retries < MAX_EMPTY_RETRIES
-                    && step_limit.is_none_or(|limit| step + 1 < limit)
-                {
-                    empty_retries += 1;
+                output_recovery.observe(UnusableOutput::Empty, &reasoning);
+                if continuation.is_none() && output_recovery.retry(&mut step, step_limit) {
                     tracing::warn!(
                         turn_id = self.turn_id,
-                        attempt = empty_retries,
-                        "assistant produced neither text nor tool calls; retrying the step"
+                        attempt = output_recovery.attempts,
+                        "assistant produced neither text nor tool calls; retrying with a smaller action"
+                    );
+                    self.publish_model_retry(
+                        output_recovery.attempts as u32,
+                        MAX_EMPTY_RETRIES as u32,
+                        0,
+                        "Empty assistant response; switching to a smaller action".into(),
                     );
                     continue;
                 }
-            } else {
-                empty_retries = 0;
+                // No empty assistant record or false TurnCompleted: the last committed tool
+                // results remain journaled and the user can continue from this checkpoint.
+                return output_recovery.interruption(
+                    text,
+                    &reasoning,
+                    continuation.is_none(),
+                    step_limit.filter(|limit| step.saturating_add(1) >= *limit),
+                );
             }
+            output_recovery = OutputRecovery::default();
 
             let reasoning = (!reasoning.is_empty()).then_some(reasoning);
             self.conversation.lock().await.push(
@@ -2103,6 +2354,7 @@ pub struct AgentRuntime {
     /// Whether `llm` was injected by the caller (tests, custom providers) instead of being built
     /// from `config`. An injected provider is never replaced by a configuration hot-swap.
     custom_llm: bool,
+    dynamic_output_caps: Option<DynamicOutputCaps>,
     conversation: Arc<Mutex<Conversation>>,
     commands: mpsc::UnboundedReceiver<UserCommand>,
     events: mpsc::UnboundedSender<AgentEvent>,
@@ -2143,6 +2395,36 @@ impl AgentRuntime {
     ) -> Self {
         let conversation = Conversation::new(config.system_prompt.clone());
         Self::new_with_session(config, tools, llm, commands, events, conversation, None)
+    }
+
+    /// Opt in to one bounded higher-output recovery request per accepted parent turn.
+    ///
+    /// Only an explicit output-limit interruption on an uncommitted step without
+    /// visible answer text or opaque continuation can schedule it. It consumes
+    /// the ordinary recovery/step budget and does not enable tool permissions or
+    /// override a model or context ceiling. Children and compaction are unchanged.
+    pub fn with_dynamic_output_cap(mut self, base: u32, high: u32) -> Result<Self, CoreError> {
+        if base == 0 || high <= base || high > MAX_DYNAMIC_OUTPUT_CAP {
+            return Err(CoreError::Config(format!(
+                "dynamic output cap requires 0 < base < high <= {MAX_DYNAMIC_OUTPUT_CAP}"
+            )));
+        }
+        let caps = DynamicOutputCaps { base, high };
+        if caps.bounded(&self.config).high != high {
+            return Err(CoreError::Config(
+                "dynamic output cap exceeds the configured model/context ceiling".into(),
+            ));
+        }
+        self.dynamic_output_caps = Some(caps);
+        Ok(self)
+    }
+
+    /// True only inside the single provider call leased a higher output cap.
+    /// This is a cap-selection signal for wrappers, never an authorization.
+    pub fn dynamic_output_recovery_active() -> bool {
+        DYNAMIC_OUTPUT_RECOVERY_ACTIVE
+            .try_with(|active| *active)
+            .unwrap_or(false)
     }
 
     /// Creates a runtime resuming `conversation` and optionally persisting the session.
@@ -2203,6 +2485,7 @@ impl AgentRuntime {
             tools: Arc::new(tools),
             llm,
             custom_llm,
+            dynamic_output_caps: None,
             conversation: Arc::new(Mutex::new(conversation)),
             commands,
             events,
@@ -2805,6 +3088,7 @@ impl AgentRuntime {
             metrics: Default::default(),
             cancel: cancel.clone(),
             config,
+            dynamic_output_caps: self.dynamic_output_caps,
             permission_config: permission_rx.clone(),
             pending_screenshot: StdMutex::new(None),
             tools: Arc::new(turn_tools),
