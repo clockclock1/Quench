@@ -1095,7 +1095,7 @@ mod tests {
             // Windows TEMP may use an 8.3 alias. The browser must still navigate
             // to exactly the canonical file validated in its workspace.
             let expected_url =
-                crate::browser::path_to_file_url(&dunce::canonicalize(&html).unwrap()).unwrap();
+                crate::browser::path_to_file_url(&std::fs::canonicalize(&html).unwrap()).unwrap();
             let (requests, mut host) = mpsc::unbounded_channel();
             let mut tools = quench_tools::ToolRegistry::with_builtin();
             for tool in tools_for(BrowserBackend::Embedded(requests)) {
