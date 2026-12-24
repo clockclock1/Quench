@@ -529,7 +529,13 @@ mod standing_rule_tests {
                     2 + COMPRESS_PHILOSOPHY.len() + HOW_TO_COMPRESS_RULES.len()
                         - STANDING_RULES_REMINDER.len()
                 );
-                assert!(default_count_tokens(full) - default_count_tokens(&compact) > 600);
+                // The standing rules themselves can become shorter. Compare against
+                // their current estimated cost, not a historical token threshold.
+                let removed = default_count_tokens(COMPRESS_PHILOSOPHY)
+                    + default_count_tokens(HOW_TO_COMPRESS_RULES)
+                    - default_count_tokens(STANDING_RULES_REMINDER);
+                let saved = default_count_tokens(full) - default_count_tokens(&compact);
+                assert!(saved > 0 && saved.abs_diff(removed) <= 2);
             }
         }
     }

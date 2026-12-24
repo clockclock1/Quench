@@ -989,7 +989,7 @@ struct TimelineRenderCtx<'a> {
     on_preview_code: &'a CodePreviewFn,
     on_inspect_subagent: &'a InspectSubagentFn,
     on_failure: &'a FailureFn,
-    continuable_failure: Option<crate::state::ItemId>,
+    failure_controls: FailureControls,
     retry: Option<&'a crate::state::RetryNotice>,
     presentations: &'a HashMap<quench_core::TurnId, TurnPresentation>,
     copied_code_key: Option<&'a str>,
@@ -1194,7 +1194,7 @@ pub(crate) fn render(
     turn_started_at: Option<std::time::Instant>,
     width: f32,
     phase: quench_core::AgentState,
-    continuable_failure: Option<crate::state::ItemId>,
+    failure_controls: FailureControls,
     on_failure: impl Fn(crate::state::ItemId, FailureAction, &mut Window, &mut App) + 'static,
     context_readout: Option<(f32, bool)>,
     live: Option<LiveActivity>,
@@ -1315,7 +1315,7 @@ pub(crate) fn render(
                         on_preview_code: &preview_code,
                         on_inspect_subagent: &inspect_subagent,
                         on_failure: &on_failure,
-                        continuable_failure,
+                        failure_controls,
                         retry: retry.as_ref(),
                         presentations: &turn_presentation,
                         copied_code_key: copied_code_key.as_deref(),
@@ -1378,7 +1378,7 @@ pub(crate) fn render(
                     on_preview_code: &preview_code,
                     on_inspect_subagent: &inspect_subagent,
                     on_failure: &on_failure,
-                    continuable_failure,
+                    failure_controls,
                     retry: retry.as_ref(),
                     presentations: &turn_presentation,
                     copied_code_key: copied_code_key.as_deref(),
@@ -1629,7 +1629,23 @@ fn render_assistant_turn(
         }
         seen.get()
     };
-    let open = reveal_turn || ctx.disclosure_open(key, auto_open || (active && summary.approval));
+    // A manual child expansion also keeps its automatic ancestors visible. An
+    // explicit closed parent still wins; the compact header reports active work.
+    let pinned_child = indices.clone().any(|i| {
+        let id = ctx.snapshot[i].id();
+        [
+            ProcessDisclosure::Activity(id),
+            ProcessDisclosure::Thinking(id),
+            ProcessDisclosure::Detail(id),
+        ]
+        .iter()
+        .any(|key| ctx.disclosures.get(key) == Some(&true))
+    });
+    let open = reveal_turn
+        || ctx.disclosure_open(
+            key,
+            auto_open || pinned_child || (active && summary.approval),
+        );
     let mut stack = div().w_full().flex().flex_col().gap(px(6.0));
     ctx.embedded_assistant = true;
     ctx.process_running = active;
@@ -1676,6 +1692,19 @@ fn render_assistant_turn(
             title.push_str(&process_tool_count(ctx.locale, summary.count));
         }
         summary.outcomes.append_to(&mut title, ctx.locale);
+        // A manually folded live turn still reports what it is doing, with no
+        // tool arguments, reasoning text or prompt content copied into the header.
+        if active && let Some(TimelineItem::ToolCallCard {
+            tool_name, status, ..
+        }) = indices.clone().rev().map(|i| &ctx.snapshot[i]).find(
+            |row| matches!(row, TimelineItem::ToolCallCard { status, .. } if status.is_pending()),
+        ) {
+            let (verb, _) = tool_verb_and_target(ctx.locale, tool_name, "");
+            title.push_str(&format!(
+                " · {verb} · {}",
+                tool_state_label(ctx.locale, *status)
+            ));
+        }
         if !duration.is_empty() {
             title.push_str(" · ");
             title.push_str(&duration);
@@ -1705,24 +1734,25 @@ fn render_assistant_turn(
                 key,
                 ctx.toggle_group.clone(),
             ));
+        let parts = collect_process_parts(
+            ctx.snapshot,
+            indices,
+            final_index,
+            ctx.show_thinking,
+            thinking_now,
+            ctx.command_first,
+        );
         let body = open.then(|| {
             let mut body = process_indented(ctx.tokens);
-            for part in collect_process_parts(
-                ctx.snapshot,
-                indices,
-                final_index,
-                ctx.show_thinking,
-                thinking_now,
-                ctx.command_first,
-            ) {
+            for part in &parts {
                 if let [ProcessPart::Narration(i)] = part.as_slice() {
                     body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
                 } else {
                     body = body.child(render_activity_group(
-                        &part,
+                        part,
                         phase,
                         thinking_now.then_some(tail),
-                        auto_open,
+                        ctx.display.expand_running && active,
                         &ctx,
                         window,
                         cx,
@@ -1733,6 +1763,15 @@ fn render_assistant_turn(
         });
         process = process.children(motion.body(body, 6., Some(ctx.tokens.border_subtle), 8.));
         stack = stack.child(process);
+        // Folding is for intermediate thinking/tools, not assistant narration or
+        // user-supplied supplements/attachments. Preserve those messages in order.
+        if !open {
+            for part in &parts {
+                if let [ProcessPart::Narration(i)] = part.as_slice() {
+                    stack = stack.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
+                }
+            }
+        }
     } else if let Some(r) = ctx.retry.filter(|r| active && r.turn_id == turn_id) {
         // A text-only stream may already have a partial answer but no process group.
         stack = stack.child(
@@ -1850,7 +1889,9 @@ fn summarize_turn(
                 summary.count += 1;
                 summary.pending |= status.is_pending();
                 summary.approval |= *status == ToolCardStatus::PendingApproval;
-                summary.outcomes.record(*status);
+                summary.outcomes.record(cached_display_tool_status(
+                    items, i, *status, tool_name, output,
+                ));
                 summary.outcomes.record_web(tool_name, output);
             }
             TimelineItem::ContextCompacted { .. } | TimelineItem::Supplement { .. } => {
@@ -1874,6 +1915,9 @@ fn collect_process_parts(
     let mut parts = Vec::new();
     let mut batch: Vec<ProcessPart> = Vec::new();
     for i in indices {
+        if items.activity_starts(i) && !batch.is_empty() {
+            parts.push(std::mem::take(&mut batch));
+        }
         match &items[i] {
             TimelineItem::Supplement { .. } => {
                 if !batch.is_empty() {
@@ -1885,7 +1929,12 @@ fn collect_process_parts(
                 text, reasoning, ..
             } => {
                 if (show_thinking || (thinking_now && i == tail)) && !reasoning.trim().is_empty() {
-                    if batch.first().is_some_and(|p| p.is_delegation(items)) {
+                    // A new streamed reasoning row after a tool is a new phase,
+                    // even in old journals without durable request metrics.
+                    if batch
+                        .iter()
+                        .any(|p| matches!(p, ProcessPart::Tool(_) | ProcessPart::Compacted(_)))
+                    {
                         parts.push(std::mem::take(&mut batch));
                     }
                     batch.push(ProcessPart::Thinking(i));
@@ -2438,8 +2487,7 @@ fn render_thinking_row(
     let tokens = ctx.tokens;
     let key = ProcessDisclosure::Thinking(id);
     let open = ctx.show_thinking
-        && (ctx.reveal == Some(index)
-            || ctx.disclosure_open(key, active || !ctx.auto_collapse_thinking));
+        && (ctx.reveal == Some(index) || ctx.disclosure_open(key, !ctx.auto_collapse_thinking));
     let motion = ctx.sample_disclosure(&format!("thinking-{id}"), open, window, cx);
     let color = if active {
         tokens.status_running
@@ -2461,11 +2509,17 @@ fn render_thinking_row(
             static EXCERPT_CACHE: RefCell<Vec<ExcerptCacheEntry>> =
                 const { RefCell::new(Vec::new()) };
         }
+        // A collapsed stream needs only a small stable prefix. Once filled, later
+        // tokens cannot churn measurement or the excerpt's layout/cache identity.
+        let prefix = &reasoning[..reasoning
+            .char_indices()
+            .nth(256)
+            .map_or(reasoning.len(), |(i, _)| i)];
         let width_bucket = (ctx.content_width / 8.0).round() as i32;
         let cache_key = (
             ctx.motion_scope,
             id,
-            fast_text_fingerprint(reasoning),
+            fast_text_fingerprint(prefix),
             width_bucket,
             ctx.locale,
         );
@@ -2507,7 +2561,7 @@ fn render_thinking_row(
             };
             // Subtract both disclosure rails and the button chrome from the reading column.
             let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
-            let fitted = fit_excerpt(reasoning, |value| measure(value) <= available);
+            let fitted = fit_excerpt(prefix, |value| measure(value) <= available);
             EXCERPT_CACHE.with(|cache| {
                 let mut entries = cache.borrow_mut();
                 if entries.len() >= 128 {
@@ -2542,6 +2596,7 @@ fn render_thinking_row(
         .small()
         .tab_stop(true)
         .toggled(open)
+        .aria_expanded(open)
         .w_full()
         .min_w(px(0.))
         .max_w_full()
@@ -2757,7 +2812,12 @@ fn render_activity_group(
     let status = activity_status(
         parts.iter().map(|part| match *part {
             ProcessPart::Tool(i) => match &snapshot[i] {
-                TimelineItem::ToolCallCard { status, .. } => match status {
+                TimelineItem::ToolCallCard {
+                    status,
+                    tool_name,
+                    output,
+                    ..
+                } => match cached_display_tool_status(snapshot, i, *status, tool_name, output) {
                     ToolCardStatus::PendingApproval => ProcessStatus::Approval,
                     ToolCardStatus::Running => ProcessStatus::Running,
                     ToolCardStatus::Succeeded => ProcessStatus::Completed,
@@ -2775,26 +2835,51 @@ fn render_activity_group(
     let mut stack = div().flex().flex_col().w_full();
     let key = ProcessDisclosure::Activity(first_id);
     let grouped = parts.len() > 1;
+    let pinned_child = parts.iter().any(|part| {
+        let id = snapshot[part.index()].id();
+        [
+            ProcessDisclosure::Thinking(id),
+            ProcessDisclosure::Detail(id),
+        ]
+        .iter()
+        .any(|key| ctx.disclosures.get(key) == Some(&true))
+    });
+    let locally_running = matches!(
+        status,
+        ProcessStatus::Thinking | ProcessStatus::Running | ProcessStatus::Stopping
+    );
     let open = !grouped
         || ctx
             .reveal
             .is_some_and(|row| parts.iter().any(|p| p.index() == row))
-        || ctx.disclosure_open(key, auto_open || status == ProcessStatus::Approval);
+        || ctx.disclosure_open(
+            key,
+            pinned_child || (auto_open && locally_running) || status == ProcessStatus::Approval,
+        );
     let header_id = format!("activity-group-{first_id}");
     let motion = grouped.then(|| ctx.sample_disclosure(&header_id, open, window, cx));
     if let Some(motion) = &motion {
         let mut buckets: Vec<(&'static str, usize)> = Vec::new();
         let mut outcomes = ToolOutcomes::default();
+        let mut total_tool_ms = 0u128;
+        let mut has_durations = false;
         for &i in &indices {
             if let TimelineItem::ToolCallCard {
                 tool_name,
                 summary,
                 status,
                 output,
+                duration_ms,
                 ..
             } = &snapshot[i]
             {
-                outcomes.record(*status);
+                if let Some(ms) = duration_ms {
+                    total_tool_ms = total_tool_ms.saturating_add(*ms);
+                    has_durations = true;
+                }
+                outcomes.record(cached_display_tool_status(
+                    snapshot, i, *status, tool_name, output,
+                ));
                 outcomes.record_web(tool_name, output);
                 let (label, _) = tool_verb_and_target(locale, tool_name, summary);
                 if let Some((_, n)) = buckets.iter_mut().find(|(l, _)| *l == label) {
@@ -2833,6 +2918,17 @@ fn render_activity_group(
             title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
         }
         outcomes.append_to(&mut title, locale);
+        if ctx.display.tool_durations && has_durations {
+            let label = match locale {
+                Locale::ZhCn => "工具累计耗时",
+                Locale::ZhTw => "工具累計耗時",
+                _ => "Tool time (sum)",
+            };
+            title.push_str(&format!(
+                " · {label} {}",
+                format_duration(Some(total_tool_ms))
+            ));
+        }
         let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         stack = stack.child(process_header(
             tokens,
@@ -3921,6 +4017,47 @@ fn render_item(
 }
 
 /// Renders one compact tool-call step row + optional live mini-terminal / expandable details.
+fn cached_display_tool_status(
+    items: &TimelineItems,
+    index: usize,
+    status: ToolCardStatus,
+    tool_name: &str,
+    output: &str,
+) -> ToolCardStatus {
+    if status != ToolCardStatus::Succeeded || tool_name != "run_command" {
+        return status;
+    }
+    let Some(row) = items.row_handle(index) else {
+        return display_tool_status(status, tool_name, output);
+    };
+    // Completed tool rows are immutable Arc entries. Cache only weak identity plus
+    // typed status, never output text, so each token does not reparse old logs.
+    thread_local! { static STATUS: RefCell<Vec<(std::sync::Weak<TimelineItem>, ToolCardStatus)>> = const { RefCell::new(Vec::new()) }; }
+    let weak = std::sync::Arc::downgrade(row);
+    STATUS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, cached)) = cache.iter().find(|(key, _)| key.ptr_eq(&weak)) {
+            return *cached;
+        }
+        let shown = display_tool_status(status, tool_name, output);
+        if cache.len() >= 256 {
+            cache.remove(0);
+        }
+        cache.push((weak, shown));
+        shown
+    })
+}
+
+fn display_tool_status(status: ToolCardStatus, tool_name: &str, output: &str) -> ToolCardStatus {
+    if status == ToolCardStatus::Succeeded
+        && command_exit_code(tool_name, output).is_some_and(|code| code != 0)
+    {
+        ToolCardStatus::Failed
+    } else {
+        status
+    }
+}
+
 fn render_tool_step(
     item: &TimelineItem,
     index: usize,
@@ -3930,6 +4067,7 @@ fn render_tool_step(
 ) -> gpui_kit::AnyElement {
     let keyboard_controls = window.last_input_was_keyboard();
     let TimelineItem::ToolCallCard {
+        id,
         call_id,
         tool_name,
         file_path,
@@ -3963,11 +4101,7 @@ fn render_tool_step(
     let (verb, target) = tool_step_label(locale, tool_name, summary, status, output);
     let stale = !ctx.process_running && status.is_pending();
     let exit = command_exit_code(tool_name, output);
-    let shown = if status == ToolCardStatus::Succeeded && exit.is_some_and(|code| code != 0) {
-        ToolCardStatus::Failed
-    } else {
-        status
-    };
+    let shown = display_tool_status(status, tool_name, output);
     let report = web_report::parse(tool_name, output);
     let web_status = report
         .as_ref()
@@ -3991,7 +4125,7 @@ fn render_tool_step(
     let marker = if !stale && shown == ToolCardStatus::Running && !cx.reduce_motion() {
         marker
             .with_animation(
-                SharedString::from(format!("tool-pulse-{call_id}")),
+                SharedString::from(format!("tool-pulse-{id}")),
                 crate::motion::pulse(),
                 |el, p| el.opacity(p),
             )
@@ -4004,7 +4138,7 @@ fn render_tool_step(
         .flatten();
     let open_target = file_path.clone().map(|path| (path, line));
     let card_id = call_id.clone();
-    let tool_motion = ctx.sample_disclosure(&format!("tool-{card_id}"), expanded, window, cx);
+    let tool_motion = ctx.sample_disclosure(&format!("tool-{id}"), expanded, window, cx);
     let hover_bg = tokens.tile_hover;
 
     let is_subagent = tool_name == "task";
@@ -4032,7 +4166,7 @@ fn render_tool_step(
     };
     let step_description = SharedString::from(format!("{verb}: {target}, {display_status}"));
     let step_bar = div()
-        .id(SharedString::from(format!("step-{call_id}")))
+        .id(SharedString::from(format!("step-{id}")))
         .debug_selector(|| format!("timeline-step-{call_id}"))
         .flex()
         .flex_row()
@@ -4062,6 +4196,7 @@ fn render_tool_step(
             .ghost()
             .small()
             .toggled(expanded)
+            .aria_expanded(expanded)
             .accessibility_label(step_description.clone())
             .tooltip(step_description)
             .on_click(move |_, window, cx| toggle(index, window, cx))
@@ -4241,7 +4376,7 @@ fn render_tool_step(
             .read(cx)
             .clone();
         let mut details = div()
-            .id(SharedString::from(format!("tool-detail-{call_id}")))
+            .id(SharedString::from(format!("tool-detail-{id}")))
             .debug_selector(|| format!("timeline-detail-{call_id}"))
             .flex()
             .flex_col()
@@ -4297,7 +4432,7 @@ fn render_tool_step(
                 .clone();
             let console_copy_row = ctx.snapshot.row_handle(index).cloned();
             let console_copy_cb = ctx.copy.clone();
-            let console_copy_key = format!("console-out-{card_id}");
+            let console_copy_key = format!("console-out-{}-{id}", ctx.motion_scope);
             let console_copied = ctx.copied_code_key == Some(console_copy_key.as_str());
             let console_notify = ctx.on_code_copied.clone();
             let console_copy_tip = if console_copied {
@@ -4306,7 +4441,7 @@ fn render_tool_step(
                 i18n::t(locale, TextKey::Copy)
             };
             let console = div()
-                .id(SharedString::from(format!("console-{call_id}")))
+                .id(SharedString::from(format!("console-{id}")))
                 .w_full()
                 .min_w(px(0.))
                 .overflow_x_scroll()
@@ -4321,7 +4456,7 @@ fn render_tool_step(
                 .text_color(tokens.text_muted)
                 .whitespace_normal()
                 .child(gpui_kit::base::SelectableText::new(
-                    SharedString::from(format!("console-text-{call_id}")),
+                    SharedString::from(format!("console-text-{id}")),
                     SharedString::from(streamed),
                 ));
             details = details.child(
@@ -4401,7 +4536,7 @@ fn render_tool_step(
                     )
                     .child(
                         TextView::markdown(
-                            ElementId::Name(format!("result-{call_id}").into()),
+                            ElementId::Name(format!("result-{id}").into()),
                             format!("```text\n{}\n```", clamp_for_display(output, locale)),
                         )
                         .style(rich_style)
@@ -4490,6 +4625,75 @@ pub fn format_turn_stats_with_cost(
         None
     } else {
         Some(parts.join(" · "))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FailureAvailability {
+    Ready,
+    Continuing,
+    Rerunning,
+    Waiting,
+    Queued,
+    SavingSettings,
+    ReadOnly,
+    Unavailable,
+    #[default]
+    Superseded,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FailureControls {
+    pub(crate) target: Option<crate::state::ItemId>,
+    pub(crate) availability: FailureAvailability,
+}
+impl FailureControls {
+    pub(crate) fn ready(self) -> Option<crate::state::ItemId> {
+        (self.availability == FailureAvailability::Ready)
+            .then_some(self.target)
+            .flatten()
+    }
+    fn for_card(self, id: crate::state::ItemId) -> FailureAvailability {
+        if self.target == Some(id) {
+            self.availability
+        } else {
+            FailureAvailability::Superseded
+        }
+    }
+}
+
+fn recovery_availability_copy(locale: Locale, availability: FailureAvailability) -> &'static str {
+    use FailureAvailability::*;
+    match (locale, availability) {
+        (Locale::ZhCn, Ready) => "可以继续",
+        (Locale::ZhCn, Continuing) => "正在继续当前会话…",
+        (Locale::ZhCn, Rerunning) => "正在准备重新运行整轮…",
+        (Locale::ZhCn, Waiting) => "正在等待当前运行或审批结束，结束后可继续。",
+        (Locale::ZhCn, Queued) => "存在排队消息，请先处理或取消排队消息。",
+        (Locale::ZhCn, SavingSettings) => "正在保存执行设置，请稍候。",
+        (Locale::ZhCn, ReadOnly) => "此子任务会话只读，请返回父会话。",
+        (Locale::ZhCn, Unavailable) => "当前会话尚未就绪，暂时无法继续。",
+        (Locale::ZhCn, Superseded) => "仅最近一次失败且尚未开始新一轮时可继续。",
+        (Locale::ZhTw, Ready) => "可以繼續",
+        (Locale::ZhTw, Continuing) => "正在繼續目前會話…",
+        (Locale::ZhTw, Rerunning) => "正在準備重新執行整輪…",
+        (Locale::ZhTw, Waiting) => "正在等待目前執行或審批結束，結束後可繼續。",
+        (Locale::ZhTw, Queued) => "有排隊訊息，請先處理或取消。",
+        (Locale::ZhTw, SavingSettings) => "正在儲存執行設定，請稍候。",
+        (Locale::ZhTw, ReadOnly) => "此子任務會話唯讀，請返回父會話。",
+        (Locale::ZhTw, Unavailable) => "目前會話尚未就緒，暫時無法繼續。",
+        (Locale::ZhTw, Superseded) => "只有最近一次失敗且尚未開始新一輪時可以繼續。",
+        (_, Ready) => "Ready to continue",
+        (_, Continuing) => "Continuing this conversation…",
+        (_, Rerunning) => "Preparing to rerun the turn…",
+        (_, Waiting) => "Wait for the current run or approval to settle before continuing.",
+        (_, Queued) => "Resolve or cancel queued messages before continuing.",
+        (_, SavingSettings) => "Saving execution settings; please wait.",
+        (_, ReadOnly) => "This worker conversation is read-only; return to its parent.",
+        (_, Unavailable) => "This conversation is not ready to continue.",
+        (_, Superseded) => {
+            "Only the latest failed turn can be continued, before a new turn starts."
+        }
     }
 }
 
@@ -4692,14 +4896,15 @@ fn render_turn_failure(
             .small()
             .tab_stop(true);
         let btn = if emphasized {
-            btn.outline()
+            btn.primary()
         } else {
             btn.ghost()
         };
         btn.on_click(move |_, window, cx| cb(id, kind, window, cx))
     };
     let details = if expanded { hide } else { reveal };
-    let ready = ctx.continuable_failure == Some(id);
+    let availability = ctx.failure_controls.for_card(id);
+    let ready = availability == FailureAvailability::Ready;
     let copy = ctx.copy.clone();
     let raw = message.to_owned();
     div()
@@ -4744,9 +4949,17 @@ fn render_turn_failure(
                         .child(
                             action("failure-continue", FailureAction::Continue, true)
                                 .debug_selector(move || format!("failure-continue-{turn_id}"))
-                                .label(continue_label)
+                                .label(if availability == FailureAvailability::Continuing {
+                                    recovery_availability_copy(locale, availability)
+                                } else {
+                                    continue_label
+                                })
                                 .accessibility_label(continue_label)
-                                .tooltip(continue_tip)
+                                .tooltip(if ready {
+                                    continue_tip
+                                } else {
+                                    recovery_availability_copy(locale, availability)
+                                })
                                 .disabled(!ready),
                         )
                         .child(
@@ -4755,7 +4968,11 @@ fn render_turn_failure(
                                 .icon(Icons::rotate_cw(12., tokens.text_primary))
                                 .label(retry_label)
                                 .accessibility_label(retry_label)
-                                .tooltip(retry_tip)
+                                .tooltip(if ready {
+                                    retry_tip
+                                } else {
+                                    recovery_availability_copy(locale, availability)
+                                })
                                 .disabled(!ready),
                         )
                         .children(is_steps_exceeded.then(|| {
@@ -4802,6 +5019,14 @@ fn render_turn_failure(
                     .child(info)
             }),
         )
+        .children((!ready).then(|| {
+            div()
+                .debug_selector(move || format!("failure-availability-{turn_id}"))
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .whitespace_normal()
+                .child(recovery_availability_copy(locale, availability))
+        }))
         .children(steps_hint.map(|hint| {
             div()
                 .text_size(px(TEXT_SMALL_PX))
@@ -5641,7 +5866,14 @@ pub(crate) mod process_window_test {
                     self.state.turn_started_at,
                     width,
                     self.state.agent_state,
-                    self.state.continuable_failure(),
+                    FailureControls {
+                        target: self.state.latest_failure(),
+                        availability: if self.state.continuable_failure().is_some() {
+                            FailureAvailability::Ready
+                        } else {
+                            FailureAvailability::Waiting
+                        },
+                    },
                     |id, act, _, cx| {
                         if cx.has_global::<TestFailureClicks>() {
                             cx.global_mut::<TestFailureClicks>().0.push((id, act));
@@ -5653,8 +5885,13 @@ pub(crate) mod process_window_test {
                     |_, _, _| {},
                     move |index, _, cx| {
                         let _ = handle.update(cx, |view, cx| {
-                            assert_eq!(index, 0);
-                            view.state.toggle_tool_card("ps");
+                            let call = view.state.items.get(index).and_then(|row| match row {
+                                TimelineItem::ToolCallCard { call_id, .. } => Some(call_id.clone()),
+                                _ => None,
+                            });
+                            if let Some(call) = call {
+                                view.state.toggle_tool_at(index, &call);
+                            }
                             view.scroller
                                 .update(cx, |scroller, cx| scroller.remeasure_anchored(cx));
                             cx.notify();
@@ -6468,6 +6705,14 @@ pub(crate) mod process_window_test {
             }};
         }
         paint!();
+        // The already completed activity is compact by default, even during a live turn.
+        assert!(v.debug_bounds("timeline-step-opening").is_none());
+        let complete_group = v
+            .debug_bounds("activity-group-1-Completed")
+            .unwrap()
+            .center();
+        v.simulate_click(complete_group, Default::default());
+        paint!();
         assert!(v.debug_bounds("timeline-step-opening").is_some());
         event!(AgentEvent::TextDelta {
             turn_id: 7,
@@ -6555,6 +6800,220 @@ pub(crate) mod process_window_test {
             v.debug_bounds("activity-group-1-Completed").is_none(),
             "only the terminal record auto-collapses the turn"
         );
+    }
+
+    #[gpui_kit::test]
+    fn live_phase_is_compact_when_settled_and_manual_thinking_and_group_choices_win(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let capture = Rc::new(RefCell::new(None));
+        let slot = capture.clone();
+        let (_, v) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.apply_event(AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                });
+                state.apply_event(AgentEvent::ReasoningDelta {
+                    turn_id: 7,
+                    delta: "Visible step ".into(),
+                });
+                TimelineHarness {
+                    scene: Some((500., 800., UiThemeMode::PureWhite)),
+                    display: Default::default(),
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(1, cx)),
+                }
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = capture.borrow().as_ref().unwrap().clone();
+        macro_rules! paint {
+            () => {
+                v.update(|w, cx| w.draw(cx).clear(cx));
+            };
+        }
+        macro_rules! event {
+            ($e:expr) => {{
+                view.update(v, |h, cx| {
+                    h.state.apply_event($e);
+                    let count = h.state.items.blocks().len();
+                    h.scroller.update(cx, |s, cx| s.update_tail(count, cx));
+                    cx.notify();
+                });
+                paint!();
+            }};
+        }
+        macro_rules! click {
+            ($key:expr) => {{
+                let pos = v.debug_bounds($key).unwrap().center();
+                v.simulate_click(pos, Default::default());
+                paint!();
+            }};
+        }
+        paint!();
+        assert!(v.debug_bounds("timeline-thinking-1").is_some());
+        assert!(
+            v.debug_bounds("timeline-thinking-viewport-1").is_none(),
+            "default shows concise thinking, not growing raw body"
+        );
+        click!("timeline-thinking-1");
+        assert!(v.debug_bounds("timeline-thinking-viewport-1").is_some());
+        event!(AgentEvent::ReasoningDelta {
+            turn_id: 7,
+            delta: "longer information ".repeat(800)
+        });
+        assert!(v.debug_bounds("timeline-thinking-viewport-1").is_some());
+        click!("timeline-thinking-1");
+        assert!(v.debug_bounds("timeline-thinking-viewport-1").is_none());
+        event!(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "parallel-a".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"a"})
+        });
+        event!(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "parallel-b".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"b"})
+        });
+        assert!(v.debug_bounds("timeline-step-parallel-a").is_some());
+        assert!(v.debug_bounds("timeline-step-parallel-b").is_some());
+        event!(AgentEvent::ToolCallFinished {
+            turn_id: 7,
+            call_id: "parallel-a".into(),
+            tool_name: "read_file".into(),
+            output: "a".into(),
+            is_error: false
+        });
+        assert!(
+            v.debug_bounds("timeline-step-parallel-b").is_some(),
+            "a pending parallel sibling keeps this phase open"
+        );
+        event!(AgentEvent::ToolCallFinished {
+            turn_id: 7,
+            call_id: "parallel-b".into(),
+            tool_name: "read_file".into(),
+            output: "b".into(),
+            is_error: true
+        });
+        assert!(v.debug_bounds("activity-group-1-Failed").is_some());
+        assert!(
+            v.debug_bounds("timeline-step-parallel-a").is_none(),
+            "settled group folds but failure badge remains"
+        );
+        event!(AgentEvent::ReasoningDelta {
+            turn_id: 7,
+            delta: "Next phase".into()
+        });
+        assert!(v.debug_bounds("timeline-thinking-4").is_some());
+        assert!(
+            v.debug_bounds("timeline-step-parallel-a").is_none(),
+            "next phase does not reopen history"
+        );
+        click!("activity-group-1-Failed");
+        assert!(v.debug_bounds("timeline-step-parallel-b").is_some());
+        assert!(
+            v.debug_bounds("timeline-thinking-viewport-1").is_none(),
+            "manual thinking collapse survives new phases"
+        );
+        event!(AgentEvent::TextDelta {
+            turn_id: 7,
+            delta: "Visible final answer".into()
+        });
+        event!(AgentEvent::TurnCompleted {
+            turn_id: 7,
+            final_text: "Visible final answer".into()
+        });
+        event!(AgentEvent::StateChanged {
+            state: AgentState::Idle
+        });
+        assert!(
+            v.debug_bounds("timeline-step-parallel-b").is_some(),
+            "manual group expansion survives completion"
+        );
+        assert!(v.debug_bounds("turn-process-7-Completed").is_some());
+        click!("turn-process-7-Completed");
+        assert!(v.debug_bounds("timeline-step-parallel-b").is_none());
+        assert!(
+            v.debug_bounds("reply-text-body-3").is_some(),
+            "final answer is outside the folded process"
+        );
+        view.read_with(v, |h, _| {
+            assert_eq!(
+                h.state
+                    .process_disclosures
+                    .get(&ProcessDisclosure::Activity(1)),
+                Some(&true)
+            )
+        });
+        click!("turn-process-7-Completed");
+        assert!(
+            v.debug_bounds("timeline-step-parallel-b").is_some(),
+            "reopening parent restores explicit nested choice"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn folded_active_turn_keeps_narration_attachments_and_approval_status_visible(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let capture = Rc::new(RefCell::new(None));
+        let slot = capture.clone();
+        let (_,v)=cx.add_window_view(move|window,cx| {
+            let view=cx.new(|cx| {
+                let mut state=AppState::new("C:/fixture","fixture");
+                state.apply_event(AgentEvent::StateChanged { state:AgentState::Thinking });
+                state.apply_event(AgentEvent::TextDelta { turn_id:7, delta:"Visible narration".into() });
+                let args=serde_json::json!({"command":"echo fixture"});
+                state.apply_event(AgentEvent::ToolCallRequested { turn_id:7, call_id:"approval".into(), tool_name:"run_command".into(), arguments:args.clone() });
+                state.apply_event(AgentEvent::SupplementApplied { turn_id:7, request_id:1, content:"Visible supplement".into(), images:vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmUAAAAAASUVORK5CYII=".into()] });
+                state.apply_event(AgentEvent::ApprovalPending { request:quench_core::ApprovalRequest { turn_id:7, call_id:"approval".into(), kind:quench_core::ApprovalKind::ToolExecution { tool_name:"run_command".into(), summary:"fixture".into(), arguments:args } } });
+                state.apply_event(AgentEvent::StateChanged { state:AgentState::AwaitingApproval });
+                state.set_process_disclosure(ProcessDisclosure::Turn(7), false);
+                TimelineHarness { scene:Some((500.,800.,UiThemeMode::PureWhite)), display:Default::default(), state, scroller:cx.new(|cx| MessageScrollerState::new(1,cx)) }
+            });
+            *slot.borrow_mut()=Some(view.clone()); gpui_kit::base::Root::new(view,window,cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("turn-process-7-Approval").is_some());
+        assert!(v.debug_bounds("timeline-step-approval").is_none());
+        assert!(v.debug_bounds("reply-text-body-0").is_some());
+        assert!(v.debug_bounds("user-bubble-2").is_some());
+        assert!(v.debug_bounds("user-image-3-0").is_some());
+        let view = capture.borrow().as_ref().unwrap().clone();
+        view.update(v, |h, cx| {
+            h.state
+                .apply_event(AgentEvent::TurnCancelled { turn_id: 7 });
+            h.state.apply_event(AgentEvent::StateChanged {
+                state: AgentState::Idle,
+            });
+            let count = h.state.items.blocks().len();
+            h.scroller.update(cx, |s, cx| s.update_tail(count, cx));
+            cx.notify();
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("turn-process-7-Stopped").is_some());
+        assert!(v.debug_bounds("reply-text-body-0").is_some());
+        assert!(v.debug_bounds("user-bubble-2").is_some());
+        assert!(v.debug_bounds("timeline-step-approval").is_none());
+        view.read_with(v, |h, _| {
+            assert_eq!(
+                h.state.process_disclosures.get(&ProcessDisclosure::Turn(7)),
+                Some(&false)
+            );
+            assert!(h.state.pending_approval.is_none());
+        });
     }
 
     #[gpui_kit::test]
@@ -7131,12 +7590,26 @@ pub(crate) mod process_window_test {
                     vcx,
                 ),
             };
+            if matches!(end, "partial" | "exhausted") {
+                // Before the runtime's Idle receipt, both controls are genuinely unavailable.
+                assert!(vcx.debug_bounds("failure-availability-7").is_some());
+                let before = vcx.update(|_, cx| cx.global::<TestFailureClicks>().0.len());
+                let continue_pos = vcx.debug_bounds("failure-continue-7").unwrap().center();
+                let rerun_pos = vcx.debug_bounds("failure-rerun-7").unwrap().center();
+                vcx.simulate_click(continue_pos, Default::default());
+                vcx.simulate_click(rerun_pos, Default::default());
+                assert_eq!(
+                    vcx.update(|_, cx| cx.global::<TestFailureClicks>().0.len()),
+                    before
+                );
+            }
             notify(
                 vec![AgentEvent::StateChanged {
                     state: AgentState::Idle,
                 }],
                 vcx,
             );
+            assert!(vcx.debug_bounds("failure-availability-7").is_none());
             assert!(vcx.debug_bounds("model-retry-7-1-of-10").is_none());
             assert!(vcx.debug_bounds("model-retry-7-10-of-10").is_none());
             if end == "exhausted" {

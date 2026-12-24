@@ -555,6 +555,9 @@ pub struct TimelineItems {
     pages: std::sync::Arc<Vec<TimelinePage>>,
     len: usize,
     streaming_rows: Vec<usize>,
+    // Immutable display-stage starts; never recompute from changing tool statuses.
+    activity_starts: std::sync::Arc<Vec<usize>>,
+    pending_activity_turn: Option<TurnId>,
     blocks: std::sync::Arc<std::sync::OnceLock<Vec<TimelineBlock>>>,
     turn_positions: std::sync::Arc<std::sync::OnceLock<TurnPositions>>,
     touched_files: std::sync::Arc<std::sync::OnceLock<Vec<TouchedFile>>>,
@@ -574,6 +577,10 @@ pub trait TimelineRows: std::ops::Index<usize, Output = TimelineItem> {
     fn row_count(&self) -> usize;
     /// Row at an index, if present.
     fn row(&self, index: usize) -> Option<&TimelineItem>;
+    /// A known new model response starts here (legacy slices may lack boundaries).
+    fn activity_starts(&self, _index: usize) -> bool {
+        false
+    }
     /// Rows in display order.
     fn rows(&self) -> impl ExactSizeIterator<Item = &TimelineItem> + DoubleEndedIterator {
         (0..self.row_count()).map(|index| &self[index])
@@ -619,6 +626,9 @@ impl<const N: usize> TimelineRows for [TimelineItem; N] {
 impl TimelineRows for TimelineItems {
     fn row_count(&self) -> usize {
         self.len()
+    }
+    fn activity_starts(&self, index: usize) -> bool {
+        self.activity_starts.binary_search(&index).is_ok()
     }
     fn row(&self, index: usize) -> Option<&TimelineItem> {
         self.get(index)
@@ -680,9 +690,20 @@ impl TimelineItems {
         }
     }
 
+    /// The next new process row in this turn begins a display activity phase.
+    fn begin_activity_phase(&mut self, turn_id: TurnId) {
+        self.pending_activity_turn = Some(turn_id);
+    }
+
     /// Add an item to the transcript.
     pub fn push(&mut self, item: TimelineItem) {
         self.invalidate_layout();
+        if let Some(turn_id) = process_turn(&item)
+            && self.pending_activity_turn == Some(turn_id)
+        {
+            std::sync::Arc::make_mut(&mut self.activity_starts).push(self.len);
+            self.pending_activity_turn = None;
+        }
         if matches!(
             &item,
             TimelineItem::AssistantMessage {
@@ -905,27 +926,60 @@ impl AppState {
         }
     }
 
+    /// A click from a painted block may not target a different row after a reset.
+    pub(crate) fn disclosure_belongs_to_block(&self, block: usize, key: ProcessDisclosure) -> bool {
+        let Some(block) = self.items.blocks().get(block) else {
+            return false;
+        };
+        match key {
+            ProcessDisclosure::Turn(turn) => {
+                matches!(block, TimelineBlock::AssistantTurn { turn_id, .. } if *turn_id == turn)
+            }
+            ProcessDisclosure::UserPrompt(id)
+            | ProcessDisclosure::Activity(id)
+            | ProcessDisclosure::Thinking(id)
+            | ProcessDisclosure::Detail(id) => match block {
+                TimelineBlock::Single(row) => self.items[*row].id() == id,
+                TimelineBlock::AssistantTurn { indices, .. } => {
+                    indices.clone().any(|i| self.items[i].id() == id)
+                }
+            },
+        }
+    }
+
     /// Changes only the selected session's disclosure choice.
     pub fn set_process_disclosure(&mut self, key: ProcessDisclosure, open: bool) {
         self.process_disclosures.insert(key, open);
+        if let ProcessDisclosure::Thinking(id) | ProcessDisclosure::Detail(id) = key {
+            let index = self.items.iter().position(|item| item.id() == id);
+            if let Some(index) = index {
+                match self.items.row_mut(index) {
+                    Some(TimelineItem::AssistantMessage {
+                        reasoning_expanded, ..
+                    }) => *reasoning_expanded = open,
+                    Some(
+                        TimelineItem::ToolCallCard { expanded, .. }
+                        | TimelineItem::ContextCompacted { expanded, .. },
+                    ) => *expanded = open,
+                    _ => {}
+                }
+            }
+        }
         if !open && !matches!(key, ProcessDisclosure::UserPrompt(_)) {
             self.process_search_reveal = None;
         }
     }
 
-    /// Resets in-flight disclosure pins and expanded tool/thinking drawers for a
-    /// finished turn so both the turn process group and inner activity groups
-    /// auto-collapse on completion. Subsequent manual clicks after completion
-    /// remain untouched.
+    /// Settle automatic details in this turn. Explicitly opened/closed sections
+    /// and an active search reveal are never reset by a terminal event.
     fn collapse_finished_turn_disclosures(
         &mut self,
         turn_id: TurnId,
         auto_collapse_thinking: bool,
     ) {
-        self.process_disclosures
-            .remove(&ProcessDisclosure::Turn(turn_id));
+        // Overrides are deliberate user choices. Automatic settling may change
+        // default presentation, never the user's pins or search location.
         let mut collapse_rows = Vec::new();
-        let mut clear_reveal = false;
         for (index, item) in self.items.iter().enumerate() {
             match item {
                 TimelineItem::AssistantMessage {
@@ -934,17 +988,14 @@ impl AppState {
                     reasoning_expanded,
                     ..
                 } if *owner == turn_id => {
-                    self.process_disclosures
-                        .remove(&ProcessDisclosure::Activity(*id));
-                    if auto_collapse_thinking {
-                        self.process_disclosures
-                            .remove(&ProcessDisclosure::Thinking(*id));
-                        if *reasoning_expanded {
-                            collapse_rows.push(index);
-                        }
-                    }
-                    if self.process_search_reveal == Some(index) {
-                        clear_reveal = true;
+                    if auto_collapse_thinking
+                        && *reasoning_expanded
+                        && !self
+                            .process_disclosures
+                            .contains_key(&ProcessDisclosure::Thinking(*id))
+                        && self.process_search_reveal != Some(index)
+                    {
+                        collapse_rows.push(index);
                     }
                 }
                 TimelineItem::ToolCallCard {
@@ -958,15 +1009,14 @@ impl AppState {
                     turn_id: Some(owner),
                     expanded,
                     ..
-                } if *owner == turn_id => {
-                    self.process_disclosures
-                        .remove(&ProcessDisclosure::Activity(*id));
-                    if *expanded {
-                        collapse_rows.push(index);
-                    }
-                    if self.process_search_reveal == Some(index) {
-                        clear_reveal = true;
-                    }
+                } if *owner == turn_id
+                    && *expanded
+                    && !self
+                        .process_disclosures
+                        .contains_key(&ProcessDisclosure::Detail(*id))
+                    && self.process_search_reveal != Some(index) =>
+                {
+                    collapse_rows.push(index);
                 }
                 _ => {}
             }
@@ -983,9 +1033,6 @@ impl AppState {
                 _ => {}
             }
         }
-        if clear_reveal {
-            self.process_search_reveal = None;
-        }
     }
 
     /// Toggles the collapsible thinking block on assistant message `id`.
@@ -998,6 +1045,11 @@ impl AppState {
         }) = index.and_then(|index| self.items.row_mut(index))
         {
             *reasoning_expanded = !*reasoning_expanded;
+            self.process_disclosures
+                .insert(ProcessDisclosure::Thinking(item_id), *reasoning_expanded);
+            if !*reasoning_expanded {
+                self.process_search_reveal = None;
+            }
             return true;
         }
         false
@@ -1351,6 +1403,7 @@ impl AppState {
                     } else if presentation.outcome == Some(TurnOutcome::Completed) {
                         presentation.outcome = None;
                     }
+                    state.items.begin_activity_phase(*turn_id);
                     let reasoning = reasoning_content.clone().unwrap_or_default();
                     // A provider may persist a reasoning-only step just before a tool.
                     // Keep its own source row so tools and later answer do not move it.
@@ -1831,11 +1884,8 @@ impl AppState {
         })
     }
 
-    /// Only the last failed turn, before any subsequent user message, may resume via a new prompt.
-    pub(crate) fn continuable_failure(&self) -> Option<ItemId> {
-        if self.is_busy() || self.pending_approval.is_some() {
-            return None;
-        }
+    /// Latest visible failure, even while the runtime is settling its terminal event.
+    pub(crate) fn latest_failure(&self) -> Option<ItemId> {
         self.items
             .iter()
             .rev()
@@ -1847,6 +1897,26 @@ impl AppState {
                 _ => None,
             })
             .flatten()
+    }
+
+    /// Only the latest failure of an idle turn may resume via a new prompt.
+    pub(crate) fn continuable_failure(&self) -> Option<ItemId> {
+        if self.is_busy() || self.pending_approval.is_some() {
+            return None;
+        }
+        self.latest_failure()
+    }
+
+    pub(crate) fn failure_turn_id(&self, target: ItemId) -> Option<TurnId> {
+        self.items.iter().find_map(|item| match item {
+            TimelineItem::TurnFailure {
+                id,
+                turn_id,
+                dismissed: false,
+                ..
+            } if *id == target => Some(*turn_id),
+            _ => None,
+        })
     }
 
     /// Zero-based user turn index that owns the failure card `target`, if one exists.
@@ -2061,13 +2131,20 @@ impl AppState {
                 );
                 if can_append {
                     if let Some(TimelineItem::AssistantMessage {
+                        id,
                         text,
                         reasoning,
                         reasoning_expanded,
                         ..
                     }) = self.items.streaming_tail()
                     {
-                        if auto_collapse_thinking && text.is_empty() && !reasoning.is_empty() {
+                        if auto_collapse_thinking
+                            && text.is_empty()
+                            && !reasoning.is_empty()
+                            && !self
+                                .process_disclosures
+                                .contains_key(&ProcessDisclosure::Thinking(*id))
+                        {
                             *reasoning_expanded = false;
                         }
                         text.push_str(&delta);
@@ -2251,6 +2328,7 @@ impl AppState {
                 );
                 if has_streaming
                     && let Some(TimelineItem::AssistantMessage {
+                        id,
                         text,
                         streaming,
                         reasoning_expanded,
@@ -2264,7 +2342,11 @@ impl AppState {
                         text.clone_from(&final_text);
                     }
                     *streaming = false;
-                    if auto_collapse_thinking {
+                    if auto_collapse_thinking
+                        && !self
+                            .process_disclosures
+                            .contains_key(&ProcessDisclosure::Thinking(*id))
+                    {
                         *reasoning_expanded = false;
                     }
                     *elapsed_ms = elapsed;
@@ -2467,6 +2549,11 @@ impl AppState {
             index.and_then(|index| self.items.row_mut(index))
         {
             *expanded = !*expanded;
+            self.process_disclosures
+                .insert(ProcessDisclosure::Detail(id), *expanded);
+            if !*expanded {
+                self.process_search_reveal = None;
+            }
             return *expanded;
         }
         false
@@ -2485,6 +2572,7 @@ impl AppState {
             return;
         }
         if self.request_context_key != Some(key) {
+            self.items.begin_activity_phase(turn_id);
             self.request_context_key = Some(key);
             self.last_prompt_tokens = snapshot.reported_prompt;
             self.estimated_context_chars = 0;
@@ -2521,8 +2609,13 @@ impl AppState {
     pub fn toggle_tool_card(&mut self, call_id: &str) -> bool {
         match self.tool_card_index(call_id) {
             Some(index) => {
-                if let TimelineItem::ToolCallCard { expanded, .. } = &mut self.items[index] {
+                if let TimelineItem::ToolCallCard { id, expanded, .. } = &mut self.items[index] {
                     *expanded = !*expanded;
+                    self.process_disclosures
+                        .insert(ProcessDisclosure::Detail(*id), *expanded);
+                    if !*expanded {
+                        self.process_search_reveal = None;
+                    }
                     return *expanded;
                 }
                 false
@@ -2534,11 +2627,19 @@ impl AppState {
     /// Toggle the exact clicked row rather than a later occurrence of a provider's call ID.
     pub(crate) fn toggle_tool_at(&mut self, index: usize, expected: &str) -> bool {
         if let Some(TimelineItem::ToolCallCard {
-            call_id, expanded, ..
+            id,
+            call_id,
+            expanded,
+            ..
         }) = self.items.row_mut(index)
             && call_id == expected
         {
             *expanded = !*expanded;
+            self.process_disclosures
+                .insert(ProcessDisclosure::Detail(*id), *expanded);
+            if !*expanded {
+                self.process_search_reveal = None;
+            }
             return true;
         }
         false
@@ -3063,6 +3164,193 @@ pub enum ProcessDisclosure {
     Turn(TurnId),
     Activity(ItemId),
     Thinking(ItemId),
+    /// Explicit tool or compaction detail; independent of automatic group folding.
+    Detail(ItemId),
+}
+
+// These anchors exist only in the UI process. They are not persisted to the
+// conversation journal or model context. A rebuild remaps exact matching rows,
+// not raw ItemIds that may be reused after a rewind or a session switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DisclosureRowAnchor {
+    turn: Option<TurnId>,
+    user: u64,
+    fingerprint: u64,
+    occurrence: u32,
+}
+#[derive(Debug, Clone, Copy)]
+enum DisclosureAnchor {
+    Turn(TurnId, u64),
+    Row(ProcessDisclosure, DisclosureRowAnchor),
+}
+#[derive(Debug, Default)]
+struct DisclosureSnapshot {
+    pins: Vec<(DisclosureAnchor, bool)>,
+    reveal: Option<DisclosureRowAnchor>,
+}
+
+fn disclosure_anchors(
+    items: &TimelineItems,
+) -> (HashMap<ItemId, DisclosureRowAnchor>, HashMap<TurnId, u64>) {
+    use std::hash::{Hash, Hasher};
+    let mut rows = HashMap::new();
+    let mut turns = HashMap::new();
+    let mut occurrences = HashMap::<(Option<TurnId>, u64, u64), u32>::new();
+    let mut user = 0u64;
+    let mut ordinal = 0usize;
+    for item in items.iter() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(item).hash(&mut h);
+        match item {
+            TimelineItem::UserMessage { text, images, .. } => {
+                ordinal += 1;
+                ordinal.hash(&mut h);
+                text.hash(&mut h);
+                images.hash(&mut h);
+                user = h.finish();
+            }
+            TimelineItem::AssistantMessage {
+                text, reasoning, ..
+            } => {
+                text.hash(&mut h);
+                reasoning.hash(&mut h);
+            }
+            TimelineItem::Supplement { text, images, .. } => {
+                text.hash(&mut h);
+                images.hash(&mut h);
+            }
+            TimelineItem::ToolCallCard {
+                call_id,
+                tool_name,
+                arguments_pretty,
+                ..
+            } => {
+                call_id.hash(&mut h);
+                tool_name.hash(&mut h);
+                arguments_pretty.hash(&mut h);
+            }
+            TimelineItem::ContextCompacted {
+                before_messages,
+                after_messages,
+                summary_preview,
+                ..
+            } => {
+                before_messages.hash(&mut h);
+                after_messages.hash(&mut h);
+                summary_preview.hash(&mut h);
+            }
+            _ => continue,
+        }
+        let turn = process_turn(item);
+        let fingerprint = h.finish();
+        if let Some(turn_id) = turn {
+            // A reused turn number and identical original prompt alone cannot
+            // inherit the previous execution's choice after a transcript rewrite.
+            turns.entry(turn_id).or_insert_with(|| {
+                let mut boundary = std::collections::hash_map::DefaultHasher::new();
+                (user, fingerprint).hash(&mut boundary);
+                boundary.finish()
+            });
+        }
+        let occurrence = occurrences.entry((turn, user, fingerprint)).or_default();
+        let anchor = DisclosureRowAnchor {
+            turn,
+            user,
+            fingerprint,
+            occurrence: *occurrence,
+        };
+        *occurrence = occurrence.saturating_add(1);
+        rows.insert(item.id(), anchor);
+    }
+    (rows, turns)
+}
+
+impl AppState {
+    fn capture_disclosures(&self) -> DisclosureSnapshot {
+        if self.process_disclosures.is_empty() && self.process_search_reveal.is_none() {
+            return DisclosureSnapshot::default();
+        }
+        let (rows, turns) = disclosure_anchors(&self.items);
+        let pins = self
+            .process_disclosures
+            .iter()
+            .filter_map(|(&key, &open)| {
+                let anchor = match key {
+                    ProcessDisclosure::Turn(turn) => {
+                        DisclosureAnchor::Turn(turn, *turns.get(&turn)?)
+                    }
+                    ProcessDisclosure::Activity(id)
+                    | ProcessDisclosure::Thinking(id)
+                    | ProcessDisclosure::Detail(id)
+                    | ProcessDisclosure::UserPrompt(id) => {
+                        DisclosureAnchor::Row(key, *rows.get(&id)?)
+                    }
+                };
+                Some((anchor, open))
+            })
+            .collect();
+        let reveal = self
+            .process_search_reveal
+            .and_then(|row| self.items.get(row))
+            .and_then(|item| rows.get(&item.id()).copied());
+        DisclosureSnapshot { pins, reveal }
+    }
+
+    fn restore_disclosures(&mut self, snapshot: DisclosureSnapshot) {
+        if snapshot.pins.is_empty() && snapshot.reveal.is_none() {
+            return;
+        }
+        let (rows, turns) = disclosure_anchors(&self.items);
+        let by_anchor: HashMap<_, _> = rows.into_iter().map(|(id, anchor)| (anchor, id)).collect();
+        for (anchor, open) in snapshot.pins {
+            let key = match anchor {
+                DisclosureAnchor::Turn(turn, user) if turns.get(&turn) == Some(&user) => {
+                    ProcessDisclosure::Turn(turn)
+                }
+                DisclosureAnchor::Turn(_, _) => continue,
+                DisclosureAnchor::Row(old, row) => {
+                    let Some(&id) = by_anchor.get(&row) else {
+                        continue;
+                    };
+                    match old {
+                        ProcessDisclosure::Activity(_) => ProcessDisclosure::Activity(id),
+                        ProcessDisclosure::Thinking(_) => ProcessDisclosure::Thinking(id),
+                        ProcessDisclosure::Detail(_) => ProcessDisclosure::Detail(id),
+                        ProcessDisclosure::UserPrompt(_) => ProcessDisclosure::UserPrompt(id),
+                        ProcessDisclosure::Turn(_) => continue,
+                    }
+                }
+            };
+            self.process_disclosures.insert(key, open);
+            match key {
+                ProcessDisclosure::Detail(id) | ProcessDisclosure::Thinking(id) => {
+                    let index = self.items.iter().position(|row| row.id() == id);
+                    if let Some(index) = index {
+                        match self.items.row_mut(index) {
+                            Some(
+                                TimelineItem::ToolCallCard { expanded, .. }
+                                | TimelineItem::ContextCompacted { expanded, .. },
+                            ) => *expanded = open,
+                            Some(TimelineItem::AssistantMessage {
+                                reasoning_expanded, ..
+                            }) => *reasoning_expanded = open,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = snapshot
+            .reveal
+            .and_then(|anchor| by_anchor.get(&anchor).copied())
+        {
+            let row = self.items.iter().position(|item| item.id() == id);
+            if let Some(row) = row {
+                self.reveal_transcript_row(row);
+            }
+        }
+    }
 }
 
 /// State of the turn that last changed this session's plan, not the activity of the selected tab.
@@ -4724,10 +5012,18 @@ pub struct BrowserTabState {
     pub id: u64,
     /// Last reported live URL for this tab (`None` for a fresh blank tab).
     pub url: Option<String>,
+    /// A saved URL awaits native commit. Ignore the host's initial blank page.
+    pub restore_pending: bool,
+    /// A previously visible address was intentionally omitted from durable metadata.
+    pub restore_blocked: bool,
     /// Latest document `<title>` reported by the page.
     pub title: Option<String>,
     /// Latest diagnostic for this tab only. Ephemeral; never written into the conversation.
     pub error: Option<String>,
+    /// A locally rejected address never reached the native host. Disable retry
+    /// until the user submits a corrected address; a native reload would load
+    /// a different, previously committed document.
+    pub address_rejected: bool,
     /// Whether this tab's main frame is currently loading.
     pub loading: bool,
     /// Whether this tab has a native back entry.
@@ -4744,8 +5040,11 @@ impl BrowserTabState {
         Self {
             id,
             url: None,
+            restore_pending: false,
+            restore_blocked: false,
             title: None,
             error: None,
+            address_rejected: false,
             loading: false,
             can_go_back: false,
             can_go_forward: false,
@@ -4858,6 +5157,15 @@ pub(crate) enum StartupNavigation {
 }
 
 #[derive(Debug)]
+struct PendingContinuation {
+    ticket: u64,
+    card: ItemId,
+    turn_id: TurnId,
+    prompt: String,
+    recorded: bool,
+}
+
+#[derive(Debug)]
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
     pub sessions: Vec<SessionMeta>,
@@ -4868,6 +5176,7 @@ pub struct WorkbenchState {
     pub states: HashMap<SessionId, AppState>,
     // Oldest first. Live agent states are not disposable browse snapshots.
     browsed_transcripts: Vec<(SessionId, usize)>,
+    parked_disclosures: HashMap<SessionId, DisclosureSnapshot>,
     /// Repository the shell started from.
     pub primary_workspace: PathBuf,
     /// Model new sessions start with.
@@ -4977,6 +5286,8 @@ pub struct WorkbenchState {
     /// Active approval permission policy (`Ask`, `AcceptEdits`, or `Auto`).
     pub permission_mode: PermissionMode,
     pending_execution_saves: HashMap<SessionId, u64>,
+    pending_continuations: HashMap<SessionId, PendingContinuation>,
+    continuation_serial: u64,
     /// A failed or unconfirmed in-flight change must never drain queued work under the old mode.
     queued_permission_holds: HashMap<SessionId, u64>,
     /// Whether the composer's agent mode picker popover is open.
@@ -5253,6 +5564,7 @@ impl WorkbenchState {
             states: HashMap::new(),
             pending_completion_receipts: Vec::new(),
             browsed_transcripts: Vec::new(),
+            parked_disclosures: HashMap::new(),
             primary_workspace: primary_workspace.into(),
             default_model: default_model.into(),
             sidebar_collapsed: false,
@@ -5309,6 +5621,8 @@ impl WorkbenchState {
             agent_mode: AgentMode::default(),
             permission_mode: PermissionMode::default(),
             pending_execution_saves: HashMap::new(),
+            pending_continuations: HashMap::new(),
+            continuation_serial: 0,
             queued_permission_holds: HashMap::new(),
             mode_menu_open: false,
             settings_search: String::new(),
@@ -5533,6 +5847,7 @@ impl WorkbenchState {
             || self.attached_files.values().any(|files| !files.is_empty())
             || !self.pending_supplement_drafts.is_empty()
             || !self.pending_execution_saves.is_empty()
+            || !self.pending_continuations.is_empty()
     }
 
     pub(crate) fn is_current_update(&self, asset: &quench_core::ReleaseAsset) -> bool {
@@ -6061,6 +6376,88 @@ impl WorkbenchState {
         self.active_session_id
             .as_ref()
             .is_some_and(|id| self.pending_execution_saves.contains_key(id))
+    }
+
+    pub(crate) fn active_continuation_card(&self) -> Option<ItemId> {
+        Some(
+            self.pending_continuations
+                .get(self.active_session_id.as_ref()?)?
+                .card,
+        )
+    }
+
+    pub(crate) fn continuation_pending_for(&self, id: &SessionId) -> bool {
+        self.pending_continuations.contains_key(id)
+    }
+
+    /// Request a same-session follow-up without touching the composer draft or its attachments.
+    /// A visible user message is created only after the bridge delivers the command.
+    pub(crate) fn begin_failure_continuation(
+        &mut self,
+        card: ItemId,
+        prompt: &str,
+    ) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        if self.active_worker_parent().is_some()
+            || self.execution_save_pending()
+            || self.continuation_pending_for(&session_id)
+            || !self.active_queued_prompts().is_empty()
+        {
+            return None;
+        }
+        let state = self.active_state()?;
+        if state.continuable_failure() != Some(card) {
+            return None;
+        }
+        let turn_id = state.failure_turn_id(card)?;
+        self.keep_live_transcript(&session_id);
+        let ticket = self.continuation_serial.checked_add(1)?;
+        self.continuation_serial = ticket;
+        self.pending_continuations.insert(
+            session_id.clone(),
+            PendingContinuation {
+                ticket,
+                card,
+                turn_id,
+                prompt: prompt.to_owned(),
+                recorded: false,
+            },
+        );
+        Some(BridgeCommand::ContinueFailedTurn {
+            session_id,
+            turn_id,
+            ticket,
+            prompt: prompt.to_owned(),
+        })
+    }
+
+    fn record_continuation(&mut self, id: &SessionId) -> bool {
+        let Some(pending) = self.pending_continuations.get_mut(id) else {
+            return false;
+        };
+        if pending.recorded {
+            return false;
+        }
+        let Some(state) = self.states.get_mut(id) else {
+            return false;
+        };
+        // The acceptance and runtime Thinking events may reach the UI in either order.
+        // Record exactly once, before processing Thinking and streamed turn output.
+        if !state
+            .latest_failure()
+            .is_some_and(|card| state.failure_turn_id(card) == Some(pending.turn_id))
+        {
+            return false;
+        }
+        if state
+            .submit_user_message_with_images(&pending.prompt, Vec::new())
+            .is_none()
+        {
+            return false;
+        }
+        pending.recorded = true;
+        self.keep_live_transcript(id);
+        true
     }
 
     pub(crate) fn cancel_execution_save(&mut self, id: &SessionId) {
@@ -7093,19 +7490,39 @@ impl WorkbenchState {
         let parked = next.and_then(|id| self.parked_browser_tabs.remove(id));
         let (tabs, active) = if let Some(parked) = parked {
             parked
-        } else if let Some((owner, snap)) = next.and_then(|id| {
+        } else if let Some((owner, mut snap)) = next.and_then(|id| {
             self.browser_archive
                 .get(id)
                 .map(|s| (id.clone(), s.clone()))
         }) {
+            // Only local candidates need filesystem validation; this is a one-time
+            // bounded cold selection, not a per-frame or per-token operation.
+            let workspace = self.session_meta(&owner).map(|meta| meta.workspace.clone());
+            snap.validate_workspace(workspace.as_deref());
             self.session_drawer_tabs.entry(owner).or_insert(snap.drawer);
-            let tabs: Vec<_> = snap
-                .tabs
-                .into_iter()
-                .map(|(url, zoom)| {
+            let blocked = snap.blocked_tabs.clone();
+            let visible: Vec<_> = (0..snap.tabs.len())
+                .filter(|i| snap.has_visible_page(*i))
+                .collect();
+            let tabs: Vec<_> = snap.tabs.into_iter().enumerate().map(|(i, (url, zoom))| {
                     let mut tab = self.fresh_browser_tab();
+                    tab.restore_pending = url.is_some();
+                    tab.restore_blocked = blocked.contains(&i);
                     tab.url = url;
                     tab.zoom = zoom;
+                    if tab.restore_blocked {
+                        tab.error = Some(match self.locale {
+                            Locale::ZhCn => "此页面地址因隐私或工作区限制未被保留，请重新输入地址。",
+                            Locale::ZhTw => "此頁面位址因隱私或工作區限制未被保留，請重新輸入位址。",
+                            _ => "This page address was not retained for privacy or workspace safety. Enter its address again.",
+                        }.into());
+                    } else if tab.url.is_none() && visible.contains(&i) {
+                        tab.error = Some(match self.locale {
+                            Locale::ZhCn => "此标签页没有已保存的地址，请输入地址。",
+                            Locale::ZhTw => "此分頁沒有已儲存的位址，請輸入位址。",
+                            _ => "This tab has no saved address. Enter an address to continue.",
+                        }.into());
+                    }
                     tab
                 })
                 .collect();
@@ -7148,6 +7565,8 @@ impl WorkbenchState {
             self.active_browser_tab_id,
             self.drawer_tab,
             &self.drawer_tab_order,
+            self.drawer_open,
+            self.drawer_width_ratio.or(self.settings.drawer_width_ratio),
         )
     }
 
@@ -7173,9 +7592,20 @@ impl WorkbenchState {
         self.browser_error = result.as_ref().err().map(ToString::to_string);
         let error = self.browser_error.clone();
         if let Some(tab) = self.browser_tab_mut(self.active_browser_tab_id) {
+            tab.address_rejected = error.is_some();
+            if error.is_none() {
+                tab.restore_blocked = false;
+            }
             tab.error = error;
         }
         result.ok()
+    }
+
+    /// A retry/reload must not navigate the previous document after an input
+    /// that was rejected before reaching the native browser.
+    pub fn browser_retry_blocked(&self) -> bool {
+        self.active_browser_tab()
+            .is_some_and(|tab| tab.address_rejected || tab.restore_blocked)
     }
 
     /// Whether the drawer currently shows the embedded browser panel.
@@ -7481,6 +7911,10 @@ impl WorkbenchState {
     /// `session_id` when available.
     pub fn restore_session_drawer_tab(&mut self, session_id: &SessionId) {
         self.restore_tool_strip(Some(session_id));
+        let archived_layout = self
+            .browser_archive
+            .get(session_id)
+            .map(|snap| (snap.drawer_open, snap.drawer_width_ratio));
         if let Some(saved) = self
             .settings
             .session_drawer_layouts
@@ -7497,6 +7931,25 @@ impl WorkbenchState {
                 .settings
                 .drawer_width_ratio
                 .map(|r| r.clamp(0.15, 0.85));
+        }
+        if let Some((open, ratio)) = archived_layout {
+            if let Some(open) = open {
+                self.drawer_open = open;
+            }
+            if let Some(ratio) = ratio {
+                self.drawer_width_ratio = Some(ratio);
+            }
+            if open.is_some() || ratio.is_some() {
+                let ratio = self.drawer_width_ratio.unwrap_or(0.32).clamp(0.15, 0.85);
+                self.settings.session_drawer_layouts.insert(
+                    session_id.as_str().to_owned(),
+                    quench_core::SessionDrawerLayout {
+                        sidebar_collapsed: self.sidebar_collapsed,
+                        open: self.drawer_open,
+                        width_ratio: ratio,
+                    },
+                );
+            }
         }
         if !self.drawer_open {
             self.drawer_maximized = false;
@@ -8250,6 +8703,9 @@ impl WorkbenchState {
             state.model = choice.model;
         }
         self.hydrate_session_budget(&mut state, meta);
+        if let Some(snapshot) = self.parked_disclosures.remove(&id) {
+            state.restore_disclosures(snapshot);
+        }
         self.states.insert(id.clone(), state);
         self.browsed_transcripts.push((id, estimated_bytes));
         None
@@ -8283,6 +8739,10 @@ impl WorkbenchState {
             };
             let (id, _) = self.browsed_transcripts.remove(index);
             if let Some(state) = self.states.remove(&id) {
+                let snapshot = state.capture_disclosures();
+                if !snapshot.pins.is_empty() || snapshot.reveal.is_some() {
+                    self.parked_disclosures.insert(id, snapshot);
+                }
                 retired.push(state);
             }
         }
@@ -8313,7 +8773,19 @@ impl WorkbenchState {
             }
             BridgeEvent::BrowserStarted { hwnd } => {
                 self.browser_host_hwnd = hwnd;
-                self.browser_error = None;
+                if hwnd == 0 {
+                    for tab in &mut self.browser_tabs {
+                        tab.restore_pending =
+                            tab.url.as_deref().is_some_and(|url| url != "about:blank");
+                    }
+                }
+                if !self.browser_retry_blocked()
+                    && !self
+                        .active_browser_tab()
+                        .is_some_and(|tab| tab.restore_blocked)
+                {
+                    self.browser_error = None;
+                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::BrowserReveal => {
@@ -8329,9 +8801,16 @@ impl WorkbenchState {
                 if let Some(tab) = self.browser_tab_mut(tab_id) {
                     if let Some(address) = address {
                         if address == "about:blank" {
-                            tab.url = None;
+                            // Cold materialization may report its initial blank document.
+                            // Do not replace the last archived URL until a real commit.
+                            if !tab.restore_pending && !tab.restore_blocked {
+                                tab.url = None;
+                                tab.title = None;
+                            }
                         } else {
                             tab.url = Some(address);
+                            tab.restore_pending = false;
+                            tab.restore_blocked = false;
                         }
                     }
                     tab.can_go_back = can_go_back;
@@ -8345,7 +8824,7 @@ impl WorkbenchState {
             BridgeEvent::BrowserLoading { tab_id, loading } => {
                 if let Some(tab) = self.browser_tab_mut(tab_id) {
                     tab.loading = loading;
-                    if loading {
+                    if loading && !tab.address_rejected {
                         tab.error = None;
                     }
                 }
@@ -8359,7 +8838,9 @@ impl WorkbenchState {
                 let next_title =
                     (!trimmed.is_empty() && trimmed != "about:blank").then(|| trimmed.to_owned());
                 if let Some(tab) = self.browser_tab_mut(tab_id) {
-                    tab.title = next_title;
+                    if !tab.restore_pending && !tab.restore_blocked {
+                        tab.title = next_title;
+                    }
                 }
                 if tab_id == self.active_browser_tab_id {
                     self.sync_active_browser_tab_mirrors();
@@ -8374,7 +8855,9 @@ impl WorkbenchState {
                 let id = tab_id.unwrap_or(self.active_browser_tab_id);
                 if let Some(tab) = self.browser_tab_mut(id) {
                     tab.loading = false;
-                    tab.error = Some(message);
+                    if !tab.address_rejected {
+                        tab.error = Some(message);
+                    }
                     if id == self.active_browser_tab_id {
                         self.sync_active_browser_tab_mirrors();
                     }
@@ -8430,6 +8913,9 @@ impl WorkbenchState {
                     return WorkbenchEffect::NONE;
                 }
                 self.hydrate_session_budget(&mut state, self.session_meta(&session_id));
+                if let Some(snapshot) = self.parked_disclosures.remove(&session_id) {
+                    state.restore_disclosures(snapshot);
+                }
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 self.states.insert(session_id, *state);
                 if active {
@@ -8451,12 +8937,15 @@ impl WorkbenchState {
                 // Disk-only recovery remains unconfirmed; actual in-process events win over it.
                 if let Some(live) = self.states.get(&meta.id) {
                     state.preserve_open_checklist(live);
+                    state.restore_disclosures(live.capture_disclosures());
                     for (turn, jobs) in &live.work_runs {
                         for job in jobs {
                             state.apply_work(*turn, job.clone());
                         }
                     }
                     state.work_generation_seen = live.work_generation_seen.clone();
+                } else if let Some(snapshot) = self.parked_disclosures.remove(&meta.id) {
+                    state.restore_disclosures(snapshot);
                 }
                 self.hydrate_session_budget(&mut state, Some(&meta));
                 let activate = self
@@ -8475,6 +8964,33 @@ impl WorkbenchState {
                 }
             }
             BridgeEvent::ManualRetryAborted { .. } => WorkbenchEffect::NONE,
+            BridgeEvent::ManualContinuationSettled {
+                session_id,
+                ticket,
+                delivered,
+            } => {
+                if !self
+                    .pending_continuations
+                    .get(&session_id)
+                    .is_some_and(|pending| pending.ticket == ticket)
+                {
+                    return WorkbenchEffect::NONE;
+                }
+                if !delivered {
+                    self.pending_continuations.remove(&session_id);
+                    return WorkbenchEffect::REPAINT;
+                }
+                let appended = self.record_continuation(&session_id);
+                // Keep the send gate until Thinking arrives, even if the bridge receipt arrives first.
+                session_effect(
+                    self.active_session_id.as_ref() == Some(&session_id),
+                    if appended {
+                        ReduceEffect::APPENDED
+                    } else {
+                        ReduceEffect::REPAINT
+                    },
+                )
+            }
             BridgeEvent::TurnRewound {
                 session_id,
                 meta,
@@ -8483,7 +8999,15 @@ impl WorkbenchState {
                 ..
             } => {
                 self.keep_live_transcript(&session_id);
+                let snapshot = self
+                    .states
+                    .get(&session_id)
+                    .map(AppState::capture_disclosures)
+                    .or_else(|| self.parked_disclosures.remove(&session_id));
                 let mut state = AppState::from_meta_and_records(&meta, &records);
+                if let Some(snapshot) = snapshot {
+                    state.restore_disclosures(snapshot);
+                }
                 self.hydrate_session_budget(&mut state, Some(&meta));
                 self.states.insert(session_id.clone(), state);
                 self.upsert_meta(meta);
@@ -8536,11 +9060,13 @@ impl WorkbenchState {
                 self.browser_archive.set(&session_id, None);
                 self.sessions.retain(|meta| meta.id != session_id);
                 self.states.remove(&session_id);
+                self.parked_disclosures.remove(&session_id);
                 self.keep_live_transcript(&session_id);
                 self.attached_files.remove(&session_id);
                 self.draft_texts.remove(&session_id);
                 self.dismissed_completions.remove(&session_id);
                 self.queued_prompts.remove(&session_id);
+                self.pending_continuations.remove(&session_id);
                 self.pending_supplement_drafts
                     .retain(|(owner, _, _), _| owner != &session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
@@ -8784,6 +9310,36 @@ impl WorkbenchState {
                 self.ensure_state(&session_id);
                 let active = self.active_session_id.as_ref() == Some(&session_id);
                 let prev_status = (!active).then(|| self.session_status(&session_id));
+                // A turn can fail before its first Thinking event (e.g. the workspace
+                // vanished). A terminal/checkpoint for a strictly newer turn proves it
+                // was delivered; the previous failed turn's late events do not unlock it.
+                let continuation_started =
+                    self.pending_continuations
+                        .get(&session_id)
+                        .is_some_and(|pending| {
+                            matches!(
+                                &event,
+                                AgentEvent::StateChanged {
+                                    state: AgentState::Thinking
+                                }
+                            ) || match &event {
+                                AgentEvent::Error {
+                                    turn_id: Some(turn_id),
+                                    ..
+                                }
+                                | AgentEvent::TurnCancelled { turn_id }
+                                | AgentEvent::ModelInterrupted { turn_id, .. }
+                                | AgentEvent::TurnCompleted { turn_id, .. } => {
+                                    *turn_id > pending.turn_id
+                                }
+                                _ => false,
+                            }
+                        });
+                let continuation_appended =
+                    continuation_started && self.record_continuation(&session_id);
+                if continuation_started {
+                    self.pending_continuations.remove(&session_id);
+                }
                 match &event {
                     AgentEvent::TurnCompleted { turn_id, .. } => {
                         let duplicate = self
@@ -8822,6 +9378,10 @@ impl WorkbenchState {
                     meta.completion_tokens = state.completion_tokens;
                 }
                 let mut wb = session_effect(active, effect);
+                if continuation_appended {
+                    wb.active_appended |= active;
+                    wb.repaint = true;
+                }
                 if !active {
                     let status_changed =
                         prev_status.is_some_and(|prev| prev != self.session_status(&session_id));
@@ -9590,6 +10150,7 @@ impl WorkbenchState {
             .is_some_and(|meta| meta.parent_session_id.is_some())
             || self.states.get(id)?.is_busy()
             || self.pending_execution_saves.contains_key(id)
+            || self.continuation_pending_for(id)
             || self.queued_permission_holds.contains_key(id)
         {
             return None;
@@ -9609,6 +10170,7 @@ impl WorkbenchState {
             .session_meta(&session_id)
             .is_some_and(|meta| meta.parent_session_id.is_some())
             || self.pending_execution_saves.contains_key(&session_id)
+            || self.continuation_pending_for(&session_id)
         {
             return None;
         }
@@ -10035,6 +10597,48 @@ mod tests {
     }
 
     #[test]
+    fn rejected_address_blocks_retry_of_prior_document_until_corrected_submission() {
+        let mut work = WorkbenchState::new("fixture", "fixture");
+        let tab = work.active_browser_tab_id;
+        work.apply_bridge_event(BridgeEvent::BrowserStarted { hwnd: 1 });
+        work.apply_bridge_event(BridgeEvent::BrowserState {
+            tab_id: tab,
+            address: Some("https://example.test/old".into()),
+            can_go_back: false,
+            can_go_forward: false,
+        });
+        assert!(!work.browser_retry_blocked());
+        assert!(work.submit_browser_address("javascript:void(0)").is_none());
+        let rejected = work.browser_error.clone().unwrap();
+        assert!(work.browser_retry_blocked());
+        // Stale native receipts describe the prior document, not the rejected input.
+        work.apply_bridge_event(BridgeEvent::BrowserLoading {
+            tab_id: tab,
+            loading: true,
+        });
+        work.apply_bridge_event(BridgeEvent::BrowserFailed {
+            tab_id: Some(tab),
+            message: "old navigation".into(),
+        });
+        assert_eq!(work.browser_error.as_deref(), Some(rejected.as_str()));
+        assert_eq!(
+            work.browser_current.as_deref(),
+            Some("https://example.test/old")
+        );
+        let other = work.open_browser_tab(true).unwrap();
+        assert_ne!(other, tab);
+        assert!(!work.browser_retry_blocked());
+        work.select_browser_tab(tab);
+        assert!(work.browser_retry_blocked());
+        assert!(
+            work.submit_browser_address("https://example.test/new")
+                .is_some()
+        );
+        assert!(!work.browser_retry_blocked());
+        assert!(work.browser_error.is_none());
+    }
+
+    #[test]
     fn browser_diagnostics_are_tab_scoped_and_clear_on_new_navigation_only() {
         let mut w = WorkbenchState::new("fixture", "fixture");
         let a = w.active_browser_tab_id;
@@ -10246,6 +10850,67 @@ mod tests {
         let mut meta = SessionMeta::new(id, "t", workspace, "m");
         meta.updated_at_ms = updated_at_ms;
         meta
+    }
+
+    #[test]
+    fn disclosure_pins_survive_session_switch_and_browsed_transcript_eviction() {
+        let mut w = WorkbenchState::new("C:/alpha", "fixture");
+        let a = meta("session-disclosure-a", "C:/alpha", 1);
+        let b = meta("session-disclosure-b", "C:/alpha", 2);
+        w.sessions = vec![a.clone(), b.clone()];
+        let prepared = |m: &SessionMeta| {
+            AppState::from_meta_and_records(
+                m,
+                &[
+                    SessionRecord::UserMessage {
+                        timestamp_ms: 1,
+                        turn_id: 1,
+                        content: "saved view".into(),
+                        images: vec!["image-data".into()],
+                    },
+                    SessionRecord::AssistantMessage {
+                        timestamp_ms: 2,
+                        turn_id: 1,
+                        content: "answer".into(),
+                        reasoning_content: Some("reason".into()),
+                        tool_calls: vec![],
+                    },
+                ],
+            )
+        };
+        w.select_session(&a.id);
+        assert!(
+            w.install_browsed_transcript(a.id.clone(), prepared(&a), 60 * 1024 * 1024)
+                .is_none()
+        );
+        let thought = w.active_state().unwrap().items[1].id();
+        let state = w.active_state_mut().unwrap();
+        state.set_process_disclosure(ProcessDisclosure::Turn(1), false);
+        state.set_process_disclosure(ProcessDisclosure::Thinking(thought), true);
+        w.select_session(&b.id);
+        assert!(
+            w.install_browsed_transcript(b.id.clone(), prepared(&b), 60 * 1024 * 1024)
+                .is_none()
+        );
+        assert!(w.active_state().unwrap().process_disclosures.is_empty());
+        assert_eq!(w.prune_browsed_transcripts().len(), 1);
+        assert!(!w.states.contains_key(&a.id));
+        w.select_session(&a.id);
+        assert!(
+            w.install_browsed_transcript(a.id.clone(), prepared(&a), 60 * 1024 * 1024)
+                .is_none()
+        );
+        let state = w.active_state().unwrap();
+        assert_eq!(
+            state.process_disclosures.get(&ProcessDisclosure::Turn(1)),
+            Some(&false)
+        );
+        assert_eq!(
+            state
+                .process_disclosures
+                .get(&ProcessDisclosure::Thinking(state.items[1].id())),
+            Some(&true)
+        );
     }
 
     #[test]
@@ -11214,6 +11879,182 @@ mod tests {
                 .elapsed_ms
                 .is_some_and(|ms| { ms <= recovery_start.elapsed().as_millis() })
         );
+    }
+
+    #[test]
+    fn failure_continuation_receipt_preserves_draft_and_waits_for_runtime_start() {
+        for receipt_first in [false, true] {
+            let mut w = WorkbenchState::new("C:/work", "fixture");
+            let session = meta("failure", "C:/work", 13);
+            let records = vec![
+                SessionRecord::UserMessage { timestamp_ms: 1, turn_id: 13, content: "repair".into(), images: vec![] },
+                SessionRecord::ModelInterrupted { timestamp_ms: 2, turn_id: 13, partial_text: "retained".into(), had_reasoning: false, exhausted: true },
+                SessionRecord::Error { timestamp_ms: 3, turn_id: Some(13), message: "Tool arguments include a field not supported by this tool; Regenerated output did not match the visible prefix".into() },
+            ];
+            w.apply_bridge_event(BridgeEvent::SessionOpened {
+                meta: session.clone(),
+                records,
+            });
+            w.save_draft_text(&session.id, "unsent draft".into());
+            w.attach_files(["draft.rs".into()]);
+            let id = w.active_state().unwrap().continuable_failure().unwrap();
+            let before = w.active_state().unwrap().items.len();
+            let cmd = w
+                .begin_failure_continuation(id, "continue existing work")
+                .unwrap();
+            let BridgeCommand::ContinueFailedTurn {
+                ticket, turn_id, ..
+            } = cmd
+            else {
+                panic!("wrong command")
+            };
+            assert_eq!(turn_id, 13);
+            assert_eq!(w.active_continuation_card(), Some(id));
+            assert!(w.begin_failure_continuation(id, "duplicate").is_none());
+            assert!(w.submit_user_message("other").is_none());
+            assert_eq!(w.active_state().unwrap().items.len(), before);
+            // A stale receipt cannot unlock or append to this conversation.
+            w.apply_bridge_event(BridgeEvent::ManualContinuationSettled {
+                session_id: session.id.clone(),
+                ticket: ticket + 1,
+                delivered: false,
+            });
+            assert_eq!(w.active_continuation_card(), Some(id));
+            let accepted = BridgeEvent::ManualContinuationSettled {
+                session_id: session.id.clone(),
+                ticket,
+                delivered: true,
+            };
+            let thinking = BridgeEvent::Agent {
+                session_id: session.id.clone(),
+                event: AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                },
+            };
+            if receipt_first {
+                w.apply_bridge_event(accepted.clone());
+                assert_eq!(w.active_continuation_card(), Some(id));
+                w.apply_bridge_event(thinking);
+            } else {
+                w.apply_bridge_event(thinking);
+                w.apply_bridge_event(accepted.clone());
+            }
+            w.apply_bridge_event(accepted);
+            let state = w.active_state().unwrap();
+            assert_eq!(state.items.len(), before + 1);
+            assert!(
+                matches!(state.items.last(), Some(TimelineItem::UserMessage { text, images, .. }) if text == "continue existing work" && images.is_empty())
+            );
+            assert!(state.items.iter().any(|item| matches!(item, TimelineItem::AssistantMessage { text, .. } if text == "retained")));
+            assert_eq!(state.agent_state, AgentState::Thinking);
+            assert_eq!(w.active_continuation_card(), None);
+            assert_eq!(w.draft_text_for(&session.id), "unsent draft");
+            assert_eq!(w.active_attachments(), ["draft.rs"]);
+        }
+    }
+
+    #[test]
+    fn accepted_continuation_releases_gate_on_new_error_before_thinking_in_either_receipt_order() {
+        for receipt_first in [false, true] {
+            let mut w = WorkbenchState::new("C:/work", "fixture");
+            let session = meta("failure", "C:/work", 13);
+            w.apply_bridge_event(BridgeEvent::SessionOpened {
+                meta: session.clone(),
+                records: vec![
+                    SessionRecord::UserMessage {
+                        timestamp_ms: 1,
+                        turn_id: 13,
+                        content: "repair".into(),
+                        images: vec![],
+                    },
+                    SessionRecord::Error {
+                        timestamp_ms: 2,
+                        turn_id: Some(13),
+                        message: "interrupted".into(),
+                    },
+                ],
+            });
+            let id = w.active_state().unwrap().continuable_failure().unwrap();
+            let BridgeCommand::ContinueFailedTurn { ticket, .. } =
+                w.begin_failure_continuation(id, "continue").unwrap()
+            else {
+                panic!()
+            };
+            let receipt = BridgeEvent::ManualContinuationSettled {
+                session_id: session.id.clone(),
+                ticket,
+                delivered: true,
+            };
+            let idle = BridgeEvent::Agent {
+                session_id: session.id.clone(),
+                event: AgentEvent::StateChanged {
+                    state: AgentState::Idle,
+                },
+            };
+            if receipt_first {
+                w.apply_bridge_event(receipt.clone());
+            }
+            // The previous turn's delayed Idle is not evidence of the new turn starting.
+            w.apply_bridge_event(idle.clone());
+            assert_eq!(w.active_continuation_card(), Some(id));
+            w.apply_bridge_event(BridgeEvent::Agent {
+                session_id: session.id.clone(),
+                event: AgentEvent::Error {
+                    turn_id: Some(14),
+                    message: "workspace unavailable".into(),
+                },
+            });
+            if !receipt_first {
+                w.apply_bridge_event(receipt);
+            }
+            w.apply_bridge_event(idle);
+            assert_eq!(w.active_continuation_card(), None);
+            let state = w.active_state().unwrap();
+            assert_eq!(state.items.iter().filter(|item| matches!(item, TimelineItem::UserMessage { text, .. } if text == "continue")).count(), 1);
+            assert!(
+                matches!(state.items.last(), Some(TimelineItem::TurnFailure { turn_id: 14, message, .. }) if message == "workspace unavailable")
+            );
+            assert_ne!(state.continuable_failure(), Some(id));
+            assert!(state.continuable_failure().is_some());
+        }
+    }
+
+    #[test]
+    fn rejected_failure_continuation_retains_latest_card_without_phantom_prompt() {
+        let mut w = WorkbenchState::new("C:/work", "fixture");
+        let session = meta("failure", "C:/work", 13);
+        w.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![
+                SessionRecord::UserMessage {
+                    timestamp_ms: 1,
+                    turn_id: 13,
+                    content: "repair".into(),
+                    images: vec![],
+                },
+                SessionRecord::Error {
+                    timestamp_ms: 2,
+                    turn_id: Some(13),
+                    message: "interrupted".into(),
+                },
+            ],
+        });
+        let id = w.active_state().unwrap().continuable_failure().unwrap();
+        let before = w.active_state().unwrap().items.len();
+        let BridgeCommand::ContinueFailedTurn { ticket, .. } =
+            w.begin_failure_continuation(id, "continue").unwrap()
+        else {
+            panic!()
+        };
+        w.apply_bridge_event(BridgeEvent::ManualContinuationSettled {
+            session_id: session.id.clone(),
+            ticket,
+            delivered: false,
+        });
+        assert_eq!(w.active_continuation_card(), None);
+        assert_eq!(w.active_state().unwrap().items.len(), before);
+        assert_eq!(w.active_state().unwrap().continuable_failure(), Some(id));
+        assert!(w.begin_failure_continuation(id, "try again").is_some());
     }
 
     #[test]
@@ -15046,7 +15887,7 @@ mod conversation_presentation_tests {
     }
 
     #[test]
-    fn finished_turn_auto_collapses_turn_activity_and_tool_disclosures() {
+    fn finished_turn_preserves_explicit_turn_activity_and_tool_disclosures() {
         let mut state = AppState::new("workspace", "model");
         state.submit_user_message("build svg").unwrap();
         state.apply_event(AgentEvent::StateChanged {
@@ -15076,22 +15917,25 @@ mod conversation_presentation_tests {
         });
         assert!(effect.repaint);
         assert!(effect.updated_last);
-        assert!(
-            !state
-                .process_disclosures
-                .contains_key(&ProcessDisclosure::Turn(1))
+        assert_eq!(
+            state.process_disclosures.get(&ProcessDisclosure::Turn(1)),
+            Some(&true)
         );
-        assert!(
-            !state
+        assert_eq!(
+            state
                 .process_disclosures
-                .contains_key(&ProcessDisclosure::Activity(tool_id))
+                .get(&ProcessDisclosure::Activity(tool_id)),
+            Some(&true)
+        );
+        assert_eq!(
+            state
+                .process_disclosures
+                .get(&ProcessDisclosure::Detail(tool_id)),
+            Some(&true)
         );
         assert!(matches!(
             state.items.last(),
-            Some(TimelineItem::ToolCallCard {
-                expanded: false,
-                ..
-            })
+            Some(TimelineItem::ToolCallCard { expanded: true, .. })
         ));
 
         let idle_effect = state.apply_event(AgentEvent::StateChanged {
@@ -15105,6 +15949,284 @@ mod conversation_presentation_tests {
             state.process_disclosures.get(&ProcessDisclosure::Turn(1)),
             Some(&true)
         );
+    }
+
+    #[test]
+    fn disclosure_replay_remaps_rows_and_does_not_transfer_reused_call_ids_or_rewound_turns() {
+        let session = SessionMeta::new(
+            SessionId::new("disclosure").unwrap(),
+            "disclosure",
+            "C:/work",
+            "fixture",
+        );
+        let mut records = Vec::new();
+        for turn_id in [1, 2] {
+            records.push(SessionRecord::UserMessage {
+                timestamp_ms: turn_id * 10,
+                turn_id,
+                content: format!("prompt {turn_id}"),
+                images: vec![],
+            });
+            records.push(SessionRecord::ToolCallRequested {
+                timestamp_ms: turn_id * 10 + 1,
+                turn_id,
+                call_id: "shared".into(),
+                tool_name: "run_command".into(),
+                arguments: serde_json::json!({"command":"echo hello"}),
+            });
+            records.push(SessionRecord::ToolCallFinished {
+                timestamp_ms: turn_id * 10 + 2,
+                turn_id,
+                call_id: "shared".into(),
+                tool_name: "run_command".into(),
+                output: "hello".into(),
+                is_error: false,
+            });
+            records.push(SessionRecord::AssistantMessage {
+                timestamp_ms: turn_id * 10 + 3,
+                turn_id,
+                content: "answer".into(),
+                reasoning_content: Some("shown".into()),
+                tool_calls: vec![],
+            });
+        }
+        let mut shifted = vec![SessionRecord::Error {
+            timestamp_ms: 0,
+            turn_id: None,
+            message: "temporary UI notice".into(),
+        }];
+        shifted.extend(records.clone());
+        let mut old = AppState::from_meta_and_records(&session, &shifted);
+        let old_first = old
+            .items
+            .iter()
+            .find(|r| matches!(r, TimelineItem::ToolCallCard { turn_id: 1, .. }))
+            .unwrap()
+            .id();
+        let old_second = old
+            .items
+            .iter()
+            .find(|r| matches!(r, TimelineItem::ToolCallCard { turn_id: 2, .. }))
+            .unwrap()
+            .id();
+        old.set_process_disclosure(ProcessDisclosure::Turn(1), true);
+        old.set_process_disclosure(ProcessDisclosure::Turn(2), false);
+        old.set_process_disclosure(ProcessDisclosure::Activity(old_first), true);
+        old.set_process_disclosure(ProcessDisclosure::Activity(old_second), false);
+        let second_index = old.items.iter().position(|r| r.id() == old_second).unwrap();
+        assert!(old.toggle_tool_at(second_index, "shared"));
+        let mut fresh = AppState::from_meta_and_records(&session, &records);
+        fresh.restore_disclosures(old.capture_disclosures());
+        let first = fresh
+            .items
+            .iter()
+            .find(|r| matches!(r, TimelineItem::ToolCallCard { turn_id: 1, .. }))
+            .unwrap()
+            .id();
+        let second = fresh
+            .items
+            .iter()
+            .find(|r| matches!(r, TimelineItem::ToolCallCard { turn_id: 2, .. }))
+            .unwrap()
+            .id();
+        assert_ne!(first, old_first);
+        assert_eq!(
+            fresh
+                .process_disclosures
+                .get(&ProcessDisclosure::Activity(first)),
+            Some(&true)
+        );
+        assert_eq!(
+            fresh
+                .process_disclosures
+                .get(&ProcessDisclosure::Activity(second)),
+            Some(&false)
+        );
+        assert_eq!(
+            fresh
+                .process_disclosures
+                .get(&ProcessDisclosure::Detail(second)),
+            Some(&true)
+        );
+        assert_eq!(
+            fresh.process_disclosures.get(&ProcessDisclosure::Turn(1)),
+            Some(&true)
+        );
+        assert_eq!(
+            fresh.process_disclosures.get(&ProcessDisclosure::Turn(2)),
+            Some(&false)
+        );
+        let mut rewound = AppState::from_meta_and_records(&session, &records[..4]);
+        rewound.restore_disclosures(old.capture_disclosures());
+        assert_eq!(
+            rewound.process_disclosures.get(&ProcessDisclosure::Turn(1)),
+            Some(&true)
+        );
+        assert!(
+            !rewound
+                .process_disclosures
+                .contains_key(&ProcessDisclosure::Turn(2))
+        );
+        assert!(
+            !rewound
+                .process_disclosures
+                .contains_key(&ProcessDisclosure::Detail(second))
+        );
+        assert!(!rewound.disclosure_belongs_to_block(1, ProcessDisclosure::Turn(2)));
+    }
+
+    #[test]
+    fn activity_phase_boundary_is_immutable_for_streamed_rows_and_replay() {
+        let mut state = AppState::new("workspace", "model");
+        // Construct metrics through Default to avoid changing protected runtime counters.
+        let request = |n| {
+            let mut metrics = quench_core::metrics::TurnMetrics::default();
+            metrics.context = Some(quench_core::metrics::RequestContext {
+                request: n,
+                ..Default::default()
+            });
+            AgentEvent::TurnMetrics {
+                turn_id: 7,
+                metrics,
+            }
+        };
+        state.apply_event(request(1));
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "a".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"a"}),
+        });
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "b".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"b"}),
+        });
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 7,
+            call_id: "a".into(),
+            tool_name: "read_file".into(),
+            output: "a".into(),
+            is_error: false,
+        });
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 7,
+            call_id: "b".into(),
+            tool_name: "read_file".into(),
+            output: "b".into(),
+            is_error: false,
+        });
+        let frozen = state.items.clone();
+        state.apply_event(request(2));
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "c".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"c"}),
+        });
+        assert!(frozen.activity_starts(0));
+        assert!(!frozen.activity_starts(1));
+        assert!(!frozen.activity_starts(2));
+        assert!(state.items.activity_starts(2));
+        state.apply_event(request(2)); // same request metrics updates cannot split its tool batch
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 7,
+            call_id: "d".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path":"d"}),
+        });
+        assert!(!state.items.activity_starts(3));
+        let session = SessionMeta::new(
+            SessionId::new("phase").unwrap(),
+            "phase",
+            "C:/work",
+            "fixture",
+        );
+        let mut records = vec![SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 7,
+            content: "do work".into(),
+            images: vec![],
+        }];
+        for calls in [["a", "b"], ["c", "d"]] {
+            records.push(SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 7,
+                content: String::new(),
+                reasoning_content: None,
+                tool_calls: calls
+                    .iter()
+                    .map(|call| quench_core::ToolCall::new(*call, "read_file", "{}"))
+                    .collect(),
+            });
+            for call in calls {
+                records.push(SessionRecord::ToolCallRequested {
+                    timestamp_ms: 3,
+                    turn_id: 7,
+                    call_id: call.into(),
+                    tool_name: "read_file".into(),
+                    arguments: serde_json::json!({}),
+                });
+                records.push(SessionRecord::ToolCallFinished {
+                    timestamp_ms: 4,
+                    turn_id: 7,
+                    call_id: call.into(),
+                    tool_name: "read_file".into(),
+                    output: "ok".into(),
+                    is_error: false,
+                });
+            }
+        }
+        let replay = AppState::from_meta_and_records(&session, &records);
+        assert!(replay.items.activity_starts(1));
+        assert!(!replay.items.activity_starts(2));
+        assert!(replay.items.activity_starts(3));
+        assert!(!replay.items.activity_starts(4));
+    }
+
+    #[test]
+    fn disclosure_turn_and_thinking_manual_choices_survive_failure_and_streaming() {
+        let mut state = AppState::new("workspace", "model");
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 7,
+            delta: "first".into(),
+        });
+        let id = state.items[0].id();
+        state.set_process_disclosure(ProcessDisclosure::Thinking(id), true);
+        state.set_process_disclosure(ProcessDisclosure::Turn(7), false);
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 7,
+            delta: " second".into(),
+        });
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 7,
+            delta: "visible progress".into(),
+        });
+        state.apply_event(AgentEvent::Error {
+            turn_id: Some(7),
+            message: "interrupted".into(),
+        });
+        assert_eq!(
+            state
+                .process_disclosures
+                .get(&ProcessDisclosure::Thinking(id)),
+            Some(&true)
+        );
+        assert_eq!(
+            state.process_disclosures.get(&ProcessDisclosure::Turn(7)),
+            Some(&false)
+        );
+        assert!(
+            matches!(state.items[0], TimelineItem::AssistantMessage { reasoning_expanded:true, ref reasoning, .. } if reasoning == "first second")
+        );
+        assert!(matches!(
+            state.items.last(),
+            Some(TimelineItem::TurnFailure { .. })
+        ));
     }
 
     #[test]

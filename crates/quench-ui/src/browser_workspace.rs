@@ -11,7 +11,11 @@ const FILE: &str = "session-browser-v1.json";
 const LIMIT: u64 = 8 * 1024 * 1024;
 const CAP: usize = 128;
 
+#[cfg(test)]
 use quench_core::browser_metadata::restorable_address as durable_url;
+use quench_core::browser_metadata::{
+    restorable_archive_address as archive_address, restorable_workspace_address,
+};
 // Use page positions in durable metadata; native page IDs are newly allocated
 // on each launch and must never be applied to another session's WebView.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +29,14 @@ pub(crate) struct Snapshot {
     pub tabs: Vec<(Option<String>, f64)>,
     pub active: usize,
     pub drawer: WorkDrawerTab,
+    /// Old archives rely on settings; new ones remember pane visibility independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer_width_ratio: Option<f32>,
+    /// A previously nonblank page was intentionally not saved (no raw address/title).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_tabs: Vec<usize>,
     /// Singleton tools open in the right dock, in user-selected order. Missing in old snapshots.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_tools: Vec<WorkDrawerTab>,
@@ -37,10 +49,28 @@ impl Snapshot {
         active: u64,
         drawer: WorkDrawerTab,
         order: &[DockTab],
+        drawer_open: bool,
+        drawer_width_ratio: Option<f32>,
     ) -> Self {
         Self {
             active: tabs.iter().position(|t| t.id == active).unwrap_or(0),
             drawer,
+            drawer_open: Some(drawer_open),
+            drawer_width_ratio: drawer_width_ratio
+                .filter(|r| r.is_finite())
+                .map(|r| r.clamp(0.15, 0.85)),
+            blocked_tabs: tabs
+                .iter()
+                .take(MAX_BROWSER_TABS)
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    (t.restore_blocked
+                        || t.url.as_deref().is_some_and(|url| {
+                            url != "about:blank" && archive_address(url).is_none()
+                        }))
+                    .then_some(i)
+                })
+                .collect(),
             // Preserve the coarse list for earlier app versions.
             open_tools: order.iter().fold(Vec::new(), |mut tools, entry| {
                 let tool = match entry {
@@ -70,13 +100,43 @@ impl Snapshot {
                 .take(MAX_BROWSER_TABS)
                 .map(|t| {
                     (
-                        t.url.as_deref().and_then(durable_url),
-                        t.zoom.clamp(0.5, 2.0),
+                        t.url.as_deref().and_then(archive_address),
+                        if t.zoom.is_finite() {
+                            t.zoom.clamp(0.5, 2.0)
+                        } else {
+                            1.0
+                        },
                     )
                 })
                 .collect(),
         }
     }
+    /// Filesystem-dependent checks run on the archive writer, not per GPUI frame.
+    /// Revalidate again against the selected owner's current workspace before restoring a page.
+    pub(crate) fn validate_workspace(&mut self, workspace: Option<&Path>) {
+        for (i, (address, _)) in self.tabs.iter_mut().enumerate() {
+            if let Some(raw) = address.take() {
+                *address = restorable_workspace_address(&raw, workspace);
+                if address.is_none() && !self.blocked_tabs.contains(&i) {
+                    self.blocked_tabs.push(i);
+                }
+            }
+        }
+        self.blocked_tabs
+            .retain(|i| *i < self.tabs.len() && self.tabs[*i].0.is_none());
+        self.blocked_tabs.sort_unstable();
+        self.blocked_tabs.dedup();
+    }
+
+    pub(crate) fn has_visible_page(&self, index: usize) -> bool {
+        if let Some(order) = &self.dock_order {
+            order.contains(&SavedDockTab::Page(index))
+        } else {
+            self.drawer == WorkDrawerTab::Browser
+                || self.open_tools.contains(&WorkDrawerTab::Browser)
+        }
+    }
+
     pub(crate) fn restored_dock_order(&self, tabs: &[BrowserTabState]) -> Vec<DockTab> {
         let mut order = Vec::new();
         let mut add = |entry| {
@@ -190,10 +250,27 @@ impl Archive {
                     }
                 }
                 snap.open_tools = tools;
-                for (u, z) in &mut snap.tabs {
-                    *u = u.as_deref().and_then(durable_url);
-                    *z = z.clamp(0.5, 2.0);
+                for (i, (u, z)) in snap.tabs.iter_mut().enumerate() {
+                    if let Some(old) = u.take() {
+                        *u = archive_address(&old);
+                        if u.is_none() && old != "about:blank" {
+                            snap.blocked_tabs.push(i);
+                        }
+                    }
+                    *z = if z.is_finite() {
+                        z.clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    };
                 }
+                snap.drawer_width_ratio = snap
+                    .drawer_width_ratio
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.clamp(0.15, 0.85));
+                snap.blocked_tabs
+                    .retain(|i| *i < snap.tabs.len() && snap.tabs[*i].0.is_none());
+                snap.blocked_tabs.sort_unstable();
+                snap.blocked_tabs.dedup();
                 out.set(&owner, Some(snap));
             }
             Some(out)
@@ -555,6 +632,150 @@ mod tests {
         assert!(!cold.has_browser_work(&a));
         assert_eq!(cold.active_session_id.as_ref(), Some(&b));
     }
+    #[test]
+    fn browser_workspace_cold_restart_keeps_safe_job_url_and_workspace_file_without_initial_blank_overwrite()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("workspace");
+        let other_work = dir.path().join("other");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(&other_work).unwrap();
+        let file = work.join("preview 100%.html");
+        fs::write(&file, "<title>fixture</title>").unwrap();
+        let outsider = other_work.join("outside.html");
+        fs::write(&outsider, "outside").unwrap();
+        let local = quench_core::browser::path_to_file_url(&file).unwrap();
+        let outside = quench_core::browser::path_to_file_url(&outsider).unwrap();
+        let job = "https://example.test/job?jobId=342653&pageSource=5011";
+        let (mut wb, a, b) = fixture();
+        wb.sessions
+            .iter_mut()
+            .find(|m| m.id == a)
+            .unwrap()
+            .workspace = work.clone();
+        wb.sessions
+            .iter_mut()
+            .find(|m| m.id == b)
+            .unwrap()
+            .workspace = other_work.clone();
+        wb.select_session(&a);
+        wb.open_drawer(WorkDrawerTab::Browser);
+        let first = wb.active_browser_tab_id;
+        wb.apply_bridge_event(navigated(first, job));
+        wb.set_active_browser_zoom(1.25);
+        let second = wb.open_browser_tab(true).unwrap();
+        wb.apply_bridge_event(navigated(second, &local));
+        wb.set_active_browser_zoom(1.5);
+        let third = wb.open_browser_tab(true).unwrap();
+        wb.apply_bridge_event(navigated(
+            third,
+            "https://test.invalid/oauth/callback?access_token=never-write",
+        ));
+        let fourth = wb.open_browser_tab(true).unwrap();
+        wb.apply_bridge_event(navigated(fourth, &outside));
+        wb.select_browser_tab(second);
+        wb.set_drawer_width_for_viewport(550., 1100.);
+        wb.apply_bridge_event(BridgeEvent::BrowserTitle {
+            tab_id: second,
+            title: "private title never-write".into(),
+        });
+        let writer = Tracker::start(dir.path().into(), true).unwrap();
+        writer.browser_scoped(a.clone(), Some(wb.browser_snapshot()), Some(work.clone()));
+        writer.viewed_session(Some(a.clone()));
+        drop(writer); // immediate orderly exit
+        let raw = fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(raw.contains("jobId=342653") && raw.contains("pageSource=5011"));
+        assert!(raw.contains("preview%20100%25.html"));
+        assert!(
+            !raw.contains("outside.html")
+                && !raw.contains("never-write")
+                && !raw.contains("access_token")
+        );
+        assert_eq!(
+            crate::window_placement::load_viewed_session(dir.path()),
+            Some(a.clone())
+        );
+        let (mut cold, _, _) = fixture();
+        cold.sessions = wb.sessions.clone();
+        cold.browser_archive = Archive::load(dir.path());
+        cold.select_session(&b);
+        assert!(cold.active_browser_tab().unwrap().is_blank());
+        assert!(!cold.drawer_open);
+        cold.select_session(&a);
+        assert!(cold.drawer_open);
+        assert_eq!(cold.drawer_tab, WorkDrawerTab::Browser);
+        assert_eq!(cold.drawer_width_ratio, Some(0.5));
+        assert_eq!(cold.browser_tabs.len(), 4);
+        let restored = cold.active_browser_tab_id;
+        assert_eq!(restored, cold.browser_tabs[1].id);
+        assert!(quench_core::browser::browser_addresses_match(
+            cold.browser_current.as_deref().unwrap(),
+            &local
+        ));
+        assert_eq!(cold.browser_zoom, 1.5);
+        assert!(cold.browser_tabs[1].restore_pending);
+        assert!(cold.browser_tabs[2].restore_blocked && cold.browser_tabs[3].restore_blocked);
+        cold.apply_bridge_event(navigated(restored, "about:blank"));
+        assert!(cold.browser_tabs[1].restore_pending);
+        assert!(quench_core::browser::browser_addresses_match(
+            cold.browser_current.as_deref().unwrap(),
+            &local
+        ));
+        cold.apply_bridge_event(navigated(restored, &local));
+        assert!(!cold.browser_tabs[1].restore_pending);
+        cold.close_drawer();
+        let writer = Tracker::start(dir.path().into(), true).unwrap();
+        writer.browser_scoped(a.clone(), Some(cold.browser_snapshot()), Some(work));
+        drop(writer);
+        let (mut hidden, _, _) = fixture();
+        hidden.sessions = cold.sessions.clone();
+        hidden.browser_archive = Archive::load(dir.path());
+        hidden.select_session(&a);
+        assert!(
+            !hidden.drawer_open,
+            "explicitly closed pane must stay closed"
+        );
+        assert!(
+            hidden.browser_current.is_some(),
+            "closing pane does not discard safe URL"
+        );
+    }
+
+    #[test]
+    fn browser_workspace_writer_retries_equal_snapshot_after_transient_atomic_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wb, a, _) = fixture();
+        wb.select_session(&a);
+        wb.open_drawer(WorkDrawerTab::Browser);
+        let tab = wb.active_browser_tab_id;
+        wb.apply_bridge_event(navigated(tab, "https://docs.test/guide?page=2"));
+        let snapshot = wb.browser_snapshot();
+        // An existing directory at the exact archive file prevents atomic replacement.
+        // Selection is a separate FIFO receipt proving the failed save was already attempted.
+        fs::create_dir(dir.path().join(FILE)).unwrap();
+        let writer = Tracker::start(dir.path().into(), true).unwrap();
+        writer.browser(a.clone(), Some(snapshot.clone()));
+        writer.viewed_session(Some(a.clone()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::window_placement::load_viewed_session(dir.path()) != Some(a.clone())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            crate::window_placement::load_viewed_session(dir.path()),
+            Some(a.clone())
+        );
+        fs::remove_dir(dir.path().join(FILE)).unwrap();
+        writer.browser(a.clone(), Some(snapshot));
+        drop(writer);
+        let archive = Archive::load(dir.path());
+        assert_eq!(
+            archive.get(&a).unwrap().tabs[0].0.as_deref(),
+            Some("https://docs.test/guide?page=2")
+        );
+    }
+
     #[test]
     fn browser_workspace_rejects_sensitive_and_ephemeral_restart_urls() {
         for address in [

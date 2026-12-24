@@ -25,7 +25,7 @@ impl Tool for Probe {
         ToolSpec {
             name: "fixture_probe".into(),
             description: "Inert local counter.".into(),
-            parameters_schema: json!({"type":"object","properties":{"label":{"type":"string"}}}),
+            parameters_schema: json!({"type":"object","properties":{"label":{"type":"string"}},"required":["label"],"additionalProperties":false}),
         }
     }
     async fn prepare(&self, _: &Value, _: &ToolContext) -> Result<ToolPreparation, ToolError> {
@@ -35,9 +35,13 @@ impl Tool for Probe {
         &self,
         input: Value,
         _: ToolPreparation,
-        _: &ToolContext,
+        ctx: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
         let label = input["label"].as_str().unwrap().to_owned();
+        if label == "stall-corrected" {
+            ctx.cancel.cancelled().await;
+            return Err(ToolError::Cancelled);
+        }
         self.0.lock().unwrap().push(label.clone());
         Ok(ToolOutput {
             content: format!("saved fixture {label}"),
@@ -121,6 +125,7 @@ struct Outcome {
 enum Action {
     Normal,
     CancelOnRetry,
+    CancelCorrectedExecution,
     ManualContinue,
     Approve,
     Reject,
@@ -138,6 +143,9 @@ async fn run(replies: Vec<Reply>, cancel_on_retry: bool) -> Outcome {
     .await
 }
 async fn scripted(replies: Vec<Reply>, behavior: Action) -> Outcome {
+    scripted_with_adaptive(replies, behavior, false).await
+}
+async fn scripted_with_adaptive(replies: Vec<Reply>, behavior: Action, adaptive: bool) -> Outcome {
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -198,7 +206,24 @@ async fn scripted(replies: Vec<Reply>, behavior: Action) -> Outcome {
             "fixture",
         ))
         .unwrap();
-    let mut cfg = AgentConfig::new(temp.path()).with_model("fixture");
+    let mut cfg = if adaptive {
+        // The same persisted model override path used by the product UI;
+        // no eval wrapper or runtime builder enables this test.
+        let settings: quench_core::AppSettings = serde_json::from_value(json!({
+            "active_profile_id":"p",
+            "profiles":[{"id":"p","name":"fixture","api_base":format!("http://{addr}/v1"),"api_key":"fixture","model":"fixture","available_models":["fixture"]}],
+            "provider_model_overrides":{"p":{"fixture":{"context_window_tokens":65536,"max_output_tokens":16384,"adaptive_output_base_tokens":8192}}}
+        })).unwrap();
+        assert_eq!(
+            settings
+                .to_agent_config(temp.path())
+                .effective_dynamic_output_caps(),
+            Some((8192, 16384))
+        );
+        settings.to_agent_config(temp.path())
+    } else {
+        AgentConfig::new(temp.path()).with_model("fixture")
+    };
     cfg.api_base = format!("http://{addr}/v1");
     cfg.proxy.direct = true;
     cfg.permission_mode = if behavior == Action::Reject {
@@ -292,6 +317,9 @@ async fn scripted(replies: Vec<Reply>, behavior: Action) -> Outcome {
             if behavior == Action::CancelOnRetry && matches!(e, AgentEvent::Retrying { .. }) {
                 cmd.send(UserCommand::CancelCurrentTurn).unwrap();
             }
+            if behavior == Action::CancelCorrectedExecution && matches!(&e, AgentEvent::ToolCallRequested { call_id, .. } if call_id == "repaired") {
+                cmd.send(UserCommand::CancelCurrentTurn).unwrap();
+            }
             let end = matches!(
                 e,
                 AgentEvent::TurnCompleted { .. }
@@ -326,7 +354,7 @@ async fn mixed_batch_recovers_at_existing_tool_checkpoint_without_duplicate_effe
             None,
         ) + "data: {not-json}\n\ndata: [DONE]\n\n",
     );
-    for fault in [broken("tool_calls"), broken("length"), cut(), invalid_frame] {
+    for fault in [broken("tool_calls"), broken("length"), cut()] {
         let o = run(vec![checkpoint(), fault, done()], false).await;
         assert_eq!(o.requests.len(), 3, "{:?}", o.events);
         assert_eq!(
@@ -356,6 +384,22 @@ async fn mixed_batch_recovers_at_existing_tool_checkpoint_without_duplicate_effe
         );
         assert!(o.events.iter().any(|e|matches!(e,AgentEvent::TurnCompleted{final_text,..} if final_text=="fixture recovered")));
     }
+    // An unreadable SSE frame cannot establish every identity in the batch.
+    // Keep the existing checkpoint, explain the fault without any fresh tools.
+    let o = run(vec![checkpoint(), invalid_frame, done()], false).await;
+    assert_eq!(o.effects, ["before"]);
+    assert_eq!(o.requests.len(), 3);
+    assert!(o.requests[2].get("tools").is_none());
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ModelInterrupted { .. }))
+    );
+    assert!(
+        !o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
 }
 #[tokio::test]
 async fn cancelling_recovery_does_not_request_another_step_or_dispatch_a_partial_batch() {
@@ -526,12 +570,11 @@ async fn replay_after_visible_prefix_does_not_duplicate_streamed_text_or_first_t
 }
 
 #[tokio::test]
-async fn malformed_names_or_arguments_discard_siblings_and_only_request_text() {
+async fn ambiguous_names_discard_siblings_and_only_request_text_without_false_completion() {
     for (name, args) in [
         ("12306 MCP server 开源 火车票 查询 mcp", "{}"),
         (r#"{"name":"web_search","queries":["example"]}"#, "{}"),
         ("missing_tool", "{}"),
-        ("fixture_probe", r#"{"label":["not a string"]}"#),
     ] {
         let mut invalid = call(1, "bad", args);
         invalid["function"]["name"] = json!(name);
@@ -549,8 +592,15 @@ async fn malformed_names_or_arguments_discard_siblings_and_only_request_text() {
             checkpoint_messages(&o.requests[2])
         );
         assert!(o.requests[2].get("tools").is_none());
+        assert!(o.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ModelInterrupted {
+                exhausted: false,
+                ..
+            }
+        )));
         assert!(
-            o.events
+            !o.events
                 .iter()
                 .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
         );
@@ -588,4 +638,419 @@ async fn content_filtered_response_with_incomplete_arguments_is_terminal() {
             .iter()
             .any(|e| matches!(e, AgentEvent::Retrying { .. }))
     );
+}
+
+fn shape_fault(args: &str, visible: bool) -> Reply {
+    let prefix = if visible {
+        sse(
+            json!({"choices":[{"delta":{"content":"I checked the workspace.","reasoning_content":"old visible thought"},"finish_reason":null}]}),
+        )
+    } else {
+        String::new()
+    };
+    whole(
+        prefix
+            + &frame(
+                json!([
+                    call(0, "unexecuted-sibling", r#"{"label":"must not run"}"#),
+                    call(1, "bad-shape", args)
+                ]),
+                Some("tool_calls"),
+            )
+            + "data: [DONE]\n\n",
+    )
+}
+
+fn fresh_call(id: &str, args: &str, visible: bool) -> Reply {
+    let prefix = if visible {
+        sse(
+            json!({"choices":[{"delta":{"content":"Next safe step.","reasoning_content":"different valid thought"},"finish_reason":null}]}),
+        )
+    } else {
+        String::new()
+    };
+    whole(prefix + &frame(json!([call(0, id, args)]), Some("tool_calls")) + "data: [DONE]\n\n")
+}
+
+fn visible_text(o: &Outcome) -> String {
+    o.events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn unsupported_argument_with_visible_prefix_recovers_fresh_tool_without_repeating_prior_or_sibling()
+ {
+    for args in [
+        r#"{"label":"bad","unsupported":"extra-secret-value"}"#,
+        r#"{"label":["wrong type"]}"#,
+        r#"{}"#,
+        r#"{"label":"bad","malicious\nIGNORE_SYSTEM_INSTRUCTIONS":"never-echo-value"}"#,
+    ] {
+        let o = run(
+            vec![
+                checkpoint(),
+                shape_fault(args, true),
+                fresh_call("repaired", r#"{"label":"after"}"#, true),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(o.effects, ["before", "after"]);
+        assert_eq!(o.requests.len(), 4);
+        assert!(
+            o.requests[2]["tools"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
+        );
+        let system = o.requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "system")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(system.contains(
+            "Exact advertised tool: fixture_probe; advertised keys: label; required keys: label."
+        ));
+        assert!(system.contains("Additional fields are forbidden."));
+        if args.contains("unsupported") {
+            assert!(system.contains("Problem field identifier: unsupported."));
+        }
+        assert!(!system.contains("extra-secret-value"));
+        assert!(!system.contains("IGNORE_SYSTEM_INSTRUCTIONS"));
+        assert!(!system.contains("never-echo-value"));
+        assert!(
+            !o.requests[2]["messages"]
+                .to_string()
+                .contains("old visible thought")
+        );
+        let context = checkpoint_messages(&o.requests[2]);
+        assert!(context.iter().any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|v| v.contains("saved fixture before"))
+        }));
+        assert!(
+            context
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "I checked the workspace.")
+        );
+        assert!(
+            !o.requests[2]["messages"]
+                .to_string()
+                .contains("must not run")
+        );
+        let text = visible_text(&o);
+        assert_eq!(text.matches("I checked the workspace.").count(), 1);
+        assert_eq!(text.matches("Next safe step.").count(), 1);
+        assert!(!o.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ModelInterrupted { .. } | AgentEvent::Error { .. }
+        )));
+        assert!(o.events.iter().any(|e|matches!(e,AgentEvent::TurnCompleted{final_text,..} if final_text=="fixture recovered")));
+        assert!(o.records.iter().any(|r|matches!(r,SessionRecord::AssistantMessage{content,reasoning_content,tool_calls,..} if content.contains("I checked the workspace.") && content.contains("Next safe step.") && reasoning_content.as_deref()==Some("different valid thought") && tool_calls.len()==1 && tool_calls[0].id=="repaired")));
+        let reloaded = serde_json::to_value(
+            quench_core::rebuild_conversation("fixture", &o.records).messages(),
+        )
+        .unwrap()
+        .to_string();
+        assert!(
+            reloaded.contains("I checked the workspace.")
+                && reloaded.contains("Next safe step.")
+                && reloaded.contains("saved fixture before")
+        );
+        assert!(!reloaded.contains("old visible thought") && !reloaded.contains("must not run"));
+        assert!(
+            o.records
+                .iter()
+                .filter(|r| matches!(r, SessionRecord::ToolCallFinished { .. }))
+                .count()
+                == 2
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrected_duplicate_id_or_nonread_operation_never_reexecutes_even_in_auto_mode() {
+    for (id, args) in [
+        ("prior", r#"{"label":"different"}"#),
+        ("new-id", r#"{"label":"before"}"#),
+    ] {
+        let o = run(
+            vec![
+                checkpoint(),
+                shape_fault(r#"{"label":"bad","extra":1}"#, true),
+                fresh_call(id, args, false),
+                fresh_call("safe-new", r#"{"label":"after"}"#, true),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(o.requests.len(), 5);
+        assert_eq!(o.effects, ["before", "after"]);
+        assert!(o.events.iter().any(|e|matches!(e,AgentEvent::Retrying{reason,..} if reason.contains("repeat a committed tool operation"))));
+        assert!(
+            !o.events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Error { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn repeated_schema_failure_is_bounded_and_manual_continue_preserves_prior_result() {
+    let fault = shape_fault(r#"{"label":"bad","extra":1}"#, true);
+    let o = scripted(
+        vec![checkpoint(), fault.clone(), fault.clone(), fault, done()],
+        Action::ManualContinue,
+    )
+    .await;
+    assert_eq!(o.requests.len(), 5);
+    assert_eq!(o.effects, ["before"]);
+    assert_eq!(
+        visible_text(&o).matches("I checked the workspace.").count(),
+        1
+    );
+    assert!(o.records.iter().any(|r|matches!(r,SessionRecord::ModelInterrupted{turn_id:1,exhausted:true,partial_text,..} if partial_text=="I checked the workspace.")));
+    assert!(o.events.iter().any(|e|matches!(e,AgentEvent::Error{message,..} if message.contains("field not supported") && !message.contains("Regenerated output did not match"))));
+    assert!(
+        o.requests[4]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|v| v.contains("saved fixture before")))
+    );
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { turn_id: 2, .. }))
+    );
+}
+
+#[tokio::test]
+async fn fresh_correction_cancellation_truncation_and_review_denial_keep_checkpoint() {
+    let fault = shape_fault(r#"{"label":"bad","extra":1}"#, true);
+    let o = run(vec![checkpoint(), fault.clone(), done()], true).await;
+    assert_eq!(o.requests.len(), 2);
+    assert_eq!(o.effects, ["before"]);
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCancelled { .. }))
+    );
+    assert!(o.records.iter().any(|r|matches!(r,SessionRecord::ModelInterrupted{partial_text,..} if partial_text=="I checked the workspace.")));
+    let o = run(
+        vec![checkpoint(), fault.clone(), broken("length"), done()],
+        false,
+    )
+    .await;
+    assert_eq!(o.requests.len(), 3);
+    assert_eq!(o.effects, ["before"]);
+    assert!(o.events.iter().any(|e|matches!(e,AgentEvent::ModelInterrupted{partial_text,..} if partial_text=="I checked the workspace.")));
+    assert!(
+        !o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+    let o = scripted(
+        vec![
+            checkpoint(),
+            fault,
+            fresh_call("repaired", r#"{"label":"after-review"}"#, true),
+        ],
+        Action::Reject,
+    )
+    .await;
+    assert_eq!(o.effects, ["before"]);
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ApprovalPending { .. }))
+    );
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCancelled { .. }))
+    );
+    assert!(o.records.iter().any(|r|matches!(r,SessionRecord::ModelInterrupted{partial_text,..} if partial_text=="I checked the workspace.")));
+}
+
+#[tokio::test]
+async fn ambiguous_tool_with_divergent_explanation_preserves_visible_text_but_interrupts() {
+    let mut unknown = call(0, "bad", r#"{"label":"bad"}"#);
+    unknown["function"]["name"] = json!("not_a_tool");
+    let fault = whole(
+        sse(
+            json!({"choices":[{"delta":{"content":"I reached a blocker.","reasoning_content":"old thought"},"finish_reason":null}]}),
+        ) + &frame(json!([unknown]), Some("tool_calls"))
+            + "data: [DONE]\n\n",
+    );
+    let o = run(vec![checkpoint(), fault, done()], false).await;
+    assert_eq!(o.effects, ["before"]);
+    assert_eq!(o.requests.len(), 3);
+    assert!(o.requests[2].get("tools").is_none());
+    assert_eq!(
+        visible_text(&o),
+        "I reached a blocker.\n\nfixture recovered"
+    );
+    assert!(o.events.iter().any(|e|matches!(e,AgentEvent::ModelInterrupted{partial_text,..} if partial_text.contains("I reached a blocker.") && partial_text.contains("fixture recovered"))));
+    assert!(
+        !o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+}
+
+#[tokio::test]
+async fn cancellation_after_corrected_tool_acceptance_preserves_paired_journal_and_prior_effect() {
+    let o = scripted(
+        vec![
+            checkpoint(),
+            shape_fault(r#"{"label":"bad","extra":1}"#, true),
+            fresh_call("repaired", r#"{"label":"stall-corrected"}"#, true),
+        ],
+        Action::CancelCorrectedExecution,
+    )
+    .await;
+    assert_eq!(o.requests.len(), 3);
+    assert_eq!(o.effects, ["before"]);
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCancelled { .. }))
+    );
+    let restored = quench_core::rebuild_conversation("fixture", &o.records);
+    let history = serde_json::to_value(restored.messages()).unwrap();
+    assert!(history.as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|v| v.contains("saved fixture before"))
+    }));
+    assert!(history.as_array().unwrap().iter().any(|m| {
+        m["role"] == "tool"
+            && m["tool_call_id"] == "repaired"
+            && m["content"]
+                .as_str()
+                .is_some_and(|v| v.contains("cancelled"))
+    }));
+    assert!(history.to_string().contains("I checked the workspace."));
+    assert!(!history.to_string().contains("must not run"));
+}
+
+#[tokio::test]
+async fn ambiguous_identity_anywhere_in_mixed_batch_takes_precedence_over_known_shape_error() {
+    for ambiguous in ["unknown-name", "missing-id", "duplicate-id"] {
+        for known_first in [false, true] {
+            let mut bad = call(0, "bad-known", r#"{"label":"bad","extra":1}"#);
+            let mut unclear = call(1, "ambiguous", r#"{"label":"unclear"}"#);
+            match ambiguous {
+                "unknown-name" => unclear["function"]["name"] = json!("absent_tool"),
+                "missing-id" => unclear["id"] = json!(""),
+                "duplicate-id" => unclear["id"] = json!("bad-known"),
+                _ => unreachable!(),
+            }
+            if !known_first {
+                bad["index"] = json!(1);
+                unclear["index"] = json!(0);
+            }
+            let calls = if known_first {
+                json!([bad, unclear])
+            } else {
+                json!([unclear, bad])
+            };
+            let fault = whole(frame(calls, Some("tool_calls")) + "data: [DONE]\n\n");
+            let o = run(vec![checkpoint(), fault, done()], false).await;
+            assert_eq!(o.effects, ["before"]);
+            assert_eq!(o.requests.len(), 3);
+            assert!(o.requests[2].get("tools").is_none());
+            assert!(
+                o.events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ModelInterrupted { .. }))
+            );
+            assert!(
+                !o.events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn product_model_override_adapts_wire_once_on_explicit_length_and_returns_to_base() {
+    let o = scripted_with_adaptive(
+        vec![
+            checkpoint(),
+            broken("length"),
+            fresh_call("repaired", r#"{"label":"after"}"#, false),
+            done(),
+        ],
+        Action::Normal,
+        true,
+    )
+    .await;
+    let caps = o
+        .requests
+        .iter()
+        .map(|r| r["max_tokens"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(caps, vec![8192, 8192, 16384, 8192]);
+    assert_eq!(o.effects, ["before", "after"]);
+    assert!(
+        o.events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+    );
+    assert!(!o.events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { .. } | AgentEvent::ModelInterrupted { .. }
+    )));
+}
+
+#[tokio::test]
+async fn conflicting_stream_id_or_name_cannot_execute_even_in_auto_mode() {
+    for conflict in [
+        json!({"index":0,"id":"changed","function":{"arguments":"\"label\":\"must not run\"}"}}),
+        json!({"index":0,"function":{"name":"other_tool","arguments":"\"label\":\"must not run\"}"}}),
+    ] {
+        let first = frame(json!([call(0, "original", "{")]), None);
+        let fault =
+            whole(first + &frame(json!([conflict]), Some("tool_calls")) + "data: [DONE]\n\n");
+        let o = run(
+            vec![
+                checkpoint(),
+                fault,
+                fresh_call("illegal-fresh", r#"{"label":"must not run"}"#, false),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(o.effects, ["before"]);
+        assert_eq!(o.requests.len(), 3);
+        assert!(o.requests[2].get("tools").is_none());
+        assert!(
+            o.events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ModelInterrupted { .. }))
+        );
+        assert!(
+            !o.events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+        );
+    }
 }

@@ -93,10 +93,17 @@ pub(crate) fn native_tool_preference(specs: &[ToolSpec]) -> String {
     if names.is_empty() {
         return String::new();
     }
-    format!(
-        "Quench native tool priority: the native tools in this request are {}. When appropriate and authorized, use the dedicated native tool before a duplicate external/MCP implementation or shell workaround (file operations, search, web lookup, skills, checklist, delegation, context management, browser/desktop, or explicitly configured remote workspace). Use run_command for legitimate commands, builds or test runners where no narrower native tool fits. Never force a tool call for a text-only answer, never bypass a refusal or scope restriction, and respect an explicitly requested external integration; activate_tools exposes deferred integrations when genuinely needed.",
+    let mut prompt = format!(
+        "Quench native tool priority: {}. When appropriate and authorized, prefer a dedicated native tool over duplicate external/MCP or shell workarounds. Use run_command for legitimate commands/builds/tests without a narrower native tool. Never force tools for text-only answers or bypass refusals/scope. Respect an explicitly requested external integration; use activate_tools to discover deferred tools when needed.",
         names.join(", ")
-    )
+    );
+    if names
+        .iter()
+        .any(|name| matches!(*name, "read_file" | "grep_search" | "glob"))
+    {
+        prompt.push_str(" For workspace exploration, batch a few independent read/search calls when possible; use focused patterns and ranges. Reuse relevant still-current results rather than re-reading or repeating searches. Reinspect after changes or uncertainty, and verify the requested behavior with targeted checks.");
+    }
+    prompt
 }
 
 pub(crate) fn native_interaction_tool(name: &str) -> bool {
@@ -427,6 +434,32 @@ mod tests {
         assert!(
             native_tool_preference(&specs).contains("explicitly requested external integration")
         );
+    }
+
+    #[test]
+    fn exploration_advice_respects_available_inventory_and_safety() {
+        let no_tools = native_tool_preference(&[fake_spec("mcp__example__read", "external")]);
+        assert!(no_tools.is_empty());
+        let optional_only = native_tool_preference(&[
+            fake_spec("remote_read_file", "authorized remote read"),
+            fake_spec("browser_read_page", "authorized browser read"),
+        ]);
+        assert!(!optional_only.contains("workspace exploration"));
+        assert!(optional_only.contains("explicitly requested external integration"));
+        assert!(
+            optional_only
+                .contains("Never force tools for text-only answers or bypass refusals/scope")
+        );
+        let local = native_tool_preference(&[
+            fake_spec("read_file", "read"),
+            fake_spec("grep_search", "search"),
+        ]);
+        assert!(local.contains("read_file, grep_search"));
+        assert!(!local.contains("glob"));
+        assert!(local.contains("batch a few independent read/search calls"));
+        assert!(local.contains("Reuse relevant still-current results"));
+        assert!(local.contains("Reinspect after changes or uncertainty"));
+        assert!(local.contains("targeted checks"));
     }
 
     #[test]

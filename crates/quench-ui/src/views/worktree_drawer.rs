@@ -325,6 +325,8 @@ pub struct WorktreePanelActions {
     pub browser_forward: Option<Handler>,
     /// Reload the current page.
     pub browser_reload: Option<Handler>,
+    /// A rejected address never reached native navigation: require correction.
+    pub browser_retry_blocked: bool,
     /// Open WebView2 DevTools inspector window.
     pub browser_open_devtools: Option<Handler>,
     /// Increase page zoom by 10%.
@@ -1520,6 +1522,8 @@ fn render_browser_tab(
 
     let address_go = address.clone();
     let address_copy = address.clone();
+    let retry_address = address.clone();
+    let retry = actions.clone();
 
     let copy_url_tip = match locale {
         Locale::ZhCn => "复制网址",
@@ -1850,7 +1854,75 @@ fn render_browser_tab(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .bg(tokens.canvas),
+                .bg(tokens.canvas)
+                .when_some(browser_error.map(str::to_owned), |viewport, error| {
+                    let title = match locale {
+                        Locale::ZhCn => "页面未能加载",
+                        Locale::ZhTw => "頁面未能載入",
+                        _ => "Page could not load",
+                    };
+                    let retry_label = match locale {
+                        Locale::ZhCn => "重试当前地址",
+                        Locale::ZhTw => "重試目前網址",
+                        _ => "Retry address",
+                    };
+                    viewport.child(
+                        div()
+                            .id("drawer-browser-error-body")
+                            .debug_selector(|| "browser-navigation-error".into())
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .items_center()
+                            .justify_center()
+                            .w_full()
+                            .h_full()
+                            .px(px(24.0))
+                            .overflow_hidden()
+                            .child(Icons::alert(24.0, tokens.status_error))
+                            .child(
+                                Label::new(title)
+                                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text_primary),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_secondary)
+                                    .whitespace_normal()
+                                    .child(error),
+                            )
+                            .child(
+                                Button::new("drawer-browser-retry-error")
+                                    .label(retry_label)
+                                    .small()
+                                    .ghost()
+                                    .tab_stop(true)
+                                    .disabled(
+                                        retry.browser_retry_blocked
+                                            || (retry.browser_reload.is_none()
+                                                && retry.browser_navigate.is_none()),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        if retry.browser_retry_blocked {
+                                            return;
+                                        }
+                                        if retry.browser_reload.is_some() {
+                                            call(&retry.browser_reload, window, cx);
+                                        } else if let Some(navigate) =
+                                            retry.browser_navigate.as_ref()
+                                        {
+                                            let address = retry_address.read(cx).value();
+                                            if !address.trim().is_empty() {
+                                                navigate(address.trim().to_owned(), window, cx);
+                                            }
+                                        }
+                                    }),
+                            ),
+                    )
+                }),
         )
 }
 

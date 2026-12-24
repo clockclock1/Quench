@@ -7566,9 +7566,15 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             _ => "Auto-expand running activity",
         },
         TextKey::DialogueRunningProcessHelp => match locale {
-            Locale::ZhCn => "助手工作时自动展开过程分组。关闭后仍可手动展开。",
-            Locale::ZhTw => "助手工作時自動展開過程群組。關閉後仍可手動展開。",
-            _ => "Open process groups as the assistant works. You can always expand them yourself.",
+            Locale::ZhCn => {
+                "自动展开当前活动的步骤摘要，已结束分组默认收起。手动展开或收起始终优先。"
+            }
+            Locale::ZhTw => {
+                "自動展開目前活動的步驟摘要，已結束群組預設收起。手動展開或收起始終優先。"
+            }
+            _ => {
+                "Expand current activity summaries and fold settled groups by default. Manual choices always take priority."
+            }
         },
         TextKey::DialogueToolDurations => match locale {
             Locale::ZhCn => "显示每次工具调用耗时",
@@ -7702,9 +7708,9 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             _ => "Reply text size",
         },
         TextKey::SettingsAutoCollapseThinking => match locale {
-            Locale::ZhCn => "自动折叠思考",
-            Locale::ZhTw => "自動摺疊思考",
-            _ => "Auto-collapse thinking",
+            Locale::ZhCn => "默认紧凑显示思考摘要",
+            Locale::ZhTw => "預設緊湊顯示思考摘要",
+            _ => "Compact thinking by default",
         },
         TextKey::SettingsContextUsage => match locale {
             Locale::ZhCn => "显示上下文用量",
@@ -8670,7 +8676,7 @@ pub fn fmt_retry_notice(
     attempt: u32,
     max_attempts: u32,
     delay_ms: u64,
-    _reason: &str,
+    reason: &str,
 ) -> String {
     let backoff = match locale {
         Locale::En => "backoff",
@@ -8683,10 +8689,47 @@ pub fn fmt_retry_notice(
         Locale::Fr => "délai",
         Locale::PtBr => "intervalo",
     };
-    format!(
-        "{} · {backoff} {delay_ms} ms",
-        fmt_retry_step(locale, attempt, max_attempts)
-    )
+    let mut label = fmt_retry_step(locale, attempt, max_attempts);
+    if delay_ms > 0 {
+        label.push_str(&format!(" · {backoff} {delay_ms} ms"));
+    }
+    // Never render arbitrary provider payloads during automatic recovery. The full terminal
+    // error remains available in the failure card; these are bounded local classifications.
+    let category = if reason.contains("higher output request") {
+        Some(match locale {
+            Locale::ZhCn => "截断恢复：尝试一次更高的已授权输出上限",
+            Locale::ZhTw => "截斷恢復：嘗試一次更高的已授權輸出上限",
+            _ => "Recovering truncation with one bounded higher output request",
+        })
+    } else if reason.contains("Output token limit") {
+        Some(match locale {
+            Locale::ZhCn => "输出截断，改用更小步骤",
+            Locale::ZhTw => "輸出截斷，改用更小步驟",
+            _ => "Output truncated; trying a smaller action",
+        })
+    } else if reason.contains("no tool was run")
+        || reason.contains("malformed tool batch")
+        || reason.contains("field not supported")
+    {
+        Some(match locale {
+            Locale::ZhCn => "工具参数校正，尚未执行此批工具",
+            Locale::ZhTw => "工具參數校正，尚未執行此批工具",
+            _ => "Correcting tool arguments; this batch has not run",
+        })
+    } else if reason.contains("visible prefix") {
+        Some(match locale {
+            Locale::ZhCn => "验证已显示内容的一致性",
+            Locale::ZhTw => "驗證已顯示內容的一致性",
+            _ => "Checking consistency with the visible response",
+        })
+    } else {
+        None
+    };
+    if let Some(category) = category {
+        label.push_str(" · ");
+        label.push_str(category);
+    }
+    label
 }
 
 /// Historical wording must not imply that an interrupted wait actually made a new request.

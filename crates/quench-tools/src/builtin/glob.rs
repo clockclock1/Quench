@@ -29,10 +29,7 @@ impl Tool for GlobTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "glob".to_string(),
-            description: "List workspace files matching a glob pattern. `**` spans any number of \
-                          directories, `*` and `?` match within one path segment; a pattern \
-                          without `/` is matched against file names at any depth. Respects \
-                          .gitignore and skips .git/target/node_modules."
+            description: "List workspace files by glob: `**` across directories, `*`/`?` within a segment; patterns without `/` match filenames at any depth. Respects .gitignore; skips .git/target/node_modules."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",

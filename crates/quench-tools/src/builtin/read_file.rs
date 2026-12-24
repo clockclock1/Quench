@@ -137,9 +137,7 @@ impl Tool for ReadFileTool {
         ToolSpec {
             name: "read_file".to_string(),
             description: format!(
-                "Read a text file from the workspace. Optional 1-based start_line/end_line \
-                 select a range. Output is capped at {MAX_LINES} lines / {MAX_BYTES} bytes and \
-                 an explicit `[truncated ...]` note is appended when the cap is hit."
+                "Read workspace text (optional 1-based start_line/end_line). Caps: {MAX_LINES} lines / {MAX_BYTES} bytes, an explicit `[truncated ...]` note marks truncation."
             ),
             parameters_schema: json!({
                 "type": "object",

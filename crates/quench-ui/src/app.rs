@@ -815,6 +815,8 @@ pub struct QuenchApp {
     sync_draft: bool,
     pending_voice_text: std::collections::HashMap<SessionId, String>,
     session_epoch: u64,
+    // Changes on any transcript reset (including a same-session rewind).
+    timeline_epoch: u64,
     switching: Option<SessionId>,
     session_preview_serial: u64,
     failed_session_previews: std::collections::HashSet<SessionId>,
@@ -1453,6 +1455,7 @@ impl QuenchApp {
             sync_draft: false,
             pending_voice_text: Default::default(),
             session_epoch: 0,
+            timeline_epoch: 0,
             switching: None,
             session_preview_serial: 0,
             failed_session_previews: Default::default(),
@@ -1625,6 +1628,14 @@ impl QuenchApp {
             &event,
             BridgeEvent::BrowserState { .. } | BridgeEvent::BrowserReveal
         );
+        let committed_tab = match &event {
+            BridgeEvent::BrowserState {
+                tab_id,
+                address: Some(_),
+                ..
+            } => Some(*tab_id),
+            _ => None,
+        };
         if let BridgeEvent::SessionDeleted { session_id } = &event {
             self.browser_input_drafts
                 .retain(|(id, _), _| id != session_id);
@@ -1967,8 +1978,11 @@ impl QuenchApp {
                     self.sync_scroller(effect, cx);
                     if replay {
                         if !images.is_empty() && !self.active_profile_accepts_images() {
-                            self.workbench.save_draft_text(&session_id, prompt);
-                            self.sync_draft = true;
+                            // Never overwrite a separate unsent composer draft after rewinding.
+                            if self.workbench.draft_text_for(&session_id).is_empty() {
+                                self.workbench.save_draft_text(&session_id, prompt);
+                                self.sync_draft = true;
+                            }
                             self.notify_error(TextKey::AttachImageUnsupported, cx);
                         } else {
                             let Some(command) = self
@@ -2430,6 +2444,30 @@ impl QuenchApp {
         if browser_nav {
             self.remember_browser();
         }
+        // Keep bridge metadata synchronized only with current owner/epoch committed receipts.
+        // This is not navigation and never forwards an unsafe live address for automatic restore.
+        if let Some(tab_id) = committed_tab
+            && let Some(owner) = self.workbench.active_session_id.clone()
+            && let Some(tab) = self
+                .workbench
+                .browser_tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+        {
+            let address = tab
+                .url
+                .as_deref()
+                .and_then(quench_core::browser_metadata::restorable_archive_address);
+            self.dispatch(
+                BridgeCommand::BrowserRememberTab {
+                    owner,
+                    epoch: self.workbench.browser_epoch,
+                    tab_id,
+                    address,
+                },
+                cx,
+            );
+        }
         if inspect_update && let Some(cmd) = self.workbench.inspect_update_cache() {
             self.dispatch(cmd, cx);
         }
@@ -2676,6 +2714,7 @@ impl QuenchApp {
         let wanted = blocks_len + usize::from(has_live);
         if effect.active_scroller_reset || self.scroller_session != self.workbench.active_session_id
         {
+            self.timeline_epoch = self.timeline_epoch.wrapping_add(1);
             self.scroller_session
                 .clone_from(&self.workbench.active_session_id);
             self.rendered_items = wanted;
@@ -2756,6 +2795,12 @@ impl QuenchApp {
         ) {
             self.initial_sessions_loaded = true;
         }
+        let continue_owner = match &command {
+            BridgeCommand::ContinueFailedTurn {
+                session_id, ticket, ..
+            } => Some((session_id.clone(), *ticket)),
+            _ => None,
+        };
         let retry_owner = match &command {
             BridgeCommand::RewindTurn {
                 session_id,
@@ -2771,6 +2816,14 @@ impl QuenchApp {
             _ => None,
         };
         let Some(bridge) = self.bridge.as_ref() else {
+            if let Some((session_id, ticket)) = continue_owner {
+                self.workbench
+                    .apply_bridge_event(BridgeEvent::ManualContinuationSettled {
+                        session_id,
+                        ticket,
+                        delivered: false,
+                    });
+            }
             if let Some((id, ticket)) = retry_owner {
                 self.manual_rerun
                     .finish(&id, Some(ticket), self.session_epoch);
@@ -2792,6 +2845,14 @@ impl QuenchApp {
             _ => None,
         };
         if let Err(error) = bridge.send(command) {
+            if let Some((session_id, ticket)) = continue_owner {
+                self.workbench
+                    .apply_bridge_event(BridgeEvent::ManualContinuationSettled {
+                        session_id,
+                        ticket,
+                        delivered: false,
+                    });
+            }
             if let Some((id, ticket)) = retry_owner {
                 self.manual_rerun
                     .finish(&id, Some(ticket), self.session_epoch);
@@ -2896,19 +2957,46 @@ impl QuenchApp {
         }
     }
 
-    fn continuable_failure(&self) -> Option<crate::state::ItemId> {
-        if self.manual_rerun.pending.is_some() || self.workbench.active_worker_parent().is_some() {
-            return None;
+    fn failure_controls(&self) -> crate::views::timeline::FailureControls {
+        use crate::views::timeline::{FailureAvailability as A, FailureControls as C};
+        if let Some(card) = self.workbench.active_continuation_card() {
+            return C {
+                target: Some(card),
+                availability: A::Continuing,
+            };
         }
-        self.workbench.active_session_id.as_ref()?;
-        self.bridge.as_ref()?;
-        if !self.pending_images.is_empty()
-            || !self.workbench.active_attachments().is_empty()
-            || !self.workbench.active_queued_prompts().is_empty()
+        let Some(state) = self.workbench.active_state() else {
+            return C::default();
+        };
+        let target = state.latest_failure();
+        let availability = if self.workbench.active_worker_parent().is_some() {
+            A::ReadOnly
+        } else if self.manual_rerun.pending.is_some() {
+            A::Rerunning
+        } else if self.bridge.is_none() || self.session_preview_pending() {
+            A::Unavailable
+        } else if self.workbench.execution_save_pending()
+            || self.composer_model_save.is_some()
+            || self.provider_save_pending.is_some()
         {
-            return None;
+            A::SavingSettings
+        } else if !self.workbench.active_queued_prompts().is_empty() {
+            A::Queued
+        } else if state.is_busy() || state.pending_approval.is_some() {
+            A::Waiting
+        } else if target.is_some_and(|card| state.failure_user_turn_index(card).is_none()) {
+            A::Unavailable
+        } else {
+            A::Ready
+        };
+        C {
+            target,
+            availability,
         }
-        self.workbench.active_state()?.continuable_failure()
+    }
+
+    fn continuable_failure(&self) -> Option<crate::state::ItemId> {
+        self.failure_controls().ready()
     }
 
     fn on_turn_failure(
@@ -2926,31 +3014,104 @@ impl QuenchApp {
             return;
         }
         if matches!(action, FailureAction::Retry) {
-            if self.continuable_failure() == Some(id)
-                && let Some(session_id) = self.workbench.active_session_id.clone()
-                && let Some(turn) = self
-                    .workbench
-                    .active_state()
-                    .and_then(|state| state.failure_user_turn_index(id))
-            {
-                let Some(ticket) =
-                    self.manual_rerun
-                        .begin(session_id.clone(), self.session_epoch, id)
-                else {
-                    return;
-                };
-                cx.notify();
-                self.dispatch(
-                    BridgeCommand::RewindTurn {
-                        retry_ticket: Some(ticket),
-                        session_id,
-                        turn,
-                        rollback_files: false,
-                        restore_draft: false,
-                    },
-                    cx,
-                );
+            if self.continuable_failure() != Some(id) {
+                return;
             }
+            let Some(session_id) = self.workbench.active_session_id.clone() else {
+                return;
+            };
+            let epoch = self.session_epoch;
+            let locale = self.workbench.locale;
+            let (title, detail, confirm) = match locale {
+                Locale::ZhCn => (
+                    "重新运行整轮？",
+                    "这将移除这一轮的对话记录并再次提交原请求，不会撤销已发生的文件修改或外部操作。工具可能重复执行。若要保留进度，请取消并选择「从此处继续」。",
+                    "重新运行",
+                ),
+                Locale::ZhTw => (
+                    "重新執行整輪？",
+                    "這會移除此輪的對話記錄並再次提交原請求，不會復原已發生的檔案變更或外部操作。工具可能重複執行。若要保留進度，請取消並選擇「從此處繼續」。",
+                    "重新執行",
+                ),
+                _ => (
+                    "Rerun the entire turn?",
+                    "This discards this turn's conversation records and submits the original request again. Existing file changes and external actions are not undone; tools may run again. To keep progress, cancel and choose Continue from here.",
+                    "Rerun",
+                ),
+            };
+            let answer = window.prompt(
+                gpui_kit::PromptLevel::Warning,
+                title,
+                Some(detail),
+                &[
+                    gpui_kit::PromptButton::cancel(t(locale, TextKey::PromptCancel)),
+                    gpui_kit::PromptButton::new(confirm),
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                if answer.await.ok() != Some(1) {
+                    return;
+                }
+                let _ = this.update_in(cx, |app, _, cx| {
+                    if app.session_epoch != epoch
+                        || app.workbench.active_session_id.as_ref() != Some(&session_id)
+                        || app.continuable_failure() != Some(id)
+                    {
+                        return;
+                    }
+                    let Some(turn) = app
+                        .workbench
+                        .active_state()
+                        .and_then(|state| state.failure_user_turn_index(id))
+                    else {
+                        return;
+                    };
+                    let has_images = app
+                        .workbench
+                        .active_state()
+                        .and_then(|state| {
+                            state
+                                .items
+                                .iter()
+                                .filter_map(|item| match item {
+                                    crate::state::TimelineItem::UserMessage { images, .. } => {
+                                        Some(!images.is_empty())
+                                    }
+                                    _ => None,
+                                })
+                                .nth(turn)
+                        })
+                        .unwrap_or(false);
+                    if has_images && !app.active_profile_accepts_images() {
+                        app.notify_error(TextKey::AttachImageUnsupported, cx);
+                        return;
+                    }
+                    let Some(expected_failure_turn) = app
+                        .workbench
+                        .active_state()
+                        .and_then(|state| state.failure_turn_id(id))
+                    else {
+                        return;
+                    };
+                    let Some(ticket) = app.manual_rerun.begin(session_id.clone(), epoch, id) else {
+                        return;
+                    };
+                    cx.notify();
+                    app.dispatch(
+                        BridgeCommand::RewindTurn {
+                            retry_ticket: Some(ticket),
+                            expected_failure_turn: Some(expected_failure_turn),
+                            session_id,
+                            turn,
+                            rollback_files: false,
+                            restore_draft: false,
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
             return;
         }
         if matches!(action, FailureAction::Continue) {
@@ -2984,16 +3145,12 @@ impl QuenchApp {
                         "Continue from the interruption, using existing tool results without repeating completed operations."
                     }
                 };
-                // This action sends a new fixed prompt, separate from the composer's unsent
-                // draft. Do not consume or clear text, attachments, or images from the composer.
-                if let Some(command) = self
-                    .workbench
-                    .submit_user_message_with_images(prompt, Vec::new())
-                {
+                // This explicit recovery command is not composer-originated. The bridge
+                // checks the exact failed turn, preserving all previous tool results and the draft.
+                if let Some(command) = self.workbench.begin_failure_continuation(id, prompt) {
                     self.workbench.close_all_composer_popovers();
-                    self.workbench.record_history(prompt);
                     self.dispatch(command, cx);
-                    self.sync_scroller(APPENDED, cx);
+                    cx.notify();
                 }
             }
             return;
@@ -3009,6 +3166,8 @@ impl QuenchApp {
 
     pub(crate) fn composer_submission_ready(&self) -> bool {
         self.workbench.active_worker_parent().is_none()
+            && self.manual_rerun.pending.is_none()
+            && self.workbench.active_continuation_card().is_none()
             && !self.composer_owner_pending
             && !self.sync_draft
             && self
@@ -4394,6 +4553,8 @@ impl QuenchApp {
 
     fn composer_controls_blocked(&self) -> bool {
         self.workbench.active_worker_parent().is_some()
+            || self.workbench.active_continuation_card().is_some()
+            || self.manual_rerun.pending.is_some()
             || self.workbench.active_meta().is_none()
             || self.workbench.execution_save_pending()
             || self
@@ -4404,6 +4565,8 @@ impl QuenchApp {
 
     fn composer_model_blocked(&self) -> bool {
         self.workbench.active_worker_parent().is_some()
+            || self.workbench.active_continuation_card().is_some()
+            || self.manual_rerun.pending.is_some()
             || self.session_preview_pending()
             || self.workbench.active_meta().is_none()
             || self.workbench.execution_save_pending()
@@ -7001,7 +7164,19 @@ impl QuenchApp {
 
     fn finish_window_placement(&mut self, window: &Window, cx: &App) {
         self.record_placement(window, cx);
-        // Joining the coalescing writer flushes the final move without waiting for its timer.
+        // Flush the current owner metadata even when identical to the last observation;
+        // a previous disk write may have failed. The writer validates local paths.
+        if let Some(t) = self.window_placement.as_ref()
+            && let Some(id) = self.workbench.active_session_id.clone()
+        {
+            let workspace = self
+                .workbench
+                .session_meta(&id)
+                .map(|meta| meta.workspace.clone());
+            t.browser_scoped(id, Some(self.workbench.browser_snapshot()), workspace);
+            t.viewed_session(self.workbench.active_session_id.clone());
+        }
+        // Joining the writer flushes the last browser/selection and geometry observations.
         drop(self.window_placement.take());
     }
 
@@ -7470,7 +7645,11 @@ impl QuenchApp {
             if self.workbench.browser_archive.set(&id, Some(snap.clone()))
                 && let Some(t) = self.window_placement.as_ref()
             {
-                t.browser(id, Some(snap));
+                let workspace = self
+                    .workbench
+                    .session_meta(&id)
+                    .map(|meta| meta.workspace.clone());
+                t.browser_scoped(id, Some(snap), workspace);
             }
         }
     }
@@ -7532,7 +7711,15 @@ impl QuenchApp {
                     .workbench
                     .browser_tabs
                     .iter()
-                    .map(|t| (t.id, t.url.clone(), t.zoom))
+                    .map(|t| {
+                        (
+                            t.id,
+                            t.url.as_deref().and_then(
+                                quench_core::browser_metadata::restorable_archive_address,
+                            ),
+                            t.zoom,
+                        )
+                    })
                     .collect(),
             },
             cx,
@@ -8541,9 +8728,13 @@ impl QuenchApp {
             self.browser_input_drafts.remove(&(sid.clone(), tab_id));
         }
         let fallback = match outcome {
-            crate::state::BrowserTabCloseOutcome::Closed { switched: true, .. }
-                if self.workbench.browser_panel_visible() =>
-            {
+            // The replacement ID is the same session's hidden blank backing
+            // tab. Closing the last visible page must not leave the bridge on
+            // its destroyed native tab, even when another dock tool is shown.
+            crate::state::BrowserTabCloseOutcome::ReplacedWithBlank { new_tab_id, .. } => {
+                Some(new_tab_id)
+            }
+            crate::state::BrowserTabCloseOutcome::Closed { switched: true, .. } => {
                 Some(self.workbench.active_browser_tab_id)
             }
             _ => None,
@@ -8561,7 +8752,14 @@ impl QuenchApp {
                 .active_dock_tab()
                 .is_some_and(|entry| matches!(entry, DockTab::Page(_)))
             {
-                // Closing the active WebView already selects the fallback natively.
+                // The fallback can be an archived tab with no native document yet.
+                self.dispatch(
+                    BridgeCommand::BrowserSelectTab {
+                        tab_id: self.workbench.active_browser_tab_id,
+                        parent: window_parent_hwnd(window),
+                    },
+                    cx,
+                );
                 self.sync_browser_address_for_active_tab(window, cx);
                 self.focus_drawer_content(WorkDrawerTab::Browser, window, cx);
             } else {
@@ -8582,7 +8780,13 @@ impl QuenchApp {
             1 if self.workbench.browser_can_go_forward => {
                 self.dispatch(BridgeCommand::BrowserGo { delta }, cx);
             }
-            0 if self.workbench.browser_host_hwnd != 0 => {
+            0 if !self.workbench.browser_retry_blocked()
+                && (self.workbench.browser_host_hwnd != 0
+                    || self
+                        .workbench
+                        .active_browser_tab()
+                        .is_some_and(|tab| tab.url.is_some())) =>
+            {
                 self.dispatch(BridgeCommand::BrowserReload, cx);
             }
             _ => {}
@@ -8762,7 +8966,10 @@ impl QuenchApp {
             && self.browser_host_visible == Some((hwnd, true));
         self.set_browser_mouse_passthrough(self.dragging_pane.is_some() || retiring, cx);
 
+        // A failed native document is not verified content. Hide only its
+        // active WebView so the dock can show a real error and explicit retry.
         let showing = (self.workbench.browser_panel_visible() || retiring)
+            && self.workbench.browser_error.is_none()
             && self.layout.right > 2. * crate::views::worktree_drawer::BROWSER_PANEL_SIDE
             && !self.workbench.permission_menu_open
             && !self.workbench.model_menu_open
@@ -12294,7 +12501,11 @@ impl QuenchApp {
                     app.browser_step(1, window, cx);
                 })
             }),
-            browser_reload: (self.workbench.browser_host_hwnd != 0).then(|| {
+            browser_retry_blocked: self.workbench.browser_retry_blocked(),
+            browser_reload: ((self.workbench.browser_host_hwnd != 0
+                || self.workbench.browser_current.is_some())
+                && !self.workbench.browser_retry_blocked())
+            .then(|| {
                 callback(weak.clone(), |app, window, cx| {
                     app.browser_step(0, window, cx);
                 })
@@ -13594,6 +13805,7 @@ impl Render for QuenchApp {
                             app.dispatch(
                                 BridgeCommand::RewindTurn {
                                     retry_ticket: None,
+                                    expected_failure_turn: None,
                                     session_id: target_session.clone(),
                                     turn: target_turn,
                                     rollback_files,
@@ -13954,7 +14166,10 @@ impl Render for QuenchApp {
             let inspect_sub_handle = weak.clone();
             let context_ratio = self.workbench.active_context_usage_ratio();
             let timeline_session = self.workbench.active_session_id.clone();
+            let card_session = timeline_session.clone();
             let failure_session = timeline_session.clone();
+            let timeline_epoch = self.timeline_epoch;
+            let click_items = items.clone();
             let (disclosures, process_search_reveal, turn_presentation, turn_started_at) = self
                 .workbench
                 .active_state()
@@ -14101,10 +14316,12 @@ impl Render for QuenchApp {
                 self.workbench
                     .active_state()
                     .map_or(quench_core::AgentState::Idle, |state| state.agent_state),
-                self.continuable_failure(),
+                self.failure_controls(),
                 move |id, action, window, cx| {
                     let _ = failure_handle.update(cx, |app, cx| {
-                        if app.workbench.active_session_id == failure_session {
+                        if app.workbench.active_session_id == failure_session
+                            && app.timeline_epoch == timeline_epoch
+                        {
                             app.on_turn_failure(id, action, window, cx);
                         }
                     });
@@ -14152,10 +14369,17 @@ impl Render for QuenchApp {
                 },
                 move |index: usize, _window: &mut Window, cx: &mut App| {
                     let _ = toggle_card_handle.update(cx, |app, cx| {
+                        if app.timeline_epoch != timeline_epoch
+                            || app.workbench.active_session_id != card_session
+                        {
+                            return;
+                        }
+                        let expected = click_items.get(index);
                         let key = app
                             .workbench
                             .active_state()
                             .and_then(|state| state.items.get(index))
+                            .filter(|current| expected.is_some_and(|old| old.id() == current.id()))
                             .and_then(timeline_toggle_key);
                         if let Some(key) = key {
                             app.toggle_timeline_item(index, key, cx);
@@ -14164,10 +14388,15 @@ impl Render for QuenchApp {
                 },
                 move |block, key: crate::state::ProcessDisclosure, open: bool, cx: &mut App| {
                     let _ = toggle_group_handle.update(cx, |app, cx| {
-                        if app.workbench.active_session_id != timeline_session {
+                        if app.workbench.active_session_id != timeline_session
+                            || app.timeline_epoch != timeline_epoch
+                        {
                             return;
                         }
                         if let Some(state) = app.workbench.active_state_mut() {
+                            if !state.disclosure_belongs_to_block(block, key) {
+                                return;
+                            }
                             state.set_process_disclosure(key, open);
                         }
                         let wanted = app
@@ -14225,7 +14454,7 @@ impl Render for QuenchApp {
                         app.open_in_editor(&path, line, cx);
                     });
                 },
-                self.session_epoch,
+                self.timeline_epoch,
                 &tokens,
                 &gpui_theme,
                 window,

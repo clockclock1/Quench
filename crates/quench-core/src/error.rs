@@ -49,6 +49,12 @@ pub enum LlmError {
     /// Not a generic transport retry: only the checkpoint-aware interactive driver may repair it.
     #[error("{0}; no tools from this response were run")]
     InvalidToolBatch(String),
+    /// The local decoder cannot identify one unambiguous complete call batch.
+    /// Never permit executable regeneration from this rejected identity.
+    #[error(
+        "Provider returned ambiguous tool call identities; no tools from this response were run"
+    )]
+    AmbiguousToolIdentity,
 
     /// Explicit provider stop; never a transient transport failure.
     #[error("Provider content filter stopped the response; no tools were run")]

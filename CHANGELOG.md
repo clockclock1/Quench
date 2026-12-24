@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-25
+
+### Added
+
+- Optional per-provider/model adaptive output recovery: set an explicit base and hard maximum, allow one bounded higher-output request after a safely recoverable explicit limit, and return to the base. Existing models keep their settings unless opted in.
+
+- Group intermediate reasoning and tool activity into stable stages. Keep current work and approvals visible, compact completed groups automatically, and prioritize explicit expand/collapse choices during streaming and conversation reloads.
+
+### Fixed
+
+- Recover safely from rejected tool argument schemas without forcing the model to reproduce an already visible text or reasoning prefix. Validate fresh proposals, preserve earlier results and enforce ordinary approval, cancellation and replay safeguards.
+- Make Continue from here a dedicated same-conversation recovery action. Preserve unsent drafts and attachments, avoid duplicate submissions, and require confirmation before re-running a whole turn that may repeat operations.
+- Reduce repeated ACP standing instructions and tool descriptions while retaining schemas, context recovery and permission rules. Encourage focused independent read/search batches and targeted re-verification.
+- Fix embedded-browser local file URL encoding and preserve query/fragment identity, including Unicode and special characters. Bind navigation completion and errors to the actual native navigation, keep stale events from replacing newer pages, recover a closed last-tab backing state, and display loading/error/retry feedback. Existing browser ownership and local-file authorization boundaries remain enforced.
+
+- In Full Auto, compatible public browser navigation does not require an extra independent-network-route confirmation. Other modes, explicit refusals, permission ceilings, and unsafe fallback restrictions remain enforced.
+
+
+- Preserve the embedded browser's per-conversation tabs, active page, zoom, and drawer layout across restarts. Restore only safe saved addresses, validate local HTML/SVG against the owning workspace, load inactive tabs on selection, and retry pending state writes rather than silently losing them.
+
+### 中文摘要
+
+- 新增按提供商与模型单独启用的安全输出升档：明确设置基础值和硬上限，仅在可安全恢复的明确截断后升档一次，再回落；未启用的现有模型配置不变。
+- 修复工具参数不符合声明后模型恢复被前缀比较阻断的问题。保留已有工作与工具结果，严格验证新提议，保持权限、取消及防重复执行约束。
+- 桌面端「从此处继续」使用同会话独立恢复操作，保留未发送草稿及附件，防止重复提交；重新运行整轮前提示可能重复操作并确认。
+- 精简 ACP 常驻说明及工具描述，保持工具参数结构、上下文恢复与权限规则，鼓励聚焦的独立读查批次和针对性复核。
+- 内置浏览器正确处理中文、空格及特殊字符的本地文件路径，保留查询/锚点；用实际导航状态显示加载、失败与重试，修复关闭最后一个标签后的恢复及旧导航事件覆盖问题。
+- 中间思考和工具按稳定阶段显示进度，结束后自动紧凑收起，用户手动开合优先；审批、未解决错误、附件、最终答复仍独立可见，并保持滚动位置与会话切换中的选择。
+
+- 全自动模式下，合法公开网页导航不再因为浏览器与读取器的网络线路独立而额外确认；询问/自动编辑模式、主动拒绝、禁止访问和不安全目标继续受原有约束。
+
+- 修复侧栏浏览器重启后标签丢失：按会话保存标签顺序、当前页、缩放及侧栏布局；校验安全网址和所属工作区的本地 HTML/SVG，非活动页按需加载，持久化失败自动重试。
+
 ## [0.19.1] - 2026-12-24
 
 ### Fixed

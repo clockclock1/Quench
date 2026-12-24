@@ -31,7 +31,7 @@ pub(crate) fn web_research_prompt(specs: &[ToolSpec]) -> String {
         text.push_str("\n- Verify key claims on official or primary public sources with web_fetch, using a URL returned by search, explicitly supplied by the user, or a known public official homepage (do not invent deep links). Report actual page contents, final URL and relevant caveats. If the reader reports an error, distinguish a transient failure, missing content, unsupported route, or security restriction; do not repeat a known impossible route or call it a successful read.");
     }
     if browser {
-        text.push_str("\n- The authorized inventory also includes browser_navigate and browser_read_page. If the public reader reports a route-unverified or unsupported-proxy compatibility error, you may request a separate one-shot approval to use the session-bound browser for the exact relevant public URL. The browser has its own network routing, which may differ from the reader; a general Auto permission is not a substitute for this review. Only proceed if the user approves and actually read the returned page. Do not try this path after a security restriction, proxy authentication/TLS failure, policy refusal, HTTP denial or access challenge. For a successfully read but render-dependent page, the ordinary approved browser may be suitable. Never switch to Direct, use shell/curl, a different proxy, another session, or private logged-in pages as a workaround. If the browser is denied, unavailable, or cannot return evidence, stop that path and explain the specific blocker.");
+        text.push_str("\n- The authorized inventory also includes browser_navigate and browser_read_page. If a public reader reports a route-unverified or unsupported-proxy compatibility error, the session-bound browser may open the exact relevant public URL. Its network route may differ from the reader. Only explicit Full Auto mode permits this compatible public navigation without a separate one-shot approval; in other modes wait for the separate approval. A per-tool grant or goal auto-approval alone is not a substitute for this review. Actually read the returned page. Do not try this path after a security restriction, proxy authentication/TLS failure, policy refusal, HTTP denial or access challenge. For a successfully read but render-dependent page, the ordinary approved browser may be suitable. Never switch to Direct, use shell/curl, a different proxy, another session, or private logged-in pages as a workaround. If the browser is denied, unavailable, or cannot return evidence, stop that path and explain the specific blocker.");
     } else {
         text.push_str("\n- The full native navigation-and-read browser path is not exposed in this request. Do not invent browser results or substitute shell, arbitrary HTTP clients, or a different network route to bypass a missing/blocked reader.");
     }
@@ -39,8 +39,9 @@ pub(crate) fn web_research_prompt(specs: &[ToolSpec]) -> String {
     text
 }
 
-/// In-turn fallback barrier. A public reader that could not establish safe proxy
-/// routing is not a grant to navigate using the browser's independent routing.
+/// In-turn fallback barrier. A compatible public reader failure is not itself
+/// permission to use the independent browser route; the runtime applies the
+/// user's Full Auto mode or one-shot review after this classification.
 /// A denied/non-compatible reader failure must never be silently retried as browser
 /// navigation to the same host. No URLs, paths, credentials or text are retained.
 #[derive(Default)]
@@ -120,7 +121,7 @@ impl WebFallbackGuard {
             && quench_tools::builtin::validate_url(url.as_str()).is_ok()
         {
             // The embedded/external browser is not the dedicated web client's
-            // explicit Direct/Custom route. Public navigation requires review.
+            // explicit Direct/Custom route. Classify public navigation for mode-based review.
             BrowserFallbackDecision::ReviewRoute
         } else {
             BrowserFallbackDecision::Ordinary
@@ -382,7 +383,9 @@ mod tests {
             spec("browser_read_page"),
         ]);
         assert!(
-            full.contains("separate one-shot approval") && full.contains("not a substitute for")
+            full.contains("separate one-shot approval")
+                && full.contains("Only explicit Full Auto mode")
+                && full.contains("not a substitute for")
         );
         assert!(WEB_DATA_RULE.contains("do not replace the requested current research"));
         assert!(web_research_prompt(&[spec("read_file")]).is_empty());

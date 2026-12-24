@@ -8,7 +8,7 @@
 //! honours the `AGENTS.md` topology — `quench-core` never depends on a GUI crate.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Scheme assumed when the user types a bare host such as `example.com`.
 pub const DEFAULT_BROWSER_SCHEME: &str = "https://";
@@ -141,6 +141,10 @@ pub fn normalize_browser_address(raw: &str) -> Result<String, BrowserAddressErro
     if let Some(file_url) = windows_drive_path_to_file_url(trimmed) {
         return Ok(file_url);
     }
+    // Do not reinterpret remote UNC/device paths as web hosts.
+    if trimmed.starts_with(r"\\") {
+        return Err(BrowserAddressError::UnsupportedScheme("file".into()));
+    }
 
     match scheme_of(trimmed) {
         Some(scheme) => {
@@ -167,12 +171,11 @@ pub fn path_to_file_url(path: &Path) -> Option<String> {
         return None;
     }
     let simplified = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-    if let Some(url) = windows_drive_path_to_file_url(simplified) {
-        return Some(url);
-    }
-    reqwest::Url::from_file_path(Path::new(simplified))
+    let result = reqwest::Url::from_file_path(Path::new(simplified))
         .ok()
         .map(String::from)
+        .or_else(|| windows_drive_path_to_file_url(simplified))?;
+    is_safe_local_file_url(&result).then_some(result)
 }
 
 /// Returns `true` when `address` is a well-formed local `file:///` (or `file://localhost/...`)
@@ -190,11 +193,189 @@ pub fn is_safe_local_file_url(address: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("file") || rest.is_empty() {
         return false;
     }
+    // Check the original authority/path before URL parser normalization.
+    // Four slashes or a UNC-style leading backslash must not be folded into
+    // a seemingly local single-slash path.
+    let raw_path = if rest.starts_with('/') {
+        rest
+    } else {
+        let Some((host, _)) = rest.split_once('/') else {
+            return false;
+        };
+        if !host.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        &rest[host.len()..]
+    };
+    if raw_path.starts_with("//") || raw_path.starts_with(r"/\") {
+        return false;
+    }
     let Ok(parsed) = reqwest::Url::parse(address) else {
         return false;
     };
     let local_host = matches!(parsed.host_str(), None | Some("") | Some("localhost"));
-    local_host && parsed.path().len() > 1
+    let path = parsed.path();
+    local_host && path.len() > 1 && !path.starts_with("//") && path_component_is_unambiguous(path)
+}
+
+// Reject ambiguous encoded separators and control bytes before a platform path
+// conversion. A literal percent in a real filename is encoded as %25 by
+// path_to_file_url; malformed escape sequences are not accepted as local URLs.
+fn path_component_is_unambiguous(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'%' {
+            let Some(hi) = bytes
+                .get(cursor + 1)
+                .and_then(|b| char::from(*b).to_digit(16))
+            else {
+                return false;
+            };
+            let Some(lo) = bytes
+                .get(cursor + 2)
+                .and_then(|b| char::from(*b).to_digit(16))
+            else {
+                return false;
+            };
+            let decoded = (hi * 16 + lo) as u8;
+            if decoded.is_ascii_control() || matches!(decoded, b'/' | b'\\') {
+                return false;
+            }
+            cursor += 3;
+        } else {
+            cursor += 1;
+        }
+    }
+    true
+}
+
+/// Resolve a syntactically local file URL to an existing canonical local file.
+/// This is a host-side existence/identity check, not a workspace permission:
+/// callers opening agent-supplied paths still must enforce WorkspaceRoot.
+pub fn existing_local_file_target(address: &str) -> Result<PathBuf, String> {
+    if !is_safe_local_file_url(address) {
+        return Err("Use a valid local file:/// address; remote file shares and malformed paths are not supported.".into());
+    }
+    let parsed =
+        reqwest::Url::parse(address).map_err(|_| "Invalid local file:/// address.".to_owned())?;
+    let path = parsed
+        .to_file_path()
+        .map_err(|()| "This file URI is not a local path on this computer.".to_owned())?;
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "The local file does not exist. Check its name or choose the file again.".to_owned()
+        } else {
+            format!("Could not access the local file: {}", e.kind())
+        }
+    })?;
+    if !canonical.is_file() || path_to_file_url(&canonical).is_none() {
+        return Err(
+            "The target must be an existing local file, not a directory or remote share.".into(),
+        );
+    }
+    Ok(canonical)
+}
+
+fn is_file_address(address: &str) -> bool {
+    address
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+}
+
+fn file_address_parts(address: &str) -> Result<(PathBuf, reqwest::Url), String> {
+    let path = existing_local_file_target(address)?;
+    let url = reqwest::Url::parse(address).map_err(|_| "Invalid local file address.".to_owned())?;
+    Ok((path, url))
+}
+
+/// Validates an explicit navigation target, preserving file query and fragment separately.
+pub fn prepare_browser_navigation(address: &str) -> Result<(String, Option<PathBuf>), String> {
+    let normalized = normalize_browser_address(address).map_err(|error| error.to_string())?;
+    if is_file_address(&normalized) {
+        let (path, original) = file_address_parts(&normalized)?;
+        let canonical = path_to_file_url(&path)
+            .ok_or_else(|| "Could not format the local file path.".to_owned())?;
+        let mut canonical = reqwest::Url::parse(&canonical)
+            .map_err(|_| "Invalid canonical local file address.".to_owned())?;
+        canonical.set_query(original.query());
+        canonical.set_fragment(original.fragment());
+        Ok((canonical.into(), Some(path)))
+    } else if normalized == "about:blank" {
+        Ok((normalized, None))
+    } else {
+        let parsed =
+            reqwest::Url::parse(&normalized).map_err(|_| "Invalid web address.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.has_host()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(
+                "Use a valid HTTP, HTTPS or local file:/// address without embedded credentials."
+                    .into(),
+            );
+        }
+        Ok((parsed.into(), None))
+    }
+}
+
+fn normalize_percent_hex(value: &str) -> String {
+    let mut chars = value.chars().peekable();
+    let mut result = String::new();
+    while let Some(ch) = chars.next() {
+        result.push(ch);
+        if ch == '%' {
+            for _ in 0..2 {
+                if let Some(next) = chars.peek().copied().filter(|c| c.is_ascii_hexdigit()) {
+                    result.push(next.to_ascii_uppercase());
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Matches equivalent native navigation addresses without treating a different file as the same.
+pub fn browser_addresses_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_file_address(a) && is_file_address(b) {
+        return file_address_parts(a)
+            .ok()
+            .zip(file_address_parts(b).ok())
+            .is_some_and(|((ap, au), (bp, bu))| {
+                ap == bp
+                    && au.query().map(normalize_percent_hex)
+                        == bu.query().map(normalize_percent_hex)
+                    && au.fragment().map(normalize_percent_hex)
+                        == bu.fragment().map(normalize_percent_hex)
+            });
+    }
+    reqwest::Url::parse(a)
+        .ok()
+        .zip(reqwest::Url::parse(b).ok())
+        .is_some_and(|(a, b)| {
+            normalize_percent_hex(a.as_str()) == normalize_percent_hex(b.as_str())
+        })
+}
+
+/// Checks same-document identity for a native SourceChanged receipt.
+pub fn browser_same_document_identity(a: &str, b: &str) -> bool {
+    if is_file_address(a) && is_file_address(b) {
+        return file_address_parts(a)
+            .ok()
+            .zip(file_address_parts(b).ok())
+            .is_some_and(|((a, _), (b, _))| a == b);
+    }
+    reqwest::Url::parse(a)
+        .ok()
+        .zip(reqwest::Url::parse(b).ok())
+        .is_some_and(|(a, b)| matches!(a.scheme(), "http" | "https") && a.origin() == b.origin())
 }
 
 fn normalize_local_file_url(raw: &str) -> Option<String> {
@@ -205,7 +386,15 @@ fn normalize_local_file_url(raw: &str) -> Option<String> {
     if !scheme.eq_ignore_ascii_case("file") || rest.is_empty() {
         return None;
     }
-    let normalized = format!("file://{}", rest.replace('\\', "/"));
+    let split = rest.find(['?', '#']).unwrap_or(rest.len());
+    let normalized = format!(
+        "file://{}{}",
+        rest[..split].replace('\\', "/"),
+        &rest[split..]
+    );
+    if !is_safe_local_file_url(&normalized) {
+        return None;
+    }
     let parsed = reqwest::Url::parse(&normalized).ok()?;
     let result = parsed.to_string();
     is_safe_local_file_url(&result).then_some(result)
@@ -221,8 +410,26 @@ fn windows_drive_path_to_file_url(path: &str) -> Option<String> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
     {
-        let slashed = path.replace('\\', "/");
-        let candidate = format!("file:///{slashed}");
+        // from_file_path is the native implementation; the explicit drive
+        // fallback is also used by platform-independent address tests. Treat
+        // raw filesystem bytes as PATH data, never as URL query/hash escapes.
+        if let Ok(url) = reqwest::Url::from_file_path(Path::new(path)) {
+            let result = url.to_string();
+            if is_safe_local_file_url(&result) {
+                return Some(result);
+            }
+        }
+        let mut candidate = format!("file:///{}:", char::from(bytes[0]));
+        use std::fmt::Write as _;
+        for byte in &bytes[2..] {
+            match *byte {
+                b'\\' | b'/' => candidate.push('/'),
+                b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') => {
+                    candidate.push(char::from(b))
+                }
+                b => write!(&mut candidate, "%{b:02X}").ok()?,
+            }
+        }
         let parsed = reqwest::Url::parse(&candidate).ok()?;
         let result = parsed.to_string();
         return is_safe_local_file_url(&result).then_some(result);
@@ -483,6 +690,54 @@ mod tests {
         ));
         assert!(!is_safe_local_file_url("file://remote-host/share/a.html"));
         assert!(!is_safe_local_file_url("file:C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn file_path_is_not_url_syntax_and_explicit_query_fragment_stay_separate() {
+        let path = r"D:\demo\中文 空格 100% #1.html";
+        let uri = normalize_browser_address(path).unwrap();
+        let parsed = reqwest::Url::parse(&uri).unwrap();
+        assert!(uri.contains("%25") && uri.contains("%23") && uri.contains("%20"));
+        assert!(parsed.query().is_none() && parsed.fragment().is_none());
+        assert_eq!(
+            normalize_browser_address("file:///D:/demo/%E4%B8%AD%20%25%23.html?mode=a%20b#part")
+                .unwrap(),
+            "file:///D:/demo/%E4%B8%AD%20%25%23.html?mode=a%20b#part"
+        );
+        for raw in [
+            "file://server/share/file.html",
+            "file:////server/share/file.html",
+            "file:///D:/demo/a%00.html",
+            "file:///D:/demo/a%2Fother.html",
+            "file:///D:/demo/a%5Cother.html",
+            "file:///D:/demo/a%bad%z.html",
+            r"\\server\share\file.html",
+            r"\\?\UNC\server\share\file.html",
+        ] {
+            assert!(
+                normalize_browser_address(raw).is_err(),
+                "unexpected local target: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_file_identity_round_trips_unicode_percent_hash_and_rejects_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("中文 空格 100% #1.html");
+        std::fs::write(&file, "<title>fixture</title>").unwrap();
+        let url = path_to_file_url(&file).unwrap();
+        assert_eq!(
+            existing_local_file_target(&format!("{url}?view=1#part")).unwrap(),
+            std::fs::canonicalize(&file).unwrap()
+        );
+        let missing = path_to_file_url(&dir.path().join("missing.html")).unwrap();
+        assert!(
+            existing_local_file_target(&missing)
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        assert!(existing_local_file_target(&path_to_file_url(dir.path()).unwrap()).is_err());
     }
 
     #[test]

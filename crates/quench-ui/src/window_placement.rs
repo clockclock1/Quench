@@ -36,6 +36,7 @@ enum Observation {
     Browser(
         quench_core::SessionId,
         Option<crate::browser_workspace::Snapshot>,
+        Option<PathBuf>,
     ),
     Selection(Option<quench_core::SessionId>),
 }
@@ -326,39 +327,71 @@ impl Tracker {
                 // for a resize debounce; FIFO delivery also flushes the last click on exit.
                 let mut browser = crate::browser_workspace::Archive::load(&root);
                 let mut pending: Option<Placement> = None;
+                let mut browser_dirty = false;
+                let mut browser_warned = false;
+                let mut selection_dirty: Option<Option<quench_core::SessionId>> = None;
+                let mut selection_warned = false;
                 loop {
-                    let msg = if pending.is_some() {
+                    let msg = if pending.is_some() || browser_dirty || selection_dirty.is_some() {
                         rx.recv_timeout(SETTLE)
                     } else {
                         rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
+                    let disconnected = matches!(&msg, Err(mpsc::RecvTimeoutError::Disconnected));
                     match msg {
                         Ok(Observation::Selection(id)) => {
-                            if let Err(error) = serde_json::to_vec(&id)
-                                .map_err(io::Error::from)
-                                .and_then(|bytes| replace_local(&root, SESSION_FILE, &bytes))
-                            {
-                                tracing::warn!(%error,"could not remember viewed session");
-                            }
+                            selection_dirty = Some(id);
                         }
-                        Ok(Observation::Browser(id, snap)) => {
-                            if browser.set(&id, snap)
-                                && let Err(error) = browser.save(&root)
-                            {
-                                tracing::warn!(%error,"could not save browser workspace");
+                        Ok(Observation::Browser(id, mut snap, workspace)) => {
+                            if let Some(snapshot) = snap.as_mut() {
+                                snapshot.validate_workspace(workspace.as_deref());
                             }
+                            // A failed atomic replacement must not turn an identical next
+                            // state into a no-op. Keep dirty through subsequent observations.
+                            browser_dirty |= browser.set(&id, snap);
                         }
                         Ok(Observation::Geometry(p)) => pending = Some(p),
-                        Err(e) => {
+                        Err(_) => {
                             if let Some(last) = pending.take()
                                 && let Err(error) = save(&root, &last)
                             {
                                 tracing::debug!(%error,"could not save main window placement");
                             }
-                            if e == mpsc::RecvTimeoutError::Disconnected {
-                                break;
+                        }
+                    }
+                    if browser_dirty {
+                        match browser.save(&root) {
+                            Ok(()) => {
+                                browser_dirty = false;
+                                browser_warned = false;
+                            }
+                            Err(error) => {
+                                if !browser_warned || disconnected {
+                                    tracing::warn!(%error,"could not save browser workspace");
+                                }
+                                browser_warned = true;
                             }
                         }
+                    }
+                    if let Some(id) = selection_dirty.as_ref() {
+                        match serde_json::to_vec(id)
+                            .map_err(io::Error::from)
+                            .and_then(|bytes| replace_local(&root, SESSION_FILE, &bytes))
+                        {
+                            Ok(()) => {
+                                selection_dirty = None;
+                                selection_warned = false;
+                            }
+                            Err(error) => {
+                                if !selection_warned || disconnected {
+                                    tracing::warn!(%error,"could not remember viewed session");
+                                }
+                                selection_warned = true;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
                     }
                 }
             })
@@ -375,8 +408,17 @@ impl Tracker {
         id: quench_core::SessionId,
         snap: Option<crate::browser_workspace::Snapshot>,
     ) {
+        self.browser_scoped(id, snap, None);
+    }
+
+    pub(crate) fn browser_scoped(
+        &self,
+        id: quench_core::SessionId,
+        snap: Option<crate::browser_workspace::Snapshot>,
+        workspace: Option<PathBuf>,
+    ) {
         if let Some(tx) = &self.sender {
-            let _ = tx.send(Observation::Browser(id, snap));
+            let _ = tx.send(Observation::Browser(id, snap, workspace));
         }
     }
 

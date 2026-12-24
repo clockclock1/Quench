@@ -59,6 +59,11 @@ pub const BROWSER_PANEL_SUPPORTED: bool = true;
 #[cfg(windows)]
 mod imp {
     use super::{BrowserHostEvent, BrowserReply};
+    use quench_core::browser::{
+        browser_addresses_match as addresses_match,
+        browser_same_document_identity as same_document_identity, existing_local_file_target,
+        prepare_browser_navigation as prepare_address,
+    };
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -90,7 +95,7 @@ mod imp {
     use wry::raw_window_handle::{
         HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     };
-    use wry::{NewWindowResponse, PageLoadEvent, Rect, Theme, WebContext, WebView, WebViewBuilder};
+    use wry::{NewWindowResponse, Rect, Theme, WebContext, WebView, WebViewBuilder};
 
     /// How long [`BrowserHost::spawn`] waits for WRY / WebView2 to initialise.
     const CONTROLLER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -146,7 +151,7 @@ mod imp {
             tab_id: Option<u64>,
             address: String,
         },
-        NavigateForAgent(String, BrowserReply),
+        NavigateForAgent(Option<u64>, String, BrowserReply),
         Go {
             tab_id: Option<u64>,
             delta: i32,
@@ -272,6 +277,14 @@ mod imp {
             self.hwnd.load(Ordering::Acquire)
         }
 
+        /// True while the owning native worker is alive, independent of an old
+        /// child HWND that may have been destroyed by closing a tab.
+        pub(crate) fn is_running(&self) -> bool {
+            self.worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+        }
+
         /// Opens (or activates) a live WebView tab with `tab_id`.
         pub fn open_tab(&self, tab_id: u64, initial_address: Option<String>, activate: bool) {
             let _ = self.commands.send(HostCommand::OpenTab {
@@ -302,10 +315,15 @@ mod imp {
             });
         }
 
-        pub(crate) fn navigate_for_agent(&self, address: String, reply: BrowserReply) {
-            if let Err(mpsc::SendError(HostCommand::NavigateForAgent(_, reply))) = self
+        pub(crate) fn navigate_for_agent(
+            &self,
+            tab_id: Option<u64>,
+            address: String,
+            reply: BrowserReply,
+        ) {
+            if let Err(mpsc::SendError(HostCommand::NavigateForAgent(_, _, reply))) = self
                 .commands
-                .send(HostCommand::NavigateForAgent(address, reply))
+                .send(HostCommand::NavigateForAgent(tab_id, address, reply))
             {
                 let _ = reply.send(Err("Embedded browser is not running.".into()));
             }
@@ -398,6 +416,7 @@ mod imp {
         automation_block: Rc<RefCell<Option<String>>>,
         history: SharedHistory,
         loading: Arc<std::sync::atomic::AtomicBool>,
+        verified: Arc<std::sync::atomic::AtomicBool>,
         popup_enabled: Arc<std::sync::atomic::AtomicBool>,
         parent: Option<HWND>,
         visible: bool,
@@ -542,9 +561,9 @@ mod imp {
             activate: bool,
         ) -> Result<(), String> {
             let emit_title = self.emit.clone();
-            let emit_load = self.emit.clone();
             let loading = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let page_loading = loading.clone();
+            let verified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let title_verified = verified.clone();
             let emit_popup = self.emit.clone();
             let popup_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let popup_visible = popup_enabled.clone();
@@ -558,18 +577,18 @@ mod imp {
                     size: Size::Physical(PhysicalSize::new(1, 1)),
                 })
                 .with_document_title_changed_handler(move |title| {
-                    emit_title(BrowserHostEvent::Title { tab_id, title });
-                })
-                .with_on_page_load_handler(move |event, _url| {
-                    page_loading.store(matches!(event, PageLoadEvent::Started), Ordering::Release);
-                    emit_load(BrowserHostEvent::Loading {
-                        tab_id,
-                        loading: matches!(event, PageLoadEvent::Started),
-                    });
+                    if title_verified.load(Ordering::Acquire) {
+                        emit_title(BrowserHostEvent::Title { tab_id, title });
+                    }
                 })
                 .with_new_window_req_handler(move |url, _features| {
-                    if popup_visible.load(Ordering::Acquire) && is_browser_address(&url) {
-                        emit_popup(BrowserHostEvent::NewTabRequested { url });
+                    if popup_visible.load(Ordering::Acquire) {
+                        // A page-authored popup is not explicit consent to
+                        // open a different local file. User address entry and
+                        // workspace preview remain the validated file routes.
+                        if is_browser_address(&url) && !is_file_address(&url) {
+                            emit_popup(BrowserHostEvent::NewTabRequested { url });
+                        }
                     }
                     NewWindowResponse::Deny
                 });
@@ -582,7 +601,9 @@ mod imp {
             let core_webview = webview.webview();
             let pending = Rc::new(RefCell::new(None));
             let history = Rc::new(RefCell::new(LinkHistory::default()));
-            let automation_block = Rc::new(RefCell::new(None));
+            let automation_block = Rc::new(RefCell::new(Some(
+                "No verified document is loaded in this tab.".into(),
+            )));
             bind_navigation_events(
                 tab_id,
                 &core_webview,
@@ -590,10 +611,13 @@ mod imp {
                 &pending,
                 &history,
                 &automation_block,
+                &loading,
+                &verified,
             )?;
 
             let mut slot = TabSlot {
                 loading,
+                verified,
                 popup_enabled,
                 id: tab_id,
                 webview,
@@ -635,13 +659,7 @@ mod imp {
                 .map(str::trim)
                 .filter(|u| !u.is_empty() && *u != "about:blank");
             if let Some(url) = target_url {
-                if let Err(error) = unsafe { slot.core_webview.Navigate(&HSTRING::from(url)) } {
-                    fail_navigation(
-                        tab_id,
-                        &self.emit,
-                        format!("Could not open the embedded browser address: {error}"),
-                    );
-                }
+                start_explicit_navigation(&mut slot, url.to_owned(), None, &self.emit);
             } else {
                 report_state(
                     tab_id,
@@ -729,18 +747,7 @@ mod imp {
             }
             let emit = self.emit.clone();
             if let Some(slot) = self.tabs.iter_mut().find(|t| t.id == target) {
-                slot.history.borrow_mut().invalidate();
-                end_agent_navigation(
-                    &slot.pending,
-                    "Navigation was superseded from the address bar.",
-                );
-                if let Err(error) = unsafe { slot.core_webview.Navigate(&HSTRING::from(address)) } {
-                    fail_navigation(
-                        target,
-                        &emit,
-                        format!("Could not open the embedded browser address: {error}"),
-                    );
-                }
+                start_explicit_navigation(slot, address, None, &emit);
             }
         }
 
@@ -832,6 +839,16 @@ mod imp {
     // same-origin link; never enable arbitrary page-authored history.
     #[derive(Default)]
     struct LinkHistory {
+        // Requested/native Source is not a committed document. A failed or
+        // superseded navigation never becomes a verified address.
+        committed_address: Option<String>,
+        navigation_id: Option<u64>,
+        navigation_address: Option<String>,
+        requested_address: Option<String>,
+        previous_document_verified: bool,
+        retry_address: Option<String>,
+        failure: Option<String>,
+        approved_local_files: Vec<PathBuf>,
         serial: u64,
         intent: Option<LinkIntent>,
         edge: Option<LinkEdge>,
@@ -1147,7 +1164,7 @@ mod imp {
             let _ = webview.CanGoBack(&mut back);
             let _ = webview.CanGoForward(&mut forward);
         }
-        let address = source(webview);
+        let address = history.committed_address.clone();
         let edge = history.edge.as_ref();
         emit(BrowserHostEvent::State {
             tab_id,
@@ -1157,6 +1174,110 @@ mod imp {
                 || edge.is_some_and(|edge| address.as_ref() == Some(&edge.pair.from)),
             address,
         });
+    }
+
+    fn is_file_address(address: &str) -> bool {
+        address
+            .split_once(':')
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+    }
+
+    fn loading_state(
+        tab_id: u64,
+        loading: &std::sync::atomic::AtomicBool,
+        emit: &EventSink,
+        value: bool,
+    ) {
+        loading.store(value, Ordering::Release);
+        emit(BrowserHostEvent::Loading {
+            tab_id,
+            loading: value,
+        });
+    }
+
+    fn report_title(tab_id: u64, sender: &ICoreWebView2, emit: &EventSink) {
+        let mut raw = PWSTR::null();
+        if unsafe { sender.DocumentTitle(&mut raw) }.is_ok() {
+            emit(BrowserHostEvent::Title {
+                tab_id,
+                title: take_pwstr(raw),
+            });
+        }
+    }
+
+    fn start_explicit_navigation(
+        slot: &mut TabSlot,
+        address: String,
+        reply: Option<BrowserReply>,
+        emit: &EventSink,
+    ) {
+        end_agent_navigation(
+            &slot.pending,
+            "Navigation was superseded by a newer request.",
+        );
+        {
+            let mut history = slot.history.borrow_mut();
+            history.invalidate();
+            history.navigation_id = None;
+            history.navigation_address = None;
+            history.requested_address = None;
+            history.previous_document_verified = slot.verified.load(Ordering::Acquire);
+            history.retry_address = Some(address.clone());
+            history.failure = None;
+        }
+        slot.verified.store(false, Ordering::Release);
+        *slot.automation_block.borrow_mut() =
+            Some("Navigation is still in progress; do not inspect the preceding document.".into());
+        loading_state(slot.id, &slot.loading, emit, true);
+        let (address, local) = match prepare_address(&address) {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(message.clone()));
+                }
+                let mut history = slot.history.borrow_mut();
+                history.failure = Some(message.clone());
+                history.previous_document_verified = false;
+                drop(history);
+                *slot.automation_block.borrow_mut() = Some(message.clone());
+                loading_state(slot.id, &slot.loading, emit, false);
+                fail_navigation(slot.id, emit, message);
+                return;
+            }
+        };
+        {
+            let mut history = slot.history.borrow_mut();
+            history.requested_address = Some(address.clone());
+            history.retry_address = Some(address.clone());
+            if let Some(local) = local
+                && !history.approved_local_files.contains(&local)
+            {
+                // Bounded exact prior selections; not a directory grant.
+                if history.approved_local_files.len() >= 32 {
+                    history.approved_local_files.remove(0);
+                }
+                history.approved_local_files.push(local);
+            }
+        }
+        if let Some(reply) = reply {
+            *slot.pending.borrow_mut() = Some(AgentNavigation {
+                id: None,
+                requested_address: address.clone(),
+                reply,
+            });
+        }
+        if let Err(error) = unsafe { slot.core_webview.Navigate(&HSTRING::from(address)) } {
+            let message = format!("Could not open the embedded browser address: {error}");
+            let mut history = slot.history.borrow_mut();
+            history.requested_address = None;
+            history.previous_document_verified = false;
+            history.failure = Some(message.clone());
+            drop(history);
+            *slot.automation_block.borrow_mut() = Some(message.clone());
+            end_agent_navigation(&slot.pending, &message);
+            loading_state(slot.id, &slot.loading, emit, false);
+            fail_navigation(slot.id, emit, message);
+        }
     }
 
     fn fail_navigation(tab_id: u64, emit: &EventSink, message: String) {
@@ -1209,6 +1330,8 @@ mod imp {
     }
 
     /// Install events on this STA; handlers never move a COM interface off the host thread.
+    // Each delegate owns the same tab-local state, never a COM reference cycle.
+    #[allow(clippy::too_many_arguments)]
     fn bind_navigation_events(
         tab_id: u64,
         webview: &ICoreWebView2,
@@ -1216,18 +1339,19 @@ mod imp {
         pending: &PendingNavigation,
         history: &SharedHistory,
         automation_block: &Rc<RefCell<Option<String>>>,
+        loading: &Arc<std::sync::atomic::AtomicBool>,
+        verified: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), String> {
-        let completion_block = automation_block.clone();
-        let start_block = automation_block.clone();
-        let latest = Rc::new(std::cell::Cell::new(None::<u64>));
-        let start_latest = latest.clone();
-        let start_pending = pending.clone();
-        let start_emit = emit.clone();
-        let start_history = history.clone();
+        let (start_block, start_pending, start_emit, start_history, start_loading, start_verified) = (
+            automation_block.clone(),
+            pending.clone(),
+            emit.clone(),
+            history.clone(),
+            loading.clone(),
+            verified.clone(),
+        );
         let start = NavigationStartingEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else {
-                return Ok(());
-            };
+            let Some(args) = args else { return Ok(()) };
             let mut id = 0;
             let mut uri = PWSTR::null();
             let mut redirected = BOOL(0);
@@ -1237,23 +1361,72 @@ mod imp {
                 args.Uri(&mut uri)?;
             }
             let uri = take_pwstr(uri);
-            if redirected.as_bool() && start_latest.get().is_some_and(|active| active != id) {
-                // An old redirect cannot regain ownership of a newer document.
+            let state = start_history.borrow();
+            // After an explicit new command, a delayed start or redirect from
+            // the previous document must not claim the new navigation.
+            if (redirected.as_bool() && state.navigation_id != Some(id))
+                || state
+                    .requested_address
+                    .as_ref()
+                    .is_some_and(|target| !addresses_match(target, &uri))
+            {
                 unsafe {
                     args.SetCancel(true)?;
                 }
                 return Ok(());
             }
+            let allowed = if is_file_address(&uri) {
+                existing_local_file_target(&uri).and_then(|path| {
+                    if state.approved_local_files.contains(&path) {Ok(())}
+                    else {Err("Local file navigation requires an explicitly selected or workspace-validated file. Open this file directly to continue.".into())}
+                })
+            } else if is_browser_address(&uri) {
+                Ok(())
+            } else {
+                Err(
+                    "The embedded browser only opens HTTP, HTTPS, and local file:/// pages."
+                        .to_owned(),
+                )
+            };
+            drop(state);
+            if let Err(message) = allowed {
+                unsafe {
+                    args.SetCancel(true)?;
+                }
+                let mut state = start_history.borrow_mut();
+                state.navigation_id = None;
+                state.navigation_address = None;
+                state.requested_address = None;
+                state.previous_document_verified = false;
+                state.failure = Some(message.clone());
+                drop(state);
+                start_verified.store(false, Ordering::Release);
+                *start_block.borrow_mut() = Some(message.clone());
+                loading_state(tab_id, &start_loading, &start_emit, false);
+                end_agent_navigation(&start_pending, &message);
+                fail_navigation(tab_id, &start_emit, message);
+                return Ok(());
+            }
+            {
+                let mut state = start_history.borrow_mut();
+                state.navigation_id = Some(id);
+                state.navigation_address = Some(uri.clone());
+                state.previous_document_verified |= start_verified.load(Ordering::Acquire);
+                state.requested_address = None;
+                state.failure = None;
+                state.starting(id, &uri);
+            }
+            start_verified.store(false, Ordering::Release);
             *start_block.borrow_mut() = Some(
                 "Navigation is still in progress; do not inspect the preceding document.".into(),
             );
-            start_latest.set(Some(id));
-            start_history.borrow_mut().starting(id, &uri);
+            loading_state(tab_id, &start_loading, &start_emit, true);
             let mut pending = start_pending.borrow_mut();
             if let Some(request) = pending.as_mut() {
                 match request.id {
-                    None if request.requested_address == uri => request.id = Some(id),
-                    // Ignore a delayed start from about:blank or an earlier page.
+                    None if addresses_match(&request.requested_address, &uri) => {
+                        request.id = Some(id)
+                    }
                     None => {}
                     Some(current) if current != id => {
                         if let Some(request) = pending.take() {
@@ -1263,23 +1436,23 @@ mod imp {
                     _ => {}
                 }
             }
-            if !is_browser_address(&uri) {
-                unsafe {
-                    args.SetCancel(true)?;
-                }
-                let message =
-                    "The embedded browser only opens HTTP, HTTPS, and local file:/// pages."
-                        .to_owned();
-                if let Some(request) = pending.take() {
-                    let _ = request.reply.send(Err(message.clone()));
-                }
-                fail_navigation(tab_id, &start_emit, message);
-            }
             Ok(())
         }));
-        let completion_pending = pending.clone();
-        let completion_emit = emit.clone();
-        let completion_history = history.clone();
+        let (
+            completion_pending,
+            completion_emit,
+            completion_history,
+            completion_block,
+            completion_loading,
+            completion_verified,
+        ) = (
+            pending.clone(),
+            emit.clone(),
+            history.clone(),
+            automation_block.clone(),
+            loading.clone(),
+            verified.clone(),
+        );
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (Some(sender), Some(args)) = (sender, args) else {
                 return Ok(());
@@ -1292,9 +1465,7 @@ mod imp {
                 args.IsSuccess(&mut success)?;
                 let _ = args.WebErrorStatus(&mut error_status);
             }
-            // Completion callbacks for overlapping navigations can arrive out of order.
-            // Reading Source now would attach the new document's URL to the old failure.
-            if latest.get() != Some(id) {
+            if completion_history.borrow().navigation_id != Some(id) {
                 return Ok(());
             }
             let http_status = args
@@ -1306,11 +1477,30 @@ mod imp {
                         .ok()
                         .map(|_| status)
                 })
-                .filter(|status| *status > 0);
+                .filter(|s| *s > 0);
             let current = source(&sender);
-            let message = navigation_failure(success.as_bool(), http_status, error_status.0);
+            let message = navigation_failure(success.as_bool(), http_status, error_status.0)
+                .or_else(|| {
+                    current.is_none().then(|| {
+                        "WebView2 did not report a supported completed document.".to_owned()
+                    })
+                });
             let succeeded = message.is_none();
             *completion_block.borrow_mut() = message.clone();
+            {
+                let mut state = completion_history.borrow_mut();
+                state.navigation_id = None;
+                state.navigation_address = None;
+                state.requested_address = None;
+                state.previous_document_verified = succeeded;
+                state.failure = message.clone();
+                if succeeded {
+                    state.committed_address = current.clone();
+                    state.retry_address = None;
+                }
+            }
+            completion_verified.store(succeeded, Ordering::Release);
+            loading_state(tab_id, &completion_loading, &completion_emit, false);
             finish_history(
                 tab_id,
                 &sender,
@@ -1321,89 +1511,115 @@ mod imp {
                 succeeded,
             );
             let mut pending = completion_pending.borrow_mut();
-            if pending
-                .as_ref()
-                .is_some_and(|request| request.id == Some(id))
+            if pending.as_ref().is_some_and(|r| r.id == Some(id))
                 && let Some(request) = pending.take()
             {
                 let response = match &message {
                     Some(error) => Err(error.clone()),
-                    None => {
-                        Ok(json!({"url": current, "navigationId": id, "httpStatus": http_status}))
-                    }
+                    None => Ok(json!({"url":current,"navigationId":id,"httpStatus":http_status})),
                 };
                 let _ = request.reply.send(response);
             }
             drop(pending);
-            if latest.get() == Some(id) {
-                if let Some(message) = message {
-                    if error_status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
-                        report_state(
-                            tab_id,
-                            &sender,
-                            &completion_emit,
-                            &completion_history.borrow(),
-                        );
-                        fail_navigation(tab_id, &completion_emit, message);
-                    }
-                } else {
-                    report_state(
-                        tab_id,
-                        &sender,
-                        &completion_emit,
-                        &completion_history.borrow(),
-                    );
-                }
+            if let Some(message) = message {
+                // Only the latest ID reaches here; a cancelled one is an actual
+                // failed current request, not a stale earlier completion.
+                fail_navigation(tab_id, &completion_emit, message);
+            } else {
+                report_state(
+                    tab_id,
+                    &sender,
+                    &completion_emit,
+                    &completion_history.borrow(),
+                );
+                report_title(tab_id, &sender, &completion_emit);
             }
             Ok(())
         }));
-        let source_emit = emit.clone();
-        let source_pending = pending.clone();
-        let source_history = history.clone();
+        let (
+            source_emit,
+            source_pending,
+            source_history,
+            source_block,
+            source_loading,
+            source_verified,
+        ) = (
+            emit.clone(),
+            pending.clone(),
+            history.clone(),
+            automation_block.clone(),
+            loading.clone(),
+            verified.clone(),
+        );
         let source_changed = SourceChangedEventHandler::create(Box::new(move |sender, args| {
-            if let Some(sender) = sender {
-                let address = source(&sender);
-                let mut history = source_history.borrow_mut();
-                if history.edge.as_ref().is_some_and(|edge| {
-                    address.as_ref() != Some(&edge.pair.from)
-                        && address.as_ref() != Some(&edge.pair.to)
-                }) {
-                    history.invalidate();
+            let Some(sender) = sender else { return Ok(()) };
+            let mut new_document = BOOL(1);
+            if let Some(args) = args {
+                unsafe {
+                    args.IsNewDocument(&mut new_document)?;
                 }
-                report_state(tab_id, &sender, &source_emit, &history);
-                drop(history);
-                // Fragment changes need not have main-frame NavigationCompleted.
-                let mut new_document = BOOL(1);
-                if let Some(args) = args {
-                    unsafe {
-                        args.IsNewDocument(&mut new_document)?;
-                    }
-                }
-                if !new_document.as_bool()
-                    && let Some(address) = source(&sender)
-                {
-                    let mut pending = source_pending.borrow_mut();
-                    if pending
-                        .as_ref()
-                        .is_some_and(|request| request.requested_address == address)
-                        && let Some(request) = pending.take()
-                    {
-                        let _ = request.reply.send(Ok(json!({"url": address})));
-                    }
-                }
+            }
+            // SourceChanged for a new main-frame document is not a commit.
+            // Same-document fragments/history preserve the verified document.
+            if new_document.as_bool() {
+                return Ok(());
+            }
+            let Some(address) = source(&sender) else {
+                return Ok(());
+            };
+            let mut state = source_history.borrow_mut();
+            let allowed = state.failure.is_none()
+                && state
+                    .committed_address
+                    .as_deref()
+                    .is_some_and(|prior| same_document_identity(prior, &address))
+                && state
+                    .requested_address
+                    .as_ref()
+                    .or(state.navigation_address.as_ref())
+                    .is_none_or(|target| addresses_match(target, &address))
+                && (source_verified.load(Ordering::Acquire) || state.previous_document_verified);
+            if !allowed {
+                return Ok(());
+            }
+            state.committed_address = Some(address.clone());
+            state.requested_address = None;
+            state.navigation_id = None;
+            state.navigation_address = None;
+            state.previous_document_verified = true;
+            state.retry_address = None;
+            if state
+                .edge
+                .as_ref()
+                .is_some_and(|edge| address != edge.pair.from && address != edge.pair.to)
+            {
+                state.invalidate();
+            }
+            source_verified.store(true, Ordering::Release);
+            *source_block.borrow_mut() = None;
+            loading_state(tab_id, &source_loading, &source_emit, false);
+            report_state(tab_id, &sender, &source_emit, &state);
+            drop(state);
+            let mut pending = source_pending.borrow_mut();
+            if pending
+                .as_ref()
+                .is_some_and(|r| addresses_match(&r.requested_address, &address))
+                && let Some(request) = pending.take()
+            {
+                let _ = request.reply.send(Ok(json!({"url":address})));
             }
             Ok(())
         }));
-        let history_emit = emit.clone();
-        let change_history = history.clone();
+        let (history_emit, change_history, history_verified) =
+            (emit.clone(), history.clone(), verified.clone());
         let history_changed = HistoryChangedEventHandler::create(Box::new(move |sender, _| {
-            if let Some(sender) = sender {
+            if let Some(sender) = sender
+                && history_verified.load(Ordering::Acquire)
+            {
                 report_state(tab_id, &sender, &history_emit, &change_history.borrow());
             }
             Ok(())
         }));
-        // WebView2 owns these event delegates until the controller closes. They only
-        // capture plain state, so dropping the controller cannot leave a COM cycle.
         let mut token = 0;
         unsafe {
             webview
@@ -1571,30 +1787,24 @@ mod imp {
                 Ok(HostCommand::Navigate { tab_id, address }) => {
                     host.navigate(tab_id, address);
                 }
-                Ok(HostCommand::NavigateForAgent(address, reply)) => {
+                Ok(HostCommand::NavigateForAgent(tab_id, address, reply)) => {
                     if reply.is_closed() {
                         continue;
                     }
-                    let active_id = host.active_tab;
-                    if let Some(slot) = host.tab_mut(None) {
-                        slot.history.borrow_mut().invalidate();
-                        end_agent_navigation(
-                            &slot.pending,
-                            "Navigation was superseded by a newer request.",
-                        );
-                        *slot.pending.borrow_mut() = Some(AgentNavigation {
-                            id: None,
-                            requested_address: address.clone(),
-                            reply,
-                        });
-                        if let Err(error) =
-                            unsafe { slot.core_webview.Navigate(&HSTRING::from(address)) }
-                        {
-                            let message =
-                                format!("Could not open the embedded browser address: {error}");
-                            end_agent_navigation(&slot.pending, &message);
-                            fail_navigation(active_id, &emit, message);
+                    // Only explicit navigation may materialize its exact
+                    // same-owner tab. Reads/clicks never redirect to a new tab.
+                    let active_id = tab_id.unwrap_or(host.active_tab);
+                    if tab_id.is_some() && !host.tabs.iter().any(|t| t.id == active_id) {
+                        if let Err(message) = host.create_tab_slot(active_id, None, true) {
+                            fail_navigation(active_id, &emit, message.clone());
+                            let _ = reply.send(Err(message));
+                            continue;
                         }
+                    } else if tab_id.is_some() && host.active_tab != active_id {
+                        host.select_tab(active_id);
+                    }
+                    if let Some(slot) = host.tab_mut(Some(active_id)) {
+                        start_explicit_navigation(slot, address, Some(reply), &emit);
                     } else {
                         let _ = reply.send(Err("No active browser tab is open.".into()));
                     }
@@ -1672,12 +1882,23 @@ mod imp {
                 }
                 Ok(HostCommand::Reload { tab_id }) => {
                     if let Some(slot) = host.tab_mut(tab_id) {
-                        slot.history.borrow_mut().invalidate();
-                        end_agent_navigation(
-                            &slot.pending,
-                            "Navigation was superseded by a reload.",
-                        );
-                        let _ = slot.webview.reload();
+                        let retry = slot.history.borrow().retry_address.clone();
+                        if let Some(address) = retry {
+                            start_explicit_navigation(slot, address, None, &emit);
+                        } else {
+                            slot.history.borrow_mut().invalidate();
+                            end_agent_navigation(
+                                &slot.pending,
+                                "Navigation was superseded by a reload.",
+                            );
+                            if let Err(error) = slot.webview.reload() {
+                                fail_navigation(
+                                    slot.id,
+                                    &emit,
+                                    format!("Could not reload the embedded page: {error}"),
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(HostCommand::SetBounds(mut bounds)) => {
@@ -1699,17 +1920,16 @@ mod imp {
                 Ok(HostCommand::ReplayState) => {
                     for tab in &host.tabs {
                         report_state(tab.id, &tab.core_webview, &host.emit, &tab.history.borrow());
-                        let mut raw = PWSTR::null();
-                        if unsafe { tab.core_webview.DocumentTitle(&mut raw) }.is_ok() {
-                            (host.emit)(BrowserHostEvent::Title {
-                                tab_id: tab.id,
-                                title: take_pwstr(raw),
-                            });
+                        if tab.verified.load(Ordering::Acquire) {
+                            report_title(tab.id, &tab.core_webview, &host.emit);
                         }
                         (host.emit)(BrowserHostEvent::Loading {
                             tab_id: tab.id,
                             loading: tab.loading.load(Ordering::Acquire),
                         });
+                        if let Some(message) = tab.history.borrow().failure.as_ref() {
+                            fail_navigation(tab.id, &host.emit, message.clone());
+                        }
                     }
                 }
                 Ok(HostCommand::Park(done)) => {
@@ -1919,6 +2139,170 @@ mod imp {
             assert!(navigation_failure(true, None, 0).is_none());
         }
 
+        async fn wait_committed(
+            events: &mut mpsc::UnboundedReceiver<BrowserHostEvent>,
+            tab: u64,
+            expected: &str,
+        ) {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match events.recv().await.expect("browser fixture host alive") {
+                        BrowserHostEvent::State {
+                            tab_id,
+                            address: Some(url),
+                            ..
+                        } if tab_id == tab && addresses_match(&url, expected) => return,
+                        BrowserHostEvent::NavigationFailed { tab_id, message } if tab_id == tab => {
+                            panic!("{message}")
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("committed local fixture");
+        }
+
+        #[tokio::test]
+        #[ignore = "requires installed Windows WebView2 runtime"]
+        async fn hidden_webview_unicode_file_commit_failure_retry_and_last_tab_recovery() {
+            // Native host, own disposable profile and synthetic local files only.
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("中文 简历.html");
+            let second = dir.path().join("中文 100% #1.html");
+            let missing = dir.path().join("尚不存在.html");
+            let third = dir.path().join("not-approved.html");
+            std::fs::write(&first,"<!doctype html><meta charset=utf-8><title>UTF8 fixture</title><p id='marker'>first</p><a id='part'>part</a>").unwrap();
+            std::fs::write(&second,"<!doctype html><meta charset=utf-8><title>percent hash</title><p id='marker'>second</p>").unwrap();
+            std::fs::write(&third, "<title>unapproved</title>").unwrap();
+            let first = quench_core::browser::path_to_file_url(&first).unwrap();
+            let second = quench_core::browser::path_to_file_url(&second).unwrap();
+            let missing_url = quench_core::browser::path_to_file_url(&missing).unwrap();
+            let third = quench_core::browser::path_to_file_url(&third).unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let host = BrowserHost::spawn_with_profile(
+                7,
+                "about:blank",
+                dir.path().join("wv"),
+                Arc::new(move |e| {
+                    let _ = tx.send(e);
+                }),
+            )
+            .unwrap();
+
+            // Manual address-bar navigation, not a DOM-only substitute.
+            host.navigate(Some(7), first.clone());
+            wait_committed(&mut events, 7, &first).await;
+            let result =
+                evaluate_fixture(&host, "document.querySelector('#marker').textContent", None)
+                    .await;
+            assert_eq!(result["result"]["value"], "first");
+
+            // Same-document fragment via native Page.navigate must complete and
+            // preserve the file identity; a file query is also a URL component.
+            for url in [
+                format!("{first}#part"),
+                format!("{first}?mode=1#part"),
+                second.clone(),
+            ] {
+                let (reply, rx) = oneshot::channel();
+                host.navigate_for_agent(Some(7), url.clone(), reply);
+                let result = tokio::time::timeout(Duration::from_secs(15), rx)
+                    .await
+                    .expect("native navigation reply")
+                    .unwrap()
+                    .unwrap();
+                assert!(addresses_match(result["url"].as_str().unwrap(), &url));
+            }
+            let result =
+                evaluate_fixture(&host, "document.querySelector('#marker').textContent", None)
+                    .await;
+            assert_eq!(result["result"]["value"], "second");
+
+            // A missing file is an explicit error, and the agent cannot inspect
+            // the previous document as if the failed navigation had loaded.
+            while events.try_recv().is_ok() {}
+            let (reply, rx) = oneshot::channel();
+            host.navigate_for_agent(Some(7), missing_url.clone(), reply);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err()
+                    .contains("does not exist")
+            );
+            let (reply, rx) = oneshot::channel();
+            host.call_devtools(
+                "Runtime.evaluate".into(),
+                json!({"expression":"document.title","returnByValue":true}),
+                reply,
+            );
+            assert!(rx.await.unwrap().unwrap_err().contains("does not exist"));
+            while let Ok(e) = events.try_recv() {
+                assert!(
+                    !matches!(e,BrowserHostEvent::State{address:Some(url),..} if addresses_match(&url,&missing_url))
+                );
+            }
+            std::fs::write(
+                &missing,
+                "<title>created after failure</title><p id='marker'>retry</p>",
+            )
+            .unwrap();
+            host.reload(Some(7));
+            wait_committed(&mut events, 7, &missing_url).await;
+            assert_eq!(
+                evaluate_fixture(&host, "document.querySelector('#marker').textContent", None)
+                    .await["result"]["value"],
+                "retry"
+            );
+
+            // A page's attempted cross-file main-frame navigation is not a
+            // new explicit file grant. Explicit user navigation still works.
+            let expression = format!("setTimeout(()=>location.href={},0); true", json!(third));
+            let _ = evaluate_fixture(&host, &expression, None).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let BrowserHostEvent::NavigationFailed { message, .. } =
+                        events.recv().await.unwrap()
+                    {
+                        assert!(message.contains("explicitly selected"));
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("cross-file navigation blocked");
+            host.navigate(Some(7), third.clone());
+            wait_committed(&mut events, 7, &third).await;
+
+            // Reproduce the native last-tab closure, then the same-owner
+            // explicit Page.navigate targeting the replacement backing ID.
+            host.close_tab(7, None);
+            let (reply, rx) = oneshot::channel();
+            host.navigate_for_agent(Some(8), first.clone(), reply);
+            let result = tokio::time::timeout(Duration::from_secs(15), rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(addresses_match(result["url"].as_str().unwrap(), &first));
+            let (reply, rx) = oneshot::channel();
+            host.call_devtools(
+                "Runtime.evaluate".into(),
+                json!({"expression":"document.title","returnByValue":true,"quenchExpectedTab":7}),
+                reply,
+            );
+            assert!(rx.await.unwrap().unwrap_err().contains("tab changed"));
+            host.navigate(Some(8), second.clone());
+            wait_committed(&mut events, 8, &second).await;
+            assert_eq!(
+                evaluate_fixture(&host, "document.querySelector('#marker').textContent", None)
+                    .await["result"]["value"],
+                "second"
+            );
+        }
+
         /// The fixture only serves loopback HTML to its own hidden disposable profile.
         /// No OS clicks, outside network requests, or real challenges.
         #[tokio::test]
@@ -1971,7 +2355,7 @@ mod imp {
             };
             let nav = |path: &str| {
                 let (tx, rx) = oneshot::channel();
-                host.navigate_for_agent(format!("{origin}/{path}"), tx);
+                host.navigate_for_agent(None, format!("{origin}/{path}"), tx);
                 rx
             };
             nav("verify").await.unwrap().unwrap();
@@ -1999,6 +2383,87 @@ mod imp {
                 serde_json::from_str(result["result"]["value"].as_str().unwrap()).unwrap();
             assert_eq!(rendered["state"], "visible_text");
             assert_eq!(rendered["text"], "Synthetic plan: USD 7 per month");
+            drop(host);
+            serving.abort();
+        }
+
+        #[tokio::test]
+        #[ignore = "requires installed Windows WebView2 runtime"]
+        async fn hidden_webview_superseded_navigation_cannot_commit_or_fail_newer_page() {
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", local.local_addr().unwrap());
+            let (slow_started, mut started) = mpsc::unbounded_channel();
+            let serving = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = local.accept().await {
+                    let slow_started = slow_started.clone();
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 2048];
+                        let n = socket.read(&mut request).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&request[..n]);
+                        let (status, body) = if request.starts_with("GET /slow ") {
+                            let _ = slow_started.send(());
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            ("500 Internal Server Error", "old failed document")
+                        } else if request.starts_with("GET /fast ") {
+                            ("200 OK", "<title>new verified document</title>")
+                        } else {
+                            ("404 Not Found", "")
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            let profile = tempfile::tempdir().unwrap();
+            let (send_event, mut events) = mpsc::unbounded_channel();
+            let host = BrowserHost::spawn_with_profile(
+                1,
+                "about:blank",
+                profile.path().join("wv2"),
+                Arc::new(move |event| {
+                    let _ = send_event.send(event);
+                }),
+            )
+            .unwrap();
+            let (old_reply, old) = oneshot::channel();
+            host.navigate_for_agent(Some(1), format!("{origin}/slow"), old_reply);
+            tokio::time::timeout(Duration::from_secs(12), started.recv())
+                .await
+                .expect("old request reached loopback fixture")
+                .unwrap();
+            let (new_reply, new) = oneshot::channel();
+            let fast = format!("{origin}/fast");
+            host.navigate_for_agent(Some(1), fast.clone(), new_reply);
+            let old_error = old.await.unwrap().unwrap_err();
+            assert!(old_error.contains("superseded"));
+            let new = tokio::time::timeout(Duration::from_secs(12), new)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(new["url"], fast);
+            wait_committed(&mut events, 1, &fast).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    BrowserHostEvent::NavigationFailed { tab_id: 1, message } => {
+                        panic!("stale failure replaced new document: {message}");
+                    }
+                    BrowserHostEvent::State {
+                        tab_id: 1,
+                        address: Some(url),
+                        ..
+                    } => {
+                        assert_eq!(url, fast);
+                    }
+                    _ => {}
+                }
+            }
+            let verified = evaluate_fixture(&host, "document.title", None).await;
+            assert_eq!(verified["result"]["value"], "new verified document");
             drop(host);
             serving.abort();
         }
@@ -2060,7 +2525,7 @@ mod imp {
             let one = format!("{origin}/one");
             let two = format!("{origin}/two");
             let (reply, receiver) = oneshot::channel();
-            host.navigate_for_agent(format!("{origin}/start"), reply);
+            host.navigate_for_agent(None, format!("{origin}/start"), reply);
             let response = tokio::time::timeout(Duration::from_secs(12), receiver)
                 .await
                 .expect("navigation completed")
@@ -2121,6 +2586,10 @@ impl BrowserHost {
         0
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        false
+    }
+
     /// Ignored on this platform.
     pub fn open_tab(&self, _tab_id: u64, _initial_address: Option<String>, _activate: bool) {}
 
@@ -2138,7 +2607,12 @@ impl BrowserHost {
 
     pub(crate) fn go(&self, _tab_id: Option<u64>, _delta: i32) {}
 
-    pub(crate) fn navigate_for_agent(&self, _address: String, reply: BrowserReply) {
+    pub(crate) fn navigate_for_agent(
+        &self,
+        _tab_id: Option<u64>,
+        _address: String,
+        reply: BrowserReply,
+    ) {
         let _ = reply.send(Err("Embedded browser is only available on Windows.".into()));
     }
 

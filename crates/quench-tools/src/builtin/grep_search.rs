@@ -28,9 +28,7 @@ impl Tool for GrepSearchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep_search".to_string(),
-            description: "Search text files inside the workspace with a regular expression. \
-                          Respects .gitignore, skips binary and oversized files, and truncates \
-                          the report at 200 matches / 64 KiB."
+            description: "Regex search workspace text. Respects .gitignore, skips binary/oversized files; report capped at 200 matches / 64 KiB."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",

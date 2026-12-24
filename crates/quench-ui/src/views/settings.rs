@@ -293,6 +293,7 @@ pub(crate) struct ProviderModelFields {
     alias: Entity<InputState>,
     context: Entity<InputState>,
     output: Entity<InputState>,
+    adaptive_base: Entity<InputState>,
     pub(crate) subscriptions: Vec<Subscription>,
 }
 
@@ -338,6 +339,31 @@ fn model_advanced_limit(value: &str, min: u32) -> Result<Option<u32>, ()> {
         .ok_or(())
 }
 
+/// Optional exact-model adaptive output base. No value means the existing fixed/native cap.
+fn adaptive_output_base(
+    value: &str,
+    max: Option<u32>,
+    context: Option<u32>,
+) -> Result<Option<u32>, ()> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    let base: u32 = value.parse().map_err(|_| ())?;
+    let max = max.ok_or(())?;
+    if base == 0
+        || base >= max
+        || max > quench_core::config::MAX_ADAPTIVE_OUTPUT_TOKENS
+        || context.is_some_and(|c| max >= c)
+    {
+        return Err(());
+    }
+    Ok(Some(base))
+}
+
 impl ProviderModelFields {
     pub(crate) fn new(
         locale: Locale,
@@ -376,15 +402,25 @@ impl ProviderModelFields {
                 window,
                 cx,
             ),
+            adaptive_base: make(
+                model_copy(locale, "Off (optional)", "关闭（可选）", "關閉（選填）").into(),
+                config
+                    .adaptive_output_base_tokens
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                window,
+                cx,
+            ),
             subscriptions: Vec::new(),
         }
     }
 
-    pub(crate) fn inputs(&self) -> [Entity<InputState>; 3] {
+    pub(crate) fn inputs(&self) -> [Entity<InputState>; 4] {
         [
             self.alias.clone(),
             self.context.clone(),
             self.output.clone(),
+            self.adaptive_base.clone(),
         ]
     }
 
@@ -401,6 +437,11 @@ impl ProviderModelFields {
         draft.alias = (!alias.is_empty()).then(|| alias.to_owned());
         draft.context_window_tokens = model_advanced_limit(&read(&self.context, cx), 1024)?;
         draft.max_output_tokens = model_advanced_limit(&read(&self.output, cx), 1)?;
+        draft.adaptive_output_base_tokens = adaptive_output_base(
+            &read(&self.adaptive_base, cx),
+            draft.max_output_tokens,
+            draft.context_window_tokens,
+        )?;
         if matches!((draft.context_window_tokens, draft.max_output_tokens), (Some(context), Some(output)) if output > context)
         {
             return Err(());
@@ -1073,6 +1114,30 @@ impl SettingsInputs {
         }
         for model in &profile.available_models {
             let published = self.automatic_model_facts(model, true).0;
+            if let Some(override_) = overrides.get(model)
+                && let Some(base) = override_.adaptive_output_base_tokens
+            {
+                let context = override_
+                    .context_window_tokens
+                    .or_else(|| published.as_ref().and_then(|p| p.context_window_tokens));
+                // Keep the production contract explicit. If no context is advertised, the
+                // editor requires a manual context rather than silently enabling a no-op.
+                let live_max = self
+                    .provider_enrolled_metadata
+                    .get(model)
+                    .or_else(|| self.provider_discovered_metadata.get(model))
+                    .and_then(|facts| facts.max_output_tokens)
+                    .filter(|limit| *limit > 0);
+                if context.is_none()
+                    || adaptive_output_base(&base.to_string(), override_.max_output_tokens, context)
+                        .is_err()
+                    || live_max
+                        .zip(override_.max_output_tokens)
+                        .is_some_and(|(limit, max)| max > limit)
+                {
+                    return Err(model.clone());
+                }
+            }
             if let Some(level) = self.new_model_default_thinking(model, published.as_ref()) {
                 overrides
                     .entry(model.clone())
@@ -4357,6 +4422,15 @@ fn render_model_advanced(
                     locale,
                     tokens,
                 )),
+        )
+        .child(
+            section()
+                .child(model_advanced_label(model_copy(locale, "Adaptive output base (optional)", "自适应输出起始上限（可选）", "自適應輸出起始上限（選填）"), tokens))
+                .child(div().debug_selector(|| "model-adaptive-output-base".to_owned()).child(field_chrome(Input::new(&fields.adaptive_base).small(), tokens)))
+                .child(div().text_size(tokens.ui_text(TEXT_UI_PX)).text_color(tokens.text_secondary).child(model_copy(locale,
+                    "Off when blank. Set a positive whole number below the manual Max output (at most 16384) and keep Max output below the model context window. Only this model may increase its per-request cap, up to that hard maximum, when recovering truncated responses.",
+                    "留空即关闭。填写小于手动「最大输出」的正整数；最大输出不超过 16384 且小于模型上下文窗口。仅此模型在截断恢复时按需提高单次输出上限，不超过已设置的硬上限。",
+                    "留白即關閉。填入小於手動「最大輸出」的正整數；最大輸出不超過 16384 且小於模型上下文視窗。僅此模型在截斷恢復時按需提高單次輸出上限，不超過設定的硬上限。"))),
         )
         .child(
             section()
@@ -9691,6 +9765,25 @@ mod tests {
         assert_eq!(super::model_advanced_limit("", 1024), Ok(None));
         for invalid in ["-1M", "NaN", "1e6", "1.05", "1.0000001m", "500M", "0.001ki"] {
             assert!(super::model_advanced_limit(invalid, 1024).is_err());
+        }
+    }
+
+    #[test]
+    fn adaptive_output_base_is_opt_in_and_respects_explicit_hard_cap() {
+        assert_eq!(super::adaptive_output_base("", None, None), Ok(None));
+        assert_eq!(
+            super::adaptive_output_base("8192", Some(16384), Some(65536)),
+            Ok(Some(8192))
+        );
+        for (value, max, context) in [
+            ("8192", None, Some(65536)),
+            ("8192", Some(8192), Some(65536)),
+            ("8192", Some(16385), Some(65536)),
+            ("8192", Some(16384), Some(16384)),
+            ("0", Some(16384), Some(65536)),
+            ("8k", Some(16384), Some(65536)),
+        ] {
+            assert!(super::adaptive_output_base(value, max, context).is_err());
         }
     }
 

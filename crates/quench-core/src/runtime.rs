@@ -12,6 +12,7 @@ mod parallel;
 mod tool_shape;
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -71,7 +72,7 @@ tokio::task_local! {
     static DYNAMIC_OUTPUT_RECOVERY_ACTIVE: bool;
 }
 
-const MAX_DYNAMIC_OUTPUT_CAP: u32 = 16_384;
+const MAX_DYNAMIC_OUTPUT_CAP: u32 = crate::config::MAX_ADAPTIVE_OUTPUT_TOKENS;
 
 #[derive(Clone, Copy)]
 struct DynamicOutputCaps {
@@ -383,6 +384,117 @@ fn reviewable_proposals(calls: &[ToolCall], request: &LlmRequest) -> Option<serd
     }
     Some(serde_json::Value::Array(batch))
 }
+// Bounded in-memory identities for calls committed in this turn. Arguments
+// themselves remain only in the conversation, not a second unbounded copy.
+// This is a conservative duplicate check for correction, not a general ban
+// on intentionally repeating an operation in a normal model step.
+fn operation_fingerprint(call: &ToolCall) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    fn hash_json(value: &serde_json::Value, hasher: &mut impl Hasher) {
+        use serde_json::Value;
+        std::mem::discriminant(value).hash(hasher);
+        match value {
+            Value::Null => {}
+            Value::Bool(value) => value.hash(hasher),
+            Value::Number(value) => value.to_string().hash(hasher),
+            Value::String(value) => value.hash(hasher),
+            Value::Array(items) => {
+                items.len().hash(hasher);
+                for item in items {
+                    hash_json(item, hasher);
+                }
+            }
+            Value::Object(fields) => {
+                fields.len().hash(hasher);
+                let mut sorted = fields.iter().collect::<Vec<_>>();
+                sorted.sort_unstable_by_key(|(a, _)| *a);
+                for (key, value) in sorted {
+                    key.hash(hasher);
+                    hash_json(value, hasher);
+                }
+            }
+        }
+    }
+    call.name.hash(&mut hasher);
+    hash_json(&call.arguments_value(), &mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn correction_fingerprint_normalizes_object_key_order_not_semantic_effects() {
+    let a = ToolCall::new(
+        "first",
+        "run_command",
+        r#"{"command":"one","metadata":{"a":1,"b":2}}"#,
+    );
+    let b = ToolCall::new(
+        "new-id",
+        "run_command",
+        r#"{"metadata":{"b":2,"a":1},"command":"one"}"#,
+    );
+    let c = ToolCall::new(
+        "new-id",
+        "run_command",
+        r#"{"command":"two","metadata":{"a":1,"b":2}}"#,
+    );
+    assert_eq!(operation_fingerprint(&a), operation_fingerprint(&b));
+    assert_ne!(operation_fingerprint(&a), operation_fingerprint(&c));
+}
+
+fn append_fresh_correction(prefix: &str, correction: &str) -> (String, String) {
+    if let Some(suffix) = correction.strip_prefix(prefix) {
+        return (correction.to_owned(), suffix.to_owned());
+    }
+    if correction.is_empty() {
+        return (prefix.to_owned(), String::new());
+    }
+    if prefix.is_empty() {
+        return (correction.to_owned(), correction.to_owned());
+    }
+    let delta = format!("\n\n{correction}");
+    (format!("{prefix}{delta}"), delta)
+}
+
+fn request_tool_correction(
+    request: &mut LlmRequest,
+    prefix: &crate::llm::ReplayPrefix,
+    problem: &str,
+    schema_hint: Option<&str>,
+    text_only: bool,
+    first: bool,
+) {
+    if let Some(system) = request
+        .messages
+        .first_mut()
+        .filter(|m| m.role == Role::System)
+    {
+        system.content.push_str("\nTool correction: ");
+        system.content.push_str(problem);
+        system.content.push('.');
+        if let Some(hint) = schema_hint {
+            system.content.push(' ');
+            system.content.push_str(hint);
+        }
+        system.content.push_str(" The entire rejected tool batch was NOT executed. Retain earlier verified tool results; never repeat completed operations. Continue after any already visible answer, without repeating its text or reasoning.");
+        if text_only {
+            system.content.push_str(" The tool identity was ambiguous. Reply only in plain text with the blocker or missing constraint; do not claim new tool results or completed work.");
+        } else {
+            system.content.push_str(" If work remains, return ONE fresh, complete tool call using exactly the current advertised name, required arguments and permitted fields. Do not add unknown arguments. Otherwise answer concisely using only verified results.");
+        }
+    }
+    if first && !prefix.answer.trim().is_empty() {
+        // Preserve the already visible answer as assistant context, not as
+        // a new user command or a fabricated tool result. Hidden thought is not replayed.
+        request
+            .messages
+            .push(Message::assistant(prefix.answer.clone(), vec![]));
+    }
+    if text_only {
+        request.tools.clear();
+    }
+}
+
 fn interrupted(
     prefix: crate::llm::ReplayPrefix,
     exhausted: bool,
@@ -865,14 +977,21 @@ impl TurnRunner {
         // consumed once for the whole accepted parent turn, even across tool batches.
         let caps = self
             .dynamic_output_caps
+            .or_else(|| {
+                self.config
+                    .effective_dynamic_output_caps()
+                    .map(|(base, high)| DynamicOutputCaps { base, high })
+            })
             .map(|caps| caps.bounded(&self.config));
         let mut dynamic_output = DynamicOutputRecovery::default();
         let mut reported_hidden_tool = false;
+        let mut committed_ids = HashSet::<String>::new();
+        let mut committed_operations = HashSet::<u64>::new();
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
         'steps: while step_limit.is_none_or(|limit| step < limit) {
             if self.cancel.is_cancelled() {
-                return if output_recovery.attempts > 0 {
+                return if output_recovery.attempts > 0 || !committed_ids.is_empty() {
                     output_recovery.cancelled(String::new(), "")
                 } else {
                     TurnOutcome::Cancelled
@@ -1000,6 +1119,9 @@ impl TurnRunner {
             // Native provider setup retries honor the same task-local remaining budget.
             let mut retry_limit = if high_request { 0 } else { MAX_STEP_RETRIES };
             let mut repairing = false;
+            // Explicit schema/protocol rejection is not transport replay: the
+            // candidate remains hidden, but may produce a different fresh reply.
+            let mut fresh_correction = false;
             let mut text_only_correction = false;
             let mut replay: Option<crate::llm::ReplayPrefix> = None;
 
@@ -1059,7 +1181,7 @@ impl TurnRunner {
                                 }
                             }
                             self.finish_request(measurement, elapsed_us(start)).await;
-                            return if output_recovery.attempts > 0 && replay.is_none() {
+                            return if (output_recovery.attempts > 0 || !committed_ids.is_empty()) && replay.is_none() {
                                 output_recovery.cancelled(text, &reasoning)
                             } else {
                                 cancelled_checkpoint(repairing,replay.take())
@@ -1220,39 +1342,86 @@ impl TurnRunner {
                                             .contains(&call.name)
                                 });
                         reported_hidden_tool |= single_denied;
-                        if !single_denied
-                            && let Some(problem) = tool_shape::invalid(&request, &tool_calls)
-                        {
+                        let shape_problem = (!single_denied)
+                            .then(|| tool_shape::invalid(&request, &tool_calls))
+                            .flatten();
+                        let repeats_committed = if fresh_correction && !tool_calls.is_empty() {
+                            let history = self.conversation.lock().await;
+                            tool_calls.iter().any(|call| {
+                                committed_ids.contains(&call.id)
+                                    || history
+                                        .messages()
+                                        .iter()
+                                        .flat_map(|m| m.tool_calls.iter())
+                                        .any(|old| old.id == call.id)
+                                    || (!self.is_parallel_read(call)
+                                        && committed_operations
+                                            .contains(&operation_fingerprint(call)))
+                            })
+                        } else {
+                            false
+                        };
+                        let correction_problem = if fresh_correction && opaque_continuation {
+                            Some(tool_shape::InvalidShape::known(
+                                "Correction returned an opaque provider continuation",
+                            ))
+                        } else if fresh_correction && tool_calls.len() > 1 {
+                            Some(tool_shape::InvalidShape::known(
+                                "Correction must contain only one fresh tool call",
+                            ))
+                        } else if repeats_committed {
+                            Some(tool_shape::InvalidShape::known(
+                                "Correction attempted to repeat a committed tool operation",
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some(problem) = shape_problem.or(correction_problem) {
+                            let was_guarded_replay = replay.is_some() && !fresh_correction;
+                            let first = replay.is_none();
                             let prefix =
                                 replay.take().unwrap_or_else(|| crate::llm::ReplayPrefix {
                                     answer: text,
                                     reasoning,
-                                    cause: problem.to_owned(),
+                                    cause: problem.message.to_owned(),
                                 });
-                            if repairing
+                            if was_guarded_replay
                                 || opaque_continuation
                                 || stream_retries >= retry_limit
                                 || prefix.answer.len().saturating_add(prefix.reasoning.len())
                                     > crate::llm::MAX_REPLAY_BYTES
                             {
-                                return interrupted(prefix, true, Some(problem));
+                                return interrupted(prefix, true, Some(problem.message));
                             }
-                            // The entire invalid response is uncommitted. Ask for one text-only
-                            // explanation, not an executable reinterpretation of an ambiguous call.
-                            let notice =
-                                format!("{problem}; no tool was run. Requesting text only");
-                            request.tools.clear();
-                            if let Some(system) = request
-                                .messages
-                                .first_mut()
-                                .filter(|m| m.role == Role::System)
-                            {
-                                system.content.push_str("\nThe proposed tool batch had an invalid name or arguments. No call in it ran. Reply in plain text only: answer using verified information already available, or explain the missing step and ask the user to continue. Do not claim new tool results.");
+                            // The entire rejected response is uncommitted. Do not
+                            // try to reproduce its visible text after changing instructions.
+                            // Known schema errors get two bounded fresh attempts;
+                            // ambiguous tool names/IDs permit only a text explanation.
+                            if first {
+                                retry_limit = retry_limit
+                                    .min(stream_retries + if problem.can_correct { 2 } else { 1 });
                             }
+                            text_only_correction |= !problem.can_correct;
+                            request_tool_correction(
+                                &mut request,
+                                &prefix,
+                                problem.message,
+                                problem.schema_hint.as_deref(),
+                                text_only_correction,
+                                first,
+                            );
                             replay = Some(prefix);
-                            text_only_correction = true;
+                            fresh_correction = true;
                             repairing = true;
-                            retry_limit = stream_retries + 1;
+                            let notice = format!(
+                                "{}; no tool was run. {}",
+                                problem.message,
+                                if text_only_correction {
+                                    "Requesting text only"
+                                } else {
+                                    "Requesting one fresh validated tool call"
+                                }
+                            );
                             if !self
                                 .retry_step(&mut stream_retries, retry_limit, notice)
                                 .await
@@ -1262,9 +1431,10 @@ impl TurnRunner {
                             continue;
                         }
                         if repairing
-                            && replay
-                                .as_ref()
-                                .is_some_and(|p| p.suffixes(&text, &reasoning).is_some())
+                            && (fresh_correction
+                                || replay
+                                    .as_ref()
+                                    .is_some_and(|p| p.suffixes(&text, &reasoning).is_some()))
                         {
                             if tool_calls.is_empty() && text.trim().is_empty() {
                                 return interrupted(
@@ -1275,11 +1445,9 @@ impl TurnRunner {
                             }
                             if !tool_calls.is_empty() {
                                 let policy = self.permission_config.borrow().clone();
-                                let full_auto = policy.permission_mode == PermissionMode::Auto;
-                                let proposals = if full_auto {
-                                    // Full-auto never gates a corrected proposal on review.
-                                    reviewable_proposals(&tool_calls, &request).unwrap_or_default()
-                                } else if let Some(proposals) =
+                                // Auto mode may waive review, not structural validation
+                                // or the committed-call identity guard.
+                                let proposals = if let Some(proposals) =
                                     reviewable_proposals(&tool_calls, &request)
                                 {
                                     proposals
@@ -1334,9 +1502,58 @@ impl TurnRunner {
                                 }
                             }
                         }
-                        // A replay is hidden until BOTH visible channels match exactly and the
-                        // provider has completed successfully. Discard even fully formed tools
-                        // from a divergent candidate; only verified suffixes may be emitted.
+                        // For explicit invalid-tool corrections, emit only a validated fresh
+                        // result. Preserve already-visible content and deduplicate an exact
+                        // repeated prefix when present, without requiring it.
+                        if fresh_correction {
+                            let prefix = replay.take().expect("fresh correction checkpoint");
+                            let (merged, answer_delta) =
+                                append_fresh_correction(&prefix.answer, &text);
+                            let (_, thought_delta) =
+                                append_fresh_correction(&prefix.reasoning, &reasoning);
+                            if !thought_delta.is_empty() {
+                                emit(
+                                    &self.events,
+                                    AgentEvent::ReasoningDelta {
+                                        turn_id: self.turn_id,
+                                        delta: thought_delta,
+                                    },
+                                );
+                            }
+                            if !answer_delta.is_empty() {
+                                emit(
+                                    &self.events,
+                                    AgentEvent::TextDelta {
+                                        turn_id: self.turn_id,
+                                        delta: answer_delta,
+                                    },
+                                );
+                            }
+                            if text_only_correction {
+                                // Explanatory text is useful, but an ambiguous tool
+                                // rejection is not a declaration that the task succeeded.
+                                return interrupted(
+                                    crate::llm::ReplayPrefix {
+                                        answer: merged,
+                                        reasoning: if prefix.reasoning.is_empty() {
+                                            reasoning
+                                        } else {
+                                            prefix.reasoning
+                                        },
+                                        cause: prefix.cause,
+                                    },
+                                    false,
+                                    Some(
+                                        "No tool from the rejected batch ran; continue from the verified checkpoint",
+                                    ),
+                                );
+                            }
+                            text = merged;
+                            // Do not put discarded hidden reasoning in the next
+                            // provider message. Only the new valid reasoning is retained.
+                        }
+                        // Genuine transport replay remains an exact-prefix guard:
+                        // discard any divergent candidate, including its tools.
                         if let Some(prefix) = &replay {
                             if let Some((answer_suffix, thought_suffix)) =
                                 prefix.suffixes(&text, &reasoning)
@@ -1387,7 +1604,9 @@ impl TurnRunner {
                         break (text, reasoning, continuation, tool_calls);
                     }
                     Err(error) if error.is_cancelled() => {
-                        return if output_recovery.attempts > 0 && replay.is_none() {
+                        return if (output_recovery.attempts > 0 || !committed_ids.is_empty())
+                            && replay.is_none()
+                        {
                             output_recovery.cancelled(text, &reasoning)
                         } else {
                             cancelled_checkpoint(repairing, replay.take())
@@ -1432,26 +1651,77 @@ impl TurnRunner {
                             step_limit.filter(|limit| step.saturating_add(1) >= *limit),
                         );
                     }
+                    Err(crate::error::LlmError::AmbiguousToolIdentity) => {
+                        let problem = "Provider returned ambiguous tool call identities";
+                        let guarded = replay.is_some() && !fresh_correction;
+                        let first = replay.is_none();
+                        let prefix = replay.take().unwrap_or_else(|| crate::llm::ReplayPrefix {
+                            answer: text,
+                            reasoning,
+                            cause: problem.into(),
+                        });
+                        if guarded
+                            || opaque_continuation
+                            || stream_retries >= retry_limit
+                            || prefix.answer.len().saturating_add(prefix.reasoning.len())
+                                > crate::llm::MAX_REPLAY_BYTES
+                        {
+                            return interrupted(
+                                prefix,
+                                true,
+                                Some("No tool from the rejected batch was executed"),
+                            );
+                        }
+                        retry_limit = retry_limit.min(stream_retries.saturating_add(1));
+                        request_tool_correction(&mut request, &prefix, problem, None, true, first);
+                        replay = Some(prefix);
+                        fresh_correction = true;
+                        repairing = true;
+                        text_only_correction = true;
+                        if !self
+                            .retry_step(
+                                &mut stream_retries,
+                                retry_limit,
+                                format!("{problem}; no tool was run. Requesting text only"),
+                            )
+                            .await
+                        {
+                            return cancelled_checkpoint(true, replay.take());
+                        }
+                    }
                     Err(error)
                         if matches!(error, crate::error::LlmError::InvalidToolBatch(_))
                             || error.retry_label().is_some() =>
                     {
                         let protocol = matches!(error, crate::error::LlmError::InvalidToolBatch(_));
-                        if protocol && !repairing && !high_request {
-                            repairing = true;
-                            retry_limit = MAX_STEP_RETRIES.min(stream_retries.saturating_add(2));
-                            if let Some(system) = request
-                                .messages
-                                .first_mut()
-                                .filter(|m| m.role == Role::System)
-                            {
-                                system.content.push_str("\nProvider format correction: return one complete, small tool call with bounded arguments, or a useful concise text answer. Do not repeat completed operations or send a large tool batch. Any new action outside the user's current public search requires review.");
-                            }
-                        }
                         // Tool calls in THIS stream have only been buffered. Drop them on error:
                         // dispatch is below this loop, only after the provider returns success.
                         // Earlier successful steps and their tool results stay in the request.
                         let cause = format!("llm request failed: {error}");
+                        if protocol
+                            && !repairing
+                            && !high_request
+                            && replay.is_none()
+                            && !opaque_continuation
+                        {
+                            let prefix = crate::llm::ReplayPrefix {
+                                answer: std::mem::take(&mut text),
+                                reasoning: std::mem::take(&mut reasoning),
+                                cause: cause.clone(),
+                            };
+                            repairing = true;
+                            fresh_correction = true;
+                            retry_limit = retry_limit.min(stream_retries.saturating_add(2));
+                            request_tool_correction(
+                                &mut request,
+                                &prefix,
+                                "Provider returned an incomplete or malformed tool batch",
+                                None,
+                                false,
+                                true,
+                            );
+                            replay = Some(prefix);
+                        }
                         if replay.is_none()
                             && (repairing || !text.is_empty() || !reasoning.is_empty())
                         {
@@ -1583,6 +1853,12 @@ impl TurnRunner {
                 return TurnOutcome::Completed(text);
             }
 
+            for call in &tool_calls {
+                committed_ids.insert(call.id.clone());
+                if !self.is_parallel_read(call) {
+                    committed_operations.insert(operation_fingerprint(call));
+                }
+            }
             let mut calls = tool_calls.into_iter().peekable();
             while let Some(call) = calls.next() {
                 // Only *adjacent* independent reads may overlap: never cross an
@@ -1604,6 +1880,18 @@ impl TurnRunner {
                     continue;
                 }
                 if self.cancel.is_cancelled() {
+                    if fresh_correction {
+                        self.begin_call(&call);
+                        self.finish_call(&call, ToolOutput {
+                            content: "Corrected tool was not executed because the turn was cancelled.".into(),
+                            is_error: true,
+                            metadata: None,
+                        }).await;
+                        return TurnOutcome::CancelledAtCheckpoint {
+                            partial_text: String::new(),
+                            had_reasoning: false,
+                        };
+                    }
                     return TurnOutcome::Cancelled;
                 }
                 self.begin_call(&call);
@@ -1683,7 +1971,23 @@ impl TurnRunner {
                 }
                 self.checkpoint_metrics();
                 match outcome {
-                    ToolOutcome::Cancelled => return TurnOutcome::Cancelled,
+                    ToolOutcome::Cancelled => {
+                        if fresh_correction {
+                            // A corrected batch contains exactly one call. Preserve
+                            // its journal pairing while refusing to infer effects of
+                            // a tool cancelled during execution or approval.
+                            self.finish_call(&call, ToolOutput {
+                                content: "Corrected tool was cancelled; its effects are not confirmed. Inspect the current state before retrying; do not repeat it automatically.".into(),
+                                is_error: true,
+                                metadata: None,
+                            }).await;
+                            return TurnOutcome::CancelledAtCheckpoint {
+                                partial_text: String::new(),
+                                had_reasoning: false,
+                            };
+                        }
+                        return TurnOutcome::Cancelled;
+                    }
                     ToolOutcome::Output(output) => {
                         self.finish_call(&call, output).await;
                     }
@@ -2097,12 +2401,18 @@ impl TurnRunner {
                         metadata: None,
                     });
                 }
+                let full_auto =
+                    self.permission_config.borrow().permission_mode == PermissionMode::Auto;
                 let auto_exec = (self.config.goal_auto_approve
                     && self.config.agent_mode == AgentMode::Goal)
-                    || self.permission_config.borrow().permission_mode == PermissionMode::Auto
+                    || full_auto
                     || forced_allow
                     || session_granted;
-                if auto_exec && !review_browser_route {
+                // The explicit Full Auto mode authorizes compatible public navigation
+                // on the browser's independent route. A tool/session grant or goal
+                // auto-approval alone does not waive that route review. Blocked
+                // destinations, explicit denial and read-only ceilings returned above.
+                if auto_exec && (!review_browser_route || full_auto) {
                     None
                 } else {
                     Some(ApprovalKind::ToolExecution {

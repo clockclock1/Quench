@@ -24,6 +24,8 @@ pub const DEFAULT_MAX_STEPS: usize = 20;
 pub const UNLIMITED_MAX_STEPS: usize = 0;
 /// Default assumed context window of the active model, in tokens.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u32 = 128_000;
+/// Highest user-authorized output cap permitted for the optional one-shot recovery.
+pub const MAX_ADAPTIVE_OUTPUT_TOKENS: u32 = 16_384;
 /// Default fraction of the context window that may be filled before auto-compaction runs.
 pub const DEFAULT_AUTO_COMPACT_RATIO: f32 = 0.80;
 
@@ -674,6 +676,15 @@ impl AgentConfig {
     /// Effective explicit output ceiling for the current model, if configured or disclosed.
     pub fn effective_max_output_tokens(&self) -> Option<u32> {
         self.model_request_policy.output_limit(&self.model)
+    }
+
+    /// Exact-model opt-in: the explicit base and explicitly authorized higher
+    /// completion ceiling. Invalid, absent, or incompatible saved values do
+    /// not enable adaptive recovery or alter the ordinary output policy.
+    pub fn effective_dynamic_output_caps(&self) -> Option<(u32, u32)> {
+        self.model_request_policy
+            .adaptive_output_caps(&self.model)
+            .filter(|(_, high)| *high < self.effective_context_window_tokens())
     }
 
     /// Requested reasoning tier, suppressed only when this model explicitly rejects it.

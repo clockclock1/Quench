@@ -60,6 +60,27 @@ fn browser_session_command_gate_rejects_background_and_prior_generation() {
     assert!(!browser_request_is_current(None, 3, &a, 3));
 }
 #[test]
+fn browser_session_devtools_requires_exact_selected_tab_even_if_native_creation_has_not_settled() {
+    // With bridge tab 22 selected, native creation might have failed and left tab 11 active.
+    // Every unbound read/layout/screenshot must carry 22 for the native gate, and an
+    // explicitly stale identity must be rejected rather than rewritten or sent to tab 11.
+    let bound =
+        bind_browser_devtools_params(serde_json::json!({"expression":"document.title"}), 22)
+            .unwrap();
+    assert_eq!(bound["quenchExpectedTab"], 22);
+    assert_eq!(bound["expression"], "document.title");
+    let layout = bind_browser_devtools_params(serde_json::json!({}), 22).unwrap();
+    assert_eq!(layout["quenchExpectedTab"], 22);
+    assert!(bind_browser_devtools_params(serde_json::json!({"quenchExpectedTab":11}), 22).is_err());
+    assert!(
+        bind_browser_devtools_params(serde_json::json!({"quenchExpectedTab":null}), 22).is_err()
+    );
+    assert!(bind_browser_devtools_params(serde_json::json!([]), 22).is_err());
+    let exact = serde_json::json!({"quenchExpectedTab":22,"format":"png"});
+    assert_eq!(bind_browser_devtools_params(exact.clone(), 22), Ok(exact));
+}
+
+#[test]
 fn browser_session_invalid_navigation_receipts_retain_owner_and_epoch() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
@@ -149,6 +170,306 @@ fn browser_session_hidden_native_hosts_keep_separate_pages_and_history() {
         &a,
         3,
         |e| matches!(e,BridgeEvent::BrowserState{tab_id:11,address:Some(u),can_go_forward:true,..} if u==&first),
+    );
+    b.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires installed Windows WebView2 runtime"]
+fn browser_session_cold_archive_lazily_materializes_only_selected_workspace_page() {
+    use crate::{
+        browser_workspace::Archive,
+        state::{WorkDrawerTab, WorkbenchState},
+        window_placement::Tracker,
+    };
+    // Real WebView2, held inside fixture-only hidden hosts. No real external URL is loaded.
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let work = root.join("project");
+    fs::create_dir(&work).unwrap();
+    let store = Arc::new(FileSessionStore::open(root.join("sessions")).unwrap());
+    let id = SessionId::generate();
+    let meta = SessionMeta::new(id.clone(), "fixture", &work, "fixture");
+    store.save_meta(&meta).unwrap();
+    let first_path = work.join("one.html");
+    let second_path = work.join("two.html");
+    fs::write(&first_path, "<title>one fixture</title><p>one</p>").unwrap();
+    fs::write(&second_path, "<title>two fixture</title><p>two</p>").unwrap();
+    let first = quench_core::browser::path_to_file_url(&first_path).unwrap();
+    let second = quench_core::browser::path_to_file_url(&second_path).unwrap();
+    let mut w = WorkbenchState::new(&work, "fixture");
+    w.sessions = vec![meta.clone()];
+    w.select_session(&id);
+    w.open_drawer(WorkDrawerTab::Browser);
+    let a = w.active_browser_tab_id;
+    let b = w.open_browser_tab(true).unwrap();
+    let epoch = w.browser_epoch;
+    let (bridge, mut ev) =
+        TokioAgentBridge::start_with_store(test_config(&work), store.clone()).unwrap();
+    bridge
+        .send(BridgeCommand::SwitchBrowserSession {
+            owner: Some(id.clone()),
+            epoch,
+            tabs: vec![(a, None, 1.), (b, None, 1.)],
+            active: b,
+        })
+        .unwrap();
+    for (tab, url) in [(a, &first), (b, &second)] {
+        bridge
+            .send(BridgeCommand::BrowserSelectTab {
+                tab_id: tab,
+                parent: None,
+            })
+            .unwrap();
+        nav(&bridge, tab, url);
+        let state = receipt(
+            &mut ev,
+            &id,
+            epoch,
+            |e| matches!(e,BridgeEvent::BrowserState{tab_id,address:Some(address),..} if *tab_id==tab && quench_core::browser::browser_addresses_match(address,url)),
+        );
+        w.apply_bridge_event(state);
+    }
+    w.select_browser_tab(a);
+    w.set_active_browser_zoom(1.3);
+    let writer = Tracker::start(root.into(), true).unwrap();
+    writer.browser_scoped(id.clone(), Some(w.browser_snapshot()), Some(work.clone()));
+    writer.viewed_session(Some(id.clone()));
+    drop(writer);
+    bridge.shutdown();
+    // New app state and new native bridge, as at a cold program launch.
+    let mut cold = WorkbenchState::new(&work, "fixture");
+    cold.sessions = vec![meta];
+    cold.browser_archive = Archive::load(root);
+    cold.select_session(&id);
+    assert!(cold.drawer_open);
+    assert_eq!(cold.browser_zoom, 1.3);
+    let a = cold.browser_tabs[0].id;
+    let b = cold.browser_tabs[1].id;
+    assert_eq!(cold.active_browser_tab_id, a);
+    let epoch = cold.browser_epoch;
+    let (bridge, mut ev) =
+        TokioAgentBridge::start_with_store(test_config(&work), store.clone()).unwrap();
+    bridge
+        .send(BridgeCommand::SwitchBrowserSession {
+            owner: Some(id.clone()),
+            epoch,
+            tabs: cold
+                .browser_tabs
+                .iter()
+                .map(|t| (t.id, t.url.clone(), t.zoom))
+                .collect(),
+            active: a,
+        })
+        .unwrap();
+    let quiet_until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < quiet_until {
+        if let Ok(event) = ev.try_recv() {
+            assert!(
+                !matches!(event,BridgeEvent::BrowserScoped{event,..} if matches!(*event,BridgeEvent::BrowserStarted{..}|BridgeEvent::BrowserState{address:Some(_),..}))
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Neither a previous generation nor another conversation may overwrite a saved URL.
+    bridge
+        .send(BridgeCommand::BrowserRememberTab {
+            owner: id.clone(),
+            epoch: epoch.wrapping_sub(1),
+            tab_id: a,
+            address: Some(second.clone()),
+        })
+        .unwrap();
+    bridge
+        .send(BridgeCommand::BrowserRememberTab {
+            owner: SessionId::generate(),
+            epoch,
+            tab_id: a,
+            address: Some(second.clone()),
+        })
+        .unwrap();
+    // Explicit selection uses the same lazy materializer as revealing the pane, but does
+    // not request native visibility (safe on the user's desktop).
+    bridge
+        .send(BridgeCommand::BrowserSelectTab {
+            tab_id: a,
+            parent: None,
+        })
+        .unwrap();
+    let one = receipt(
+        &mut ev,
+        &id,
+        epoch,
+        |e| matches!(e,BridgeEvent::BrowserState{tab_id,address:Some(address),..} if *tab_id==a && quench_core::browser::browser_addresses_match(address,&first)),
+    );
+    cold.apply_bridge_event(one);
+    assert!(!cold.browser_tabs[0].restore_pending && cold.browser_tabs[1].restore_pending);
+    let quiet_until = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < quiet_until {
+        if let Ok(event) = ev.try_recv() {
+            assert!(
+                !matches!(event,BridgeEvent::BrowserScoped{event,..} if matches!(&*event,BridgeEvent::BrowserState{tab_id,address:Some(address),..} if *tab_id==b && quench_core::browser::browser_addresses_match(address,&second)))
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    bridge
+        .send(BridgeCommand::BrowserSelectTab {
+            tab_id: b,
+            parent: None,
+        })
+        .unwrap();
+    let two = receipt(
+        &mut ev,
+        &id,
+        epoch,
+        |e| matches!(e,BridgeEvent::BrowserState{tab_id,address:Some(address),..} if *tab_id==b && quench_core::browser::browser_addresses_match(address,&second)),
+    );
+    cold.select_browser_tab(b);
+    cold.apply_bridge_event(two);
+    assert!(!cold.browser_tabs[1].restore_pending);
+    bridge.shutdown();
+}
+
+#[test]
+fn browser_session_cold_restore_rejects_local_file_from_another_workspace_before_native_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("owner");
+    let other = temp.path().join("other");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&other).unwrap();
+    let outside = other.join("outside.html");
+    fs::write(&outside, "<title>outside</title>").unwrap();
+    let outside = quench_core::browser::path_to_file_url(&outside).unwrap();
+    let store = Arc::new(FileSessionStore::open(temp.path().join("sessions")).unwrap());
+    let id = SessionId::generate();
+    store
+        .save_meta(&SessionMeta::new(id.clone(), "owner", &work, "fixture"))
+        .unwrap();
+    let (bridge, mut events) =
+        TokioAgentBridge::start_with_store(test_config(&work), store).unwrap();
+    switch(&bridge, &id, 1, 11, Some(outside));
+    bridge
+        .send(BridgeCommand::BrowserSelectTab {
+            tab_id: 11,
+            parent: None,
+        })
+        .unwrap();
+    let event = receipt(&mut events, &id, 1, |event| {
+        assert!(
+            !matches!(
+                event,
+                BridgeEvent::BrowserStarted { .. }
+                    | BridgeEvent::BrowserState {
+                        address: Some(_),
+                        ..
+                    }
+            ),
+            "unsafe cold address must not create or navigate a native host"
+        );
+        matches!(
+            event,
+            BridgeEvent::BrowserFailed {
+                tab_id: Some(11),
+                ..
+            }
+        )
+    });
+    assert!(
+        matches!(event,BridgeEvent::BrowserFailed {message,..} if message.contains("workspace"))
+    );
+    bridge.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires installed Windows WebView2 runtime"]
+fn browser_session_rejected_manual_address_retries_validation_not_prior_document() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileSessionStore::open(tmp.path().join("sessions")).unwrap());
+    let (b, mut ev) = TokioAgentBridge::start_with_store(test_config(tmp.path()), store).unwrap();
+    let owner = SessionId::generate();
+    fs::write(tmp.path().join("first.html"), "<title>old fixture</title>").unwrap();
+    let first = workspace_fs::resolve_workspace_file_url(tmp.path(), "first.html").unwrap();
+    switch(&b, &owner, 1, 11, None);
+    nav(&b, 11, &first);
+    receipt(
+        &mut ev,
+        &owner,
+        1,
+        |e| matches!(e, BridgeEvent::BrowserState { tab_id:11, address:Some(url), .. } if url==&first),
+    );
+    nav(&b, 11, "javascript:void(0)");
+    let failure = receipt(&mut ev, &owner, 1, |e| {
+        matches!(
+            e,
+            BridgeEvent::BrowserFailed {
+                tab_id: Some(11),
+                ..
+            }
+        )
+    });
+    let BridgeEvent::BrowserFailed { message, .. } = failure else {
+        unreachable!()
+    };
+    assert!(message.contains("scheme cannot be loaded"));
+    b.send(BridgeCommand::BrowserReload).unwrap();
+    receipt(&mut ev, &owner, 1, |e| {
+        assert!(
+            !matches!(e, BridgeEvent::BrowserState { tab_id:11, address:Some(url), .. } if url==&first),
+            "Retry reloaded the prior document"
+        );
+        matches!(e, BridgeEvent::BrowserFailed { tab_id:Some(11), message: next } if next==&message)
+    });
+    nav(&b, 11, &first);
+    receipt(
+        &mut ev,
+        &owner,
+        1,
+        |e| matches!(e, BridgeEvent::BrowserState { tab_id:11, address:Some(url), .. } if url==&first),
+    );
+    b.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires installed Windows WebView2 runtime"]
+fn browser_session_last_page_close_resets_host_and_manual_backing_tab_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileSessionStore::open(tmp.path().join("sessions")).unwrap());
+    let (b, mut ev) = TokioAgentBridge::start_with_store(test_config(tmp.path()), store).unwrap();
+    let owner = SessionId::generate();
+    let first = tmp.path().join("中文 首页.html");
+    let next = tmp.path().join("中文 100% #2.html");
+    fs::write(&first, "<title>first fixture</title>").unwrap();
+    fs::write(&next, "<title>second fixture</title>").unwrap();
+    let first = quench_core::browser::path_to_file_url(&first).unwrap();
+    let next = quench_core::browser::path_to_file_url(&next).unwrap();
+    switch(&b, &owner, 1, 11, None);
+    nav(&b, 11, &first);
+    receipt(
+        &mut ev,
+        &owner,
+        1,
+        |e| matches!(e,BridgeEvent::BrowserState{tab_id:11,address:Some(url),..} if quench_core::browser::browser_addresses_match(url,&first)),
+    );
+    b.send(BridgeCommand::BrowserCloseTab {
+        tab_id: 11,
+        fallback_active: Some(12),
+    })
+    .unwrap();
+    receipt(&mut ev, &owner, 1, |e| {
+        matches!(e, BridgeEvent::BrowserStarted { hwnd: 0 })
+    });
+    // No SwitchBrowserSession round-trip is necessary: bridge owns the same
+    // hidden fallback ID immediately, and a user-entered URL revives it.
+    nav(&b, 12, &next);
+    receipt(
+        &mut ev,
+        &owner,
+        1,
+        |e| matches!(e,BridgeEvent::BrowserState{tab_id:12,address:Some(url),..} if quench_core::browser::browser_addresses_match(url,&next)),
     );
     b.shutdown();
 }

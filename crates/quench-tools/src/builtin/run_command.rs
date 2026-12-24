@@ -55,7 +55,7 @@ fn spec_for_host(env: &HostEnvironment) -> ToolSpec {
     ToolSpec {
         name: "run_command".into(),
         description: format!(
-            "Run one command in a fresh shell in the workspace, independent of terminal tabs. Default when shell is omitted: {}. The command must already use that shell's syntax. Returns combined stdout/stderr (64 KiB; keeps beginning and end when truncated) and the actual shell exit status. For pipelines or compound commands, preserve the failing command's exit status in that shell. Default timeout 60s.",
+            "Run one command in a fresh workspace shell, independent of terminal tabs. Default if shell omitted: {}. Use that shell's syntax. Returns combined stdout/stderr (64 KiB, keeps start/end if truncated) and actual shell exit status. Preserve failing status in pipelines/compound commands. Default timeout 60s.",
             env.command_dialect(env.default_tool_shell())
         ),
         parameters_schema: json!({

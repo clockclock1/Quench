@@ -54,7 +54,7 @@ fn registry(calls: &Arc<AtomicUsize>) -> ToolRegistry {
 }
 
 #[tokio::test]
-async fn public_browser_on_independent_custom_route_requires_one_shot_review_even_auto() {
+async fn public_browser_on_independent_custom_route_requires_one_shot_review_in_ask() {
     let first = ToolCall::new(
         "browser-1",
         "browser_navigate",
@@ -77,7 +77,7 @@ async fn public_browser_on_independent_custom_route_requires_one_shot_review_eve
             let mut c = AgentConfig::new(p)
                 .with_api_key("fixture-not-real")
                 .with_model("fixture");
-            c.permission_mode = PermissionMode::Auto;
+            c.permission_mode = PermissionMode::Ask;
             c.proxy.enabled = true;
             c.proxy.url = "http://127.0.0.1:9".into();
             c
@@ -126,6 +126,72 @@ async fn public_browser_on_independent_custom_route_requires_one_shot_review_eve
     );
     assert!(system.contains("separate one-shot approval"));
     harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_auto_public_browser_on_independent_custom_route_does_not_prompt() {
+    for denied in [false, true] {
+        let mut responses = vec![tool_call_response(ToolCall::new(
+            "browser-1",
+            "browser_navigate",
+            json!({"url":"https://93.184.216.34/fixture"}).to_string(),
+        ))];
+        if !denied {
+            responses.push(tool_call_response(ToolCall::new(
+                "browser-2",
+                "browser_navigate",
+                json!({"url":"https://93.184.216.34/other"}).to_string(),
+            )));
+        }
+        responses.push(text_response("Finished the isolated navigation fixture."));
+        let provider = Arc::new(ScriptedProvider::new(responses));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let mut harness = Harness::start_with_registry(
+            provider.clone(),
+            |p| {
+                let mut c = AgentConfig::new(p)
+                    .with_api_key("fixture-not-real")
+                    .with_model("fixture");
+                c.permission_mode = PermissionMode::Auto;
+                c.proxy.enabled = true;
+                c.proxy.url = "http://127.0.0.1:9".into();
+                if denied {
+                    c.tool_permissions
+                        .insert("browser_navigate".into(), quench_core::ToolPermission::Deny);
+                }
+                c
+            },
+            registry(&executed),
+        );
+        harness.send(UserCommand::SendMessage {
+            content: "Open the relevant public fixture pages.".into(),
+            images: vec![],
+        });
+        // No Approve command is sent. An unexpected approval would stop the
+        // scripted turn and fail the bounded wait rather than mock acceptance.
+        let events = harness
+            .until(Duration::from_secs(5), |e| {
+                matches!(e, AgentEvent::TurnCompleted { .. })
+            })
+            .await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ApprovalPending { .. }))
+        );
+        for name in ["browser-1", "browser-2"]
+            .into_iter()
+            .take(if denied { 1 } else { 2 })
+        {
+            assert!(events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ToolCallFinished { call_id, is_error, .. }
+                    if call_id == name && *is_error == denied
+            )));
+        }
+        assert_eq!(executed.load(Ordering::SeqCst), if denied { 0 } else { 2 });
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]

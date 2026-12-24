@@ -20,6 +20,7 @@ enum Case {
     MatchedText,
     PartialArgs,
     PartialReason,
+    UnsupportedField,
 }
 fn frame(data: Value) -> String {
     format!("data: {data}\n\n")
@@ -33,6 +34,7 @@ fn tool(index: usize, id: String, name: &str, args: Value) -> Value {
 struct Wire {
     base: String,
     attempts: Arc<Mutex<Vec<(std::time::Instant, Value)>>>,
+    continuations: Arc<std::sync::atomic::AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -51,6 +53,8 @@ impl Wire {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let log = attempts.clone();
+        let continuations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let continuation_count = continuations.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let ended = stop.clone();
         let th = std::thread::spawn(move || {
@@ -99,6 +103,7 @@ impl Wire {
                     )
                 };
                 let body = if continuing {
+                    continuation_count.fetch_add(1, Ordering::AcqRel);
                     assert_eq!(
                         n, 2,
                         "manual follow-up must retain both completed tool receipts"
@@ -183,6 +188,15 @@ impl Wire {
                                 Some("tool_calls")
                             )
                         )
+                    } else if case == Case::UnsupportedField {
+                        format!(
+                            "{}{}data: [DONE]\n\n",
+                            choice(json!({"content":PARTIAL}), None),
+                            choice(
+                                json!({"tool_calls":[tool(0,format!("invalid-{round}"),"write_file",json!({"path":"divergent.txt","content":"must never run","unsupported":true}))]}),
+                                Some("tool_calls")
+                            )
+                        )
                     } else if (case == Case::Recovered && round == 4)
                         || (case == Case::PartialArgs && round == 2)
                     {
@@ -214,6 +228,7 @@ impl Wire {
         Self {
             base,
             attempts,
+            continuations,
             stop,
             thread: Some(th),
         }
@@ -231,6 +246,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         Case::MatchedText,
         Case::PartialArgs,
         Case::PartialReason,
+        Case::UnsupportedField,
     ] {
         let wire = Wire::start(case);
         let tmp = tempfile::tempdir().unwrap();
@@ -330,7 +346,11 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                     had_reasoning,
                     exhausted,
                 } => {
-                    assert_eq!(exhausted, case == Case::Exhausted, "{case:?}");
+                    assert_eq!(
+                        exhausted,
+                        matches!(case, Case::Exhausted | Case::UnsupportedField),
+                        "{case:?}"
+                    );
                     interrupts.push((turn_id, partial_text, had_reasoning));
                 }
                 AgentEvent::TurnCompleted { turn_id, .. } => break (turn_id, true),
@@ -389,7 +409,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         let retries = match case {
             Case::Recovered => 3,
             Case::PartialArgs | Case::MatchedText | Case::Cancelled => 1,
-            Case::PartialText | Case::PartialReason => 2,
+            Case::PartialText | Case::PartialReason | Case::UnsupportedField => 2,
             Case::Exhausted => 10,
             _ => 0,
         };
@@ -400,7 +420,11 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                 (
                     turn,
                     (i + 1) as u32,
-                    if case == Case::PartialArgs { 3 } else { 11 },
+                    if matches!(case, Case::PartialArgs | Case::UnsupportedField) {
+                        3
+                    } else {
+                        11
+                    },
                     if case == Case::Exhausted && i > 0 {
                         0
                     } else {
@@ -434,7 +458,11 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         );
         let is_interrupted = matches!(
             case,
-            Case::Exhausted | Case::PartialText | Case::PartialReason | Case::Permanent
+            Case::Exhausted
+                | Case::PartialText
+                | Case::PartialReason
+                | Case::Permanent
+                | Case::UnsupportedField
         );
         assert_eq!(interrupts.len(), usize::from(is_interrupted), "{case:?}");
         assert_eq!(
@@ -448,7 +476,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
             assert_eq!(*id, turn);
             assert_eq!(
                 txt,
-                if case == Case::PartialText {
+                if matches!(case, Case::PartialText | Case::UnsupportedField) {
                     PARTIAL
                 } else {
                     ""
@@ -456,24 +484,68 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
             );
             assert_eq!(*reason, case == Case::PartialReason);
         }
-        if case == Case::PartialText {
+        if matches!(case, Case::PartialText | Case::UnsupportedField) {
+            if case == Case::UnsupportedField {
+                let error = error.as_ref().expect("structured invalid-field terminal");
+                assert!(
+                    error.contains("Tool arguments include a field not supported by this tool"),
+                    "{error}"
+                );
+                assert!(!error.contains("Regenerated output did not match the visible prefix"));
+                assert_eq!(deltas.matches(PARTIAL).count(), 1);
+            }
             wait_for(
                 &mut e,
                 |ev| matches!(ev, BridgeEvent::Agent { session_id, event: AgentEvent::StateChanged { state: quench_core::AgentState::Idle } } if session_id == &meta.id),
             );
-            submit(CONTINUE);
-            loop {
-                let r = wait_for(
-                    &mut e,
-                    |ev| matches!(ev,BridgeEvent::Agent{session_id,..} if session_id==&meta.id),
-                );
+            let mut workbench = crate::state::WorkbenchState::new(&ws, "fixture");
+            workbench.apply_bridge_event(BridgeEvent::SessionOpened {
+                meta: meta.clone(),
+                records: db.load_records(&meta.id).unwrap(),
+            });
+            workbench.save_draft_text(&meta.id, "unsent draft".into());
+            workbench.attach_files(["draft.rs".into()]);
+            let failure = workbench
+                .active_state()
+                .unwrap()
+                .continuable_failure()
+                .unwrap();
+            let cmd = workbench
+                .begin_failure_continuation(failure, CONTINUE)
+                .unwrap();
+            assert!(
+                workbench
+                    .begin_failure_continuation(failure, CONTINUE)
+                    .is_none()
+            );
+            assert!(
+                matches!(cmd, BridgeCommand::ContinueFailedTurn { turn_id, .. } if turn_id == turn)
+            );
+            bridge.send(cmd).unwrap();
+            let mut saw_receipt = false;
+            let mut saw_complete = false;
+            while !saw_receipt || !saw_complete {
+                let r = wait_for(&mut e, |ev| {
+                    matches!(ev,
+                    BridgeEvent::Agent { session_id, .. } | BridgeEvent::ManualContinuationSettled { session_id, .. } if session_id == &meta.id)
+                });
+                workbench.apply_bridge_event(r.clone());
                 match r {
+                    BridgeEvent::ManualContinuationSettled { delivered, .. } => {
+                        assert!(delivered);
+                        saw_receipt = true;
+                    }
                     BridgeEvent::Agent {
-                        event: AgentEvent::TurnCompleted { turn_id, .. },
+                        event:
+                            AgentEvent::TurnCompleted {
+                                turn_id,
+                                final_text,
+                            },
                         ..
                     } => {
                         assert_ne!(turn_id, turn);
-                        break;
+                        assert_eq!(final_text, "verified final");
+                        saw_complete = true;
                     }
                     BridgeEvent::Agent {
                         event: AgentEvent::Error { message, .. },
@@ -485,25 +557,70 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                     _ => {}
                 }
             }
+            assert_eq!(workbench.draft_text_for(&meta.id), "unsent draft");
+            assert_eq!(workbench.active_attachments(), ["draft.rs"]);
+            assert_eq!(workbench.active_continuation_card(), None);
+            assert_eq!(workbench.active_state().unwrap().items.iter().filter(|item| matches!(item, crate::state::TimelineItem::UserMessage { text, .. } if text == CONTINUE)).count(), 1);
+            assert_eq!(
+                db.load_records(&meta.id)
+                    .unwrap()
+                    .iter()
+                    .filter(|r| matches!(r, SessionRecord::ToolCallFinished { .. }))
+                    .count(),
+                2
+            );
+            // A stale or duplicated failure cannot submit another model request.
+            bridge
+                .send(BridgeCommand::ContinueFailedTurn {
+                    session_id: meta.id.clone(),
+                    turn_id: turn,
+                    ticket: 1234,
+                    prompt: CONTINUE.into(),
+                })
+                .unwrap();
+            let r = wait_for(
+                &mut e,
+                |ev| matches!(ev, BridgeEvent::ManualContinuationSettled { session_id, ticket: 1234, .. } if session_id == &meta.id),
+            );
+            assert!(matches!(
+                r,
+                BridgeEvent::ManualContinuationSettled {
+                    delivered: false,
+                    ..
+                }
+            ));
+            assert_eq!(wire.continuations.load(Ordering::Acquire), 1);
         }
         bridge.shutdown();
         let logs = wire.attempts.lock().unwrap();
         let expected = match case {
             Case::Recovered => 4,
             Case::PartialArgs | Case::MatchedText => 2,
-            Case::PartialText | Case::PartialReason => 3,
+            Case::PartialText | Case::PartialReason | Case::UnsupportedField => 3,
             Case::Exhausted => 11,
             _ => 1,
         };
         assert_eq!(logs.len(), expected, "{case:?}");
         for i in 1..logs.len() {
             let mut expected_messages = logs[0].1["messages"].clone();
-            if case == Case::PartialArgs {
-                // The correction hint is request-local; no existing tool or user history changes.
-                let system = expected_messages[0]["content"].as_str().unwrap();
-                expected_messages[0]["content"] = json!(format!(
-                    "{system}\nProvider format correction: return one complete, small tool call with bounded arguments, or a useful concise text answer. Do not repeat completed operations or send a large tool batch. Any new action outside the user's current public search requires review."
-                ));
+            if matches!(case, Case::PartialArgs | Case::UnsupportedField) {
+                // Explicit schema repair intentionally changes the request-local instructions,
+                // but all committed messages and tool IDs remain in their original order.
+                let original = expected_messages[0]["content"].as_str().unwrap();
+                let actual = logs[i].1["messages"][0]["content"].as_str().unwrap();
+                assert!(
+                    actual.starts_with(original)
+                        && actual.contains("Tool correction:")
+                        && actual.contains("The entire rejected tool batch was NOT executed")
+                );
+                expected_messages[0]["content"] = json!(actual);
+                if case == Case::UnsupportedField {
+                    let messages = expected_messages.as_array_mut().unwrap();
+                    let appended = logs[i].1["messages"].as_array().unwrap().last().unwrap();
+                    assert_eq!(appended["role"], "assistant");
+                    assert_eq!(appended["content"], PARTIAL);
+                    messages.push(appended.clone());
+                }
             }
             assert_eq!(
                 logs[i].1["messages"], expected_messages,

@@ -1421,6 +1421,75 @@ async fn update_config_swaps_the_model_for_later_turns() {
 }
 
 #[tokio::test]
+async fn configured_adaptive_output_is_recomputed_on_model_switch_and_reset_per_turn() {
+    let settings: quench_core::AppSettings = serde_json::from_value(json!({
+        "active_profile_id":"p",
+        "profiles":[{"id":"p","name":"fixture","api_base":"http://127.0.0.1:9999/v1","api_key":"fixture","model":"adaptive","available_models":["adaptive","fixed"]}],
+        "provider_model_overrides":{"p":{
+            "adaptive":{"context_window_tokens":65536,"max_output_tokens":16384,"adaptive_output_base_tokens":8192},
+            "fixed":{"context_window_tokens":65536,"max_output_tokens":4096}
+        }}
+    })).unwrap();
+    let restored: quench_core::AppSettings =
+        serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+    let provider = Arc::new(
+        ScriptedProvider::new(vec![
+            vec![LlmStreamEvent::ReasoningDelta("capped".into())],
+            text_response("first"),
+            vec![LlmStreamEvent::ReasoningDelta("capped fixed".into())],
+            text_response("second"),
+            vec![LlmStreamEvent::ReasoningDelta("capped again".into())],
+            text_response("third"),
+        ])
+        .with_output_limit_requests(vec![1, 3, 5]),
+    );
+    let mut harness = Harness::start_with(provider.clone(), |path| {
+        restored.to_agent_config(path).with_max_steps(6)
+    });
+    for (model, prompt) in [("adaptive", "one"), ("fixed", "two"), ("adaptive", "three")] {
+        let cfg = restored
+            .to_agent_config(harness.temp.path())
+            .with_model(model)
+            .with_max_steps(6);
+        harness.send(UserCommand::UpdateConfig { config: cfg });
+        harness.send(UserCommand::SendMessage {
+            content: prompt.into(),
+            images: vec![],
+        });
+        let events = harness
+            .until(Duration::from_secs(5), |e| {
+                matches!(
+                    e,
+                    AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+                )
+            })
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
+        );
+        harness.wait_for_state(AgentState::Idle).await;
+    }
+    assert_eq!(
+        provider.output_caps(),
+        vec![
+            Some(8192),
+            Some(16384),
+            Some(4096),
+            Some(4096),
+            Some(8192),
+            Some(16384)
+        ]
+    );
+    assert_eq!(
+        *provider.recovery_leases.lock().unwrap(),
+        vec![false, true, false, false, false, true]
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn manual_compaction_summarizes_history_and_keeps_recent_turns() {
     let provider = Arc::new(ScriptedProvider::new(vec![
         text_response("first answer"),

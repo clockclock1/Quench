@@ -257,6 +257,17 @@ fn completed(
     let output = response["output"]
         .as_array()
         .ok_or_else(|| LlmError::Stream("Responses completed without its output list".into()))?;
+    if plain_function_output(response) {
+        // Validate all plain function identities before examining any arguments:
+        // a later ambiguous id must not be masked by an earlier broken argument.
+        let mut ids = std::collections::BTreeSet::new();
+        if output.iter().any(|item| {
+            nonempty(&item["name"]).is_none()
+                || nonempty(&item["call_id"]).is_none_or(|id| !ids.insert(id))
+        }) {
+            return Err(LlmError::AmbiguousToolIdentity);
+        }
+    }
     let mut items = Vec::new();
     let mut calls = Vec::new();
     let mut fallback = Vec::new();
@@ -748,6 +759,27 @@ mod tests {
                 assert_eq!(got, ids);
             } else {
                 assert!(got.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_plain_response_identity_precedes_bad_arguments() {
+        for (id, name) in [("same", "read_file"), ("", "read_file"), ("other", "")] {
+            let first =
+                json!({"type":"function_call","call_id":"same","name":"read_file","arguments":"{"});
+            let second = json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"});
+            for output in [
+                json!([first.clone(), second.clone()]),
+                json!([second.clone(), first.clone()]),
+            ] {
+                let (sink, mut rx) = mpsc::unbounded_channel();
+                let frame = json!({"response":{"output":output}});
+                assert!(matches!(
+                    completed(&frame, "local", "fixture", false, &sink),
+                    Err(LlmError::AmbiguousToolIdentity)
+                ));
+                assert!(rx.try_recv().is_err());
             }
         }
     }

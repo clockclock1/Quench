@@ -236,6 +236,10 @@ pub struct ProviderModelOverride {
     /// Explicit completion cap, replacing advertised values and bounded by context size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Optional lower starting cap for one bounded output-limit recovery.
+    /// Requires an explicit larger max_output_tokens on this exact model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_output_base_tokens: Option<u32>,
     /// Restriction of selectable/requestable reasoning tiers. Empty disables them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_levels: Option<Vec<ThinkingLevel>>,
@@ -351,6 +355,28 @@ impl ModelRequestPolicy {
                     .saturating_sub(1),
             ),
         )
+    }
+
+    /// An adaptive policy is opt-in for the exact user-owned override, never
+    /// inferred from a catalog limit or inherited from a different model.
+    pub(crate) fn adaptive_output_caps(&self, model: &str) -> Option<(u32, u32)> {
+        let manual = self.overrides.get(model)?;
+        let base = manual.adaptive_output_base_tokens?;
+        let high = manual.max_output_tokens?;
+        if base == 0
+            || base >= high
+            || high > crate::config::MAX_ADAPTIVE_OUTPUT_TOKENS
+            || self.output_limit(model) != Some(high)
+            || self
+                .advertised
+                .get(model)
+                .and_then(|facts| facts.max_output_tokens)
+                .filter(|limit| *limit > 0)
+                .is_some_and(|limit| high > limit)
+        {
+            return None;
+        }
+        Some((base, high))
     }
 
     fn metadata(&self, model: &str) -> ProviderModelMetadata {
@@ -3161,6 +3187,7 @@ mod tests {
                     alias: Some("Human-only alias".into()),
                     context_window_tokens: Some(40_000),
                     max_output_tokens: Some(3_000),
+                    adaptive_output_base_tokens: None,
                     reasoning_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::Medium]),
                     default_thinking_level: Some(ThinkingLevel::Low),
                     supports_vision: Some(false),
@@ -3297,6 +3324,95 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reloaded.dialogue_display, mixed);
+    }
+
+    #[test]
+    fn adaptive_output_policy_is_exact_model_explicit_persisted_and_bounded() {
+        let raw = serde_json::json!({
+            "active_profile_id": "p",
+            "profiles": [
+                {"id":"p","name":"P","api_base":"http://127.0.0.1:9999/v1","api_key":"fixture","model":"one","available_models":["one","two"]},
+                {"id":"q","name":"Q","api_base":"http://127.0.0.1:9998/v1","api_key":"fixture","model":"one","available_models":["one"]}
+            ],
+            "provider_model_metadata":{"p":{"one":{"context_window_tokens":65536,"max_output_tokens":16384},"two":{"context_window_tokens":65536,"max_output_tokens":16384}}},
+            "provider_model_overrides":{"p":{"one":{"context_window_tokens":65536,"max_output_tokens":16384,"adaptive_output_base_tokens":8192}}}
+        });
+        let settings: AppSettings = serde_json::from_value(raw).unwrap();
+        let encoded = serde_json::to_vec(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_slice(&encoded).unwrap();
+        let cfg = restored.to_agent_config(".");
+        assert_eq!(cfg.effective_dynamic_output_caps(), Some((8192, 16384)));
+        assert_eq!(cfg.effective_max_output_tokens(), Some(16384));
+        assert_eq!(
+            cfg.clone()
+                .with_model("two")
+                .effective_dynamic_output_caps(),
+            None
+        );
+        let mut other = restored.clone();
+        other.active_profile_id = Some("q".into());
+        assert_eq!(
+            other.to_agent_config(".").effective_dynamic_output_caps(),
+            None
+        );
+
+        for (base, high, context) in [
+            (None, Some(16384), Some(65536)),
+            (Some(8192), None, Some(65536)),
+            (Some(0), Some(16384), Some(65536)),
+            (Some(8192), Some(8192), Some(65536)),
+            (Some(16384), Some(8192), Some(65536)),
+            (Some(8192), Some(32768), Some(65536)),
+            (Some(8192), Some(16384), Some(16384)),
+        ] {
+            let mut invalid = restored.clone();
+            let manual = invalid
+                .provider_model_overrides
+                .get_mut("p")
+                .unwrap()
+                .get_mut("one")
+                .unwrap();
+            manual.adaptive_output_base_tokens = base;
+            manual.max_output_tokens = high;
+            manual.context_window_tokens = context;
+            assert_eq!(
+                invalid.to_agent_config(".").effective_dynamic_output_caps(),
+                None
+            );
+        }
+        let mut lower = restored.clone();
+        lower
+            .provider_model_metadata
+            .get_mut("p")
+            .unwrap()
+            .get_mut("one")
+            .unwrap()
+            .max_output_tokens = Some(8192);
+        assert_eq!(
+            lower.to_agent_config(".").effective_dynamic_output_caps(),
+            None
+        );
+        let mut old = restored.clone();
+        old.provider_model_overrides
+            .get_mut("p")
+            .unwrap()
+            .get_mut("one")
+            .unwrap()
+            .adaptive_output_base_tokens = None;
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert!(
+            old_json["provider_model_overrides"]["p"]["one"]
+                .get("adaptive_output_base_tokens")
+                .is_none()
+        );
+        assert_eq!(
+            old.to_agent_config(".").effective_dynamic_output_caps(),
+            None
+        );
+        assert_eq!(
+            old.to_agent_config(".").effective_max_output_tokens(),
+            Some(16384)
+        );
     }
 
     #[test]

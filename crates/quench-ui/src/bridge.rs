@@ -5,7 +5,7 @@
 //! thread named [`RUNTIME_THREAD_NAME`] that owns a Tokio runtime; every session gets its own
 //! [`AgentRuntime`] so switching sessions never kills a background turn.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -241,6 +241,13 @@ pub enum BridgeCommand {
         tabs: Vec<(u64, Option<String>, f64)>,
         active: u64,
     },
+    /// Update a current committed page's safe restore metadata; never navigate.
+    BrowserRememberTab {
+        owner: SessionId,
+        epoch: u64,
+        tab_id: u64,
+        address: Option<String>,
+    },
     /// An explicit autocomplete pick; typed or pasted lookalikes do not grant access.
     RegisterConversationReference {
         owner: SessionId,
@@ -259,6 +266,8 @@ pub enum BridgeCommand {
         session_id: SessionId,
         /// Present only for an explicit whole-turn rerun, never automatic recovery.
         retry_ticket: Option<u64>,
+        /// Authoritative identity of the failed turn, required for manual rerun.
+        expected_failure_turn: Option<quench_core::TurnId>,
         /// Zero-based user message index to rewind before.
         turn: usize,
         /// When `true`, restore/delete files captured in snapshots from `turn` onward.
@@ -309,6 +318,13 @@ pub enum BridgeCommand {
         command: UserCommand,
         /// The visible desktop policy and selected model for an unopened runtime.
         resume: Option<DesktopResumeConfig>,
+    },
+    /// Continue the exact latest failed turn without rewinding or composer-origin privileges.
+    ContinueFailedTurn {
+        session_id: SessionId,
+        turn_id: quench_core::TurnId,
+        ticket: u64,
+        prompt: String,
     },
     /// Rename a session.
     RenameSession {
@@ -1100,6 +1116,12 @@ pub enum BridgeEvent {
     ManualRetryAborted {
         session_id: SessionId,
         ticket: u64,
+    },
+    /// Receipt for an explicit continuation. A rejected delivery does not add a user message.
+    ManualContinuationSettled {
+        session_id: SessionId,
+        ticket: u64,
+        delivered: bool,
     },
     /// Validated paths and image payloads from one picker or file drop.
     AttachmentsReady {
@@ -2115,6 +2137,7 @@ fn run_background_thread(
             events: event_tx.clone(),
             sessions: HashMap::new(),
             reference_picks: HashMap::new(),
+            continued_failures: HashMap::new(),
             mcp: McpToolSet::default(),
             mcp_access: Default::default(),
             mcp_oauth_tx,
@@ -2125,7 +2148,7 @@ fn run_background_thread(
             connected_mcp: Vec::new(),
             browser: None,
             #[cfg(test)] fixture_browser_profile:tempfile::tempdir().ok(),
-            browser_owner:None,browser_epoch:0,host_epoch:Default::default(), browser_active:1, browser_tabs:vec![(1,None,1.)],parked_browsers:Default::default(),
+            browser_owner:None,browser_epoch:0,host_epoch:Default::default(), browser_active:1, browser_tabs:vec![(1,None,1.)],browser_materialized:HashSet::new(),parked_browsers:Default::default(),
             browser_cdp_tx,
             browser_binding:watch::channel((None,0)).0,
             browser_parent: 0,
@@ -2240,6 +2263,30 @@ impl UpdateExitCheck {
     }
 }
 
+/// Last failed turn, only before a newer user turn or another terminal boundary.
+fn latest_failed_turn(records: &[SessionRecord]) -> Option<quench_core::TurnId> {
+    let latest_user = records.iter().rev().find_map(|record| match record {
+        SessionRecord::UserMessage { turn_id, .. } => Some(*turn_id),
+        _ => None,
+    })?;
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            SessionRecord::Error {
+                turn_id: Some(id), ..
+            } if *id == latest_user => Some(Some(*id)),
+            SessionRecord::UserMessage { .. } | SessionRecord::TurnCancelled { .. } => Some(None),
+            SessionRecord::AssistantMessage {
+                tool_calls,
+                content,
+                ..
+            } if tool_calls.is_empty() && !content.is_empty() => Some(None),
+            _ => None,
+        })
+        .flatten()
+}
+
 /// One live agent session owned by the worker.
 struct RunningSession {
     /// Worker and scheduled sessions never infer network consent from prompt text.
@@ -2310,6 +2357,7 @@ struct Worker {
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
     reference_picks: HashMap<SessionId, Vec<(String, SessionId)>>,
+    continued_failures: HashMap<SessionId, quench_core::TurnId>,
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
@@ -2331,10 +2379,14 @@ struct Worker {
     host_epoch: Arc<std::sync::atomic::AtomicU64>,
     browser_active: u64,
     browser_tabs: Vec<(u64, Option<String>, f64)>,
+    /// Native slots which have been deliberately opened in this host. Other saved
+    /// tabs remain metadata-only until the user selects them.
+    browser_materialized: HashSet<u64>,
     parked_browsers: std::collections::VecDeque<(
         SessionId,
         crate::browser_host::BrowserHost,
         Arc<std::sync::atomic::AtomicU64>,
+        HashSet<u64>,
     )>,
     /// Runtime sessions enqueue only their fixed browser operations here.
     browser_cdp_tx: UnboundedSender<(SessionId, u64, quench_core::BrowserCdpRequest)>,
@@ -2541,6 +2593,26 @@ fn apply_skill_preference_change(
     Ok(())
 }
 
+/// A queued native slot creation is not proof that the native active tab changed.
+/// Bind every devtools operation to the current bridge tab, while rejecting stale
+/// explicitly supplied identities instead of silently rewriting them.
+fn bind_browser_devtools_params(
+    mut params: serde_json::Value,
+    active: u64,
+) -> Result<serde_json::Value, String> {
+    let fields = params
+        .as_object_mut()
+        .ok_or_else(|| "Browser operation parameters must be an object.".to_owned())?;
+    if let Some(expected) = fields.get("quenchExpectedTab") {
+        if expected.as_u64() != Some(active) {
+            return Err("Browser tab changed; inspect the current tab before acting.".into());
+        }
+    } else {
+        fields.insert("quenchExpectedTab".into(), serde_json::json!(active));
+    }
+    Ok(params)
+}
+
 fn browser_request_is_current(
     active: Option<&SessionId>,
     epoch: u64,
@@ -2699,8 +2771,12 @@ impl Worker {
                     .store(0, std::sync::atomic::Ordering::Release);
                 host.park();
                 if let Some(previous) = self.browser_owner.take() {
-                    self.parked_browsers
-                        .push_back((previous, host, self.host_epoch.clone()));
+                    self.parked_browsers.push_back((
+                        previous,
+                        host,
+                        self.host_epoch.clone(),
+                        std::mem::take(&mut self.browser_materialized),
+                    ));
                     // Retain live history for recent sessions without keeping an unlimited number of WebViews.
                     if self.parked_browsers.len() > 3 {
                         self.parked_browsers.pop_front();
@@ -2708,6 +2784,7 @@ impl Worker {
                 }
             }
             self.browser_owner = owner;
+            self.browser_materialized.clear();
         }
         self.browser_epoch = epoch;
         self.browser_binding
@@ -2722,25 +2799,43 @@ impl Worker {
             && let Some(index) = self
                 .parked_browsers
                 .iter()
-                .position(|(id, _, _)| Some(id) == self.browser_owner.as_ref())
-            && let Some((_, host, life)) = self.parked_browsers.remove(index)
+                .position(|(id, _, _, _)| Some(id) == self.browser_owner.as_ref())
+            && let Some((_, host, life, materialized)) = self.parked_browsers.remove(index)
         {
-            self.host_epoch = life;
-            self.host_epoch
-                .store(epoch, std::sync::atomic::Ordering::Release);
-            host.select_tab(active);
-            host.replay_state();
-            let hwnd = host.hwnd();
-            self.browser = Some(host);
-            self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
+            if host.is_running() {
+                self.host_epoch = life;
+                self.host_epoch
+                    .store(epoch, std::sync::atomic::Ordering::Release);
+                self.browser_materialized = materialized;
+                if self.browser_materialized.contains(&active) {
+                    host.select_tab(active);
+                }
+                // Replay only already-open native documents. Deferred addresses
+                // are not fetched merely because the conversation was selected.
+                host.replay_state();
+                let hwnd = host.hwnd();
+                self.browser = Some(host);
+                self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
+            } else {
+                life.store(0, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
     /// Starts the multi-tab browser shown by the main window, used by the UI and Agent.
     fn ensure_browser(&mut self, initial_tab_id: u64) -> Result<(), String> {
-        if self.browser.is_some() {
+        if self.browser.as_ref().is_some_and(|host| host.is_running()) {
             return Ok(());
         }
+        // An Option alone is not liveness. Dispose a stopped same-owner worker
+        // and invalidate late events before starting a replacement.
+        if let Some(host) = self.browser.take() {
+            self.host_epoch
+                .store(0, std::sync::atomic::Ordering::Release);
+            drop(host);
+            self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
+        }
+        self.browser_materialized.clear();
         let events = self.events.clone();
         let owner = self.browser_owner.clone();
         self.host_epoch = Arc::new(std::sync::atomic::AtomicU64::new(self.browser_epoch));
@@ -2790,25 +2885,74 @@ impl Worker {
                 });
             },
         )?;
-        for (id, url, zoom) in &self.browser_tabs {
-            let url = url
-                .as_deref()
-                .and_then(|url| quench_core::browser::normalize_browser_address(url).ok())
-                .filter(|u| u != "about:blank");
-            if *id != initial_tab_id || url.is_some() {
-                host.open_tab(*id, url, false);
-            }
-            if zoom.is_finite() && (*zoom - 1.).abs() > 0.001 {
-                host.set_zoom(Some(*id), zoom.clamp(0.5, 2.));
-            }
-        }
-        host.select_tab(self.browser_active);
+        // Create just the initial blank WebView. Inactive archived tabs do not
+        // create WebViews or contact the network until explicitly selected.
         let hwnd = host.hwnd();
         if self.browser_parent != 0 {
             host.reparent(self.browser_parent);
         }
         self.browser = Some(host);
         self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
+        Ok(())
+    }
+
+    fn browser_restore_address(&self, tab_id: u64) -> Result<Option<String>, String> {
+        let tab = self
+            .browser_tabs
+            .iter()
+            .find(|(id, _, _)| *id == tab_id)
+            .ok_or_else(|| "This browser tab was closed.".to_owned())?;
+        let Some(raw) = tab.1.as_deref() else {
+            return Ok(None);
+        };
+        let owner = self
+            .browser_owner
+            .as_ref()
+            .ok_or_else(|| "This browser has no active conversation.".to_owned())?;
+        let meta = self
+            .store
+            .load_meta(owner)
+            .map_err(|_| "Could not verify this browser's conversation workspace.".to_owned())?
+            .ok_or_else(|| "This browser's conversation no longer exists.".to_owned())?;
+        quench_core::browser_metadata::restorable_workspace_address(raw, Some(&meta.workspace)).map(Some).ok_or_else(|| "Saved page address is no longer safe or available in this conversation's workspace. Enter the address again.".to_owned())
+    }
+
+    fn browser_apply_tab_zoom(&self, tab_id: u64) {
+        if let Some((_, _, zoom)) = self.browser_tabs.iter().find(|(id, _, _)| *id == tab_id)
+            && let Some(host) = &self.browser
+            && zoom.is_finite()
+        {
+            host.set_zoom(Some(tab_id), zoom.clamp(0.5, 2.));
+        }
+    }
+
+    /// Only materializes an explicitly chosen tab (or the active tab of a visible pane).
+    fn browser_materialize_selected(&mut self, tab_id: u64) -> Result<(), String> {
+        if self.browser_materialized.contains(&tab_id)
+            && self.browser.as_ref().is_some_and(|host| host.is_running())
+        {
+            if let Some(host) = &self.browser {
+                host.select_tab(tab_id);
+            }
+            return Ok(());
+        }
+        let address = match self.browser_restore_address(tab_id) {
+            Ok(address) => address,
+            Err(error) => {
+                // The previous native page may still be visible in the same pane.
+                // Hide it before reporting a rejected lazy selection, not after a UI frame.
+                if let Some(host) = &self.browser {
+                    host.set_visible(false);
+                }
+                return Err(error);
+            }
+        };
+        self.ensure_browser(tab_id)?;
+        if let Some(host) = &self.browser {
+            host.open_tab(tab_id, address, true);
+            self.browser_materialized.insert(tab_id);
+            self.browser_apply_tab_zoom(tab_id);
+        }
         Ok(())
     }
 
@@ -2820,14 +2964,47 @@ impl Worker {
             .iter()
             .any(|(id, _, _)| *id == initial_tab)
         {
+            self.browser_receipt(BridgeEvent::BrowserFailed {
+                tab_id,
+                message: "This browser tab was closed. Open a new tab to navigate.".into(),
+            });
+            return;
+        }
+        // A live host must record even a rejected manual address in its
+        // native preflight. Otherwise reload would target the old document.
+        if let Some(host) = &self.browser
+            && host.is_running()
+        {
+            if initial_tab != self.browser_active
+                && !self.browser_materialized.contains(&initial_tab)
+            {
+                host.open_tab(initial_tab, None, false);
+            }
+            host.navigate(Some(initial_tab), address);
+            self.browser_materialized.insert(initial_tab);
+            self.browser_apply_tab_zoom(initial_tab);
             return;
         }
         let result = quench_core::browser::normalize_browser_address(&address)
             .map_err(|error| error.to_string())
             .and_then(|url| {
-                self.ensure_browser(initial_tab)?;
+                if self.browser.as_ref().is_none_or(|host| !host.is_running()) {
+                    if let Some(tab) = self
+                        .browser_tabs
+                        .iter_mut()
+                        .find(|(id, _, _)| *id == initial_tab)
+                    {
+                        tab.1 = None; // do not reload the old address before an explicit new one
+                    }
+                }
+                self.ensure_browser(self.browser_active)?;
                 if let Some(host) = &self.browser {
-                    host.navigate(tab_id, url);
+                    if initial_tab != self.browser_active {
+                        host.open_tab(initial_tab, None, false);
+                    }
+                    host.navigate(Some(initial_tab), url);
+                    self.browser_materialized.insert(initial_tab);
+                    self.browser_apply_tab_zoom(initial_tab);
                 }
                 Ok(())
             });
@@ -2859,26 +3036,28 @@ impl Worker {
             .find(|(id, _, _)| *id == tab_id)
         {
             if normalized.is_some() {
-                tab.1 = normalized.clone();
+                tab.1 = None; // requested URL is not yet a committed document
             }
         } else {
-            self.browser_tabs.push((tab_id, normalized.clone(), 1.));
+            self.browser_tabs.push((tab_id, None, 1.));
         }
         if activate {
             self.browser_active = tab_id;
         }
-        if self.browser.is_none() && normalized.is_some() {
-            if let Err(message) = self.ensure_browser(tab_id) {
-                self.browser_receipt(BridgeEvent::BrowserFailed {
-                    tab_id: Some(tab_id),
-                    message,
-                });
-                return;
-            }
-            return; // ensure_browser already materialized this tab and selected the active id
+        if self.browser.as_ref().is_none_or(|host| !host.is_running())
+            && normalized.is_some()
+            && let Err(message) = self.ensure_browser(self.browser_active)
+        {
+            self.browser_receipt(BridgeEvent::BrowserFailed {
+                tab_id: Some(tab_id),
+                message,
+            });
+            return;
         }
         if let Some(host) = &self.browser {
             host.open_tab(tab_id, normalized, activate);
+            self.browser_materialized.insert(tab_id);
+            self.browser_apply_tab_zoom(tab_id);
         }
     }
 
@@ -2888,8 +3067,18 @@ impl Worker {
             return;
         }
         self.browser_active = tab_id;
-        if let Some(host) = &self.browser {
-            host.select_tab(tab_id);
+        if self.browser.is_some()
+            || self
+                .browser_tabs
+                .iter()
+                .any(|(id, url, _)| *id == tab_id && url.is_some())
+        {
+            if let Err(message) = self.browser_materialize_selected(tab_id) {
+                self.browser_receipt(BridgeEvent::BrowserFailed {
+                    tab_id: Some(tab_id),
+                    message,
+                });
+            }
         }
     }
 
@@ -2898,14 +3087,25 @@ impl Worker {
         if !self.browser_tabs.iter().any(|(id, _, _)| *id == tab_id) {
             return;
         }
+        let last = self.browser_tabs.len() == 1;
         self.browser_tabs.retain(|(id, _, _)| *id != tab_id);
+        self.browser_materialized.remove(&tab_id);
         if let Some(fallback) = fallback_active {
             if !self.browser_tabs.iter().any(|(id, _, _)| *id == fallback) {
                 self.browser_tabs.push((fallback, None, 1.));
             }
             self.browser_active = fallback;
         }
-        if let Some(host) = &self.browser {
+        if last {
+            // The UI keeps a blank backing ID, not a visible phantom page.
+            // Do not keep an empty native host with a destroyed active HWND.
+            if let Some(host) = self.browser.take() {
+                self.host_epoch
+                    .store(0, std::sync::atomic::Ordering::Release);
+                drop(host);
+            }
+            self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
+        } else if let Some(host) = &self.browser {
             host.close_tab(tab_id, fallback_active);
         }
     }
@@ -2941,7 +3141,19 @@ impl Worker {
                     let _ = reply.send(Err("Browser navigation did not include an address".into()));
                     return;
                 };
-                if let Err(message) = self.ensure_browser(self.browser_active) {
+                let tab_id = self.browser_active;
+                let Some(tab) = self
+                    .browser_tabs
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == tab_id)
+                else {
+                    let _ = reply.send(Err("This conversation's browser tab was closed. Open a new tab and navigate again.".into()));
+                    return;
+                };
+                if self.browser.as_ref().is_none_or(|host| !host.is_running()) {
+                    tab.1 = None;
+                }
+                if let Err(message) = self.ensure_browser(tab_id) {
                     self.browser_receipt(BridgeEvent::BrowserFailed {
                         tab_id: None,
                         message: message.clone(),
@@ -2954,12 +3166,21 @@ impl Worker {
                     && let Some(host) = &self.browser
                 {
                     self.browser_receipt(BridgeEvent::BrowserReveal);
-                    host.navigate_for_agent(url.to_owned(), reply);
+                    host.navigate_for_agent(Some(tab_id), url.to_owned(), reply);
+                    self.browser_materialized.insert(tab_id);
+                    self.browser_apply_tab_zoom(tab_id);
                 }
             }
             "Runtime.evaluate" | "Page.captureScreenshot" | "Page.getLayoutMetrics" => {
-                if let Some(host) = &self.browser {
-                    host.call_devtools(method.to_owned(), params, reply);
+                if let Some(host) = &self.browser
+                    && self.browser_materialized.contains(&self.browser_active)
+                {
+                    match bind_browser_devtools_params(params, self.browser_active) {
+                        Ok(bound) => host.call_devtools(method.to_owned(), bound, reply),
+                        Err(message) => {
+                            let _ = reply.send(Err(message));
+                        }
+                    }
                 } else {
                     let _ = reply.send(Err(
                         "Quench Browser has no open page. Navigate to an http(s) URL first.".into(),
@@ -2974,24 +3195,46 @@ impl Worker {
 
     /// Reloads the page currently shown by the embedded browser.
     fn browser_reload(&mut self) {
-        if let Some(host) = self.browser.as_ref() {
-            host.reload(None);
+        let tab_id = self.browser_active;
+        if self.browser_materialized.contains(&tab_id)
+            && self.browser.as_ref().is_some_and(|host| host.is_running())
+        {
+            if let Some(host) = self.browser.as_ref() {
+                host.reload(Some(tab_id));
+            }
+        } else if self
+            .browser_tabs
+            .iter()
+            .any(|(id, url, _)| *id == tab_id && url.is_some())
+        {
+            if let Err(message) = self.browser_materialize_selected(tab_id) {
+                self.browser_receipt(BridgeEvent::BrowserFailed {
+                    tab_id: Some(tab_id),
+                    message,
+                });
+            }
         }
     }
 
     /// Moves the native embedded browser history.
     fn browser_go(&mut self, delta: i32) {
-        if let Some(host) = self.browser.as_ref() {
-            host.go(None, delta);
+        if let Some(host) = self.browser.as_ref()
+            && self.browser_materialized.contains(&self.browser_active)
+        {
+            host.go(Some(self.browser_active), delta);
         }
     }
 
     /// Shows or hides the embedded browser without destroying it.
     fn browser_set_visible(&mut self, visible: bool) {
+        let active = self.browser_active;
         if visible
-            && self.browser.is_none()
-            && self.browser_tabs.iter().any(|(_, url, _)| url.is_some())
-            && let Err(message) = self.ensure_browser(self.browser_active)
+            && (self.browser.is_some()
+                || self
+                    .browser_tabs
+                    .iter()
+                    .any(|(id, url, _)| *id == active && url.is_some()))
+            && let Err(message) = self.browser_materialize_selected(active)
         {
             self.browser_receipt(BridgeEvent::BrowserFailed {
                 tab_id: Some(self.browser_active),
@@ -3035,8 +3278,10 @@ impl Worker {
 
     /// Opens the WebView2 DevTools inspector window.
     fn browser_open_devtools(&mut self) {
-        if let Some(host) = self.browser.as_ref() {
-            host.open_devtools(None);
+        if let Some(host) = self.browser.as_ref()
+            && self.browser_materialized.contains(&self.browser_active)
+        {
+            host.open_devtools(Some(self.browser_active));
         }
     }
 
@@ -3049,8 +3294,10 @@ impl Worker {
         {
             tab.2 = factor;
         }
-        if let Some(host) = self.browser.as_ref() {
-            host.set_zoom(None, factor);
+        if let Some(host) = self.browser.as_ref()
+            && self.browser_materialized.contains(&self.browser_active)
+        {
+            host.set_zoom(Some(self.browser_active), factor);
         }
     }
 
@@ -3063,6 +3310,9 @@ impl Worker {
 
     /// Destroys the embedded browser and its WebView2 processes.
     fn browser_close(&mut self) {
+        self.browser_materialized.clear();
+        self.host_epoch
+            .store(0, std::sync::atomic::Ordering::Release);
         if self.browser.take().is_some() {
             tracing::debug!("embedded browser host released");
         }
@@ -3145,6 +3395,7 @@ impl Worker {
             BridgeCommand::RewindTurn {
                 session_id,
                 mut retry_ticket,
+                expected_failure_turn,
                 turn,
                 rollback_files,
                 restore_draft,
@@ -3157,6 +3408,66 @@ impl Worker {
                         });
                     }
                 };
+                // A confirmed rerun is destructive to history. Check that the failed
+                // user turn is still latest before stopping a runtime or pruning snapshots.
+                if retry_ticket.is_some() {
+                    if expected_failure_turn.is_none()
+                        || !self.runtime_idle_for_recovery(&session_id).await
+                    {
+                        cancel_rerun(self, &mut retry_ticket);
+                        self.report(Some(session_id), "The conversation is not idle or the failed turn is no longer identified. Nothing was rewound.");
+                        return ControlFlow::Continue;
+                    }
+                    let owner = session_id.clone();
+                    let checked = store_call(self.store.clone(), move |store| {
+                        let meta = store
+                            .load_meta(&owner)?
+                            .ok_or_else(|| CoreError::Session("Conversation not found".into()))?;
+                        let records = store.load_records(&owner)?;
+                        let latest_index = records
+                            .iter()
+                            .filter(|r| matches!(r, SessionRecord::UserMessage { .. }))
+                            .count()
+                            .checked_sub(1);
+                        if meta.parent_session_id.is_some()
+                            || latest_failed_turn(&records) != expected_failure_turn
+                            || latest_index != Some(turn)
+                        {
+                            return Err(CoreError::Session(
+                                "This failure is no longer the latest rerunnable turn".into(),
+                            ));
+                        }
+                        Ok(meta)
+                    })
+                    .await
+                    .and_then(|meta| {
+                        self.validate_live_scope(&meta)?;
+                        if meta
+                            .model_selection
+                            .as_ref()
+                            .is_some_and(|s| !s.available(&self.model_settings))
+                        {
+                            return Err(CoreError::Session(
+                                "Select an available model before rerunning the turn".into(),
+                            ));
+                        }
+                        if self
+                            .scheduled_inflight
+                            .values()
+                            .any(|run| run.session_id.as_deref() == Some(session_id.as_str()))
+                        {
+                            return Err(CoreError::Session("This conversation is busy".into()));
+                        }
+                        Ok(())
+                    });
+                    if let Err(error) = checked {
+                        cancel_rerun(self, &mut retry_ticket);
+                        self.report(Some(session_id), error.to_string());
+                        return ControlFlow::Continue;
+                    }
+                }
+                // An explicit rewind can create a new failed turn with the same turn id.
+                self.continued_failures.remove(&session_id);
                 // Stop the live runtime first so no stale turn appends race with truncation.
                 if let Some(session) = self.sessions.remove(&session_id) {
                     session.stop().await;
@@ -3370,6 +3681,21 @@ impl Worker {
             } => {
                 self.send_agent_command_with_resume(session_id, command, resume, true)
                     .await;
+            }
+            BridgeCommand::ContinueFailedTurn {
+                session_id,
+                turn_id,
+                ticket,
+                prompt,
+            } => {
+                let delivered = self
+                    .continue_failed_turn(&session_id, turn_id, prompt)
+                    .await;
+                self.emit(BridgeEvent::ManualContinuationSettled {
+                    session_id,
+                    ticket,
+                    delivered,
+                });
             }
             BridgeCommand::RenameSession { session_id, title } => {
                 self.rename_session(session_id, title).await;
@@ -3692,6 +4018,27 @@ impl Worker {
                 tabs,
                 active,
             } => self.switch_browser_session(owner, epoch, tabs, active),
+            BridgeCommand::BrowserRememberTab {
+                owner,
+                epoch,
+                tab_id,
+                address,
+            } => {
+                if browser_request_is_current(
+                    self.browser_owner.as_ref(),
+                    self.browser_epoch,
+                    &owner,
+                    epoch,
+                ) && let Some(tab) = self
+                    .browser_tabs
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == tab_id)
+                {
+                    tab.1 = address
+                        .as_deref()
+                        .and_then(quench_core::browser_metadata::restorable_archive_address);
+                }
+            }
             BridgeCommand::BrowserNavigate {
                 tab_id,
                 address,
@@ -5827,13 +6174,94 @@ impl Worker {
             .await;
     }
 
+    /// FIFO query while the bridge worker is exclusively handling this recovery command.
+    /// This includes pending model submissions that the UI has not yet seen.
+    async fn runtime_idle_for_recovery(&self, id: &SessionId) -> bool {
+        let Some(live) = self.sessions.get(id) else {
+            return true;
+        };
+        let (probe, mut answer) = quench_core::event::IdleProbe::channel();
+        live.cmd_tx.send(probe).is_ok()
+            && matches!(
+                tokio::time::timeout(Duration::from_secs(3), answer.changed()).await,
+                Ok(Ok(()))
+            )
+            && *answer.borrow() == Some(true)
+    }
+
+    async fn continue_failed_turn(
+        &mut self,
+        id: &SessionId,
+        turn_id: quench_core::TurnId,
+        prompt: String,
+    ) -> bool {
+        // The UI may be painted from an older transcript. Revalidate against the durable
+        // journal before sending anything, and reject a second delivery of the same failure.
+        if self.continued_failures.get(id) == Some(&turn_id)
+            || self
+                .scheduled_inflight
+                .values()
+                .any(|run| run.session_id.as_deref() == Some(id.as_str()))
+            || !self.runtime_idle_for_recovery(id).await
+        {
+            self.report(
+                Some(id.clone()),
+                "This failed turn is already being continued or the conversation is busy.",
+            );
+            return false;
+        }
+        let owner = id.clone();
+        let valid = store_call(self.store.clone(), move |store| {
+            let meta = store
+                .load_meta(&owner)?
+                .ok_or_else(|| CoreError::Session("Conversation not found".into()))?;
+            if meta.parent_session_id.is_some() {
+                return Ok(false);
+            }
+            let records = store.load_records(&owner)?;
+            // No subsequent user turn, cancellation, or successful completion may follow
+            // the error. Records such as usage and checklist receipts are not turn boundaries.
+            Ok(latest_failed_turn(&records) == Some(turn_id))
+        })
+        .await;
+        match valid {
+            Ok(true) => {}
+            Ok(false) => {
+                self.report(
+                    Some(id.clone()),
+                    "This failure is no longer the latest recoverable turn.",
+                );
+                return false;
+            }
+            Err(error) => {
+                self.report(Some(id.clone()), error.to_string());
+                return false;
+            }
+        }
+        let delivered = self
+            .send_agent_command_with_resume(
+                id.clone(),
+                UserCommand::SendMessage {
+                    content: prompt,
+                    images: Vec::new(),
+                },
+                Some(DesktopResumeConfig { model: None }),
+                false,
+            )
+            .await;
+        if delivered {
+            self.continued_failures.insert(id.clone(), turn_id);
+        }
+        delivered
+    }
+
     async fn send_agent_command_with_resume(
         &mut self,
         session_id: SessionId,
         mut command: UserCommand,
         resume: Option<DesktopResumeConfig>,
         from_composer: bool,
-    ) {
+    ) -> bool {
         // Keep all message variants on the normal provider/workspace validation path.
         // Only this bridge decides whether to reattach interactive provenance at delivery.
         if let UserCommand::SendComposerMessage { content, images } = command {
@@ -5865,7 +6293,7 @@ impl Worker {
         // old addendum on a subsequently selected provider.
         if supplement.is_some() && !self.sessions.contains_key(&session_id) {
             reject(self, "This session has no active runtime.".into());
-            return;
+            return false;
         }
         // Never send a private transcript to a fallback provider without an explicit choice.
         let network_request = matches!(
@@ -5882,7 +6310,7 @@ impl Worker {
                 .and_then(|m| self.validate_live_scope(&m));
             if let Err(e) = result {
                 reject(self, e.to_string());
-                return;
+                return false;
             }
         }
         if network_request
@@ -5893,7 +6321,7 @@ impl Worker {
                 .is_some_and(|s| !s.available(&self.model_settings))
         {
             reject(self, "This conversation's saved provider or model is unavailable. Select a model before continuing.".into());
-            return;
+            return false;
         }
         let mut used_references = Vec::new();
         if from_composer
@@ -5930,7 +6358,7 @@ impl Worker {
                     }
                     Err(e) => {
                         reject(self, e.to_string());
-                        return;
+                        return false;
                     }
                 }
             }
@@ -5942,7 +6370,7 @@ impl Worker {
                 .values()
                 .any(|run| run.session_id.as_deref() == Some(session_id.as_str()))
         {
-            return;
+            return false;
         }
         if !self.sessions.contains_key(&session_id) {
             let store = self.store.clone();
@@ -5951,18 +6379,18 @@ impl Worker {
                 Ok(Some(meta)) => meta,
                 Ok(None) => {
                     self.report(Some(session_id), "session metadata is missing");
-                    return;
+                    return false;
                 }
                 Err(error) => {
                     self.report(Some(session_id), error.to_string());
-                    return;
+                    return false;
                 }
             };
             // A delegated child has an owner and a narrower runtime policy. Its
             // saved transcript is not a standalone session with default permissions.
             if meta.parent_session_id.is_some() {
                 reject(self,"This worker transcript is read-only. Use the parent conversation's live worker controls to continue, cancel, or release it.".into());
-                return;
+                return false;
             }
             let store = self.store.clone();
             let id = session_id.clone();
@@ -5970,7 +6398,7 @@ impl Worker {
                 Ok(records) => records,
                 Err(error) => {
                     self.report(Some(session_id), error.to_string());
-                    return;
+                    return false;
                 }
             };
             if network_request
@@ -5980,7 +6408,7 @@ impl Worker {
                     .is_some_and(|s| !s.available(&self.model_settings))
             {
                 self.report(Some(session_id),"This conversation's saved provider or model is unavailable. Select a model before continuing.");
-                return;
+                return false;
             }
             let external_prompt =
                 resume.is_none() && matches!(&command, UserCommand::SendMessage { .. });
@@ -5993,7 +6421,7 @@ impl Worker {
             }
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
-                return;
+                return false;
             }
             if external_prompt {
                 let state = AppState::from_meta_and_records(&meta, &records);
@@ -6014,7 +6442,7 @@ impl Worker {
         {
             // Keep an already accepted turn on its captured endpoint. No queued work may
             // be silently moved to a different provider while the picker needs attention.
-            return;
+            return false;
         }
         let mut updated_model = None;
         let delivered = match self.sessions.get_mut(&session_id) {
@@ -6072,6 +6500,7 @@ impl Worker {
         if !delivered {
             reject(self, "The agent runtime is no longer running.".into());
         }
+        delivered
     }
 
     async fn rename_session(&mut self, session_id: SessionId, title: String) {
@@ -6084,6 +6513,7 @@ impl Worker {
     }
 
     async fn delete_session(&mut self, session_id: SessionId, force_worktree: bool) {
+        self.continued_failures.remove(&session_id);
         let store = self.store.clone();
         let id = session_id.clone();
         let meta = match store_call(store, move |store| store.load_meta(&id)).await {
@@ -6148,7 +6578,7 @@ impl Worker {
         match store_call(store, move |store| store.delete_session(&id)).await {
             Ok(()) => {
                 self.parked_browsers
-                    .retain(|(owner, _, _)| owner != &session_id);
+                    .retain(|(owner, _, _, _)| owner != &session_id);
                 if self.browser_owner.as_ref() == Some(&session_id) {
                     self.browser_close();
                     self.browser_owner = None;
@@ -9057,10 +9487,43 @@ mod tests {
             TokioAgentBridge::start_with_store(test_config(workspace.path()), store.clone())
                 .unwrap();
 
+        // A manually rerun turn must really be the latest failed turn, not a successful one.
+        store
+            .append_record(
+                &source,
+                &SessionRecord::Error {
+                    timestamp_ms: 39,
+                    turn_id: Some(3),
+                    message: "fixture interruption".into(),
+                },
+            )
+            .unwrap();
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                retry_ticket: Some(40),
+                expected_failure_turn: Some(2),
+                session_id: source.clone(),
+                turn: 2,
+                rollback_files: false,
+                restore_draft: false,
+            })
+            .unwrap();
+        let rejected = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::ManualRetryAborted { ticket: 40, .. })
+        });
+        assert!(matches!(
+            rejected,
+            BridgeEvent::ManualRetryAborted { ticket: 40, .. }
+        ));
+        wait_for(&mut events, |e| matches!(e, BridgeEvent::Error { .. }));
+        assert_eq!(store.load_records(&source).unwrap().len(), 7);
+        assert!(workspace.path().join("added.txt").exists());
+
         // First rewind turn 2 (0-based index 2 = prompt 3) WITHOUT file rollback: added.txt stays.
         bridge
             .send(BridgeCommand::RewindTurn {
                 retry_ticket: Some(41),
+                expected_failure_turn: Some(3),
                 session_id: source.clone(),
                 turn: 2,
                 rollback_files: false,
@@ -9099,6 +9562,7 @@ mod tests {
         bridge
             .send(BridgeCommand::RewindTurn {
                 retry_ticket: None,
+                expected_failure_turn: None,
                 session_id: source.clone(),
                 turn: 1,
                 rollback_files: true,

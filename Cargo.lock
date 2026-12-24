@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "accesskit_atspi_common"
-version = "0.19.1"
+version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023da0e5097f46df7092d5280b02efb9bbf8d93298daeced42652463e357d636"
 dependencies = [
@@ -6249,7 +6249,7 @@ checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quench-cli"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "anyhow",
  "quench-core",
@@ -6264,7 +6264,7 @@ dependencies = [
 
 [[package]]
 name = "quench-core"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6290,7 +6290,7 @@ dependencies = [
 
 [[package]]
 name = "quench-eval"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6307,7 +6307,7 @@ dependencies = [
 
 [[package]]
 name = "quench-tools"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "quench-ui"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

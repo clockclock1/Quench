@@ -456,6 +456,131 @@ impl LlmProvider for RecordingProvider {
 }
 
 #[tokio::test]
+async fn first_request_keeps_workspace_and_acp_tools_with_compact_standing_prompt() {
+    use quench_core::ToolPermission;
+    use quench_core::acp::build_compress_system_prompt;
+    use std::collections::BTreeMap;
+
+    for (enabled, ccr, deny_glob) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let dir = TempDir::new().expect("tempdir");
+        let provider = Arc::new(RecordingProvider::new(vec![vec![
+            LlmStreamEvent::TextDelta("ok".into()),
+            LlmStreamEvent::Done,
+        ]]));
+        let mut acp = AcpConfig::default_for_window(100_000);
+        acp.enabled = enabled;
+        acp.ccr.enabled = ccr;
+        let mut permissions = BTreeMap::new();
+        if deny_glob {
+            permissions.insert("glob".into(), ToolPermission::Deny);
+        }
+        let config = AgentConfig::new(dir.path())
+            .with_system_prompt("Project rule: preserve contracts")
+            .with_tool_permissions(permissions)
+            .with_acp(acp);
+        let builtins = quench_tools::builtin_registry();
+        let mut registry = ToolRegistry::new();
+        for name in ["read_file", "grep_search", "glob", "run_command"] {
+            registry.register(builtins.get(name).unwrap());
+        }
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let runtime = AgentRuntime::new_with_session(
+            config,
+            registry,
+            provider.clone(),
+            cmd_rx,
+            ev_tx,
+            Conversation::new("Project rule: preserve contracts"),
+            None,
+        );
+        let task = tokio::spawn(runtime.run());
+        cmd_tx
+            .send(UserCommand::SendMessage {
+                content: "Inspect workspace structure and report.".into(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, ev_rx.recv())
+                .await
+                .expect("event timeout")
+                .expect("channel open");
+            if matches!(ev, AgentEvent::TurnCompleted { .. }) {
+                break;
+            }
+        }
+        let _ = cmd_tx.send(UserCommand::Shutdown);
+        task.await.unwrap().unwrap();
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let system = &request.messages[0].content;
+        assert!(system.contains("Project rule: preserve contracts"));
+        assert!(system.contains("batch a few independent read/search calls"));
+        assert!(system.contains("Reinspect after changes or uncertainty"));
+        assert_eq!(system.contains(&build_compress_system_prompt(ccr)), enabled);
+        assert_eq!(system.contains("[acp-stored #mNNNNN"), enabled && ccr);
+
+        for name in ["read_file", "grep_search", "glob", "run_command"] {
+            let actual = request.tools.iter().find(|s| s.name == name);
+            if deny_glob && name == "glob" {
+                assert!(actual.is_none());
+                continue;
+            }
+            let expected = builtins.get(name).unwrap().spec();
+            assert_eq!(
+                actual.unwrap().parameters_schema,
+                expected.parameters_schema
+            );
+        }
+        for name in [
+            "compress",
+            "decompress",
+            "search_context",
+            "acp_status",
+            "acp_retrieve",
+        ] {
+            assert_eq!(
+                request.tools.iter().any(|tool| tool.name == name),
+                enabled && (name != "acp_retrieve" || ccr)
+            );
+        }
+        // Same provider-facing tools representation; only descriptions and prompt text changed.
+        let tools: Vec<_> = request
+            .tools
+            .iter()
+            .map(|spec| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": spec.name, "description": spec.description,
+                        "parameters": spec.parameters_schema,
+                    },
+                })
+            })
+            .collect();
+        let tools_bytes = serde_json::to_vec(&tools).unwrap().len();
+        let standing_bytes = if enabled {
+            build_compress_system_prompt(ccr).len()
+        } else {
+            0
+        };
+        println!(
+            "first_request_fixture enabled={enabled} ccr={ccr} deny_glob={deny_glob}: system_bytes={} tool_json_bytes={tools_bytes} tool_count={} standing_bytes={standing_bytes}",
+            system.len(),
+            request.tools.len()
+        );
+        assert!(standing_bytes < 4800);
+    }
+}
+
+#[tokio::test]
 async fn runtime_t1_nudge_deduplicates_only_when_full_standing_section_is_on_wire() {
     use quench_core::acp::{
         COMPRESS_PHILOSOPHY, HOW_TO_COMPRESS_RULES, ONE_CALL_HINT, build_compress_system_prompt,

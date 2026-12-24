@@ -530,8 +530,13 @@ fn navigation_url(
             if !resolved.is_file() {
                 return Err(invalid("Local file:/// target must be an existing file"));
             }
-            crate::browser::path_to_file_url(&resolved)
-                .ok_or_else(|| invalid("Could not format local file:/// URL"))
+            let url = crate::browser::path_to_file_url(&resolved)
+                .ok_or_else(|| invalid("Could not format local file:/// URL"))?;
+            let mut url = reqwest::Url::parse(&url)
+                .map_err(|_| invalid("Could not format local file:/// URL"))?;
+            url.set_query(parsed.query());
+            url.set_fragment(parsed.fragment());
+            Ok(url.into())
         }
         _ => Err(invalid(
             "Use an http(s) URL or a local workspace file:/// URL",
@@ -1558,6 +1563,26 @@ mod tests {
         let accepted = navigation_url(&json!({"url": file_url}), &ctx.workspace).unwrap();
         assert!(accepted.starts_with("file:///"), "{accepted}");
         assert!(accepted.ends_with("/demo.html"), "{accepted}");
+        let special = workspace.path().join("中文 空格 100% #1.html");
+        std::fs::write(&special, "<title>local</title>").unwrap();
+        let special_url = crate::browser::path_to_file_url(&special).unwrap();
+        let accepted = navigation_url(
+            &json!({"url":format!("{special_url}?view=one%20two#part")}),
+            &ctx.workspace,
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&accepted).unwrap();
+        assert_eq!(parsed.query(), Some("view=one%20two"));
+        assert_eq!(parsed.fragment(), Some("part"));
+        assert_eq!(
+            crate::browser::existing_local_file_target(&accepted).unwrap(),
+            std::fs::canonicalize(&special).unwrap()
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let hidden = outside.path().join("outside.html");
+        std::fs::write(&hidden, "outside fixture").unwrap();
+        let hidden_url = crate::browser::path_to_file_url(&hidden).unwrap();
+        assert!(navigation_url(&json!({"url":hidden_url}), &ctx.workspace).is_err());
     }
 
     #[tokio::test]
