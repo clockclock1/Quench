@@ -10306,6 +10306,7 @@ impl QuenchApp {
             Preference::ContextUsage => settings.show_context_usage = Some(value),
             Preference::ContextRemaining => settings.context_usage_remaining = Some(value),
             Preference::RunningProcess => settings.dialogue_display.expand_running = value,
+            Preference::FollowLiveItems => settings.dialogue_display.follow_live_items = value,
             Preference::ToolDurations => settings.dialogue_display.tool_durations = value,
             Preference::ChangedFiles => settings.dialogue_display.changed_files = value,
             Preference::TurnStats => settings.dialogue_display.turn_stats = value,
@@ -14442,6 +14443,7 @@ impl Render for QuenchApp {
                 turn_started_at,
                 fresh_sent_item_id,
                 fresh_sealed_item_id,
+                fresh_item_ids,
             ) = {
                 let now = std::time::Instant::now();
                 self.workbench
@@ -14454,6 +14456,7 @@ impl Render for QuenchApp {
                             s.turn_started_at,
                             s.fresh_sent_item_id(now),
                             s.fresh_sealed_item_id(now),
+                            s.fresh_item_ids(now),
                         )
                     })
                     .unwrap_or_default()
@@ -14732,6 +14735,7 @@ impl Render for QuenchApp {
                 self.timeline_epoch,
                 fresh_sent_item_id,
                 fresh_sealed_item_id,
+                fresh_item_ids,
                 &tokens,
                 &gpui_theme,
                 window,

@@ -504,6 +504,9 @@ pub struct SessionDrawerLayout {
 #[serde(default)]
 pub struct DialogueDisplay {
     pub expand_running: bool,
+    /// When enabled, active streaming thinking blocks and running tools auto-expand
+    /// while live, then auto-collapse smoothly as soon as each finishes.
+    pub follow_live_items: bool,
     pub tool_durations: bool,
     pub changed_files: bool,
     pub turn_stats: bool,
@@ -512,6 +515,7 @@ impl Default for DialogueDisplay {
     fn default() -> Self {
         Self {
             expand_running: true,
+            follow_live_items: false,
             tool_durations: true,
             changed_files: true,
             turn_stats: true,
@@ -3296,6 +3300,7 @@ mod tests {
         let old: AppSettings = serde_json::from_str("{}").unwrap();
         let on = DialogueDisplay {
             expand_running: true,
+            follow_live_items: false,
             tool_durations: true,
             changed_files: true,
             turn_stats: true,

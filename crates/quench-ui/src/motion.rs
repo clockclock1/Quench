@@ -502,9 +502,9 @@ impl PaneMotion {
 }
 
 /// Duration of smooth measured-height disclosure expand transitions.
-pub const DISCLOSURE_OPEN_MS: u64 = 260;
+pub const DISCLOSURE_OPEN_MS: u64 = 280;
 /// Duration of smooth measured-height disclosure collapse transitions.
-pub const DISCLOSURE_CLOSE_MS: u64 = 200;
+pub const DISCLOSURE_CLOSE_MS: u64 = 220;
 /// Legacy default disclosure duration alias (matches open duration).
 pub const DISCLOSURE_MS: u64 = DISCLOSURE_OPEN_MS;
 /// Duration of the flying user-message entrance after clicking Send.
@@ -803,6 +803,20 @@ impl DisclosureMotion {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
+        Self::sample_with_initial_open(id, open, false, duration_ms, window, cx)
+    }
+
+    /// Same as [`Self::sample`], optionally unfurling from `0 -> natural_height` on the very
+    /// first mount when `open == true` (e.g. a freshly arrived live thinking/tool row in
+    /// `follow_live_items` mode).
+    pub fn sample_with_initial_open(
+        id: ElementId,
+        open: bool,
+        animate_initial_open: bool,
+        duration_ms: u64,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let cell = window
             .use_keyed_state((id.clone(), "disclosure-cell"), cx, |_, _| {
                 std::rc::Rc::new(DisclosureCell::default())
@@ -813,13 +827,14 @@ impl DisclosureMotion {
         let reduce = cx.reduce_motion();
         let prev = cell.prev_open.get();
         let height_known = cell.natural_height.get() > 0.5;
-        let cold_opening = !reduce
-            && open
-            && prev == Some(false)
-            && !height_known
-            && cell.measure_frames.get() < 2;
+        let starts_closed = prev == Some(false) || (animate_initial_open && prev.is_none());
+        let cold_opening =
+            !reduce && open && starts_closed && !height_known && cell.measure_frames.get() < 2;
 
         let target = if cold_opening {
+            if prev.is_none() {
+                cell.prev_open.set(Some(false));
+            }
             cell.measure_frames
                 .set(cell.measure_frames.get().saturating_add(1));
             window.request_animation_frame();
@@ -833,10 +848,12 @@ impl DisclosureMotion {
         };
 
         let (duration, easing_fn): (u64, fn(f32) -> f32) = if open {
+            // Quartic ease-out closely approximates cubic-bezier(0.22, 1, 0.36, 1):
+            // snappy launch with a long, velvety landing.
             (duration_ms.max(DISCLOSURE_OPEN_MS), |t: f32| {
                 let t = t.clamp(0.0, 1.0);
                 let inv = 1.0 - t;
-                1.0 - inv * inv * inv
+                1.0 - inv * inv * inv * inv
             })
         } else {
             (DISCLOSURE_CLOSE_MS, |t: f32| {
@@ -900,7 +917,7 @@ impl DisclosureMotion {
                 disclosure_opacity(self.fraction)
             };
             let unfurl_y = if clip && !self.needs_measure_frame {
-                slide_down(self.fraction, 6.0)
+                slide_down(self.fraction, 8.0)
             } else {
                 0.0
             };

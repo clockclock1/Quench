@@ -1276,6 +1276,7 @@ pub(crate) enum Preference {
     ContextRemaining,
     TranscriptCommandFirst,
     RunningProcess,
+    FollowLiveItems,
     ToolDurations,
     ChangedFiles,
     TurnStats,
@@ -8601,6 +8602,15 @@ fn render_conversation(
                     Some(TextKey::DialogueRunningProcessHelp),
                     settings.dialogue_display.expand_running,
                     Preference::RunningProcess,
+                    actions,
+                    tokens,
+                ))
+                .child(preference_row(
+                    locale,
+                    TextKey::DialogueFollowLiveItems,
+                    Some(TextKey::DialogueFollowLiveItemsHelp),
+                    settings.dialogue_display.follow_live_items,
+                    Preference::FollowLiveItems,
                     actions,
                     tokens,
                 ))

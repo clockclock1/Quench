@@ -160,6 +160,7 @@ const SETTING_FIELDS: &[(SettingsTab, &[TextKey])] = &[
             ShowThinkingLabel,
             SettingsAutoCollapseThinking,
             DialogueRunningProcess,
+            DialogueFollowLiveItems,
             DialogueToolDurations,
             DialogueChangedFiles,
             DialogueTurnStats,

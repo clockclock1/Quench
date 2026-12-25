@@ -872,6 +872,9 @@ pub struct AppState {
     /// Transient `(item_id, sealed_at)` for the most recently sealed streaming assistant reply.
     /// Drives the one-shot footer settle transition in the timeline; never persisted.
     pub(crate) last_sealed_item: Option<(ItemId, Instant)>,
+    /// Transient map of freshly arrived live thinking/tool rows for smooth entrance animations.
+    /// Never populated during history replay or session loads, and never persisted.
+    fresh_items: HashMap<ItemId, Instant>,
     /// Latest `(prompt, completion)` token counts seen during the active turn.
     turn_latest_usage: Option<(u32, u32)>,
     next_id: ItemId,
@@ -933,6 +936,7 @@ impl AppState {
             turn_started_at: None,
             last_sent_item: None,
             last_sealed_item: None,
+            fresh_items: HashMap::new(),
             turn_latest_usage: None,
             next_id: 1,
         }
@@ -1898,6 +1902,27 @@ impl AppState {
         (now.saturating_duration_since(sealed_at) < FRESH_WINDOW).then_some(id)
     }
 
+    fn mark_fresh_item(&mut self, id: ItemId) {
+        let now = Instant::now();
+        self.fresh_items
+            .retain(|_, at| now.saturating_duration_since(*at) < std::time::Duration::from_secs(2));
+        self.fresh_items.insert(id, now);
+    }
+
+    /// Returns IDs of freshly arrived live thinking/tool items eligible for entrance motion.
+    pub(crate) fn fresh_item_ids(&self, now: Instant) -> Vec<ItemId> {
+        const FRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        if self.fresh_items.is_empty() {
+            return Vec::new();
+        }
+        self.fresh_items
+            .iter()
+            .filter_map(|(id, at)| {
+                (now.saturating_duration_since(*at) < FRESH_WINDOW).then_some(*id)
+            })
+            .collect()
+    }
+
     fn alloc_id(&mut self) -> ItemId {
         let id = self.next_id;
         self.next_id += 1;
@@ -2170,6 +2195,7 @@ impl AppState {
                     }
                 } else {
                     let id = self.alloc_id();
+                    self.mark_fresh_item(id);
                     self.push_item(TimelineItem::AssistantMessage {
                         id,
                         turn_id,
@@ -2238,12 +2264,27 @@ impl AppState {
             } => {
                 self.retry_status = None;
                 self.mark_turn_live(turn_id);
+                if auto_collapse_thinking
+                    && let Some(TimelineItem::AssistantMessage {
+                        id,
+                        reasoning,
+                        reasoning_expanded,
+                        ..
+                    }) = self.items.streaming_tail()
+                    && !reasoning.is_empty()
+                    && !self
+                        .process_disclosures
+                        .contains_key(&ProcessDisclosure::Thinking(*id))
+                {
+                    *reasoning_expanded = false;
+                }
                 self.seal_streaming();
                 let summary = summarize_arguments(&tool_name, &arguments);
                 let arguments_pretty = pretty_arguments(&arguments);
                 let (file_path, line) = extract_file_target(&tool_name, &arguments)
                     .map_or((None, None), |(path, line)| (Some(path), line));
                 let id = self.alloc_id();
+                self.mark_fresh_item(id);
                 self.push_item(TimelineItem::ToolCallCard {
                     id,
                     turn_id,

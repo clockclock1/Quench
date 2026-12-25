@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.6] - 2026-12-25
+
+### Added
+
+- Add an opt-in **Auto-expand active thinking and tools** mode (`DialogueDisplay::follow_live_items`, searchable in Settings -> Conversation): automatically expands streaming thinking blocks and running tools while live, then smoothly collapses each to a concise summary as soon as it finishes. Manual expand/collapse choices always take priority.
+- Add smooth one-shot arrival animations for freshly pushed live thinking blocks and tool call rows (`fresh_items` transient tracker, 12px upward glide + smoothstep fade + soft fading accent/running tint, never replayed on history loads or session switches), plus initial-mount unfurl support (`DisclosureMotion::sample_with_initial_open`) so newly arriving auto-expanded rows glide smoothly from `0 -> natural_height`.
+- Add display-side VSync `StreamRevealPacer` with a refresh-rate-independent fractional `carry` accumulator: slices bursty or coalesced streaming deltas into `<= 14` Unicode characters per frame so `gpui-base`'s `stream_fade` never drops per-word/CJK staggering to zero, ensuring silky left-to-right sequential reveal at identical wall-clock speed across 60Hz, 120Hz, 144Hz, 240Hz, and 360Hz+ displays without delaying underlying state, copy, or completion.
+
+### Changed
+
+- Move the per-turn modified-files summary card (`render_turn_changes_summary`) out of the process fold to right below the final answer summary as a **collapsed-by-default** card using `DisclosureMotion`. Expanding reveals clickable file chips where left-click opens the file for review in the right panel/browser and right-click opens the full `file_link_menu` (open in right panel, preview in browser, open with default/other app, open in editor, reveal in explorer/folder).
+- Upgrade `DisclosureMotion` open/close curves to `280ms` quartic `ease-out` (approximating `cubic-bezier(0.22, 1, 0.36, 1)`) with `8px` gentle downward unfurl and `220ms` quintic `smootherstep` close.
+
+### Fixed
+
+- Ensure `ToolCallRequested` collapses `reasoning_expanded` before calling `seal_streaming()` when `auto_collapse_thinking` is enabled, keeping thinking state consistent across tool transitions.
+- Fix high-refresh-rate speed inflation in `StreamRevealPacer` (previously `.clamp(1, 14)` forced >= 1 char per frame on 144/240Hz+ monitors) while preserving full uncapped VSync frame pacing across the app.
+- Keep `parse_windows_proxy_server` and Windows-only force-update helpers cleanly gated with `#[cfg(windows)]` / `#[cfg(any(windows, test))]` so all Linux CI jobs pass `-D warnings` cleanly.
+
+### 中文摘要
+
+- 新增 **「实时自动展开当前思考和工具」** 模式（`DialogueDisplay::follow_live_items`，可在 设置 → 对话显示 中开启并支持搜索直达）：思考中与工具执行中自动展开实时查看，完成后自动丝滑折叠为单行摘要；手动展开/收起始终优先。
+- 新增思考块与工具调用的实时入场动画（上浮 `12px` + smoothstep 渐显 + 淡出强调色/运行色微光，不重播历史行），并增强 `DisclosureMotion::sample_with_initial_open` 使刚到达且默认展开的实时项从 `0 -> 实际高度` 平滑展开（展开 `280ms` 四次 `ease-out` / `8px` 下展，收缩 `220ms` 五次 `smootherstep`）。
+- 新增纯展示层原生 VSync `StreamRevealPacer` 与小数累加器 `carry`：解决高速模型突发或事件合并导致大段文本整块闪出的问题（每帧最多推进 `14` 个 Unicode 字符，确保每行严格从左到右逐字柔和渐显），并在 60 / 120 / 144 / 240 / 360Hz+ 显示器上均顶满原生刷新率且保持一致流速，不影响底层数据、复制或完成态。
+- 将「本轮修改文件」卡片从过程折叠内移到**结束总结正文下方**，默认折叠并接入平滑展开动画；展开后左键直接审阅（右侧面板/浏览器），右键打开完整操作菜单（右侧面板打开、右侧浏览器预览、默认/其他应用打开、编辑器打开、在资源管理器中打开文件夹等）。
+- 修复 `ToolCallRequested` 切入工具调用前未收起已完成思考 `reasoning_expanded` 的状态缺口，以及此前已在 `main` 上修复的 Linux CI `dead_code` 门禁。
+
 ## [0.21.5] - 2026-12-25
 
 ### Added
