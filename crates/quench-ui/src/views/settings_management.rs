@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div,
     img, px,
@@ -42,15 +43,37 @@ fn status_banner(
     tokens: &ThemeTokens,
 ) -> Option<impl IntoElement + use<>> {
     let (ok, msg) = feedback?;
+    let ink = if *ok {
+        tokens.status_ok
+    } else {
+        tokens.status_error
+    };
     Some(
-        Label::new(SharedString::from(msg.clone()))
+        div()
             .id(id)
-            .text_size(px(TEXT_MICRO_PX))
-            .text_color(if *ok {
-                tokens.status_ok
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .min_w_0()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(ink.opacity(0.08))
+            .child(div().flex_none().pt(px(2.)).child(if *ok {
+                Icons::circle_check(14., ink)
             } else {
-                tokens.status_error
-            }),
+                Icons::alert(14., ink)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .line_height(tokens.ui_text(18.))
+                    .text_color(ink)
+                    .child(msg.clone()),
+            ),
     )
 }
 
@@ -197,7 +220,7 @@ fn project_card_summary(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_UI_PX))
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
                                 .text_color(tokens.text_primary)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .child(title),
@@ -207,7 +230,7 @@ fn project_card_summary(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_MICRO_PX))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted)
                                 .child(project.path.to_string_lossy().into_owned()),
                         ),
@@ -269,7 +292,7 @@ fn project_card_details(
         .py(px(6.))
         .border_t_1()
         .border_color(tokens.border_subtle)
-        .text_size(px(TEXT_SMALL_PX))
+        .text_size(tokens.ui_text(TEXT_SMALL_PX))
         .text_color(tokens.text_muted)
         .children(sessions.is_empty().then_some(empty))
         .children((archived && !sessions.is_empty()).then_some(archive_hint))
@@ -333,7 +356,7 @@ fn project_card_details(
                             .children(age.map(|value| {
                                 div()
                                     .flex_none()
-                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted)
                                     .child(value)
                             })),
@@ -569,7 +592,7 @@ pub fn render_projects_manager(
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .text_size(px(TEXT_SMALL_PX))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.text_muted)
                         .child(headings[group])
                         .child(
@@ -658,7 +681,7 @@ pub fn render_projects_manager(
             } else {
                 "Clone from Git"
             })
-            .text_size(px(TEXT_UI_PX))
+            .text_size(tokens.ui_text(TEXT_UI_PX))
             .text_color(tokens.text_primary),
         )
         .child(
@@ -730,7 +753,7 @@ pub fn render_external_sessions_and_export(
                     "Auto-Discover External Sessions"
                 })
                 .id("ext-scan-heading")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
             )
             .child(
@@ -757,7 +780,7 @@ pub fn render_external_sessions_and_export(
                 "Scan local Claude Code, Codex, OpenCode, and PI-Desktop transcripts for one-click import."
             })
             .id("ext-scan-hint")
-            .text_size(px(TEXT_SMALL_PX))
+            .text_size(tokens.ui_text(TEXT_SMALL_PX))
             .text_color(tokens.text_muted),
         );
     } else if discovered.is_empty() {
@@ -768,7 +791,7 @@ pub fn render_external_sessions_and_export(
                 "No external session transcripts found in standard directories."
             })
             .id("ext-scan-empty")
-            .text_size(px(TEXT_SMALL_PX))
+            .text_size(tokens.ui_text(TEXT_SMALL_PX))
             .text_color(tokens.text_muted),
         );
     } else {
@@ -802,7 +825,7 @@ pub fn render_external_sessions_and_export(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_primary),
                             )
                             .child(
@@ -815,7 +838,7 @@ pub fn render_external_sessions_and_export(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_MICRO_PX))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted),
                             ),
                     )
@@ -849,7 +872,7 @@ pub fn render_external_sessions_and_export(
                         "Export Active Session to Markdown"
                     })
                     .id("ext-export-heading")
-                    .text_size(px(TEXT_UI_PX))
+                    .text_size(tokens.ui_text(TEXT_UI_PX))
                     .text_color(tokens.text_primary),
                 )
                 .child(
@@ -896,7 +919,7 @@ pub fn render_data_relocation(
                 "Copy application data"
             })
             .id("reloc-heading")
-            .text_size(px(TEXT_UI_PX))
+            .text_size(tokens.ui_text(TEXT_UI_PX))
             .text_color(tokens.text_primary),
         )
         .child(
@@ -1006,7 +1029,7 @@ pub fn render_webui_qr_and_devices(
             status.pairing_code
         )))
         .id("webui-pair-code")
-        .text_size(px(TEXT_UI_PX))
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.accent),
     );
     if status.paired_devices.is_empty() {
@@ -1017,7 +1040,7 @@ pub fn render_webui_qr_and_devices(
                 "No paired mobile devices yet."
             })
             .id("webui-devices-empty")
-            .text_size(px(TEXT_MICRO_PX))
+            .text_size(tokens.ui_text(TEXT_MICRO_PX))
             .text_color(tokens.text_muted),
         );
     } else {
@@ -1029,7 +1052,7 @@ pub fn render_webui_qr_and_devices(
                     if dev.can_approve { "Approve" } else { "Read" }
                 )))
                 .id(SharedString::from(format!("webui-dev-{idx}")))
-                .text_size(px(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(tokens.text_secondary),
             );
         }
@@ -1120,6 +1143,7 @@ pub(super) fn render_update_installer(
     locale: Locale,
     release: Option<&ReleaseInfo>,
     feedback: Option<&(bool, String)>,
+    handoff_status: Option<&str>,
     staged_asset: Option<&quench_core::ReleaseAsset>,
     install_failed: bool,
     work_busy: bool,
@@ -1146,6 +1170,7 @@ pub(super) fn render_update_installer(
     if let Some(target) = asset {
         let install = actions.download_install_update.clone();
         let asset_info = format!("{} · {}", target.name, transfer_size(target.size_bytes));
+        let manual_target = target.clone();
         let target = target.clone();
         let key = if queued {
             TextKey::UpdateCancelQueued
@@ -1194,6 +1219,28 @@ pub(super) fn render_update_installer(
                                 }
                             }),
                     )
+                    .when(
+                        ready
+                            && silent_supported
+                            && !queued
+                            && !busy
+                            && actions.reveal_cached_update.is_some(),
+                        |row| {
+                            let show = actions.reveal_cached_update.clone();
+                            row.child(
+                                Button::new("settings-reveal-verified-update")
+                                    .debug_selector(|| "settings-reveal-verified-update".into())
+                                    .small()
+                                    .tab_stop(true)
+                                    .label(t(locale, TextKey::UpdateShowPackage))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &show {
+                                            cb(manual_target.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .min_w(px(0.))
@@ -1235,6 +1282,14 @@ pub(super) fn render_update_installer(
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted)
                 .child(t(locale, TextKey::UpdateNoPackage)),
+        );
+    }
+    if let Some(status) = handoff_status {
+        panel = panel.child(
+            Label::new(status.to_owned())
+                .id("settings-update-handoff-status")
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_primary),
         );
     }
     if downloading || paused {
@@ -1293,7 +1348,9 @@ pub(super) fn render_update_installer(
                             .bg(tokens.accent),
                     )
             }));
-    } else if let Some((ok, msg)) = feedback {
+    } else if handoff_status.is_none()
+        && let Some((ok, msg)) = feedback
+    {
         let key = if *ok {
             TextKey::UpdateOpened
         } else {

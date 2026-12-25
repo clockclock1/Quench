@@ -520,6 +520,8 @@ fn workspace_header(
     let ctx_workspace = workspace.to_owned();
     let ctx_project = project.cloned();
     let ctx_actions = actions.clone();
+    let session_count = group.sessions.len();
+    let archived = project.is_some_and(|p| p.archived);
     let icon_muted = tokens.text_secondary;
     let icon_accent = tokens.accent;
     let icon_danger = tokens.status_error;
@@ -531,6 +533,7 @@ fn workspace_header(
         .flex()
         .items_center()
         .gap(px(2.))
+        .min_w_0()
         .min_h(px(if compact { 36. } else { 42. }))
         .w_full()
         .pr(px(3.))
@@ -545,17 +548,22 @@ fn workspace_header(
             .flex_1()
             .min_w(px(0.))
             .h(px(if compact { 32. } else { 38. }))
-            .px(px(6.))
+            .px(px(if compact { 2. } else { 6. }))
             .accessibility_label(toggle_label)
             .tooltip(SharedString::from(format!(
-                "{name}\n{}",
+                "{name} · {session_count} {}\n{}",
+                rail_label(locale, "sessions", "个会话", "個工作階段"),
                 workspace.display()
             )))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .debug_selector({
+                        let workspace = workspace.display().to_string();
+                        move || format!("rail-project-toggle-{workspace}")
+                    })
+                    .gap(px(if compact { 4. } else { 6. }))
                     .w_full()
                     .min_w_0()
                     .child(
@@ -568,24 +576,57 @@ fn workspace_header(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(26.))
-                            .rounded(px(8.))
-                            .bg(tokens.tile_deep)
-                            .child(Icons::folder(12., tokens.text_secondary)),
+                            .size(px(if compact { 19. } else { 24. }))
+                            .rounded(px(6.))
+                            .bg(if pinned_project {
+                                tokens.accent_tint
+                            } else {
+                                tokens.tile
+                            })
+                            .child(if archived {
+                                Icon::new(IconName::Archive)
+                                    .size(px(13.))
+                                    .text_color(tokens.text_muted)
+                            } else if compact && pinned_project {
+                                Icons::pin(12., tokens.accent)
+                            } else {
+                                Icons::folder(
+                                    13.,
+                                    if pinned_project {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_secondary
+                                    },
+                                )
+                            }),
                     )
                     .child(
                         div()
+                            .debug_selector({
+                                let ws = workspace.display().to_string();
+                                move || format!("rail-project-name-{ws}")
+                            })
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_size(tokens.ui_text(TEXT_UI_PX))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.text_primary)
                             .child(name),
                     )
-                    .when(pinned_project, |row| {
+                    .when(!compact && session_count > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(4.))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child(session_count.to_string()),
+                        )
+                    })
+                    .when(pinned_project && (!compact || archived), |row| {
                         row.child(Icons::pin(11., tokens.accent))
                     }),
             )
@@ -640,6 +681,7 @@ fn workspace_header(
                 cx.stop_propagation();
                 create(target.clone(), cx);
             })
+            .keyboard_focus_ring()
         })
         .context_menu(move |mut menu, _window, _cx| {
             let new_chat = ctx_actions.new_project_session.clone();
@@ -847,11 +889,11 @@ fn project_menu(
         .flex()
         .flex_col()
         .gap(px(4.))
-        .mx(px(5.))
+        .mx(px(4.))
         .mb(px(4.))
         .p(px(8.))
         .rounded(px(8.))
-        .bg(tokens.tile)
+        .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border_subtle)
         .child(
@@ -868,6 +910,10 @@ fn project_menu(
         .child(
             Button::new("save-name")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .label(rail_label(
@@ -890,9 +936,14 @@ fn project_menu(
                     .child(SharedString::from(text.clone())),
             )
         })
+        .child(div().w_full().h(px(1.)).my(px(2.)).bg(tokens.border_subtle))
         .child(
             Button::new("open-folder")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .icon(Icons::folder_open(13., tokens.text_secondary))
@@ -910,6 +961,10 @@ fn project_menu(
         .child(
             Button::new("open-editor")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .icon(Icons::external_link(13., tokens.text_secondary))
@@ -927,6 +982,10 @@ fn project_menu(
         .child(
             Button::new("open-terminal")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .icon(Icons::terminal(13., tokens.text_secondary))
@@ -941,9 +1000,14 @@ fn project_menu(
                     dismiss_open_term(dismiss_open_term_path.clone(), w, cx);
                 }),
         )
+        .child(div().w_full().h(px(1.)).my(px(2.)).bg(tokens.border_subtle))
         .child(
             Button::new("pin-project")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .icon(if pinned {
@@ -961,6 +1025,10 @@ fn project_menu(
         .child(
             Button::new("manage")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .label(rail_label(locale, "Manage project", "管理项目", "管理專案"))
@@ -972,6 +1040,10 @@ fn project_menu(
         .child(
             Button::new("archive")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .label(if archived {
@@ -984,6 +1056,10 @@ fn project_menu(
         .child(
             Button::new("copy-name")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .label(rail_label(
@@ -1000,6 +1076,10 @@ fn project_menu(
         .child(
             Button::new("copy-path")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .label(rail_label(
@@ -1013,9 +1093,14 @@ fn project_menu(
                     dismiss_copy_path(dismiss_copy_path_owner.clone(), w, cx);
                 }),
         )
+        .child(div().w_full().h(px(1.)).my(px(2.)).bg(tokens.border_subtle))
         .child(
             Button::new("remove-project")
                 .small()
+                .justify_start()
+                .w_full()
+                .min_w_0()
+                .px(px(8.))
                 .ghost()
                 .tab_stop(true)
                 .icon(Icons::trash(13., tokens.status_error))
@@ -1122,6 +1207,7 @@ pub fn render(
         for meta in rows {
             let row_view = RowView {
                 row_height: session_row_height(rail_width),
+                stack_metadata: stack_metadata(rail_width, tokens.ui_font_scale),
                 active: active.as_ref() == Some(&meta.id),
                 animate_running,
                 show_updated: workbench
@@ -1169,14 +1255,15 @@ pub fn render(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(10.0))
-                .pt(px(10.0))
-                .pb(px(4.0))
+                .px(px(6.))
+                .pt(px(8.))
+                .pb(px(4.))
                 .child(
                     Label::new(rail_label(locale, "Projects", "项目", "專案"))
                         .id("sidebar-sec-projects")
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted),
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary),
                 )
                 .child(div().flex_1().mx(px(8.)).h(px(1.)).bg(tokens.border_subtle))
                 .child(
@@ -1203,7 +1290,8 @@ pub fn render(
                                 .tooltip(archive_label)
                                 .accessibility_label(archive_label)
                                 .selected(show_archived)
-                                .on_click(move |_, _, cx| toggle(cx)),
+                                .on_click(move |_, _, cx| toggle(cx))
+                                .keyboard_focus_ring(),
                         )
                         .child(
                             Button::new("sidebar-project-add")
@@ -1215,7 +1303,8 @@ pub fn render(
                                 .icon(Icons::folder_plus(14.0, tokens.text_secondary))
                                 .tooltip(add_project_label)
                                 .accessibility_label(add_project_label)
-                                .on_click(move |_, window, cx| projects(window, cx)),
+                                .on_click(move |_, window, cx| projects(window, cx))
+                                .keyboard_focus_ring(),
                         ),
                 ),
         );
@@ -1238,7 +1327,7 @@ pub fn render(
                 group,
                 group_motion.fraction,
                 folded,
-                rail_width < 240.,
+                rail_width < 304. * tokens.ui_font_scale.max(1.),
                 locale,
                 &actions,
                 tokens,
@@ -1281,10 +1370,10 @@ pub fn render(
                 let place = format!("sidebar-project:{}", group.workspace.display());
                 let mut container = div()
                     .min_w_0()
-                    .ml(px(if rail_width >= 240. { 15. } else { 5. }))
+                    .ml(px(if rail_width >= 240. { 16. } else { 4. }))
                     .border_l_1()
                     .border_color(tokens.border_subtle)
-                    .pl(px(if rail_width >= 240. { 6. } else { 2. }))
+                    .pl(px(if rail_width >= 240. { 4. } else { 2. }))
                     .flex()
                     .flex_col()
                     .child(render_rows(&rows[..rows.len().min(limit)], &place));
@@ -1300,7 +1389,8 @@ pub fn render(
                         .small()
                         .ghost()
                         .tab_stop(true)
-                        .on_click(move |_, _, cx| callback(workspace.clone(), cx)),
+                        .on_click(move |_, _, cx| callback(workspace.clone(), cx))
+                        .keyboard_focus_ring(),
                     );
                 }
                 container.into_any_element()
@@ -1310,67 +1400,87 @@ pub fn render(
         if groups.is_empty() {
             if searching {
                 list = list.child(
-                    div().px(px(12.0)).py(px(14.0)).child(
-                        Label::new(t(locale, TextKey::NoMatchingProjects))
-                            .id("sidebar-no-projects")
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(tokens.text_muted),
-                    ),
+                    div()
+                        .debug_selector(|| "rail-search-empty".into())
+                        .px(px(8.))
+                        .py(px(16.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(Icons::search(14., tokens.text_muted))
+                        .child(
+                            Label::new(t(locale, TextKey::NoMatchingProjects))
+                                .id("sidebar-no-projects")
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_muted),
+                        ),
                 );
             } else {
                 let add_project = actions.projects.clone();
                 let add_cta =
                     rail_label(locale, "Add local project", "添加本地项目", "新增本地專案");
-                let hover_fill = tokens.tile_hover;
                 list = list.child(
                     div()
-                        .mx(px(8.0))
-                        .mt(px(4.0))
-                        .px(px(12.0))
-                        .py(px(14.0))
-                        .rounded(px(10.0))
-                        .bg(tokens.surface.opacity(0.42))
-                        .border_1()
-                        .border_color(tokens.border_subtle.opacity(0.75))
+                        .debug_selector(|| "rail-empty-projects".into())
+                        .mx(px(4.))
+                        .mt(px(4.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(tokens.tile)
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .gap(px(8.0))
+                        .items_start()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .size(px(28.0))
-                                .rounded(px(8.0))
-                                .bg(tokens.tile)
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .child(Icons::folder(14.0, tokens.text_muted)),
-                        )
-                        .child(
-                            Label::new(t(locale, TextKey::NoProjectsInSidebar))
-                                .id("sidebar-no-projects")
-                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                .text_color(tokens.text_muted),
-                        )
-                        .child(
-                            div()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(tokens.border_subtle)
-                                .bg(tokens.surface)
-                                .hover(move |s| s.bg(hover_fill))
+                                .gap(px(8.))
+                                .child(Icons::folder(15., tokens.text_secondary))
                                 .child(
-                                    Button::new("sidebar-empty-add-project")
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(26.0))
-                                        .px(px(10.0))
-                                        .rounded_full()
-                                        .icon(Icons::folder_plus(12.5, tokens.accent))
-                                        .label(add_cta)
-                                        .on_click(move |_, window, cx| add_project(window, cx))
-                                        .keyboard_focus_ring(),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_secondary)
+                                        .child(
+                                            Label::new(t(locale, TextKey::NoProjectsInSidebar))
+                                                .id("sidebar-no-projects"),
+                                        ),
                                 ),
+                        )
+                        .child(
+                            Button::new("sidebar-empty-add-project")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .min_w_0()
+                                .h(px(30.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .bg(tokens.surface)
+                                .accessibility_label(add_cta)
+                                .child(
+                                    div()
+                                        .debug_selector(|| "rail-empty-add-cta".into())
+                                        .flex()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(Icons::folder_plus(13., tokens.accent))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                .text_color(tokens.text_primary)
+                                                .child(add_cta),
+                                        ),
+                                )
+                                .on_click(move |_, window, cx| add_project(window, cx))
+                                .keyboard_focus_ring(),
                         ),
                 );
             }
@@ -1387,127 +1497,121 @@ pub fn render(
         .filter(|task| task.enabled)
         .count();
     let scheduled_label = rail_label(locale, "Scheduled tasks", "定时任务", "定時任務");
-    let nav_hover = tokens.tile_hover;
-    let scheduled_bg = if scheduled_active {
-        tokens.accent_tint
-    } else {
-        tokens.sidebar
-    };
-    let scheduled_hover = if scheduled_active {
-        tokens.accent_tint
-    } else {
-        tokens.tile_hover
+    // Native buttons give mouse, keyboard, and assistive navigation the same action.
+    let destination = |id: &'static str,
+                       label: &'static str,
+                       icon: gpui_kit::AnyElement,
+                       emphasized: bool,
+                       selected: bool,
+                       count: usize| {
+        Button::new(id)
+            .small()
+            .ghost()
+            .tab_stop(true)
+            .w_full()
+            .min_w_0()
+            .h(px(crate::theme::CONTROL_ROOMY_PX))
+            .px(px(8.))
+            .rounded(px(SIDEBAR_ROW_RADIUS))
+            .accessibility_label(label)
+            .selected(selected)
+            .when(emphasized || selected, |b| {
+                b.bg(if selected {
+                    tokens.accent_tint
+                } else {
+                    tokens.tile
+                })
+            })
+            .child(
+                div()
+                    .debug_selector(move || id.into())
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                            .text_color(if emphasized || selected {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .when(emphasized || selected, |l| {
+                                l.font_weight(FontWeight::MEDIUM)
+                            })
+                            .child(label),
+                    )
+                    .when(count > 0, |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .rounded(px(5.))
+                                .bg(tokens.tile_deep)
+                                .text_color(tokens.text_secondary)
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .child(count.to_string()),
+                        )
+                    }),
+            )
     };
     let top_nav = div()
         .flex_none()
         .w_full()
-        .px(px(8.0))
-        .pt(px(6.0))
-        .pb(px(2.0))
+        .px(px(8.))
+        .pt(px(8.))
+        .pb(px(4.))
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(4.))
         .child(
-            div()
-                .id("sidebar-nav-new-task")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(9.0))
-                .w_full()
-                .h(px(crate::theme::CONTROL_ROOMY_PX))
-                .px(px(10.0))
-                .rounded(px(SIDEBAR_ROW_RADIUS))
-                .cursor_pointer()
-                .tab_stop(true)
-                .hover(move |s| s.bg(nav_hover))
-                .active(|s| s.opacity(0.80))
-                .on_click(move |_, window, cx| new_task_action(window, cx))
-                .child(Icons::new_task(14.5, tokens.text_secondary))
-                .child(
-                    div()
-                        .text_size(tokens.ui_text(TEXT_UI_PX))
-                        .text_color(tokens.text_primary)
-                        .child(new_task_label(locale)),
-                ),
+            destination(
+                "sidebar-nav-new-task",
+                new_task_label(locale),
+                Icons::new_task(15., tokens.accent).into_any_element(),
+                true,
+                false,
+                0,
+            )
+            .on_click(move |_, window, cx| new_task_action(window, cx))
+            .keyboard_focus_ring(),
         )
         .child(
-            div()
-                .id("sidebar-nav-scheduled")
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(crate::theme::CONTROL_ROOMY_PX))
-                .px(px(10.0))
-                .rounded(px(SIDEBAR_ROW_RADIUS))
-                .bg(scheduled_bg)
-                .border_1()
-                .border_color(if scheduled_active {
-                    tokens.accent.opacity(0.18)
-                } else {
-                    tokens.sidebar.opacity(0.0)
-                })
-                .cursor_pointer()
-                .tab_stop(true)
-                .hover(move |s| s.bg(scheduled_hover))
-                .active(|s| s.opacity(0.80))
-                .on_click(move |_, window, cx| open_scheduled_action(window, cx))
-                .when(scheduled_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left(px(0.0))
-                            .top(px(7.0))
-                            .w(px(3.0))
-                            .h(px(16.0))
-                            .rounded_r(px(2.0))
-                            .bg(tokens.accent),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(Icons::clock(
-                            14.5,
-                            if scheduled_active {
-                                tokens.accent
-                            } else {
-                                tokens.text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(tokens.ui_text(TEXT_UI_PX))
-                                .text_color(tokens.text_primary)
-                                .child(scheduled_label),
-                        ),
+            destination(
+                "sidebar-nav-scheduled",
+                scheduled_label,
+                Icons::clock(
+                    15.,
+                    if scheduled_active {
+                        tokens.accent
+                    } else {
+                        tokens.text_muted
+                    },
                 )
-                .when(enabled_scheduled > 0, |row| {
-                    row.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(10.0))
-                            .bg(if scheduled_active {
-                                tokens.accent.opacity(0.20)
-                            } else {
-                                tokens.tile
-                            })
-                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                            .text_color(if scheduled_active {
-                                tokens.accent
-                            } else {
-                                tokens.text_muted
-                            })
-                            .child(enabled_scheduled.to_string()),
-                    )
-                }),
+                .into_any_element(),
+                false,
+                scheduled_active,
+                enabled_scheduled,
+            )
+            .on_click(move |_, window, cx| open_scheduled_action(window, cx))
+            .keyboard_focus_ring(),
         );
     let filter_focused = window.last_input_was_keyboard()
         && filter_input.read(cx).focus_handle(cx).is_focused(window);
@@ -1540,24 +1644,21 @@ pub fn render(
             div()
                 .flex_none()
                 .w_full()
-                .px(px(10.0))
-                .pt(px(6.))
-                .pb(px(6.0))
+                .px(px(8.))
+                .pt(px(4.))
+                .pb(px(8.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(7.0))
+                        .debug_selector(|| "rail-search-field".into())
+                        .gap(px(8.))
                         .h(px(crate::theme::CONTROL_ROOMY_PX))
                         .pl(px(10.0))
                         .pr(px(if has_filter_text { 4.0 } else { 10.0 }))
                         .rounded(px(SIDEBAR_ROW_RADIUS))
-                        .bg(if filter_focused {
-                            tokens.surface
-                        } else {
-                            tokens.tile
-                        })
+                        .bg(tokens.surface)
                         .border_1()
                         .border_color(filter_border)
                         .child(Icons::search(
@@ -1630,8 +1731,7 @@ pub fn render(
                 .gap(px(4.0))
                 .w_full()
                 .px(px(8.0))
-                .pt(px(7.0))
-                .pb(px(6.0))
+                .py(px(6.))
                 .border_t_1()
                 .border_color(tokens.border_subtle)
                 .child(
@@ -1660,7 +1760,11 @@ pub fn render(
                                     .accessibility_label(concat!("v", env!("CARGO_PKG_VERSION")))
                                     .child(
                                         div()
-                                            .text_size(tokens.ui_text(11.0))
+                                            .debug_selector(|| "rail-version-label".into())
+                                            .px(px(6.))
+                                            .rounded(px(5.))
+                                            .bg(tokens.tile)
+                                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                             .text_color(tokens.text_muted)
                                             .child(concat!("v", env!("CARGO_PKG_VERSION"))),
                                     )
@@ -1669,6 +1773,7 @@ pub fn render(
                                     .tab_stop(true)
                                     .tooltip(t(locale, TextKey::SettingsInfo))
                                     .on_click(move |_, window, cx| updates(window, cx))
+                                    .keyboard_focus_ring()
                             })
                         }),
                 ),
@@ -1677,6 +1782,7 @@ pub fn render(
 
 struct RowView {
     row_height: f32,
+    stack_metadata: bool,
     active: bool,
     animate_running: bool,
     show_updated: bool,
@@ -1688,6 +1794,10 @@ struct RowView {
 
 const SESSION_ACTION_SIZE: f32 = 28.;
 const SESSION_ACTION_INSET: f32 = 11.;
+fn stack_metadata(rail_width: f32, font_scale: f32) -> bool {
+    rail_width < 280. * font_scale.max(1.)
+}
+
 fn session_row_height(rail_width: f32) -> f32 {
     if rail_width < 240. {
         34.
@@ -1739,6 +1849,7 @@ fn session_menu_item(
             cx.stop_propagation();
             on_click(window, cx);
         })
+        .keyboard_focus_ring()
 }
 
 fn session_row(
@@ -1752,6 +1863,7 @@ fn session_row(
 ) -> impl IntoElement + use<> {
     let RowView {
         row_height,
+        stack_metadata,
         active,
         status,
         renaming,
@@ -1760,6 +1872,25 @@ fn session_row(
         animate_running,
         show_updated,
     } = row_view;
+    // In a narrow rail timestamps belong below the title, not in a fixed
+    // 68-pixel trailing column that leaves little or no title to read.
+    let time = (show_updated && meta.updated_at_ms > 0 && !renaming).then(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        relative_session_time(locale, now, meta.updated_at_ms)
+    });
+    let text_height = TEXT_UI_PX * tokens.ui_font_scale * 1.5;
+    let stacked_time = stack_metadata && time.is_some();
+    let row_height = row_height.max(
+        text_height
+            + 8.
+            + if stacked_time {
+                TEXT_MICRO_PX * tokens.ui_font_scale * 1.5
+            } else {
+                0.
+            },
+    );
     let id = meta.id.clone();
     let pinned_now = meta.pinned;
     let archived_now = meta.archived;
@@ -1848,7 +1979,7 @@ fn session_row(
         .gap(px(8.0))
         .w_full()
         .h(px(row_height))
-        .px(px(10.0))
+        .px(px(8.))
         .overflow_hidden()
         .children(session_status_badge(
             locale,
@@ -1911,7 +2042,9 @@ fn session_row(
                 ),
         );
     } else {
-        let title_color = if active {
+        let title_color = if archived_now && !active {
+            tokens.text_muted
+        } else if active || status == SidebarStatus::Completed {
             tokens.text_primary
         } else {
             tokens.text_secondary
@@ -1927,6 +2060,9 @@ fn session_row(
                     move || format!("session-title-preview-{}", id.as_str())
                 })
                 .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .when(!menu_open, |title| {
@@ -1952,8 +2088,24 @@ fn session_row(
                     .text_ellipsis()
                     .text_size(tokens.ui_text(TEXT_UI_PX))
                     .text_color(title_color)
-                    .when(active, |label| label.font_weight(FontWeight::SEMIBOLD)),
-                ),
+                    .when(active, |label| label.font_weight(FontWeight::MEDIUM)),
+                )
+                .when(stacked_time, |title| {
+                    title.child(
+                        div()
+                            .debug_selector({
+                                let id = meta.id.clone();
+                                move || format!("rail-time-stacked-{id}")
+                            })
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .line_height(tokens.ui_text(TEXT_MICRO_PX * 1.45))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_color(tokens.text_muted)
+                            .child(time.clone().unwrap_or_default()),
+                    )
+                }),
         );
 
         line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
@@ -1963,27 +2115,32 @@ fn session_row(
         if meta.worktree_branch.is_some() {
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
-        let timestamp_visible = show_updated && meta.updated_at_ms > 0;
+        let inline_time = time.filter(|_| !stacked_time);
         let mut trailing = div()
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
             .gap(px(4.0))
-            .w(px(if show_updated { 68.0 } else { 22.0 }));
-        if timestamp_visible {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            .w(px(if inline_time.is_some() {
+                68. * tokens.ui_font_scale.max(1.)
+            } else {
+                SESSION_ACTION_SIZE
+            }));
+        if let Some(time) = inline_time {
             trailing = trailing.child(
                 div()
+                    .debug_selector({
+                        let id = meta.id.clone();
+                        move || format!("rail-time-inline-{id}")
+                    })
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .text_color(tokens.text_secondary)
-                    .child(relative_session_time(locale, now_ms, meta.updated_at_ms)),
+                    .text_color(tokens.text_muted)
+                    .child(time),
             );
         }
 
@@ -2004,9 +2161,12 @@ fn session_row(
                         meta.id.as_str()
                     )))
                     .flex_none()
+                    .focusable()
+                    .tab_stop(false)
                     .when(!always_show_more, |el| {
                         el.opacity(0.0)
                             .group_hover("sidebar-row", |s| s.opacity(1.0))
+                            .in_focus(|s| s.opacity(1.))
                     })
                     // Let a second click toggle closed rather than let the
                     // root dismiss on mouse-down and then reopen on click.
@@ -2024,7 +2184,8 @@ fn session_row(
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
                                 toggle_cb(toggle_id.clone(), toggle_place.clone(), window, cx);
-                            }),
+                            })
+                            .keyboard_focus_ring(),
                     ),
             );
         }
@@ -2302,7 +2463,7 @@ fn session_row(
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
-                .border_color(tokens.status_error.opacity(0.6))
+                .border_color(tokens.status_error.opacity(0.36))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
@@ -2327,6 +2488,7 @@ fn session_row(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .gap_2()
                         .child(
                             Button::new("force-delete")
@@ -2496,9 +2658,13 @@ fn render_orphans(
     let mut section = div().flex_none().w_full();
     if !orphans.is_empty() {
         let mut rows = div()
+            .id("rail-orphan-list")
+            .debug_selector(|| "rail-orphan-list".into())
+            .max_h(px(176.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(4.))
             .w_full()
             .px(px(SIDEBAR_PX))
             .py(px(4.0));
@@ -2509,7 +2675,7 @@ fn render_orphans(
             .child(
                 div()
                     .w_full()
-                    .px(px(SIDEBAR_PX))
+                    .px(px(4.))
                     .child(section_header(t(locale, TextKey::OrphansTitle), tokens)),
             )
             .child(rows);
@@ -2542,12 +2708,12 @@ fn orphan_row(
         .px(px(8.0))
         .py(px(6.0))
         .rounded(px(ITEM_RADIUS))
-        .bg(tokens.sidebar)
+        .bg(tokens.tile)
         .border_1()
         .border_color(if force {
-            tokens.status_error.opacity(0.6)
+            tokens.status_error.opacity(0.36)
         } else {
-            tokens.border
+            tokens.border_subtle
         })
         .child(
             Label::new(short_branch_label(&record.branch))
@@ -2581,13 +2747,16 @@ fn orphan_row(
         div()
             .flex()
             .flex_row()
-            .gap_2()
+            .flex_wrap()
+            .gap(px(4.))
             .child(
                 Button::new(SharedString::from(format!("orphan-adopt-{short_id}")))
                     .label(t(locale, TextKey::OrphanRestore))
                     .small()
                     .ghost()
-                    .on_click(move |_, window, cx| adopt(adopt_id.clone(), window, cx)),
+                    .tab_stop(true)
+                    .on_click(move |_, window, cx| adopt(adopt_id.clone(), window, cx))
+                    .keyboard_focus_ring(),
             )
             .child(
                 Button::new(SharedString::from(format!("orphan-clean-{short_id}")))
@@ -2601,7 +2770,9 @@ fn orphan_row(
                     ))
                     .small()
                     .danger()
-                    .on_click(move |_, window, cx| clean(clean_id.clone(), force, window, cx)),
+                    .tab_stop(true)
+                    .on_click(move |_, window, cx| clean(clean_id.clone(), force, window, cx))
+                    .keyboard_focus_ring(),
             ),
     )
 }

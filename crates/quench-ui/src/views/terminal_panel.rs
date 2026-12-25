@@ -323,14 +323,16 @@ fn render_top_strip(
         .ghost()
         .tab_stop(true)
         .h(px(27.))
-        .px(px(6.))
-        .rounded(px(6.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .bg(tokens.surface)
         .accessibility_label(active_label.clone())
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(6.))
+                .child(Icons::square_terminal(14., tokens.text_secondary))
                 .when(active_indicator, |row| {
                     row.child(
                         div()
@@ -376,7 +378,8 @@ fn render_top_strip(
         .items_center()
         .justify_between()
         .gap(px(6.))
-        .h(px(32.))
+        .h(px(36.))
+        .px(px(4.))
         .border_b_1()
         .border_color(tokens.border_subtle)
         .child(switcher)
@@ -1102,8 +1105,8 @@ fn render_background_view(
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .p(px(8.))
+        .gap(px(8.))
+        .p(px(12.))
         .rounded(px(CARD_RADIUS))
         .bg(tokens.surface)
         .border_1()
@@ -1117,6 +1120,7 @@ fn render_background_view(
                 .child(
                     div()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(tokens.text_primary)
                         .child(copy(
                             locale,
@@ -1406,6 +1410,33 @@ fn render_environment_view(
         .flex_col()
         .gap(px(12.))
         .overflow_y_scroll();
+
+    if host_env.is_none() {
+        scroll = scroll.child(
+            div()
+                .debug_selector(|| "terminal-env-pending".into())
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(CARD_RADIUS))
+                .bg(tokens.surface)
+                .child(Icons::square_terminal(15., tokens.text_secondary))
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(copy(
+                            locale,
+                            "暂时没有可显示的环境信息。",
+                            "暫時沒有可顯示的環境資訊。",
+                            "No environment information available yet.",
+                        )),
+                ),
+        );
+    }
 
     // Card 1: Host OS & Model Default Shell.
     if let Some(env) = host_env {

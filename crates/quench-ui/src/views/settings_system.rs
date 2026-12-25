@@ -13,7 +13,7 @@ use quench_core::{AppSettings, StorageStats};
 use super::settings::{SettingsActions, settings_row, settings_section};
 use super::settings_controls::AnimatedSwitch;
 use crate::i18n::{Locale, TextKey, t};
-use crate::theme::{TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens};
+use crate::theme::{TEXT_SMALL_PX, ThemeTokens};
 
 pub(super) fn zh(locale: Locale) -> bool {
     matches!(locale, Locale::ZhCn | Locale::ZhTw)
@@ -23,10 +23,11 @@ pub(super) fn heading(label: &'static str, tokens: &ThemeTokens) -> gpui_kit::Di
     // These static headings share a parent on the System page; avoid the
     // component Label's default element ID (and duplicate accessibility IDs).
     div()
-        .px(px(6.))
-        .py(px(7.))
+        .px(px(4.))
+        .pt(px(3.))
+        .pb(px(7.))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_size(tokens.ui_text(TEXT_UI_PX))
+        .text_size(tokens.ui_text(15.))
         .text_color(tokens.text_primary)
         .child(label)
 }
@@ -238,6 +239,10 @@ pub(super) fn about_links(
         let open = actions.open_release_url.clone();
         super::controls::form_action(Button::new(id), tokens)
             .label(label)
+            .icon(crate::icons::Icons::external_link(
+                12.,
+                tokens.text_secondary,
+            ))
             .small()
             .outline()
             .on_click(move |_, window, cx| {

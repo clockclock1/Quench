@@ -39,6 +39,10 @@ enum Observation {
         Option<PathBuf>,
     ),
     Selection(Option<quench_core::SessionId>),
+    #[cfg(windows)]
+    Flush(tokio::sync::oneshot::Sender<bool>),
+    #[cfg(all(test, windows))]
+    TestHold(mpsc::Receiver<()>),
 }
 
 const SETTLE: Duration = Duration::from_millis(400);
@@ -290,6 +294,8 @@ pub fn restore(mut options: WindowOptions, saved: Option<Placement>, cx: &App) -
 /// events, serializes atomic replacements and flushes the final value on orderly exit.
 pub(crate) struct Tracker {
     observed: Option<Placement>,
+    #[cfg(windows)]
+    checkpoint_current: std::cell::Cell<bool>,
     sender: Option<mpsc::Sender<Observation>>,
     writer: Option<thread::JoinHandle<()>>,
 }
@@ -338,7 +344,16 @@ impl Tracker {
                         rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
                     let disconnected = matches!(&msg, Err(mpsc::RecvTimeoutError::Disconnected));
+                    #[cfg(windows)]
+                    let mut flushed = None;
+                    let flush_geometry = msg.is_err();
+                    #[cfg(windows)]
+                    let mut flush_geometry = flush_geometry;
                     match msg {
+                        #[cfg(all(test, windows))]
+                        Ok(Observation::TestHold(resume)) => {
+                            let _ = resume.recv_timeout(Duration::from_secs(10));
+                        }
                         Ok(Observation::Selection(id)) => {
                             selection_dirty = Some(id);
                         }
@@ -351,10 +366,17 @@ impl Tracker {
                             browser_dirty |= browser.set(&id, snap);
                         }
                         Ok(Observation::Geometry(p)) => pending = Some(p),
-                        Err(_) => {
-                            if let Some(last) = pending.take()
-                                && let Err(error) = save(&root, &last)
-                            {
+                        #[cfg(windows)]
+                        Ok(Observation::Flush(ack)) => {
+                            flushed = Some(ack);
+                            flush_geometry = true;
+                        }
+                        Err(_) => {}
+                    }
+                    if flush_geometry && let Some(last) = pending.as_ref() {
+                        match save(&root, last) {
+                            Ok(()) => pending = None,
+                            Err(error) => {
                                 tracing::debug!(%error,"could not save main window placement");
                             }
                         }
@@ -390,6 +412,11 @@ impl Tracker {
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    if let Some(ack) = flushed {
+                        let _ = ack
+                            .send(pending.is_none() && !browser_dirty && selection_dirty.is_none());
+                    }
                     if disconnected {
                         break;
                     }
@@ -398,9 +425,55 @@ impl Tracker {
             .ok()?;
         Some(Self {
             observed: None,
+            #[cfg(windows)]
+            checkpoint_current: std::cell::Cell::new(false),
             sender: Some(tx),
             writer: Some(writer),
         })
+    }
+
+    /// FIFO barrier, not termination: cancellation or a slow disk leaves the same writer
+    /// available to persist future changes. Dropping the receiver revokes no observations.
+    #[cfg(windows)]
+    pub(crate) fn flush_for_update(&self) -> tokio::sync::oneshot::Receiver<bool> {
+        self.checkpoint_current.set(true);
+        let (ack, result) = tokio::sync::oneshot::channel();
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(Observation::Flush(ack));
+        }
+        result
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn checkpoint_is_current(&self) -> bool {
+        self.checkpoint_current.get()
+    }
+
+    fn record(&self, obs: Observation) {
+        #[cfg(windows)]
+        self.checkpoint_current.set(false);
+        if let Some(tx) = &self.sender {
+            let _ = tx.send(obs);
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn delay_writer_for_test(&self) -> mpsc::Sender<()> {
+        let (resume, pause) = mpsc::channel();
+        self.sender
+            .as_ref()
+            .unwrap()
+            .send(Observation::TestHold(pause))
+            .unwrap();
+        resume
+    }
+
+    /// Only after the snapshot was acknowledged AND native Setup was authorized.
+    /// No IO or joins on the GUI thread while the installer waits for our process exit.
+    #[cfg(windows)]
+    pub(crate) fn detach_after_update_checkpoint(mut self) {
+        drop(self.sender.take());
+        drop(self.writer.take());
     }
 
     pub(crate) fn browser(
@@ -417,24 +490,18 @@ impl Tracker {
         snap: Option<crate::browser_workspace::Snapshot>,
         workspace: Option<PathBuf>,
     ) {
-        if let Some(tx) = &self.sender {
-            let _ = tx.send(Observation::Browser(id, snap, workspace));
-        }
+        self.record(Observation::Browser(id, snap, workspace));
     }
 
     pub(crate) fn viewed_session(&self, id: Option<quench_core::SessionId>) {
-        if let Some(tx) = &self.sender {
-            let _ = tx.send(Observation::Selection(id));
-        }
+        self.record(Observation::Selection(id));
     }
 
     fn observe(&mut self, value: Option<Placement>) {
         if let Some(value) = value
             && self.observed.as_ref() != Some(&value)
         {
-            if let Some(tx) = &self.sender {
-                let _ = tx.send(Observation::Geometry(value.clone()));
-            }
+            self.record(Observation::Geometry(value.clone()));
             self.observed = Some(value);
         }
     }
@@ -500,6 +567,36 @@ impl Drop for Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn update_handoff_writer_keeps_working_after_abandoned_checkpoint() {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = Tracker::start(dir.path().into(), true).unwrap();
+        let hold = tracker.delay_writer_for_test();
+        let a = quench_core::SessionId::new("before-timeout").unwrap();
+        let b = quench_core::SessionId::new("after-timeout").unwrap();
+        tracker.viewed_session(Some(a));
+        let mut late = tracker.flush_for_update();
+        assert!(matches!(late.try_recv(), Err(TryRecvError::Empty)));
+        // A stale flush is abandoned, not a request to stop or replace the blocked writer.
+        drop(late);
+        tracker.viewed_session(Some(b.clone()));
+        assert!(!tracker.checkpoint_is_current());
+        let mut fresh = tracker.flush_for_update();
+        assert!(matches!(fresh.try_recv(), Err(TryRecvError::Empty)));
+        drop(hold);
+        assert!(fresh.blocking_recv().unwrap());
+        assert!(tracker.checkpoint_is_current());
+        assert_eq!(load_viewed_session(dir.path()), Some(b));
+        // The postcommit path must not join a writer that is delayed even after its acknowledgment.
+        let hold = tracker.delay_writer_for_test();
+        let begin = std::time::Instant::now();
+        tracker.detach_after_update_checkpoint();
+        assert!(begin.elapsed() < Duration::from_secs(3));
+        drop(hold);
+    }
+
     #[cfg(windows)]
     #[test]
     fn native_caption_transition_only_changes_a_normal_resizable_frame_once() {

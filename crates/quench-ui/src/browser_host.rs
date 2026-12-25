@@ -2550,6 +2550,21 @@ mod imp {
             wait_for_page(&mut events, &one, false, true).await;
             host.go(None, 1);
             wait_for_page(&mut events, &two, true, false).await;
+            // A host reused from another tab must still deliver navigation
+            // receipts while the blank active slot is hidden for its GPUI hint.
+            host.open_tab(2, None, true);
+            host.set_visible(false);
+            let (reply, receiver) = oneshot::channel();
+            host.navigate_for_agent(Some(2), one.clone(), reply);
+            let response = tokio::time::timeout(Duration::from_secs(12), receiver)
+                .await
+                .expect("hidden blank-tab navigation completed")
+                .expect("response sender")
+                .expect("native navigation");
+            assert_eq!(response["url"], one);
+            wait_for_page(&mut events, &one, false, false).await;
+            let title = evaluate_fixture(&host, "document.title", None).await;
+            assert_eq!(title["result"]["value"], "Quench native one");
             drop(host);
             serving.abort();
         }

@@ -73,8 +73,10 @@ pub(super) fn server_card(
         tokens.text_muted
     } else if fail.is_some() {
         tokens.status_error
+    } else if testing {
+        tokens.status_approval
     } else {
-        tokens.accent
+        tokens.status_ok
     };
     let btn = |id: &'static str, label: &'static str, cb: Option<ProfileHandler>| {
         let name = name.clone();
@@ -120,13 +122,24 @@ pub(super) fn server_card(
     let mark = div()
         .flex_none()
         .size(px(38.))
-        .rounded(px(10.))
-        .bg(tokens.accent_tint)
+        .rounded(px(8.))
+        .bg(if disabled {
+            tokens.tile
+        } else {
+            tokens.accent_tint
+        })
         .flex()
         .items_center()
         .justify_center()
         .child(if http {
-            Icons::globe(18., tokens.accent)
+            Icons::globe(
+                18.,
+                if disabled {
+                    tokens.text_muted
+                } else {
+                    tokens.accent
+                },
+            )
         } else {
             Icons::square_terminal(18., tokens.accent)
         });
@@ -183,7 +196,7 @@ pub(super) fn server_card(
         .flex_col()
         .gap(px(12.))
         .p(px(16.))
-        .rounded(px(12.))
+        .rounded(px(8.))
         .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border_subtle)

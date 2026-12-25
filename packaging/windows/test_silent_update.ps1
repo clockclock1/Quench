@@ -86,6 +86,25 @@ try {
     } finally {
         Copy-Item -LiteralPath (Join-Path $root '1.0.0\README.md') -Destination $missing
     }
+    # A current client may abandon an armed Setup without waiting 45s for its
+    # commit lease to expire. Keep the old desktop alive throughout, and prove
+    # a subsequent updater can acquire the same fixture Setup mutex normally.
+    $cancelEvent=$eventName+'.Cancelled'
+    $cancelReady=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,$cancelEvent)
+    $cancelCommit=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"$cancelEvent.Commit")
+    $cancelAbort=[Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::ManualReset,"$cancelEvent.Abort")
+    try {
+        $cancelled=Start-Fixture $setup2 ($common+@("/QUENCHWAITPID=$($old.Id)","/QUENCHREADY=$cancelEvent",('/QUENCHTARGET="{0}"' -f $app)))
+        if(-not $cancelReady.WaitOne(30000)){throw 'Abandon fixture did not reach READY'}
+        [void]$cancelAbort.Set()
+        if(-not $cancelled.WaitForExit(15000) -or $cancelled.ExitCode -eq 0 -or $cancelCommit.WaitOne(0) -or $old.HasExited) {
+            throw 'Abandoned handoff did not exit promptly without authorizing installation'
+        }
+        Assert-Payload '1.0.0'
+        Write-Output 'Verified READY then ABORT: old desktop alive; installer terminated cooperatively; all original payload retained.'
+    } finally {
+        $cancelAbort.Dispose();$cancelCommit.Dispose();$cancelReady.Dispose()
+    }
     $cli=Start-Fixture (Join-Path $app 'quench.exe') @()
     try {
         $fault=Start-Fixture $setup2 ($common+@("/QUENCHWAITPID=$($old.Id)","/QUENCHREADY=$faultEvent",('/QUENCHTARGET="{0}"' -f $app)))

@@ -20,6 +20,9 @@
 #[path = "app_ask_card.rs"]
 mod ask_card;
 
+#[path = "app_update_handoff.rs"]
+mod app_update_handoff;
+
 #[cfg(all(test, feature = "ui-test-support"))]
 #[path = "app_conversation_width_preview.rs"]
 mod conversation_width_preview;
@@ -34,6 +37,10 @@ mod browser_diagnostic_probe;
 #[cfg(all(test, windows, feature = "ui-test-support"))]
 #[path = "app_drawer_resize_probe.rs"]
 mod drawer_resize_probe;
+
+#[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_sidebar_polish_gallery.rs"]
+mod sidebar_polish_gallery;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -673,6 +680,10 @@ pub struct QuenchApp {
     pending_file_prompt: Option<crate::bridge::FileChange>,
     requested_update: Option<quench_core::ReleaseAsset>,
     update_launching: bool,
+    #[cfg(windows)]
+    update_attempt: Option<crate::update_handoff::attempt::Attempt>,
+    /// Safe, local-only update notice; never a provider URL or raw OS error.
+    update_handoff_notice: Option<String>,
     /// Dropping this process-local one-package consent cancels the pending idle check.
     deferred_update: Option<Task<()>>,
     /// Keep dispatch paused until the preceding bridge field is dropped during teardown.
@@ -982,8 +993,16 @@ impl QuenchApp {
                     }
                     // Shortcut recording outranks everything: while a row is armed the next
                     // keystroke belongs to the recorder, never to the composer or the keymap.
-                    app.update_launching
-                        || app.handle_shortcut_recording_key(&event.keystroke, window, cx)
+                    if app.update_launching {
+                        if event.keystroke.key == "escape" {
+                            app.cancel_update_and_return(window, cx);
+                        }
+                        // Let the visible cancel button receive keyboard focus/activation,
+                        // but never dispatch workspace shortcuts while the idle lease is held.
+                        return !(event.keystroke.modifiers == Default::default()
+                            && matches!(event.keystroke.key.as_str(), "tab" | "enter" | "space"));
+                    }
+                    app.handle_shortcut_recording_key(&event.keystroke, window, cx)
                         || app.handle_composer_picker_key(event, window, cx)
                         || app.handle_completion_key(event, window, cx)
                 })
@@ -1352,6 +1371,9 @@ impl QuenchApp {
             pending_file_prompt: None,
             requested_update: None,
             update_launching: false,
+            #[cfg(windows)]
+            update_attempt: None,
+            update_handoff_notice: None,
             deferred_update: None,
             #[cfg(windows)]
             update_exit_lease: None,
@@ -1562,6 +1584,10 @@ impl QuenchApp {
     fn on_runtime_closed(&mut self, cx: &mut Context<Self>) {
         self.pump = None;
         self.requested_update = None;
+        #[cfg(windows)]
+        {
+            self.update_attempt = None;
+        }
         self.update_launching = false;
         self.deferred_update = None;
         self.automatic_update_task = None;
@@ -7157,13 +7183,26 @@ impl QuenchApp {
     }
 
     fn record_placement(&mut self, window: &Window, cx: &App) {
+        // The final snapshot is explicitly captured before the writer barrier. Don't
+        // enqueue later geometry while waiting to close a frozen update window.
+        #[cfg(windows)]
+        if self.update_exit_lease.is_some()
+            || self
+                .update_attempt
+                .as_ref()
+                .is_some_and(|a| a.phase == crate::update_handoff::attempt::Phase::Save)
+        {
+            return;
+        }
         if let Some(tracker) = self.window_placement.as_mut() {
             tracker.capture(window, cx);
         }
     }
 
-    fn finish_window_placement(&mut self, window: &Window, cx: &App) {
-        self.record_placement(window, cx);
+    fn snapshot_window_placement(&mut self, window: &Window, cx: &App) {
+        if let Some(t) = self.window_placement.as_mut() {
+            t.capture(window, cx);
+        }
         // Flush the current owner metadata even when identical to the last observation;
         // a previous disk write may have failed. The writer validates local paths.
         if let Some(t) = self.window_placement.as_ref()
@@ -7176,13 +7215,22 @@ impl QuenchApp {
             t.browser_scoped(id, Some(self.workbench.browser_snapshot()), workspace);
             t.viewed_session(self.workbench.active_session_id.clone());
         }
+    }
+
+    fn finish_window_placement(&mut self, window: &Window, cx: &App) {
+        self.snapshot_window_placement(window, cx);
         // Joining the writer flushes the last browser/selection and geometry observations.
         drop(self.window_placement.take());
     }
 
     /// Called only for a real exit. The Windows tray subclass handles hide before this hook.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        if self.update_exit_lease.is_some() {
+            return true;
+        }
         if self.update_launching {
+            self.cancel_update_and_return(window, cx);
             return false;
         }
         match self.exit_confirmation.request(
@@ -7299,123 +7347,6 @@ impl QuenchApp {
             || self.workbench.update_has_unsent_work()
             || !self.pending_images.is_empty()
             || self.image_drafts.values().any(|v| !v.is_empty())
-    }
-
-    #[cfg(windows)]
-    fn update_launch_failure(&mut self, message: String, cx: &mut Context<Self>) {
-        self.update_launching = false;
-        self.deferred_update = None;
-        self.workbench.update_install_failed = true;
-        self.workbench.update_download_feedback = Some((false, message.clone()));
-        self.notify_error_text(message, cx);
-        cx.notify();
-    }
-
-    /// Prepare only the explicitly requested verified package. Setup cannot replace files
-    /// until the backend lease and final GUI check pass.
-    #[cfg(windows)]
-    fn defer_confirmed_install(
-        &mut self,
-        asset: quench_core::ReleaseAsset,
-        package: quench_core::DownloadedUpdate,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.deferred_update = Some(cx.spawn_in(window, async move |this, cx| {
-            let source = package.clone();
-            let prepared = cx
-                .background_executor()
-                .spawn(async move { quench_core::updates::prepare_downloaded_update(&source) })
-                .await;
-            let prepared = match prepared {
-                Ok(p) => p,
-                Err(error) => {
-                    let _ = this.update(cx, |app, cx| {
-                        app.update_launch_failure(error.to_string(), cx);
-                        if let Some(command) = app.workbench.inspect_update_cache() {
-                            app.dispatch(command, cx);
-                        }
-                    });
-                    return;
-                }
-            };
-            let lease = loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let Ok(Some(probe)) = this.update(cx, |app, cx| {
-                    if !app.matches_update(&asset, &package) || app.bridge.is_none() {
-                        app.deferred_update = None;
-                        cx.notify();
-                        return None;
-                    }
-                    Some(
-                        (!app.deferred_exit_busy(cx))
-                            .then(|| app.bridge.as_ref()?.request_update_exit_guard())
-                            .flatten(),
-                    )
-                }) else {
-                    return;
-                };
-                let Some(probe) = probe else { continue };
-                let Some(lease) = probe.wait().await else {
-                    continue;
-                };
-                let ready = this
-                    .update(cx, |app, cx| {
-                        if app.matches_update(&asset, &package)
-                            && app.deferred_update.is_some()
-                            && !app.deferred_exit_busy(cx)
-                        {
-                            app.update_launching = true;
-                            cx.notify();
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if ready {
-                    break lease;
-                }
-            };
-            // While waiting for setup/UAC, the GUI displays an update-only page
-            // and the lease holds other command sources paused.
-            let armed = cx
-                .background_executor()
-                .spawn(async move { prepared.start() })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                let armed = match armed {
-                    Ok(a) => a,
-                    Err(error) => {
-                        app.update_launch_failure(error.to_string(), cx);
-                        app.open_settings_at(SettingsTab::Info, window, cx);
-                        return;
-                    }
-                };
-                if !app.matches_update(&asset, &package)
-                    || app.deferred_update.is_none()
-                    || app.deferred_exit_busy(cx)
-                {
-                    app.update_launch_failure(
-                        t(app.workbench.locale, TextKey::UpdateInstallBusy).to_owned(),
-                        cx,
-                    );
-                    app.open_settings_at(SettingsTab::Info, window, cx);
-                    return;
-                }
-                if let Err(error) = armed.commit() {
-                    app.update_launch_failure(error.to_string(), cx);
-                    app.open_settings_at(SettingsTab::Info, window, cx);
-                    return;
-                }
-                app.update_exit_lease = Some(lease);
-                app.finish_window_placement(window, cx);
-                window.remove_window();
-                cx.quit();
-            });
-        }));
     }
 
     #[cfg(not(windows))]
@@ -8968,7 +8899,18 @@ impl QuenchApp {
 
         // A failed native document is not verified content. Hide only its
         // active WebView so the dock can show a real error and explicit retry.
+        // A reused native browser HWND can display about:blank over GPUI's
+        // empty page. Keep it hidden until the selected tab starts navigation.
+        // This does not gate BrowserNavigate or materialize a new host, and
+        // hiding never suspends native navigation or its completion receipts.
+        let blank_placeholder = crate::views::worktree_drawer::show_blank_browser_placeholder(
+            self.workbench.active_dock_tab(),
+            &self.workbench.browser_tabs,
+            self.workbench.browser_loading,
+            self.workbench.browser_error.as_deref(),
+        );
         let showing = (self.workbench.browser_panel_visible() || retiring)
+            && !blank_placeholder
             && self.workbench.browser_error.is_none()
             && self.layout.right > 2. * crate::views::worktree_drawer::BROWSER_PANEL_SIDE
             && !self.workbench.permission_menu_open
@@ -11924,6 +11866,28 @@ impl QuenchApp {
                 app.relocate_destination = Some(std::path::PathBuf::from(raw));
                 cx.notify();
             })),
+            reveal_cached_update: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |asset, _, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if !app.update_launching
+                            && app.deferred_update.is_none()
+                            && app.requested_update.is_none()
+                            && app.workbench.is_current_update(&asset)
+                            && let Some((staged, package)) = &app.workbench.staged_update
+                            && staged == &asset
+                        {
+                            app.update_handoff_notice = None;
+                            app.dispatch(
+                                BridgeCommand::RevealUpdatePackage {
+                                    package: package.clone(),
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })),
             download_install_update: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
@@ -11931,12 +11895,11 @@ impl QuenchApp {
                         if app.update_launching {
                             return;
                         }
-                        if app.requested_update.take().is_some()
-                            || app.deferred_update.take().is_some()
-                        {
-                            cx.notify();
+                        if app.requested_update.is_some() || app.deferred_update.is_some() {
+                            app.cancel_update_before_commit(cx);
                             return;
                         }
+                        app.update_handoff_notice = None;
                         if app.workbench.is_current_update(&asset)
                             && app
                                 .workbench
@@ -12696,6 +12659,7 @@ impl QuenchApp {
                     relocate_destination: self.relocate_destination.as_deref(),
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
                     update_install_failed: self.workbench.update_install_failed,
+                    update_handoff_status: self.update_handoff_status(),
                     update_work_busy: self.deferred_exit_busy(cx),
                     update_queued: self.requested_update.is_some()
                         || self.deferred_update.is_some(),
@@ -13214,24 +13178,7 @@ impl QuenchApp {
 impl Render for QuenchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.update_launching {
-            let tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(8.))
-                .bg(tokens.canvas)
-                .child(
-                    Label::new(t(self.workbench.locale, TextKey::UpdateLaunching))
-                        .text_color(tokens.text_primary),
-                )
-                .child(
-                    Label::new(t(self.workbench.locale, TextKey::UpdateLaunchHint))
-                        .text_color(tokens.text_muted),
-                )
-                .into_any_element();
+            return self.render_update_handoff(cx);
         }
         self.show_pending_prompts(window, cx);
         self.workbench.sync_preview_scope();
@@ -14884,7 +14831,7 @@ impl Render for QuenchApp {
                 .w(px(right))
                 .h_full()
                 .overflow_hidden()
-                .bg(tokens.surface)
+                .bg(tokens.workbench_rail())
                 .opacity(self.right_dock.fraction())
                 .child(panel)
                 .children(drawer_resize_handle);

@@ -587,7 +587,7 @@ fn skill_row(
             format!("skill-summary-{idx}"),
             desc,
             12.,
-            tokens.text_muted,
+            tokens.text_secondary,
             FontWeight::NORMAL,
             tokens,
         ));
@@ -665,11 +665,28 @@ fn skill_row(
                         .flex_none()
                         .size(px(30.))
                         .rounded(px(8.))
-                        .bg(tokens.surface_deep)
+                        .bg(if s.diagnostic.is_some() {
+                            tokens.status_approval.opacity(0.12)
+                        } else if enabled {
+                            tokens.accent_tint
+                        } else {
+                            tokens.tile
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icons::book_open(16., tokens.text_secondary)),
+                        .child(if s.diagnostic.is_some() {
+                            Icons::alert(16., tokens.status_approval)
+                        } else {
+                            Icons::book_open(
+                                16.,
+                                if enabled {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_muted
+                                },
+                            )
+                        }),
                 )
                 .child(text),
         )

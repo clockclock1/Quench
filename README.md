@@ -4,7 +4,7 @@
 
 Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and a terminal client (`quench`). Open a repository, choose a model, and ask it to trace a bug. You can inspect the files it read, review its proposed edit, approve the test command, and see the result in the same conversation. Use an isolated Git worktree when you want to review a task before bringing its changes back to your branch.
 
-**New in v0.19.3:** Recover interrupted model turns safely, reduce repeated context, group reasoning and tool activity, and restore embedded browser tabs and sidebar layout after restart. [Release notes](CHANGELOG.md#0193---2026-12-25)
+**New in v0.20.0:** A redesigned adaptive sidebar, workspace dock, and all 17 Settings pages, with clearer update progress and safe cancellation before installation. [Release notes](CHANGELOG.md#0200---2026-12-25)
 
 [Get started](#get-started) · [Workbench](#working-in-a-session) · [Tools and permissions](#tools-and-permissions) · [Architecture and credits](#architecture-and-credits) · [Build and test](#build-and-test)
 

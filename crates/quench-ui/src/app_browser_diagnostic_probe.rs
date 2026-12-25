@@ -177,3 +177,128 @@ fn native_repeated_browser_diagnostics_keep_exact_tool_group() {
         });
     result.take().expect("native probe completed").unwrap()
 }
+
+/// Mount production QuenchApp and drive the same native receipts it handles in
+/// production. A synthetic HWND exercises visibility/bounds caching without
+/// interacting with any real user's browser or desktop window.
+#[gpui_kit::test]
+fn reused_native_browser_yields_to_blank_tab_hint_until_navigation(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let mounted = Rc::new(RefCell::new(None));
+    let capture = mounted.clone();
+    let (_, mut v) = cx.add_window_view(move |w, cx| {
+        let view = cx.new(|cx| {
+            let mut app = QuenchApp::build::<false>(
+                AgentConfig::new("synthetic-workspace"),
+                false,
+                Default::default(),
+                w,
+                cx,
+            );
+            let session = SessionId("blank-native-fixture".into());
+            app.workbench
+                .states
+                .insert(session.clone(), AppState::new("fixture", "fixture"));
+            app.workbench.active_session_id = Some(session);
+            app.initial_sessions_loaded = true;
+            app.workbench.open_drawer(WorkDrawerTab::Browser);
+            app.workbench.set_drawer_width_for_viewport(420., 1400.);
+            app.workbench
+                .apply_bridge_event(BridgeEvent::BrowserStarted { hwnd: 1 });
+            let id = app.workbench.active_browser_tab_id;
+            app.workbench.apply_bridge_event(BridgeEvent::BrowserState {
+                tab_id: id,
+                address: Some("https://example.invalid/first".into()),
+                can_go_back: false,
+                can_go_forward: false,
+            });
+            app
+        });
+        capture.replace(Some(view.clone()));
+        gpui_kit::base::Root::new(view, w, cx)
+    });
+    let view = mounted.take().unwrap();
+    v.simulate_resize(size(px(1400.), px(800.)));
+    let check = |v: &mut gpui_kit::VisualTestContext, visible, blank, error| {
+        v.run_until_parked();
+        v.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+            w.draw(cx).clear(cx);
+            assert_eq!(view.read(cx).browser_host_visible, Some((1, visible)));
+        });
+        assert_eq!(v.debug_bounds("dock-blank-browser").is_some(), blank);
+        assert_eq!(v.debug_bounds("browser-navigation-error").is_some(), error);
+    };
+    check(&mut v, true, false, false);
+    let id = v.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            let id = app.workbench.launch_new_dock_page().unwrap();
+            cx.notify();
+            id
+        })
+    });
+    check(&mut v, false, true, false);
+    // Typing is not navigation: the placeholder should not disappear yet.
+    v.update(|w, cx| {
+        view.update(cx, |app, cx| {
+            app.browser_address_input.update(cx, |input, cx| {
+                input.set_value("https://example.invalid/second", w, cx)
+            });
+            cx.notify();
+        })
+    });
+    check(&mut v, false, true, false);
+    let receipt = |v: &mut gpui_kit::VisualTestContext, event| {
+        v.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.workbench.apply_bridge_event(event);
+                cx.notify();
+            })
+        })
+    };
+    receipt(
+        &mut v,
+        BridgeEvent::BrowserLoading {
+            tab_id: id,
+            loading: true,
+        },
+    );
+    check(&mut v, true, false, false);
+    receipt(
+        &mut v,
+        BridgeEvent::BrowserState {
+            tab_id: id,
+            address: Some("https://example.invalid/second".into()),
+            can_go_back: false,
+            can_go_forward: false,
+        },
+    );
+    receipt(
+        &mut v,
+        BridgeEvent::BrowserLoading {
+            tab_id: id,
+            loading: false,
+        },
+    );
+    check(&mut v, true, false, false);
+    receipt(
+        &mut v,
+        BridgeEvent::BrowserFailed {
+            tab_id: Some(id),
+            message: "Synthetic navigation failure".into(),
+        },
+    );
+    check(&mut v, false, false, true);
+    receipt(
+        &mut v,
+        BridgeEvent::BrowserLoading {
+            tab_id: id,
+            loading: true,
+        },
+    );
+    check(&mut v, true, false, false);
+}

@@ -74,7 +74,7 @@ pub fn render_providers_studio_header_and_cards(
         None => "—".to_string(),
     };
     let default_card = settings_card(tokens)
-        .border_color(tokens.accent.opacity(0.30))
+        .border_color(tokens.border_subtle)
         .child(
             div()
                 .flex()
@@ -92,7 +92,7 @@ pub fn render_providers_studio_header_and_cards(
                         .child(
                             Label::new(t(locale, TextKey::DefaultModelTitle))
                                 .id("studio-default-model-title")
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_muted),
                         )
                         .child(
@@ -102,7 +102,7 @@ pub fn render_providers_studio_header_and_cards(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_UI_PX))
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
                                 .text_color(tokens.text_primary),
                         ),
                 )
@@ -137,7 +137,7 @@ pub fn render_providers_studio_header_and_cards(
                     div()
                         .px(px(6.))
                         .py(px(3.))
-                        .text_size(px(TEXT_MICRO_PX))
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted)
                         .child(SharedString::from(provider.name.clone())),
                 );
@@ -308,13 +308,19 @@ pub fn render_providers_studio_header_and_cards(
         )
         .children(show_presets.then_some(presets))
         .children((total == 0 && !initial_setup).then(|| {
-            super::settings::catalog_empty(
-                Icons::layers(16., tokens.text_muted),
+            super::settings::catalog_empty_described(
+                Icons::layers(20., tokens.accent),
                 match locale {
                     Locale::ZhCn => "还没有 AI 服务",
                     Locale::ZhTw => "還沒有 AI 服務",
                     _ => "No AI services yet",
                 },
+                Some(super::settings::model_copy(
+                    locale,
+                    "Connect a provider to choose a default model for new conversations.",
+                    "添加服务商后，即可为新对话选择默认模型。",
+                    "新增服務商後，即可為新對話選擇預設模型。",
+                )),
                 (!show_presets).then(|| {
                     super::settings::catalog_form_button(
                         "studio-add-service-empty",
@@ -661,10 +667,10 @@ fn behavior_heading(
 ) -> impl IntoElement {
     Label::new(title)
         .id(id)
-        .px(px(6.))
-        .py(px(4.))
+        .px(px(4.))
+        .pb(px(6.))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_size(tokens.ui_text(TEXT_UI_PX))
+        .text_size(tokens.ui_text(15.))
         .text_color(tokens.text_primary)
 }
 
@@ -914,7 +920,7 @@ pub fn render_ai_tab(
         .child(
             Label::new(timeout_help)
                 .text_color(tokens.text_secondary)
-                .text_size(px(TEXT_SMALL_PX)),
+                .text_size(tokens.ui_text(TEXT_SMALL_PX)),
         )
         .child(
             div()
@@ -952,7 +958,7 @@ pub fn render_ai_tab(
         ))
         .child(
             div()
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary)
                 .pb(px(6.))
                 .child(match locale {
@@ -1100,7 +1106,7 @@ pub fn render_ai_tab(
         .child(
             Label::new(t(locale, TextKey::WebSearchTitle))
                 .id("studio-ws-heading")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
         .child(
@@ -1113,7 +1119,7 @@ pub fn render_ai_tab(
                 .child(
                     Label::new(t(locale, TextKey::WebSearchBackendLabel))
                         .id("studio-ws-backend-lbl")
-                        .text_size(px(TEXT_SMALL_PX))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 )
                 .child(backend_chips),
@@ -1122,7 +1128,7 @@ pub fn render_ai_tab(
             Locale::ZhCn => "自动模式可能查询多个公开来源，审批时显示本次范围。指定单一来源可限制发送对象。",
             Locale::ZhTw => "自動模式可能查詢多個公開來源，審批時顯示此次範圍。指定單一來源可限制傳送對象。",
             _ => "Auto may query several public sources. The approval shows the destinations; select one source to narrow the request.",
-        }).text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary)))
+        }).text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary)))
         .child(div().w_full().min_w_0().whitespace_normal().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale {
             Locale::ZhCn => "查找结果按每条查询显示来源、覆盖范围及部分失败；搜索摘要只是线索，重要信息需要读取原始页面验证。指定外部服务仅使用该服务，不自动发送查询到其他服务。",
             Locale::ZhTw => "搜尋結果按每條查詢顯示來源、覆蓋範圍與部分失敗；摘要只是線索，重要資訊需要讀取原始頁面驗證。指定外部服務僅使用該服務，不自動向其他服務送出查詢。",
@@ -1204,7 +1210,7 @@ pub fn render_ai_tab(
                         .child(
                             Label::new(acp_title)
                                 .id("studio-acp-heading")
-                                .text_size(px(TEXT_UI_PX))
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
                                 .text_color(tokens.text_primary),
                         )
                         .child(
@@ -1282,7 +1288,7 @@ pub fn render_ai_tab(
                 .child(
                     Label::new(t(locale, TextKey::ToolBudgetTitle))
                         .id("studio-tb-heading")
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(
@@ -1325,7 +1331,7 @@ pub fn render_ai_tab(
         .child(
             Label::new(t(locale, TextKey::ImageGenTitle))
                 .id("studio-img-heading")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
         .child(
@@ -1409,14 +1415,14 @@ pub fn render_voice(
     let controls_disabled = busy || actions.voice_capture_busy;
     let managed_card=div().flex().flex_col().gap(px(10.0)).p(px(12.)).rounded(px(CARD_RADIUS)).border_1().border_color(tokens.border)
         .child(Label::new(tr("本地语音 · Whisper tiny（多语言）","Local voice · multilingual Whisper tiny")).text_color(tokens.text_primary))
-        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted)
+        .child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_muted)
             .child(tr("Windows x64 CPU：约 82 MB 下载。固定版本与 SHA-256 校验；部署后转录在本机完成，不上传录音。","Windows x64 CPU: approximately 82 MB download. Pinned version and SHA-256 verification; recording stays on this machine during local transcription.")))
-        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(location))
-        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(
+        .child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(location))
+        .child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(
             if busy {format!("{} {:.1} / ~82 MB", tr("处理中","Working"),actions.voice_deploy_bytes as f64/1_000_000.)}
             else if present {tr("已部署 · 可直接使用","Installed · ready to select").into()}else if !supported{tr("此系统请手工配置","Manual setup on this platform").into()}else{tr("未部署","Not installed").into()}))
-        .when_some(actions.voice_deploy_error.clone(), |el,e|el.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.status_error).child(e)))
-        .when(actions.voice_remove_confirm, |el|el.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.status_error)
+        .when_some(actions.voice_deploy_error.clone(), |el,e|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error).child(e)))
+        .when(actions.voice_remove_confirm, |el|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error)
             .child(tr("确认删除 Quench 部署的运行时及模型？手工模型和目录不会被修改。","Remove only Quench-managed runtime and model? Manual files and paths are unchanged."))))
         .child(div().flex().flex_wrap().gap(px(8.))
             .when(!present && supported && !busy,|el|el.child(super::controls::form_action(Button::new("voice-deploy"),tokens).label(tr("一键部署","Deploy locally")).primary().disabled(controls_disabled).on_click(move|_,w,cx|call(&deploy.deploy_voice,w,cx))))
@@ -1436,7 +1442,7 @@ pub fn render_voice(
                 .child(
                     Label::new(t(locale, TextKey::VoiceTitle))
                         .id("studio-voice-heading")
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(
@@ -1458,7 +1464,7 @@ pub fn render_voice(
                 ),
         )
         .child(managed_card)
-        .child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(tr("远端模式：选择 OpenAI 兼容供应商（模型供应商中设置 API 地址和密钥），这里填写独立的转录模型名称。停止录音后才向已选服务发送音频，不会自动发送转录文字。","Remote mode: configure an OpenAI-compatible provider URL and key in Providers; set its separate transcription model below. Audio is sent only after stopping recording; transcribed text is not submitted automatically.")))
+        .child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_muted).child(tr("远端模式：选择 OpenAI 兼容供应商（模型供应商中设置 API 地址和密钥），这里填写独立的转录模型名称。停止录音后才向已选服务发送音频，不会自动发送转录文字。","Remote mode: configure an OpenAI-compatible provider URL and key in Providers; set its separate transcription model below. Audio is sent only after stopping recording; transcribed text is not submitted automatically.")))
         .child(
             super::settings::settings_form_pair(tokens)
                 .child(field(
@@ -1491,7 +1497,7 @@ pub fn render_voice(
         )
         .when(!use_local, |el| el.child(div().flex().flex_col().gap(px(6.)).child(super::controls::form_action(Button::new("studio-voice-test"),tokens)
             .label(if actions.voice_test_busy{tr("测试中…","Testing…")}else{tr("测试已保存的设置（发送 1 秒静音）","Test saved settings (send 1 second of silence)")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&test.test_voice,w,cx)))
-            .when_some(actions.voice_test_result.clone(),|el,r|el.child(div().text_size(px(TEXT_SMALL_PX)).child(match r{Ok(())=>tr("连接成功：转录服务已返回响应","Connection succeeded: transcription endpoint responded").to_owned(),Err(e)=>e})))))
+            .when_some(actions.voice_test_result.clone(),|el,r|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).child(match r{Ok(())=>tr("连接成功：转录服务已返回响应","Connection succeeded: transcription endpoint responded").to_owned(),Err(e)=>e})))))
         .child(
             div().flex().justify_end().child(
                 super::controls::form_action(Button::new("studio-voice-save"), tokens)
@@ -1536,13 +1542,13 @@ pub fn render_desktop_behavior_cards(
                             .child(
                                 Label::new(t(locale, TextKey::CloseToTrayLabel))
                                     .id("studio-tray-lbl")
-                                    .text_size(px(TEXT_UI_PX))
+                                    .text_size(tokens.ui_text(TEXT_UI_PX))
                                     .text_color(tokens.text_primary),
                             )
                             .child(
                                 Label::new(t(locale, TextKey::CloseToTrayDesc))
                                     .id("studio-tray-desc")
-                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             ),
                     )
@@ -1581,13 +1587,13 @@ pub fn render_desktop_behavior_cards(
                             .child(
                                 Label::new(t(locale, TextKey::KeepAwakeLabel))
                                     .id("studio-awake-lbl")
-                                    .text_size(px(TEXT_UI_PX))
+                                    .text_size(tokens.ui_text(TEXT_UI_PX))
                                     .text_color(tokens.text_primary),
                             )
                             .child(
                                 Label::new(t(locale, TextKey::KeepAwakeDesc))
                                     .id("studio-awake-desc")
-                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted),
                             ),
                     )
@@ -1657,7 +1663,7 @@ pub fn render_safety_ceiling_and_grants(
         .child(
             Label::new(t(locale, TextKey::TurnCeilingTitle))
                 .id("studio-ceiling-title")
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_primary),
         )
         .child(ceiling_chips);
@@ -1672,14 +1678,14 @@ pub fn render_safety_ceiling_and_grants(
         .child(
             Label::new(t(locale, TextKey::ExternalGrantsTitle))
                 .id("studio-grants-title")
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_primary),
         );
     if grants.is_empty() {
         grants_card = grants_card.child(
             Label::new(t(locale, TextKey::ExternalGrantsEmpty))
                 .id("studio-grants-empty")
-                .text_size(px(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted),
         );
     } else {
@@ -1704,7 +1710,7 @@ pub fn render_safety_ceiling_and_grants(
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .text_size(px(TEXT_MICRO_PX))
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
                             .text_color(tokens.text_secondary),
                     )
                     .child(
@@ -1764,13 +1770,13 @@ pub fn render_import_tab(
         .child(
             Label::new(t(locale, TextKey::ImportSession))
                 .id("studio-import-title")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
         .child(
             Label::new("Claude Code · Codex · Cursor · OpenCode · PI-Desktop · Quench JSONL")
                 .id("studio-import-sources")
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
         )
         .child(

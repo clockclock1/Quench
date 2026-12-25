@@ -723,6 +723,15 @@ pub enum TextKey {
     UpdateInstallNotConfirmed,
     UpdateExitInstall,
     UpdateResumeInstall,
+    UpdateStageVerify,
+    UpdateStageIdle,
+    UpdateStageSetup,
+    UpdateStageSave,
+    UpdateStageExit,
+    UpdateSaveFailed,
+    UpdateHandoffTimedOut,
+    UpdateHandoffCancelled,
+    UpdateCancelReturn,
     UpdateLaunching,
     UpdateLaunchHint,
     UpdateInstallReady,
@@ -1368,6 +1377,15 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::UpdateInstallNotConfirmed,
     TextKey::UpdateExitInstall,
     TextKey::UpdateResumeInstall,
+    TextKey::UpdateStageVerify,
+    TextKey::UpdateStageIdle,
+    TextKey::UpdateStageSetup,
+    TextKey::UpdateStageSave,
+    TextKey::UpdateStageExit,
+    TextKey::UpdateSaveFailed,
+    TextKey::UpdateHandoffTimedOut,
+    TextKey::UpdateHandoffCancelled,
+    TextKey::UpdateCancelReturn,
     TextKey::UpdateLaunching,
     TextKey::UpdateLaunchHint,
     TextKey::UpdateInstallReady,
@@ -7046,6 +7064,143 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Reanudar actualización y reiniciar",
             Locale::Fr => "Reprendre la mise à jour et redémarrer",
             Locale::PtBr => "Retomar atualização e reiniciar",
+        },
+        TextKey::UpdateStageVerify => match locale {
+            Locale::En => "Verifying the downloaded installer",
+            Locale::ZhCn => "正在复核已下载的安装包",
+            Locale::ZhTw => "正在複核已下載的安裝程式",
+            Locale::Ja => "取得済みのインストーラーを検証中",
+            Locale::Ko => "다운로드한 설치 프로그램 확인 중",
+            Locale::De => "Heruntergeladenes Installationspaket wird geprüft",
+            Locale::Es => "Verificando el instalador descargado",
+            Locale::Fr => "Vérification du programme téléchargé",
+            Locale::PtBr => "Verificando o instalador baixado",
+        },
+        TextKey::UpdateStageIdle => match locale {
+            Locale::En => "Waiting for tasks, drafts or the runtime to be ready",
+            Locale::ZhCn => "正在等待任务、草稿或后台运行时就绪",
+            Locale::ZhTw => "正在等候工作、草稿或背景執行環境就緒",
+            Locale::Ja => "タスク・下書き・実行環境の準備を待機中",
+            Locale::Ko => "작업, 초안 또는 런타임 대기 중",
+            Locale::De => "Warten auf Aufgaben, Entwürfe oder Laufzeit",
+            Locale::Es => "Esperando tareas, borradores o el entorno de ejecución",
+            Locale::Fr => "Attente des tâches, brouillons ou de l’environnement d’exécution",
+            Locale::PtBr => "Aguardando tarefas, rascunhos ou o ambiente de execução",
+        },
+        TextKey::UpdateStageSetup => match locale {
+            Locale::En => "Waiting for Windows Setup to confirm readiness",
+            Locale::ZhCn => "正在等待 Windows 安装程序确认就绪",
+            Locale::ZhTw => "正在等候 Windows 安裝程式確認就緒",
+            Locale::Ja => "Windows セットアップの準備完了を待機中",
+            Locale::Ko => "Windows 설치 프로그램 준비 확인 대기 중",
+            Locale::De => "Warten auf Bereitschaft des Windows-Installers",
+            Locale::Es => "Esperando que el instalador de Windows esté listo",
+            Locale::Fr => "Attente du programme d’installation Windows",
+            Locale::PtBr => "Aguardando o instalador do Windows ficar pronto",
+        },
+        TextKey::UpdateSaveFailed => match locale {
+            Locale::En => {
+                "Could not save the window state. Installation was not authorized. Check disk space and retry."
+            }
+            Locale::ZhCn => "未能保存窗口状态，未授权安装。请检查磁盘空间后重试。",
+            Locale::ZhTw => "無法儲存視窗狀態，未授權安裝。請檢查磁碟空間後重試。",
+            Locale::Ja => {
+                "ウィンドウ状態を保存できなかったためインストールを許可しませんでした。ディスク容量を確認して再試行してください。"
+            }
+            Locale::Ko => {
+                "창 상태를 저장할 수 없어 설치를 승인하지 않았습니다. 디스크 공간을 확인하고 다시 시도하세요."
+            }
+            Locale::De => {
+                "Fensterzustand nicht gespeichert. Installation nicht freigegeben. Speicherplatz prüfen und erneut versuchen."
+            }
+            Locale::Es => {
+                "No se guardó el estado de la ventana. No se autorizó la instalación. Comprueba el espacio y reintenta."
+            }
+            Locale::Fr => {
+                "État de la fenêtre non enregistré. Installation non autorisée. Vérifiez l’espace disque et réessayez."
+            }
+            Locale::PtBr => {
+                "Não foi possível salvar o estado da janela. Instalação não autorizada. Verifique o espaço em disco e tente de novo."
+            }
+        },
+        TextKey::UpdateStageExit => match locale {
+            Locale::En => "Installation authorized. Quench is closing for Windows Setup.",
+            Locale::ZhCn => "已授权安装，Quench 正在退出以便 Windows 安装更新。",
+            Locale::ZhTw => "已授權安裝，Quench 正在結束以便 Windows 安裝更新。",
+            Locale::Ja => {
+                "インストールを許可しました。Windows セットアップのため Quench を終了しています。"
+            }
+            Locale::Ko => "설치가 승인되었습니다. Windows 설치를 위해 Quench를 종료합니다.",
+            Locale::De => "Installation freigegeben. Quench wird für Windows Setup geschlossen.",
+            Locale::Es => "Instalación autorizada. Quench se cierra para iniciar la instalación.",
+            Locale::Fr => "Installation autorisée. Quench se ferme pour permettre la mise à jour.",
+            Locale::PtBr => {
+                "Instalação autorizada. O Quench está fechando para o instalador do Windows."
+            }
+        },
+        TextKey::UpdateStageSave => match locale {
+            Locale::En => "Saving browser tabs, session selection and window position",
+            Locale::ZhCn => "正在保存浏览器标签页、当前会话和窗口位置",
+            Locale::ZhTw => "正在儲存瀏覽器分頁、目前工作階段和視窗位置",
+            Locale::Ja => "ブラウザーのタブ、セッション、ウィンドウ位置を保存中",
+            Locale::Ko => "브라우저 탭, 세션 및 창 위치 저장 중",
+            Locale::De => "Browser-Tabs, Sitzung und Fensterposition werden gespeichert",
+            Locale::Es => "Guardando las pestañas, la sesión y la posición de la ventana",
+            Locale::Fr => {
+                "Enregistrement des onglets, de la session et de la position de la fenêtre"
+            }
+            Locale::PtBr => "Salvando abas, sessão e posição da janela",
+        },
+        TextKey::UpdateHandoffTimedOut => match locale {
+            Locale::En => {
+                "Timed out before installation was authorized. Quench is still open. Retry or open the verified package folder."
+            }
+            Locale::ZhCn => {
+                "等待超时，尚未授权安装，Quench 仍在运行。可重试或打开已验证安装包所在文件夹。"
+            }
+            Locale::ZhTw => {
+                "等候逾時，尚未授權安裝，Quench 仍在執行。可重試或開啟已驗證安裝程式的資料夾。"
+            }
+            Locale::Ja => {
+                "インストール許可前にタイムアウトしました。Quench は開いたままです。再試行するか、検証済みパッケージのフォルダーを開いてください。"
+            }
+            Locale::Ko => {
+                "설치 승인 전에 시간이 초과되었습니다. Quench는 계속 실행 중입니다. 다시 시도하거나 확인된 패키지 폴더를 여세요."
+            }
+            Locale::De => {
+                "Zeitlimit vor der Installationsfreigabe erreicht. Quench bleibt geöffnet. Erneut versuchen oder den geprüften Paketordner öffnen."
+            }
+            Locale::Es => {
+                "Se agotó el tiempo sin autorizar la instalación. Quench sigue abierto. Reintenta o abre la carpeta del paquete verificado."
+            }
+            Locale::Fr => {
+                "Délai dépassé avant l’autorisation. Quench reste ouvert. Réessayez ou ouvrez le dossier du paquet vérifié."
+            }
+            Locale::PtBr => {
+                "Tempo esgotado antes da autorização. O Quench continua aberto. Tente novamente ou abra a pasta do pacote verificado."
+            }
+        },
+        TextKey::UpdateHandoffCancelled => match locale {
+            Locale::En => "Automatic restart canceled. Your work is unchanged.",
+            Locale::ZhCn => "已取消自动重启，当前工作保持不变。",
+            Locale::ZhTw => "已取消自動重新啟動，目前的工作不變。",
+            Locale::Ja => "自動再起動をキャンセルしました。作業は保持されています。",
+            Locale::Ko => "자동 재시작이 취소되었습니다. 작업은 유지됩니다.",
+            Locale::De => "Automatischer Neustart abgebrochen. Ihre Arbeit bleibt erhalten.",
+            Locale::Es => "Reinicio automático cancelado. Tu trabajo se conserva.",
+            Locale::Fr => "Redémarrage automatique annulé. Votre travail est conservé.",
+            Locale::PtBr => "Reinício automático cancelado. Seu trabalho foi preservado.",
+        },
+        TextKey::UpdateCancelReturn => match locale {
+            Locale::En => "Cancel and return to Quench",
+            Locale::ZhCn => "取消更新并返回 Quench",
+            Locale::ZhTw => "取消更新並返回 Quench",
+            Locale::Ja => "更新をキャンセルして Quench に戻る",
+            Locale::Ko => "업데이트를 취소하고 Quench로 돌아가기",
+            Locale::De => "Abbrechen und zu Quench zurückkehren",
+            Locale::Es => "Cancelar y volver a Quench",
+            Locale::Fr => "Annuler et revenir à Quench",
+            Locale::PtBr => "Cancelar e voltar ao Quench",
         },
         TextKey::UpdateLaunching => match locale {
             Locale::En => "Preparing to update and restart…",

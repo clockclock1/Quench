@@ -266,12 +266,21 @@ pub(super) fn prepare(package: &DownloadedUpdate) -> Result<PreparedUpdate, Core
 }
 
 mod handshake;
-pub use handshake::ArmedUpdate;
+pub use handshake::{ArmedUpdate, CommitReadyUpdate};
 
 impl PreparedUpdate {
     /// Start the independent installer and await its readiness while the UI remains
     /// running. A separate one-shot commit is necessary before the helper may change files.
     pub fn start(self) -> Result<ArmedUpdate, CoreError> {
+        self.start_cancellable(&std::sync::atomic::AtomicBool::new(false))
+    }
+
+    /// Wait for Setup's explicit READY acknowledgement without blocking the UI.
+    /// Cancellation before commit never authorizes installation or deletes the cache.
+    pub fn start_cancellable(
+        self,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<ArmedUpdate, CoreError> {
         if std::env::current_exe().ok().as_ref() != Some(&self.executable)
             || current_scope(&self.executable) != Some(self.scope)
         {
@@ -279,7 +288,7 @@ impl PreparedUpdate {
                 "install location changed; the update was not started",
             ));
         }
-        handshake::start(self)
+        handshake::start(self, cancelled)
     }
 }
 pub(super) fn apply(package: &DownloadedUpdate) -> Result<(), CoreError> {

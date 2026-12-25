@@ -52,7 +52,7 @@ use crate::theme::{
 };
 
 /// Width of the settings rail at the regular breakpoint.
-pub const SETTINGS_NAV_WIDTH: f32 = 248.0;
+pub const SETTINGS_NAV_WIDTH: f32 = 216.0;
 /// Height of one settings rail row.
 pub const SETTINGS_ROW_HEIGHT: f32 = crate::theme::ACTION_TARGET_PX;
 /// Interior padding of the settings content column.
@@ -121,6 +121,7 @@ pub struct ExtendedSettingsView<'a> {
     pub staged_update_asset: Option<&'a quench_core::ReleaseAsset>,
     /// Last local install did not complete; retained package must still match this release.
     pub update_install_failed: bool,
+    pub update_handoff_status: Option<String>,
     /// Mirrors the workbench exit guard. Downloading remains possible during work.
     pub update_work_busy: bool,
     /// One confirmed, process-local installation is waiting for idle.
@@ -1576,6 +1577,8 @@ pub struct SettingsActions {
     pub confirm_relocate_dir: Option<BoolHandler>,
     /// Downloads, verifies SHA-256, and launches a platform release update.
     pub download_install_update: Option<UpdateAssetHandler>,
+    /// Opens only the verified package folder, never another installer process.
+    pub reveal_cached_update: Option<UpdateAssetHandler>,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -1697,12 +1700,73 @@ fn settings_description(locale: Locale, tab: SettingsTab) -> Option<&'static str
     }
 }
 
-fn settings_tone(tokens: &ThemeTokens, pi_dark: u32, fallback: Hsla) -> Hsla {
-    if tokens.mode == UiThemeMode::PiDark {
-        rgb(pi_dark).into()
-    } else {
-        fallback
-    }
+/// Pair the current destination with its group; one pictogram is enough for
+/// the whole page. Unlike a banner this header never consumes a fixed height.
+fn settings_page_heading(
+    locale: Locale,
+    tab: SettingsTab,
+    title: &'static str,
+    onboarding: bool,
+    compact_nav: bool,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .debug_selector(|| "settings-page-heading".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .pr(px(if compact_nav { 0. } else { 24. }))
+        .child(
+            div()
+                .flex_none()
+                .mt(px(2.))
+                .size(tokens.ui_text(40.))
+                .rounded(px(8.))
+                .bg(tokens.accent_tint)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(tab_icon(tab, 20., tokens.accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_secondary)
+                        .child(t(locale, tab.group().text_key())),
+                )
+                .child(
+                    Label::new(title)
+                        .id("settings-section-title")
+                        .line_height(tokens.ui_text(29.))
+                        .text_size(tokens.ui_text(SETTINGS_TITLE_PX))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_primary),
+                )
+                .children(
+                    (!onboarding)
+                        .then(|| settings_description(locale, tab))
+                        .flatten()
+                        .map(|description| {
+                            div()
+                                .debug_selector(|| "settings-section-description".into())
+                                .min_w_0()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .line_height(tokens.ui_text(18.))
+                                .text_color(tokens.text_secondary)
+                                .child(description)
+                        }),
+                ),
+        )
 }
 
 /// Related decisions share one quiet surface instead of one tile per switch.
@@ -1718,8 +1782,8 @@ pub(super) fn settings_section(tokens: &ThemeTokens) -> gpui_kit::Div {
         } else {
             FORM_CARD_PADDING
         }))
-        .py(px(14.))
-        .rounded(px(CARD_RADIUS))
+        .py(px(12.))
+        .rounded(px(8.))
         .border_1()
         .border_color(tokens.border_subtle)
         .bg(tokens.surface)
@@ -1828,7 +1892,7 @@ fn render_settings_rail(
         nav = nav.child(
             div()
                 .flex_none()
-                .pt(px(if index == 0 { 0. } else { 18. }))
+                .pt(px(if index == 0 { 0. } else { 14. }))
                 .child(
                     Label::new(t(locale, group.text_key()))
                         .id(SharedString::from(format!("settings-grp-{group:?}")))
@@ -1866,14 +1930,9 @@ fn render_settings_rail(
                 .flex_none()
                 .accessibility_label(tab_label(locale, tab))
                 .relative()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(if selected {
-                    tokens.accent.opacity(0.2)
-                } else {
-                    rail_fill.opacity(0.)
-                })
+                .rounded(px(7.))
                 .h(px(SETTINGS_ROW_HEIGHT))
+                .tooltip(tab_label(locale, tab))
                 .w_full()
                 .px(px(10.))
                 .bg(bg)
@@ -1893,20 +1952,15 @@ fn render_settings_rail(
                         .w_full()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
+                        .pl(px(6.))
+                        .gap(px(8.))
                         .child(
                             div()
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(26.))
-                                .rounded(px(7.))
-                                .bg(if selected {
-                                    tokens.surface
-                                } else {
-                                    tokens.tile
-                                })
+                                .size(px(22.))
                                 .child(tab_icon(
                                     tab,
                                     15.,
@@ -1950,7 +2004,26 @@ fn render_settings_rail(
         }
     }
 
-    nav
+    // The short rail cannot show every destination at once. Keep the remaining
+    // extent visible, and provide a drag target instead of relying on wheel input.
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(nav)
+        .child(
+            gpui_kit::base::Scrollbar::vertical(&inputs.rail_scroll)
+                .id("settings-navigation-scrollbar")
+                .mode(gpui_kit::base::ScrollbarMode::Always)
+                .styles(|s| {
+                    s.thumb(|el| el.bg(tokens.text_muted.opacity(0.42)))
+                        .thumb_hover(|el| el.bg(tokens.text_secondary.opacity(0.75)))
+                        .thumb_active(|el| el.bg(tokens.accent))
+                }),
+        )
 }
 
 /// Renders the centered Settings modal overlay.
@@ -2006,7 +2079,14 @@ pub fn render(
     } else {
         SETTINGS_CONTENT_PAD_RIGHT
     };
-    let rail_width = rail_width.min((modal_width - 180.).max(100.));
+    // On a phone-sized window one column belongs to the form, not a permanent
+    // list of seventeen pages. The same search limits the native destination menu.
+    let top_navigation = modal_width < 580.;
+    let rail_width = if top_navigation {
+        0.
+    } else {
+        rail_width.min((modal_width - 180.).max(100.))
+    };
     let rail_fill = tokens.workbench_rail();
     // Keep shared row helpers responsive to this Settings content column,
     // without changing the workbench/composer width.
@@ -2220,6 +2300,7 @@ pub fn render(
                     install_failed: extended.update_install_failed,
                     work_busy: extended.update_work_busy,
                     queued: extended.update_queued,
+                    handoff_status: extended.update_handoff_status.as_deref(),
                     silent_supported: extended.update_silent_supported,
                 },
                 &actions,
@@ -2307,7 +2388,8 @@ pub fn render(
         .id("settings-studio")
         .relative()
         .flex()
-        .flex_row()
+        .when(top_navigation, |el| el.flex_col())
+        .when(!top_navigation, |el| el.flex_row())
         .w(px(modal_width))
         .h(px(modal_height))
         .overflow_hidden()
@@ -2322,21 +2404,98 @@ pub fn render(
         .on_click(|_, _, cx| {
             cx.stop_propagation();
         })
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(rail_width))
-                .h_full()
-                .bg(rail_fill)
-                .border_r_1()
-                .border_color(tokens.border_subtle)
-                .child(div().px(px(12.)).pt(px(14.)).pb(px(10.)).child(
-                    search_field("settings-rail-search", &inputs.settings_search, tokens).w_full(),
-                ))
-                .child(nav),
-        )
+        .when(top_navigation, |el| {
+            let filtered = matched_tabs.clone();
+            let select = actions.select_tab.clone();
+            let menu_label = if filtered.is_empty() {
+                t(locale, TextKey::NoMatchingResults)
+            } else {
+                tab_label(locale, active_tab)
+            };
+            el.child(
+                div()
+                    .debug_selector(|| "settings-compact-nav".into())
+                    .flex_none()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(12.))
+                    .pr(px(48.))
+                    .py(px(8.))
+                    .bg(rail_fill)
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        search_field("settings-rail-search", &inputs.settings_search, tokens)
+                            .flex_1(),
+                    )
+                    .child(
+                        field_chrome(Button::new("settings-compact-destinations").ghost(), tokens)
+                            .debug_selector(|| "settings-compact-destinations".into())
+                            .tab_stop(true)
+                            .track_focus(&inputs.rail_focus[active_tab as usize])
+                            .disabled(filtered.is_empty())
+                            .label(menu_label)
+                            .accessibility_label(t(locale, TextKey::Settings))
+                            .icon(Icons::chevron_down(12., tokens.text_secondary))
+                            .dropdown_menu_with_anchor(
+                                gpui_kit::Anchor::TopRight,
+                                move |mut menu, _, _| {
+                                    let mut previous_group = None;
+                                    for tab in filtered.iter().copied() {
+                                        if previous_group.is_some_and(|group| group != tab.group())
+                                        {
+                                            menu = menu.separator();
+                                        }
+                                        previous_group = Some(tab.group());
+                                        let action = select.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(tab_label(locale, tab))
+                                                .checked(tab == active_tab)
+                                                .on_click(move |_, w, cx| {
+                                                    if let Some(f) = &action {
+                                                        f(tab, w, cx);
+                                                    }
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                },
+                            ),
+                    ),
+            )
+        })
+        .when(!top_navigation, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(rail_width))
+                    .h_full()
+                    .bg(rail_fill)
+                    .border_r_1()
+                    .border_color(tokens.border_subtle)
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .pt(px(16.))
+                            .pb(px(10.))
+                            .text_size(tokens.ui_text(17.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_primary)
+                            .child(t(locale, TextKey::Settings)),
+                    )
+                    .child(
+                        div().px(px(12.)).pb(px(6.)).child(
+                            search_field("settings-rail-search", &inputs.settings_search, tokens)
+                                .w_full(),
+                        ),
+                    )
+                    .child(nav),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -2364,7 +2523,11 @@ pub fn render(
                         } else {
                             right_pad
                         }))
-                        .pt(px(SETTINGS_CONTENT_PAD_TOP))
+                        .pt(px(if top_navigation {
+                            16.
+                        } else {
+                            SETTINGS_CONTENT_PAD_TOP
+                        }))
                         .pb(px(if compact {
                             32.
                         } else {
@@ -2377,53 +2540,14 @@ pub fn render(
                                 .gap(px(if compact { 16. } else { 22. }))
                                 .flex_none()
                                 .w_full()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .debug_selector(|| "settings-page-heading".into())
-                                        .pb(px(12.))
-                                        .border_b_1()
-                                        .border_color(tokens.border_subtle)
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(tab_icon(active_tab, 12., tokens.accent))
-                                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(tokens.text_secondary)
-                                                .child(t(locale, active_tab.group().text_key())),
-                                        )
-                                        .child(
-                                            Label::new(section_title)
-                                                .id("settings-section-title")
-                                                .line_height(tokens.ui_text(29.))
-                                                .text_size(tokens.ui_text(SETTINGS_TITLE_PX))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(tokens.text_primary),
-                                        )
-                                        .children(
-                                            (!onboarding)
-                                                .then(|| settings_description(locale, active_tab))
-                                                .flatten()
-                                                .map(|description| {
-                                                    div()
-                                                        .debug_selector(|| {
-                                                            "settings-section-description".into()
-                                                        })
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                        .line_height(tokens.ui_text(17.))
-                                                        .text_color(tokens.text_secondary)
-                                                        .child(description)
-                                                }),
-                                        ),
-                                )
+                                .child(settings_page_heading(
+                                    locale,
+                                    active_tab,
+                                    section_title,
+                                    onboarding,
+                                    top_navigation,
+                                    tokens,
+                                ))
                                 .child(body)
                                 .with_animation(
                                     ("settings-tab-in", active_tab as usize),
@@ -3377,7 +3501,7 @@ fn render_providers_tab(
                     .flex_none()
                     .w_full()
                     .rounded(px(12.))
-                    .bg(settings_tone(tokens, 0x151515, tokens.surface_deep))
+                    .bg(tokens.surface_deep)
                     .p(px(9.))
                     .child(render_provider_manual_model(
                         locale, inputs, actions, tokens,
@@ -3972,7 +4096,7 @@ fn model_parameter_panel(tokens: &ThemeTokens) -> gpui_kit::Div {
         .rounded(px(10.))
         .border_1()
         .border_color(tokens.border_subtle)
-        .bg(settings_tone(tokens, 0x242424, tokens.tile))
+        .bg(tokens.tile)
 }
 
 fn model_parameter_badge(
@@ -4191,7 +4315,7 @@ fn render_model_advanced(
         .gap(px(5.))
         .p(px(3.))
         .rounded(px(8.))
-        .bg(settings_tone(tokens, 0x1d1d1d, tokens.surface_deep));
+        .bg(tokens.surface_deep);
     for (level_index, level) in ThinkingLevel::ALL.into_iter().enumerate() {
         let model = model.to_owned();
         let actions = actions.clone();
@@ -4588,6 +4712,7 @@ fn render_provider_model_panes(
             }));
         list = list.child(
             Button::new(("available-provider-model", index))
+                .debug_selector(move || format!("available-model-choice-{index}"))
                 .ghost()
                 .tab_stop(true)
                 .toggled(selected || enrolled)
@@ -4595,7 +4720,7 @@ fn render_provider_model_panes(
                 .selected(selected)
                 .w_full()
                 .min_w(px(0.))
-                .h(px(if detail.is_some() { 45. } else { 35. }))
+                .h(tokens.ui_text(if detail.is_some() { 45. } else { 35. }))
                 .px(px(8.))
                 .accessibility_label(a11y.clone())
                 .tooltip(a11y)
@@ -4667,7 +4792,9 @@ fn render_provider_model_panes(
         .flex_col()
         .gap(px(5.))
         .min_w(px(0.))
-        .h(px(pane_height - 112.))
+        .debug_selector(|| "configured-model-viewport".into())
+        .when(compact, |el| el.h(px(pane_height - 112.)))
+        .when(!compact, |el| el.absolute().inset_0())
         .rounded(px(8.))
         .bg(tokens.surface_deep)
         .p(px(4.))
@@ -4737,7 +4864,7 @@ fn render_provider_model_panes(
                 } else {
                     tokens.border_subtle
                 })
-                .bg(settings_tone(tokens, 0x1c1c1c, tokens.surface))
+                .bg(tokens.surface)
                 .child(
                     div()
                         .flex()
@@ -5104,6 +5231,7 @@ fn render_provider_model_panes(
                     div()
                         .relative()
                         .min_w(px(0.))
+                        .when(!compact, |el| el.flex_1().min_h(px(pane_height - 112.)))
                         .child(
                             gpui_kit::base::ScrollBounce::new(
                                 "provider-configured-wheel",
@@ -5118,7 +5246,6 @@ fn render_provider_model_panes(
                             tokens,
                         )),
                 )
-                .child(div().flex_1().min_h(px(8.)))
                 .children(show_manual.then(|| {
                     render_provider_manual_model(locale, inputs, actions, tokens)
                         .pt(px(6.))
@@ -5188,45 +5315,73 @@ pub(super) fn catalog_empty(
     action: Option<gpui_kit::AnyElement>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    let header = div()
+    catalog_empty_described(icon, message, None, action, tokens)
+}
+
+/// An empty catalogue is a next step; an empty search is a compact status row.
+/// They should not look like disabled records.
+pub(super) fn catalog_empty_described(
+    icon: gpui_kit::component::Icon,
+    message: &'static str,
+    description: Option<&'static str>,
+    action: Option<gpui_kit::AnyElement>,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let onboarding = action.is_some();
+    let marker = div()
+        .flex_none()
         .flex()
-        .min_w_0()
-        .w_full()
-        .items_start()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .size(px(26.))
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .bg(tokens.tile_deep)
-                .child(icon),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pt(px(3.))
-                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .text_color(tokens.text_secondary)
-                .child(message),
-        );
+        .items_center()
+        .justify_center()
+        .size(px(if onboarding { 40. } else { 28. }))
+        .rounded(px(8.))
+        .bg(if onboarding {
+            tokens.accent_tint
+        } else {
+            tokens.tile
+        })
+        .child(icon);
     div()
         .debug_selector(|| "settings-catalog-empty".into())
         .flex()
-        .flex_col()
         .w_full()
         .min_w_0()
-        .items_start()
-        .gap(px(6.))
-        .p(px(12.))
-        .rounded(px(ITEM_RADIUS))
-        .bg(tokens.tile)
-        .child(header)
-        .children(action.map(|control| div().pl(px(36.)).max_w_full().child(control)))
+        .items_center()
+        .when(onboarding, |d| {
+            d.flex_col().justify_center().gap(px(10.)).py(px(28.))
+        })
+        .when(!onboarding, |d| d.gap(px(10.)).py(px(10.)))
+        .px(px(16.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .bg(tokens.surface)
+        .child(marker)
+        .child(
+            div()
+                .min_w_0()
+                .text_size(tokens.ui_text(if onboarding { 15. } else { TEXT_SMALL_PX }))
+                .text_color(if onboarding {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                })
+                .when(onboarding, |d| {
+                    d.font_weight(FontWeight::SEMIBOLD).text_center()
+                })
+                .child(message),
+        )
+        .children(description.map(|text| {
+            div()
+                .min_w_0()
+                .max_w(px(360.))
+                .text_center()
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .line_height(tokens.ui_text(18.))
+                .text_color(tokens.text_secondary)
+                .child(text)
+        }))
+        .children(action.map(|button| div().pt(px(4.)).max_w_full().child(button)))
 }
 
 fn catalog_match(query: &str, fields: &[&str]) -> bool {
@@ -6059,7 +6214,7 @@ fn render_projects_tab(
                     instructions.len()
                 )))
                 .id("projects-inst-heading")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
             )
             .child(
@@ -6088,13 +6243,13 @@ fn render_projects_tab(
                 .child(
                     Label::new(SharedString::from(path.clone()))
                         .id(SharedString::from(format!("inst-path-{idx}")))
-                        .text_size(px(TEXT_SMALL_PX))
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(
                     Label::new(SharedString::from(format!("{bytes} B")))
                         .id(SharedString::from(format!("inst-size-{idx}")))
-                        .text_size(px(TEXT_MICRO_PX))
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted),
                 )
                 .child(
@@ -6130,7 +6285,7 @@ fn render_projects_tab(
         ))
         .child(
             Label::new(t(locale, TextKey::GlobalInstructionsHelp))
-                .text_size(px(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted),
         )
         .child(
@@ -6156,7 +6311,7 @@ fn render_projects_tab(
         .children(memory_feedback.map(|(ok, msg)| {
             Label::new(SharedString::from(msg.clone()))
                 .id("project-memory-fb")
-                .text_size(px(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(if *ok {
                     tokens.status_ok
                 } else {
@@ -6204,7 +6359,7 @@ fn render_modes_tab(
             modes.len()
         )))
         .id("modes-list-heading")
-        .text_size(px(TEXT_UI_PX))
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.text_primary),
     );
     // Keep an explicit way back to built-in behavior if the chosen file disappeared,
@@ -6217,7 +6372,7 @@ fn render_modes_tab(
             _ => "Clear this conversation’s custom mode",
         };
         if !active_custom_mode_matches {
-            list_card=list_card.child(div().text_size(px(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale{
+            list_card=list_card.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(match locale{
                 Locale::ZhCn=>"保存的自定义模式已更改或不可用。请重新选择，或停用后使用内置模式。",
                 Locale::ZhTw=>"儲存的自訂模式已變更或無法使用。請重新選取，或停用後使用內建模式。",
                 _=>"The saved mode changed or is unavailable. Select it again or clear it to use the built-in mode.",
@@ -6243,7 +6398,7 @@ fn render_modes_tab(
         list_card = list_card.child(
             Label::new(t(locale, TextKey::ModesEmptyState))
                 .id("modes-empty")
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
         );
     } else {
@@ -6309,12 +6464,12 @@ fn render_modes_tab(
                                         .child(
                                             Label::new(SharedString::from(mode.name.clone()))
                                                 .id(SharedString::from(format!("mode-name-{idx}")))
-                                                .text_size(px(TEXT_UI_PX))
+                                                .text_size(tokens.ui_text(TEXT_UI_PX))
                                                 .text_color(tokens.text_primary),
                                         )
                                         .child(
                                             Label::new(SharedString::from(meta))
-                                                .text_size(px(TEXT_MICRO_PX))
+                                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                                 .text_color(tokens.text_muted),
                                         ),
                                 )
@@ -6403,7 +6558,7 @@ fn render_modes_tab(
                         )
                         .children((!mode.description.is_empty()).then(|| {
                             Label::new(SharedString::from(mode.description.clone()))
-                                .text_size(px(TEXT_SMALL_PX))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary)
                         })),
                 );
@@ -6435,7 +6590,7 @@ fn render_modes_tab(
                     Label::new(t(locale, TextKey::ModeGroupBuiltIn))
                         .id("mode-built-in-group-title")
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(
@@ -6471,13 +6626,13 @@ fn render_modes_tab(
                                     .child(
                                         Label::new(name)
                                             .id("mode-name")
-                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                             .text_color(tokens.text_primary),
                                     )
                                     .child(
                                         Label::new(description)
                                             .id("mode-summary")
-                                            .text_size(px(TEXT_SMALL_PX))
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                             .text_color(tokens.text_muted),
                                     )
                             },
@@ -6812,13 +6967,14 @@ fn render_scheduled_tasks(
             scheduled_tasks.len()
         )))
         .id("auto-sched-heading")
-        .text_size(px(TEXT_UI_PX))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(tokens.ui_text(TEXT_UI_PX))
         .text_color(tokens.text_primary),
     );
     if scheduled_tasks.is_empty() {
         sched_card = sched_card.child(
             Label::new(t(locale, TextKey::ScheduledEmptyState))
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_muted),
         );
     } else {
@@ -6835,7 +6991,7 @@ fn render_scheduled_tasks(
                     .gap(px(4.0))
                     .p(px(10.0))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
+                    .bg(tokens.inset_control_surface())
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .child(
@@ -6844,20 +7000,32 @@ fn render_scheduled_tasks(
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
+                            .when(
+                                tokens.column_width < 440. * tokens.ui_font_scale.max(1.),
+                                |el| el.flex_col().items_start(),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap(px(8.0))
-                                    .child(Icons::clock(12.0, tokens.accent))
+                                    .child(Icons::clock(
+                                        16.0,
+                                        if task.enabled {
+                                            tokens.accent
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    ))
                                     .child(
                                         Label::new(SharedString::from(format!(
                                             "{} · {}m",
                                             task.name, task.interval_minutes
                                         )))
                                         .id(SharedString::from(format!("sched-name-{idx}")))
-                                        .text_size(px(TEXT_UI_PX))
+                                        .text_size(tokens.ui_text(TEXT_UI_PX))
                                         .text_color(tokens.text_primary),
                                     ),
                             )
@@ -6869,6 +7037,9 @@ fn render_scheduled_tasks(
                                     .gap(px(4.0))
                                     .child(
                                         Button::new(SharedString::from(format!("sched-run-{idx}")))
+                                            .debug_selector(move || {
+                                                format!("scheduled-run-now-{idx}")
+                                            })
                                             .label(t(locale, TextKey::RunNowLabel))
                                             .xsmall()
                                             .outline()
@@ -6896,7 +7067,8 @@ fn render_scheduled_tasks(
                     )
                     .child(
                         Label::new(SharedString::from(task.prompt.clone()))
-                            .text_size(px(TEXT_MICRO_PX))
+                            .id(("scheduled-prompt", idx))
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
                             .text_color(tokens.text_secondary),
                     ),
             );
@@ -6913,7 +7085,7 @@ fn render_scheduled_tasks(
             } else {
                 "Run history"
             })
-            .text_size(px(TEXT_UI_PX))
+            .text_size(tokens.ui_text(TEXT_UI_PX))
             .text_color(tokens.text_primary),
         );
     }
@@ -6926,21 +7098,61 @@ fn render_scheduled_tasks(
             (true, "interrupted") => "已中断",
             (_, status) => status,
         };
-        let mut line = div().flex().items_center().gap(px(8.0)).child(
-            Label::new(SharedString::from(format!(
-                "{} · {} · {}{}",
-                run.task_name,
-                status,
-                crate::i18n::format_hms(run.duration_ms / 1000),
-                if run.summary.is_empty() {
-                    String::new()
-                } else {
-                    format!(" · {}", run.summary)
-                },
-            )))
-            .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_secondary),
-        );
+        let ink = match run.status.as_str() {
+            "completed" => tokens.status_ok,
+            "failed" => tokens.status_error,
+            "interrupted" | "running" => tokens.status_approval,
+            _ => tokens.text_secondary,
+        };
+        let mut line = div()
+            .min_w_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(tokens.border_subtle)
+            .py(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .bg(ink.opacity(0.09))
+                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                    .text_color(ink)
+                    .child(div().size(px(5.)).rounded_full().bg(ink))
+                    .child(status.to_owned()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary)
+                            .child(format!(
+                                "{}  ·  {}",
+                                run.task_name,
+                                crate::i18n::format_hms(run.duration_ms / 1000)
+                            )),
+                    )
+                    .children((!run.summary.is_empty()).then(|| {
+                        div()
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(tokens.text_secondary)
+                            .child(run.summary.clone())
+                    })),
+            );
         if let Some(id) = run.session_id.clone() {
             let actions = actions.clone();
             line = line.child(
@@ -6987,28 +7199,12 @@ fn scheduled_task_form(
                     tokens,
                 )),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap(px(10.0))
-                .child(field(
-                    "sched_new_prompt",
-                    t(locale, TextKey::TaskPromptLabel),
-                    &inputs.sched_prompt,
-                    tokens,
-                ))
-                .child(
-                    super::controls::form_action(Button::new("sched-add-btn"), tokens)
-                        .label(t(locale, TextKey::AddScheduledTask))
-                        .small()
-                        .primary()
-                        .on_click(move |_, window, cx| {
-                            call(&add_sched_actions.add_scheduled_task, window, cx)
-                        }),
-                ),
-        );
+        .child(field(
+            "sched_new_prompt",
+            t(locale, TextKey::TaskPromptLabel),
+            &inputs.sched_prompt,
+            tokens,
+        ));
 
     let chinese = matches!(locale, Locale::ZhCn | Locale::ZhTw);
     form.child(
@@ -7046,6 +7242,22 @@ fn scheduled_task_form(
                 &inputs.sched_permission,
                 tokens,
             )),
+    )
+    .child(
+        div().w_full().flex().justify_end().pt(px(6.)).child(
+            super::controls::form_action(Button::new("sched-add-btn"), tokens)
+                .debug_selector(|| "scheduled-form-submit".into())
+                .label(t(locale, TextKey::AddScheduledTask))
+                .small()
+                .primary()
+                .when(
+                    tokens.column_width < 440. * tokens.ui_font_scale.max(1.),
+                    |b| b.w_full(),
+                )
+                .on_click(move |_, window, cx| {
+                    call(&add_sched_actions.add_scheduled_task, window, cx)
+                }),
+        ),
     )
 }
 
@@ -7128,7 +7340,7 @@ pub(crate) fn render_scheduled_page(
                         .min_h(px(209.))
                         .w_full()
                         .rounded(px(18.))
-                        .bg(settings_tone(tokens, 0x202020, tokens.tile))
+                        .bg(tokens.tile)
                         .child(
                             div()
                                 .flex()
@@ -7247,7 +7459,7 @@ fn render_lan_webui(
         .child(
             Label::new(t(locale, TextKey::LanWebUiTitle))
                 .id("auto-webui-heading")
-                .text_size(px(TEXT_UI_PX))
+                .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
         .child(
@@ -7298,7 +7510,7 @@ fn render_lan_webui(
                                 .id("webui-pairing-url")
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(TEXT_MICRO_PX))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                 .text_color(tokens.status_ok)
                                 .overflow_hidden()
                                 .text_ellipsis()
@@ -7326,7 +7538,7 @@ fn render_lan_webui(
         webui_card = webui_card.child(
             Label::new(SharedString::from(err.to_string()))
                 .id("webui-feedback-error")
-                .text_size(px(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(tokens.status_error),
         );
     }
@@ -7373,7 +7585,7 @@ fn interface_row(
     control: impl IntoElement,
     tokens: &ThemeTokens,
 ) -> gpui_kit::Div {
-    settings_row(label, None, control, tokens)
+    form_row_at(label, None, control, tokens, 350.)
 }
 
 fn type_scale_preset_label(locale: Locale, index: usize) -> &'static str {
@@ -7492,6 +7704,8 @@ impl RenderOnce for FontScaleControl {
                         &tokens,
                     )
                     .tab_stop(true)
+                    .tooltip(label)
+                    .px(px(4.))
                     .flex_1()
                     .min_w_0()
                     .accessibility_label(SharedString::from(format!("{caption}：{label}")))
@@ -7514,7 +7728,7 @@ impl RenderOnce for FontScaleControl {
 
         div()
             .w(px(
-                (210. * tokens.ui_font_scale.max(1.)).min((tokens.column_width - 32.).max(80.))
+                (264. * tokens.ui_font_scale.max(1.)).min((tokens.column_width - 48.).max(80.))
             ))
             .max_w_full()
             .flex()
@@ -7854,13 +8068,37 @@ fn render_appearance_tab(
                         .child(div().size(px(4.)).rounded_full().bg(rgb(palette.accent))),
                 ),
         );
-    let mut theme_swatches = div().flex().flex_wrap().gap(px(6.));
+    let tile_width = 34. * tokens.ui_font_scale.max(1.);
+    let outer = if tokens.column_width < 400. {
+        12.
+    } else {
+        FORM_CARD_PADDING
+    };
+    // Balanced complete rows: a wide dialog must not strand one theme alone.
+    let usable_width = (tokens.column_width - 2. * outer - 16.).max(0.);
+    let columns = [9, 6, 3, 2, 1]
+        .into_iter()
+        .find(|&n| tile_width * n as f32 + 4. * (n - 1) as f32 <= usable_width)
+        .unwrap_or(1);
+    let mut theme_swatches = div()
+        .debug_selector(|| "settings-palette-tray".into())
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(4.));
+    let palette_row = || div().w_full().min_w_0().flex().gap(px(4.));
+    let mut row = palette_row();
     for (idx, mode) in UiThemeMode::ALL.into_iter().enumerate() {
         let chosen = mode == theme_mode;
         let ink = crate::theme::palette_hex(mode);
         let cb = actions.set_theme.clone();
         let caption = theme_label(locale, mode);
-        theme_swatches = theme_swatches.child(
+        if idx > 0 && idx % columns == 0 {
+            theme_swatches = theme_swatches.child(row);
+            row = palette_row();
+        }
+        row = row.child(
             Button::new(("settings-theme-swatch", idx))
                 .ghost()
                 .xsmall()
@@ -7868,42 +8106,53 @@ fn render_appearance_tab(
                 .selected(chosen)
                 .accessibility_label(caption)
                 .debug_selector(move || format!("settings-theme-choice-{idx}"))
-                .h(px(34. * tokens.ui_font_scale.max(1.)))
-                .px(px(9.))
-                .rounded(px(6.))
+                // Palette tiles show the canvas, rail and accent rather than repeating
+                // eighteen text labels. The native picker and tooltip expose the full name.
+                .tooltip(caption)
+                .size(px(34. * tokens.ui_font_scale.max(1.)))
+                .p(px(3.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if chosen {
+                    tokens.accent
+                } else {
+                    tokens.border_subtle
+                })
                 .bg(if chosen {
                     tokens.accent_tint
                 } else {
-                    tokens.tile
+                    tokens.surface
                 })
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .gap(px(5.))
+                        .flex_none()
+                        .size(px(24. * tokens.ui_font_scale.max(1.)))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .bg(rgb(ink.canvas))
+                        .border_1()
+                        .border_color(rgb(ink.border))
+                        .child(div().w(px(6.)).h_full().bg(rgb(ink.sidebar)))
                         .child(
                             div()
-                                .size(px(12.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(rgb(ink.border))
-                                .bg(rgb(ink.accent))
+                                .flex_1()
+                                .h_full()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(chosen, |dot| {
-                                    dot.child(Icons::check(9., rgb(ink.accent_fg).into()))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                .text_color(if chosen {
-                                    tokens.text_primary
-                                } else {
-                                    tokens.text_secondary
-                                })
-                                .child(caption),
+                                .child(
+                                    div()
+                                        .size(px(12.))
+                                        .rounded_full()
+                                        .bg(rgb(ink.accent))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(chosen, |dot| {
+                                            dot.child(Icons::check(9., rgb(ink.accent_fg).into()))
+                                        }),
+                                ),
                         ),
                 )
                 .on_click(move |_, window, cx| {
@@ -7913,6 +8162,7 @@ fn render_appearance_tab(
                 }),
         );
     }
+    let theme_swatches = theme_swatches.child(row);
     let theme_card = div()
         .flex()
         .flex_col()
@@ -7980,7 +8230,7 @@ fn render_appearance_tab(
                     actions.set_code_font_family.clone(),
                 ))
                 .child(actions.focus.mark(
-                    interface_row(ui_caption, ui_control, tokens).min_h(px(
+                    settings_row(ui_caption, None, ui_control, tokens).min_h(px(
                         if tokens.column_width < 500. {
                             105.
                         } else {
@@ -7991,7 +8241,7 @@ fn render_appearance_tab(
                     tokens,
                 ))
                 .child(actions.focus.mark(
-                    interface_row(reply_caption, reply, tokens).min_h(px(
+                    settings_row(reply_caption, None, reply, tokens).min_h(px(
                         if tokens.column_width < 500. {
                             105.
                         } else {
@@ -8217,12 +8467,12 @@ pub(crate) fn preference_row(
 fn settings_heading(locale: Locale, heading: TextKey, tokens: &ThemeTokens) -> gpui_kit::Div {
     div()
         .flex_none()
-        .min_h(px(24.))
-        .px(px(6.))
-        .py(px(3.))
-        .line_height(px(18.))
+        .min_h(tokens.ui_text(28.))
+        .px(px(4.))
+        .pb(px(6.))
+        .line_height(tokens.ui_text(20.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_size(tokens.ui_text(TEXT_UI_PX))
+        .text_size(tokens.ui_text(15.))
         .text_color(tokens.text_primary)
         .child(t(locale, heading))
 }
@@ -8241,7 +8491,7 @@ fn conversation_heading(locale: Locale, tokens: &ThemeTokens) -> gpui_kit::Div {
         .children(caption.map(|text| {
             Label::new(text)
                 .id("settings-conversation-display-subtitle")
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.text_secondary)
                 .line_height(px(20.))
         }))
@@ -8485,22 +8735,44 @@ fn render_editor_tab(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let on_save = actions.clone();
-    settings_section(tokens).child(
-        actions.focus.mark(
-            settings_row(
-                t(locale, TextKey::EditorCommandLabel),
-                Some(t(locale, TextKey::EditorHint).into()),
+    // Commands often contain paths and placeholders. Give the editor the
+    // whole available line rather than squeezing it into the value column.
+    actions.focus.mark(
+        settings_section(tokens)
+            .gap(px(8.))
+            .child(settings_heading(
+                locale,
+                TextKey::EditorCommandLabel,
+                tokens,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .line_height(tokens.ui_text(18.))
+                    .text_color(tokens.text_secondary)
+                    .child(t(locale, TextKey::EditorHint)),
+            )
+            .child(
                 div()
                     .flex()
-                    .items_center()
+                    .min_w_0()
+                    .w_full()
                     .gap(px(8.))
-                    .flex_wrap()
+                    .pt(px(4.))
+                    .when(
+                        tokens.column_width < 340. * tokens.ui_font_scale.max(1.),
+                        |row| row.flex_col().items_start(),
+                    )
                     .child(
-                        div()
-                            .min_w_0()
-                            .max_w_full()
-                            .w(px(176.))
-                            .child(field_chrome(Input::new(&inputs.editor_command), tokens)),
+                        div().flex_1().min_w_0().w_full().child(
+                            field_chrome(
+                                Input::new(&inputs.editor_command)
+                                    .prefix(Icons::terminal(15., tokens.text_muted)),
+                                tokens,
+                            )
+                            .w_full(),
+                        ),
                     )
                     .child(
                         super::controls::form_action(Button::new("settings-editor-save"), tokens)
@@ -8509,11 +8781,9 @@ fn render_editor_tab(
                             .primary()
                             .on_click(move |_, window, cx| call(&on_save.save, window, cx)),
                     ),
-                tokens,
             ),
-            &[TextKey::EditorCommandLabel],
-            tokens,
-        ),
+        &[TextKey::EditorCommandLabel],
+        tokens,
     )
 }
 
@@ -8537,12 +8807,13 @@ fn render_shortcuts_tab(
     let mut list = settings_section(tokens);
     for group in SHORTCUT_GROUPS {
         list = list.child(
-            div().px(px(6.)).pt(px(9.)).pb(px(3.)).child(
+            div().px(px(4.)).pt(px(12.)).pb(px(4.)).child(
                 // `Label` defaults its id to the call site, so every label built on
                 // this line would share one id once the loop runs more than once.
                 Label::new(t(locale, group.label_key()))
                     .id(SharedString::from(format!("shortcut-group-{group:?}")))
-                    .text_size(px(TEXT_MICRO_PX))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
                     .text_color(tokens.text_muted),
             ),
         );
@@ -8572,7 +8843,7 @@ fn render_shortcuts_tab(
             if is_recording || keystroke.is_none() {
                 keycaps = keycaps.child(
                     div()
-                        .text_size(px(TEXT_MICRO_PX))
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_secondary)
                         .child(pill_text.clone()),
                 );
@@ -8581,22 +8852,24 @@ fn render_shortcuts_tab(
                     if i > 0 {
                         keycaps = keycaps.child(
                             div()
-                                .text_size(px(TEXT_MICRO_PX))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted)
                                 .child("+"),
                         );
                     }
                     keycaps = keycaps.child(
                         div()
-                            .min_w(px(24.))
-                            .h(px(22.))
+                            .min_w(tokens.ui_text(24.))
+                            .h(tokens.ui_text(22.))
                             .px(px(6.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(5.))
-                            .bg(tokens.surface_deep)
-                            .text_size(px(TEXT_MICRO_PX))
+                            .bg(tokens.inset_control_surface())
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
                             .text_color(tokens.text_primary)
                             .font_family(SharedString::from(if cfg!(windows) {
                                 "Consolas"
@@ -8621,11 +8894,11 @@ fn render_shortcuts_tab(
                     .justify_between()
                     .gap(px(8.))
                     .flex_wrap()
-                    .min_h(px(52.))
-                    .px(px(16.))
+                    .min_h(tokens.ui_text(52.))
+                    .px(px(4.))
                     .py(px(8.))
-                    .rounded(px(CARD_RADIUS))
-                    .bg(tokens.surface)
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -8634,13 +8907,13 @@ fn render_shortcuts_tab(
                             .child(
                                 Label::new(title)
                                     .id(SharedString::from(format!("shortcut-label-{id}")))
-                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                     .text_color(tokens.text_primary),
                             )
                             .children((id == EMERGENCY_STOP_ID).then(|| {
                                 Label::new(t(locale, TextKey::ShortcutEscapeAlways))
                                     .id("shortcut-emergency-hint")
-                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                     .text_color(tokens.text_muted)
                             })),
                     )
@@ -8731,7 +9004,7 @@ fn render_shortcuts_tab(
                 .child(
                     Label::new(t(locale, TextKey::ShortcutsTitle))
                         .id("settings-shortcuts-heading")
-                        .text_size(px(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
                 .child(
@@ -9216,6 +9489,7 @@ struct UpdateView<'a> {
     install_failed: bool,
     work_busy: bool,
     queued: bool,
+    handoff_status: Option<&'a str>,
     staged_asset: Option<&'a quench_core::ReleaseAsset>,
     release: Option<&'a ReleaseInfo>,
     error: Option<&'a str>,
@@ -9451,6 +9725,7 @@ fn render_info(
         locale,
         view.release,
         view.feedback,
+        view.handoff_status,
         view.staged_asset,
         view.install_failed,
         view.work_busy,
@@ -9570,13 +9845,14 @@ pub(crate) fn settings_card(tokens: &ThemeTokens) -> gpui_kit::Div {
         .flex_col()
         .gap(px(FORM_ROW_GAP))
         .w_full()
+        .min_w_0()
         .px(px(if tokens.column_width < 400. {
             14.
         } else {
             FORM_CARD_PADDING
         }))
         .py(px(FORM_CARD_PADDING))
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(8.))
         .border_1()
         .border_color(tokens.border_subtle)
         .bg(tokens.surface)
@@ -9599,11 +9875,24 @@ fn form_row(
     tokens: &ThemeTokens,
     switch_only: bool,
 ) -> gpui_kit::Div {
+    form_row_at(
+        title,
+        hint,
+        control,
+        tokens,
+        if switch_only { 220. } else { 500. },
+    )
+}
+
+fn form_row_at(
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    tokens: &ThemeTokens,
+    stack_below: f32,
+) -> gpui_kit::Div {
     let title = title.into();
-    // The switch is compact: do not spend a whole extra line on it.
-    // Wider pickers stack before their label or value would be squeezed.
-    let stacked = tokens.column_width
-        < (if switch_only { 220. } else { 500. }) * tokens.ui_font_scale.max(1.);
+    let stacked = tokens.column_width < stack_below * tokens.ui_font_scale.max(1.);
     let mut row = div()
         .flex()
         .w_full()
@@ -9838,10 +10127,10 @@ mod tests {
 
     #[test]
     fn modal_geometry_caps_the_surface_and_reduces_margins_at_the_compact_breakpoint() {
-        assert_eq!(dialog_size(1160., 780.), (1080., 732., 248.));
-        assert_eq!(dialog_size(798., 635.), (750., 587., 248.));
-        assert_eq!(dialog_size(1500., 1000.), (1080., 760., 248.));
-        assert_eq!(dialog_size(898., 658.), (850., 610., 248.));
+        assert_eq!(dialog_size(1160., 780.), (1080., 732., 216.));
+        assert_eq!(dialog_size(798., 635.), (750., 587., 216.));
+        assert_eq!(dialog_size(1500., 1000.), (1080., 760., 216.));
+        assert_eq!(dialog_size(898., 658.), (850., 610., 216.));
         assert_eq!(dialog_size(700., 600.), (676., 552., 176.));
     }
 

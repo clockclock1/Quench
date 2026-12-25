@@ -44,7 +44,7 @@ use crate::theme::{
     TOP_BAR_HEIGHT, ThemeTokens,
 };
 
-const DRAWER_PADDING: f32 = 10.0;
+const DRAWER_PADDING: f32 = 12.0;
 const FILES_PADDING: f32 = 8.;
 const DRAWER_TAB_HEADER_HEIGHT: f32 = 38.0;
 const BROWSER_TOOLBAR_HEIGHT: f32 = 34.0;
@@ -58,6 +58,19 @@ pub(crate) const fn browser_panel_top(tab_in_titlebar: bool) -> f32 {
         BROWSER_PANEL_TOP
     }
 }
+/// Native child and GPUI placeholder must agree about whether a page is still
+/// genuinely blank. A loading, restoring, rejected or committed tab is not blank.
+pub(crate) fn show_blank_browser_placeholder(
+    active: Option<DockTab>,
+    pages: &[BrowserTabState],
+    loading: bool,
+    error: Option<&str>,
+) -> bool {
+    !loading
+        && error.is_none()
+        && matches!(active, Some(DockTab::Page(id)) if pages.iter().any(|p| p.id == id && p.is_blank() && !p.restore_pending && !p.restore_blocked))
+}
+
 pub(crate) const BROWSER_PANEL_BOTTOM: f32 = 0.0;
 pub(crate) const BROWSER_PANEL_SIDE: f32 = 1.0;
 
@@ -466,6 +479,12 @@ pub fn render(
             drawer_width,
             browser_address,
             extras.browser_loading,
+            show_blank_browser_placeholder(
+                extras.active_dock_tab,
+                extras.browser_tabs,
+                extras.browser_loading,
+                extras.browser_error,
+            ),
             extras.browser_title,
             extras.browser_error,
             extras.browser_zoom,
@@ -621,17 +640,26 @@ fn drawer_home(
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    // One ordered launcher rather than four large cards plus two unrelated pills.
-    let mut list = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .rounded(px(10.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .bg(tokens.surface);
+    // Group by intent without changing keyboard order or the underlying dock tab identity.
+    let mut list = div().w_full().flex().flex_col().gap(px(2.));
     for (i, tab) in WORKSPACE_TOOLS.into_iter().enumerate() {
+        if i % 2 == 0 {
+            let title = match i {
+                0 => dock_copy(locale, "Project", "项目", "專案"),
+                2 => dock_copy(locale, "Execution", "执行", "執行"),
+                _ => dock_copy(locale, "Tools", "工具", "工具"),
+            };
+            list = list.child(
+                div()
+                    .pt(px(if i == 0 { 0. } else { 8. }))
+                    .pb(px(2.))
+                    .px(px(8.))
+                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_secondary)
+                    .child(title),
+            );
+        }
         let select = actions.select_tab.clone();
         let new_page = actions.browser_new_tab.clone();
         let label = tool_label(locale, tab);
@@ -644,10 +672,10 @@ fn drawer_home(
             .ghost()
             .tab_stop(true)
             .when(i == 0, |b| b.track_focus(launcher_focus))
-            .h(px(46.))
+            .h(px(44.))
             .w_full()
-            .px(px(10.))
-            .rounded(px(0.))
+            .px(px(8.))
+            .rounded(px(8.))
             .accessibility_label(label)
             .on_click(move |_, w, cx| {
                 if tab == WorkDrawerTab::Browser {
@@ -662,13 +690,13 @@ fn drawer_home(
                     .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(8.))
                     .child(
                         div()
                             .flex_none()
-                            .size(px(26.))
+                            .size(px(28.))
                             .rounded(px(7.))
-                            .bg(tokens.inset_control_surface())
+                            .bg(tokens.surface)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -704,23 +732,19 @@ fn drawer_home(
                     .child(Icons::chevron_right(12., tokens.text_muted)),
             )
             .keyboard_focus_ring();
-        list = list.child(
-            div()
-                .w_full()
-                .when(i > 0, |r| r.border_t_1().border_color(tokens.border_subtle))
-                .child(row),
-        );
+        list = list.child(row);
     }
     div()
         .id("workspace-tool-launcher")
+        .debug_selector(|| "dock-tools".into())
         .size_full()
         .overflow_y_scroll()
         .child(
             div()
-                .p(px(6.))
+                .p(px(4.))
                 .flex()
                 .flex_col()
-                .gap(px(9.))
+                .gap(px(8.))
                 .child(
                     div()
                         .px(px(3.))
@@ -1113,7 +1137,7 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
             let handles = focuses.clone();
             let hovered = tokens.tile_hover;
             let tint = if selected {
-                tokens.text_primary
+                tokens.accent
             } else {
                 tokens.text_muted
             };
@@ -1240,9 +1264,9 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                 .max_w(px(tab_cap))
                 .h(px(28.))
                 .pr(px(2.))
-                .rounded(px(10.))
+                .rounded(px(8.))
                 .bg(if selected {
-                    hovered.opacity(paint.selected_fill)
+                    tokens.accent_tint.opacity(paint.selected_fill)
                 } else {
                     bg.opacity(0.)
                 })
@@ -1504,6 +1528,7 @@ fn render_browser_tab(
     drawer_width: f32,
     address: Entity<InputState>,
     browser_loading: bool,
+    blank_tab: bool,
     browser_title: Option<&str>,
     browser_error: Option<&str>,
     browser_zoom: f64,
@@ -1576,7 +1601,7 @@ fn render_browser_tab(
     } else if let Some(title) = browser_title {
         title.to_string()
     } else {
-        "WRY Embedded Browser".to_string()
+        tool_label(locale, WorkDrawerTab::Browser).to_string()
     };
 
     let nav_cluster = div()
@@ -1658,8 +1683,8 @@ fn render_browser_tab(
         .gap(px(4.0))
         .pl(px(if show_status_icon { 5.0 } else { 8.0 }))
         .pr(px(3.0))
-        .rounded(px(5.))
-        .bg(tokens.surface_deep)
+        .rounded(px(8.))
+        .bg(tokens.inset_control_surface())
         .border_1()
         .border_color(tokens.border_subtle)
         .when(show_status_icon, |el| {
@@ -1840,7 +1865,7 @@ fn render_browser_tab(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .bg(tokens.sidebar)
+                .bg(tokens.workbench_rail())
                 .border_b_1()
                 .border_color(tokens.border_subtle)
                 .child(nav_cluster)
@@ -1855,6 +1880,44 @@ fn render_browser_tab(
                 .min_h(px(0.0))
                 .w_full()
                 .bg(tokens.canvas)
+                .when(
+                    blank_tab && !browser_loading && browser_error.is_none(),
+                    |slot| {
+                        // A passive GPUI placeholder for a genuinely blank page, never a shield on the WebView.
+                        slot.child(
+                            div()
+                                .debug_selector(|| "dock-blank-browser".into())
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.))
+                                .px(px(20.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(32.))
+                                        .rounded(px(8.))
+                                        .bg(tokens.tile)
+                                        .child(Icons::globe(17., tokens.text_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_secondary)
+                                        .child(dock_copy(
+                                            locale,
+                                            "Enter an address above to open a page.",
+                                            "在上方输入网址，即可打开网页。",
+                                            "在上方輸入網址，即可開啟網頁。",
+                                        )),
+                                ),
+                        )
+                    },
+                )
                 .when_some(browser_error.map(str::to_owned), |viewport, error| {
                     let title = match locale {
                         Locale::ZhCn => "页面未能加载",
@@ -1872,14 +1935,25 @@ fn render_browser_tab(
                             .debug_selector(|| "browser-navigation-error".into())
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
-                            .items_center()
-                            .justify_center()
+                            .gap(px(8.))
+                            .items_start()
                             .w_full()
+                            .max_w(px(480.))
+                            .mx_auto()
                             .h_full()
-                            .px(px(24.0))
-                            .overflow_hidden()
-                            .child(Icons::alert(24.0, tokens.status_error))
+                            .p(px(24.))
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(32.))
+                                    .rounded(px(8.))
+                                    .bg(tokens.status_error.opacity(0.12))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icons::alert(16., tokens.status_error)),
+                            )
                             .child(
                                 Label::new(title)
                                     .text_size(tokens.ui_text(TEXT_UI_PX))
@@ -1889,13 +1963,14 @@ fn render_browser_tab(
                             .child(
                                 div()
                                     .w_full()
-                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                     .text_color(tokens.text_secondary)
                                     .whitespace_normal()
                                     .child(error),
                             )
                             .child(
                                 Button::new("drawer-browser-retry-error")
+                                    .debug_selector(|| "drawer-browser-retry-error".into())
                                     .label(retry_label)
                                     .small()
                                     .ghost()
@@ -1934,15 +2009,26 @@ fn render_no_worktree_state(
 ) -> impl IntoElement {
     let actions = actions.clone();
     div()
+        .debug_selector(|| "dock-primary".into())
         .flex()
         .flex_col()
-        .gap(px(7.))
-        .px(px(12.))
-        .py(px(10.))
+        .items_start()
+        .gap(px(8.))
+        .p(px(16.))
         .rounded(px(8.))
         .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .flex()
+                .size(px(32.))
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .bg(tokens.accent_tint)
+                .child(Icons::branch(16., tokens.accent)),
+        )
         .child(
             Label::new(i18n::t(locale, TextKey::PrimaryWorkspaceSession))
                 .text_size(tokens.ui_text(TEXT_UI_PX))
@@ -1960,6 +2046,7 @@ fn render_no_worktree_state(
         )
         .child(
             Button::new("drawer-create-worktree")
+                .debug_selector(|| "drawer-create-worktree".into())
                 .icon(Icons::branch_plus(14.0, tokens.accent_fg))
                 .label(i18n::t(locale, TextKey::CreateWorktreeSession))
                 .small()
@@ -1999,41 +2086,71 @@ fn render_review_tab(
         _ => "Snapshots".to_string(),
     };
     let mode_switch = div()
+        .flex_none()
         .flex()
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(tokens.inset_control_surface())
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(2.))
         .child(
             Button::new("review-mode-git")
+                .debug_selector(|| "review-mode-git".into())
                 .label(git_label)
+                .selected(!extras.review_show_snapshots)
+                .toggled(!extras.review_show_snapshots)
+                .tab_stop(true)
                 .xsmall()
                 .ghost()
-                .bg(if !extras.review_show_snapshots {
-                    tokens.active
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .text_color(if !extras.review_show_snapshots {
+                    tokens.accent
                 } else {
-                    tokens.surface_deep
+                    tokens.text_secondary
+                })
+                .bg(if !extras.review_show_snapshots {
+                    tokens.accent_tint
+                } else {
+                    tokens.inset_control_surface()
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &git_cb {
                         cb(false, window, cx);
                     }
-                }),
+                })
+                .keyboard_focus_ring(),
         )
         .child(
             Button::new("review-mode-snapshots")
+                .debug_selector(|| "review-mode-snapshots".into())
                 .label(SharedString::from(snap_label))
+                .selected(extras.review_show_snapshots)
+                .toggled(extras.review_show_snapshots)
+                .tab_stop(true)
                 .xsmall()
                 .ghost()
-                .bg(if extras.review_show_snapshots {
-                    tokens.active
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .text_color(if extras.review_show_snapshots {
+                    tokens.accent
                 } else {
-                    tokens.surface_deep
+                    tokens.text_secondary
+                })
+                .bg(if extras.review_show_snapshots {
+                    tokens.accent_tint
+                } else {
+                    tokens.inset_control_surface()
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &snap_cb {
                         cb(true, window, cx);
                     }
-                }),
+                })
+                .keyboard_focus_ring(),
         );
 
     if extras.review_show_snapshots {
@@ -2051,6 +2168,9 @@ fn render_review_tab(
         .child(
             div()
                 .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .flex_wrap()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
@@ -2070,6 +2190,10 @@ fn render_review_tab(
                             .unwrap_or_else(|| i18n::t(locale, TextKey::ReviewTab).to_string()),
                     ))
                     .id("review-summary-label")
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
                     .text_size(px(TEXT_MICRO_PX))
                     .text_color(tokens.text_secondary),
                 ),
@@ -2223,6 +2347,7 @@ fn render_review_tab(
 
     let mut file_list = div()
         .id("review-file-list")
+        .debug_selector(|| "dock-git".into())
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -2446,6 +2571,7 @@ fn render_review_tab(
         let diff_path_copy = path.to_string();
         let mut box_el = div()
             .id("review-diff-pane")
+            .debug_selector(|| "dock-diff".into())
             .flex()
             .flex_col()
             .flex_1()
@@ -2620,41 +2746,47 @@ fn render_snapshots_review(
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let refresh_snap = actions.clone();
-    let mut root = div().flex().flex_col().gap(px(10.0)).size_full().child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(mode_switch)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Label::new(SharedString::from(match locale {
-                            Locale::ZhCn => format!("{} 轮快照", extras.turn_snapshots.len()),
-                            Locale::ZhTw => format!("{} 輪快照", extras.turn_snapshots.len()),
-                            _ => format!("{} turn(s)", extras.turn_snapshots.len()),
-                        }))
-                        .text_size(px(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        Button::new("snap-review-refresh")
-                            .icon(Icons::refresh(12.0, tokens.text_secondary))
-                            .xsmall()
-                            .ghost()
-                            .tooltip(i18n::t(locale, TextKey::RefreshTip))
-                            .on_click(move |_, window, cx| {
-                                call(&refresh_snap.refresh_review, window, cx)
-                            }),
-                    ),
-            ),
-    );
+    let mut root = div()
+        .debug_selector(|| "dock-snapshots".into())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .size_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(mode_switch)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Label::new(SharedString::from(match locale {
+                                Locale::ZhCn => format!("{} 轮快照", extras.turn_snapshots.len()),
+                                Locale::ZhTw => format!("{} 輪快照", extras.turn_snapshots.len()),
+                                _ => format!("{} turn(s)", extras.turn_snapshots.len()),
+                            }))
+                            .text_size(px(TEXT_MICRO_PX))
+                            .text_color(tokens.text_muted),
+                        )
+                        .child(
+                            Button::new("snap-review-refresh")
+                                .icon(Icons::refresh(12.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(i18n::t(locale, TextKey::RefreshTip))
+                                .on_click(move |_, window, cx| {
+                                    call(&refresh_snap.refresh_review, window, cx)
+                                }),
+                        ),
+                ),
+        );
 
     if let Some(err) = file_error {
         root = root.child(
@@ -3009,6 +3141,7 @@ fn render_files_tab(
             preview,
             extras.preview_highlight_line,
             extras.preview_markdown_rendered,
+            drawer_width < 480.,
             tabs.is_empty(),
             extras.preview_editor.clone(),
             extras.gpui_theme,
@@ -3077,14 +3210,15 @@ fn render_files_tab(
         .flex_col()
         .items_start()
         .justify_center()
-        .gap(px(5.))
+        .gap(px(8.))
         .size_full()
-        .px(px(14.))
+        .p(px(16.))
+        .rounded(px(8.))
         .bg(tokens.canvas)
         .child(
             div()
-                .size(px(26.))
-                .rounded(px(6.))
+                .size(px(32.))
+                .rounded(px(8.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3093,13 +3227,14 @@ fn render_files_tab(
         )
         .child(
             Label::new(empty_document_title)
-                .text_size(px(TEXT_SMALL_PX))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(tokens.text_primary),
         )
         .child(
             div()
                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(tokens.text_muted)
+                .text_color(tokens.text_secondary)
                 .child(super::settings::model_copy(
                     locale,
                     "Select a file to preview it here.",
@@ -3115,23 +3250,30 @@ fn render_files_tab(
         actions,
         tokens,
     );
+    let body =
+        if drawer_width < 480. && (!workspace_tree_files.is_empty() || !touched_files.is_empty()) {
+            // No document is open: the tree owns the narrow lane instead of clipping filenames
+            // to make room for an empty preview. Its context actions remain reachable.
+            div()
+                .debug_selector(|| "dock-files-tree-only".into())
+                .size_full()
+                .child(tree)
+                .into_any_element()
+        } else {
+            files_split(drawer_width, tree, empty_document, tokens).into_any_element()
+        };
     div()
         .flex()
         .flex_col()
         .size_full()
         .min_h(px(0.))
         .child(files_management_bar(locale, extras, actions, tokens))
-        .child(div().flex_1().min_h(px(0.)).child(files_split(
-            drawer_width,
-            tree,
-            empty_document,
-            tokens,
-        )))
+        .child(div().flex_1().min_h(px(0.)).child(body))
         .into_any_element()
 }
 
 fn files_tree_width(drawer_width: f32) -> Option<f32> {
-    (drawer_width >= 280.).then(|| ((drawer_width - FILES_PADDING * 2.) * 0.39).clamp(102., 160.))
+    (drawer_width >= 440.).then(|| ((drawer_width - FILES_PADDING * 2.) * 0.39).clamp(102., 160.))
 }
 
 fn files_split(
@@ -3142,6 +3284,7 @@ fn files_split(
 ) -> impl IntoElement {
     let tree_width = files_tree_width(drawer_width);
     div()
+        .debug_selector(|| "dock-files-split".into())
         .flex()
         .size_full()
         .min_h(px(0.))
@@ -3191,10 +3334,10 @@ fn files_management_bar(
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .mb(px(6.0))
+        .mb(px(8.0))
         .p(px(4.0))
         .rounded(px(9.0))
-        .bg(tokens.surface_deep)
+        .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border_subtle)
         .child(
@@ -3206,7 +3349,8 @@ fn files_management_bar(
         )
         .child(
             Button::new("ws-fm-new-file")
-                .icon(Icons::file(11., tokens.text_secondary))
+                .debug_selector(|| "ws-fm-new-file".into())
+                .icon(Icons::file(12., tokens.text_secondary))
                 .label(new_file)
                 .tooltip(new_file)
                 .xsmall()
@@ -3220,7 +3364,7 @@ fn files_management_bar(
         )
         .child(
             Button::new("ws-fm-new-dir")
-                .icon(Icons::folder(11., tokens.accent))
+                .icon(Icons::folder(12., tokens.text_secondary))
                 .label(new_folder)
                 .tooltip(new_folder)
                 .xsmall()
@@ -3799,10 +3943,10 @@ fn preview_tabs_strip(
         .flex_none()
         .w_full()
         .min_w(px(0.))
-        .h(px(30.))
+        .h(px(32.))
         .items_center()
         .gap(px(2.))
-        .bg(tokens.surface_deep)
+        .bg(tokens.workbench_rail())
         .overflow_x_scroll()
         .track_scroll(scroll)
         .children(tabs.iter().map(|tab| {
@@ -3823,12 +3967,12 @@ fn preview_tabs_strip(
                 .items_center()
                 .gap(px(2.))
                 .pr(px(3.))
-                .h(px(26.))
-                .rounded(px(5.))
+                .h(px(28.))
+                .rounded(px(7.))
                 .bg(if selected {
                     tokens.accent_tint
                 } else {
-                    tokens.surface_deep
+                    tokens.workbench_rail()
                 })
                 .child(
                     Button::new(SharedString::from(format!("select-preview-tab-{tab}")))
@@ -4273,6 +4417,7 @@ fn render_preview_pane(
     preview: Option<&PreviewState>,
     highlight_line: Option<usize>,
     markdown_rendered: bool,
+    compact: bool,
     show_single_close: bool,
     preview_editor: Entity<gpui_kit::component::input::EditorState>,
     gpui_theme: &gpui_kit::component::Theme,
@@ -4304,7 +4449,9 @@ fn render_preview_pane(
             .xsmall()
             .ghost()
             .icon(icon)
-            .label(label)
+            .when(!compact, |b| b.label(label))
+            .tooltip(label)
+            .accessibility_label(label)
             .on_click(move |_, window, cx| call(&toggle_md, window, cx))
     });
     let header = div()
@@ -4312,9 +4459,9 @@ fn render_preview_pane(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(6.0))
+        .gap(px(8.))
+        .px(px(8.))
+        .py(px(8.))
         .bg(tokens.surface)
         .border_b_1()
         .border_color(tokens.border_subtle)
@@ -4328,17 +4475,22 @@ fn render_preview_pane(
                 .min_w(px(0.0))
                 .child(Icons::file(13.0, tokens.text_secondary))
                 .child(
-                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                        Label::new(SharedString::from(path.clone()))
-                            .id("drawer-preview-path")
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .text_size(px(TEXT_MONO_PX))
-                            .text_color(tokens.text_primary),
-                    ),
+                    div()
+                        .debug_selector(|| "dock-preview-name".into())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .child(
+                            Label::new(SharedString::from(path.clone()))
+                                .id("drawer-preview-path")
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(tokens.ui_text(TEXT_MONO_PX))
+                                .text_color(tokens.text_primary),
+                        ),
                 )
-                .children((syntax_lang != "text").then(|| {
+                .children((!compact && syntax_lang != "text").then(|| {
                     div()
                         .flex_none()
                         .px(px(5.0))
@@ -4361,6 +4513,7 @@ fn render_preview_pane(
             let p_browser = path.clone();
             let p_copy = path.clone();
             div()
+                .debug_selector(|| "dock-preview-actions".into())
                 .flex_none()
                 .flex()
                 .flex_row()
@@ -4841,9 +4994,10 @@ fn render_worktree_tab(
 
     div()
         .id("worktree-tab-scroll")
+        .debug_selector(|| "dock-branch".into())
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(12.))
         .size_full()
         .overflow_y_scroll()
         .child(
@@ -4851,14 +5005,31 @@ fn render_worktree_tab(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .child(Icons::branch(13.0, tokens.accent))
+                .gap(px(8.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(28.))
+                        .rounded(px(7.))
+                        .bg(tokens.accent_tint)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icons::branch(14., tokens.accent)),
+                )
                 .child(
                     Label::new(SharedString::from(format!(
                         "{} → {}",
                         view.branch, view.base_branch
                     )))
-                    .text_size(px(TEXT_UI_PX))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(tokens.text_primary),
                 ),
         )
@@ -4877,7 +5048,7 @@ fn render_worktree_tab(
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface)
                 .border_1()
-                .border_color(tokens.border)
+                .border_color(tokens.border_subtle)
                 .child(files),
         )
         .child(
@@ -4889,9 +5060,11 @@ fn render_worktree_tab(
                 .child({
                     let actions = actions.clone();
                     Button::new("worktree-refresh")
+                        .debug_selector(|| "worktree-refresh".into())
+                        .icon(Icons::refresh(13., tokens.text_secondary))
                         .label(i18n::t(locale, TextKey::Refresh))
                         .small()
-                        .outline()
+                        .ghost()
                         .on_click(move |_, window, cx| call(&actions.refresh, window, cx))
                 })
                 .child({
@@ -5016,6 +5189,10 @@ fn render_worktree_tab(
                 )
         }))
 }
+
+#[cfg(all(test, feature = "ui-test-support"))]
+#[path = "dock_gallery_tests.rs"]
+mod gallery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5244,6 +5421,7 @@ mod tests {
                                 580.,
                                 self.address.clone(),
                                 false,
+                                true,
                                 None,
                                 None,
                                 1.,
@@ -5679,12 +5857,16 @@ mod tests {
 
     #[test]
     fn files_split_leaves_readable_document_space_at_reference_and_min_width() {
-        for width in [280., 300., 351., 359.] {
-            let tree = super::files_tree_width(width).unwrap();
-            assert!(tree >= 102.);
-            assert!(width - super::FILES_PADDING * 2. - tree - 6. >= 150.);
+        for width in [280., 300., 351., 359., 439.] {
+            assert!(
+                super::files_tree_width(width).is_none(),
+                "narrow previews need a full-width toolbar and stacked tree"
+            );
         }
-        assert!(super::files_tree_width(279.).is_none());
+        for width in [440., 480., 640.] {
+            let tree = super::files_tree_width(width).unwrap();
+            assert!(width - super::FILES_PADDING * 2. - tree - 6. >= 250.);
+        }
         assert_eq!(super::files_tree_width(640.), Some(160.));
     }
 

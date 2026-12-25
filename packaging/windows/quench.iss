@@ -199,7 +199,9 @@ end;
 function CommitReadyHandoff: Boolean;
 var
   Name: string;
-  Ready, Commit: THandle;
+  Ready, Commit, Abort: THandle;
+  I: Integer;
+  WaitCode: LongWord;
 begin
   Name := ExpandConstant('{param:QUENCHREADY|}');
   // Legacy official clients launch only after graceful shutdown.
@@ -211,10 +213,28 @@ begin
   if Ready = 0 then Exit;
   Commit := OpenUpdateEvent($00100000, 0, Name + '.Commit');
   if Commit <> 0 then begin
-    // Parent holds a shutdown lease and must acknowledge. Without commit we
-    // cannot continue, even if an unrelated manual quit happens later.
-    if SignalUpdateEvent(Ready) then
-      Result := WaitUpdateProcess(Commit, 45000) = 0;
+    // Abort is optional for compatibility. It never authorizes installation.
+    // Only the verified client's COMMIT followed by the originating process's
+    // graceful exit can proceed. Never terminate a running desktop by name.
+    Abort := OpenUpdateEvent($00100000, 0, Name + '.Abort');
+    if SignalUpdateEvent(Ready) then begin
+      Log('Quench update: installer ready, waiting for commit');
+      for I := 1 to 225 do begin
+        if Abort <> 0 then
+          if WaitUpdateProcess(Abort, 0) <> 258 then begin
+            Log('Quench update: handoff abandoned before commit');
+            Break;
+          end;
+        WaitCode := WaitUpdateProcess(Commit, 200);
+        if WaitCode = 0 then begin
+          Result := True;
+          Break;
+        end;
+        if WaitCode <> 258 then Break;
+      end;
+      if not Result then Log('Quench update: no commit; no files changed');
+    end;
+    if Abort <> 0 then CloseUpdateHandle(Abort);
     CloseUpdateHandle(Commit);
   end;
   CloseUpdateHandle(Ready);
@@ -241,8 +261,11 @@ begin
     Exit;
   end;
   UpdateCommitted := CommitReadyHandoff;
-  if UpdateCommitted then
+  if UpdateCommitted then begin
+    Log('Quench update: commit received, waiting for originating process exit');
     OriginExited := WaitUpdateProcess(H, 60000) = 0;
+    if not OriginExited then Log('Quench update: originating process did not exit; no files changed');
+  end;
   CloseUpdateHandle(H);
   Result := OriginExited;
 end;
@@ -339,6 +362,12 @@ begin
   end;
   if not WaitForInitiator then begin
     Result := FmtMessage(CustomMessage('LockedTarget'), ['quench-ui.exe']);
+    Exit;
+  end;
+  // The user may have changed the registration while Setup waited for READY,
+  // COMMIT or the old process. Never replace a newly unregistered/rebound app.
+  if IsConfirmedUpdate and not RegisteredUpdateTarget then begin
+    Result := FmtMessage(CustomMessage('TargetAccess'), ['Quench', 'installation registration changed']);
     Exit;
   end;
   if IsConfirmedUpdate and not PreviousFilesUnchanged then begin
@@ -452,6 +481,7 @@ begin
   except
     Log('Quench update restart verification failed');
   end;
+  if CanLaunch then CanLaunch := RegisteredUpdateTarget;
   if not CanLaunch then begin
     Log('Quench update restart suppressed: executable or rollback files could not be verified');
     MsgBox(CustomMessage('UpdateRecoveryFailed'), mbError, MB_OK);

@@ -1118,11 +1118,14 @@ pub(crate) fn render_with_legacy(
                 .flex_col()
                 .items_start()
                 .gap(px(8.))
-                .px(px(6.))
-                .py(px(14.))
+                .p(px(16.))
+                .rounded(px(CARD_RADIUS))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border_subtle)
                 .child(
                     div()
-                        .size(px(26.))
+                        .size(px(32.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1130,7 +1133,7 @@ pub(crate) fn render_with_legacy(
                         .bg(t.accent_tint)
                         .child(Icons::bot(15., t.accent)),
                 )
-                .child(heading(w[4].into(), t.text_secondary)),
+                .child(heading(w[4].into(), t.text_primary)),
         );
     }
     for (title, selector, group) in buckets {
@@ -1195,12 +1198,13 @@ pub(crate) fn render_with_legacy(
             div()
                 .flex_none()
                 .w_full()
-                .h(px(32.))
+                .h(px(36.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .border_b_1()
                 .border_color(t.border_subtle)
+                .child(Icons::bot(15., t.text_secondary))
                 .child(
                     clipped(w[0].into(), t.text_primary, TEXT_SMALL_PX)
                         .flex_1()

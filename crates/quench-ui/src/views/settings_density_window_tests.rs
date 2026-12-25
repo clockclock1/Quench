@@ -7,6 +7,7 @@ enum DensityPage {
     Editor,
     Skills,
     Mcp,
+    Models,
 }
 struct DensityFixture {
     inputs: SettingsInputs,
@@ -16,7 +17,7 @@ struct DensityFixture {
     page: DensityPage,
 }
 impl Render for DensityFixture {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut t = ThemeTokens::for_mode(self.mode);
         t.column_width = self.width - 32.;
         let actions = Rc::new(SettingsActions::default());
@@ -63,6 +64,57 @@ impl Render for DensityFixture {
                     None,
                     "",
                     false,
+                    &self.inputs,
+                    &actions,
+                    &t,
+                )
+                .into_any_element()
+            }
+            DensityPage::Models => {
+                if self.inputs.provider_catalog_base.is_empty() {
+                    self.inputs.provider_catalog_base = "https://catalog.invalid".into();
+                    self.inputs.provider_discovered_models =
+                        (0..14).map(|i| format!("fixture-model-{i:02}")).collect();
+                    let chosen = self.inputs.provider_discovered_models[0].clone();
+                    self.inputs.provider_model_draft.push(chosen.clone());
+                    self.inputs.provider_model_fields.insert(
+                        chosen.clone(),
+                        ProviderModelFields::new(locale, &Default::default(), window, cx),
+                    );
+                    self.inputs.provider_expanded_model = Some(chosen);
+                }
+                let owner = cx.weak_entity();
+                let drawer = owner.clone();
+                let actions = Rc::new(SettingsActions {
+                    toggle_discovered_model: Some(Rc::new(move |id, _, cx| {
+                        let _ = owner.update(cx, |f, cx| {
+                            let list = &mut f.inputs.provider_model_draft;
+                            if list.contains(&id) {
+                                list.retain(|x| x != &id);
+                            } else {
+                                list.push(id);
+                            }
+                            cx.notify();
+                        });
+                    })),
+                    toggle_model_advanced: Some(Rc::new(move |id, _, cx| {
+                        let _ = drawer.update(cx, |f, cx| {
+                            f.inputs.provider_expanded_model =
+                                (f.inputs.provider_expanded_model.as_ref() != Some(&id))
+                                    .then_some(id);
+                            cx.notify();
+                        });
+                    })),
+                    ..Default::default()
+                });
+                render_provider_model_panes(
+                    self.width < 650.,
+                    false,
+                    self.height,
+                    locale,
+                    false,
+                    None,
+                    ProviderKind::OpenAi,
                     &self.inputs,
                     &actions,
                     &t,
@@ -186,6 +238,20 @@ fn capture_settings_density_gallery() {
             gpui_kit::init(cx);
             let mut scenes = Vec::new();
             for (file, width, height, mode, page) in [
+                (
+                    "models-expanded-dark",
+                    840.,
+                    740.,
+                    UiThemeMode::PiDark,
+                    DensityPage::Models,
+                ),
+                (
+                    "models-narrow-light",
+                    405.,
+                    720.,
+                    UiThemeMode::PureWhite,
+                    DensityPage::Models,
+                ),
                 (
                     "mode-light",
                     680.,
@@ -338,6 +404,41 @@ fn model_catalog_controls_keep_distinct_hit_targets_at_narrow_width(cx: &mut Tes
     assert!(second.left() >= first.right() + px(4.) || second.top() >= first.bottom() + px(4.));
 }
 
+#[gpui_kit::test]
+fn populated_provider_catalog_edits_one_model_without_losing_the_other(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    cx.update(gpui_kit::init);
+    let state = Rc::new(RefCell::new(None));
+    let save = state.clone();
+    let (_, v) = cx.add_window_view(move |w, cx| {
+        let inputs = SettingsInputs::new(Locale::ZhCn, w, cx);
+        let view = cx.new(|_| DensityFixture {
+            inputs,
+            width: 840.,
+            height: 740.,
+            mode: UiThemeMode::PiDark,
+            page: DensityPage::Models,
+        });
+        save.borrow_mut().replace(view.clone());
+        Root::new(view, w, cx)
+    });
+    let view = state.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(840.), px(740.)));
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let available = v.debug_bounds("available-model-choice-1").unwrap();
+    v.simulate_click(available.center(), Default::default());
+    v.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        assert_eq!(
+            view.read(cx).inputs.provider_model_draft,
+            ["fixture-model-00", "fixture-model-01"]
+        );
+    });
+    let drawer = v.debug_bounds("model-advanced-0").unwrap();
+    v.simulate_click(drawer.center(), Default::default());
+    v.update(|_, cx| assert!(view.read(cx).inputs.provider_expanded_model.is_none()));
+}
+
 struct AllSettingsFixture {
     inputs: SettingsInputs,
     settings: AppSettings,
@@ -347,6 +448,7 @@ struct AllSettingsFixture {
     mode: UiThemeMode,
     scale: f32,
     focus: SettingsFocus,
+    last_run_requested: Option<String>,
 }
 impl AllSettingsFixture {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -375,11 +477,12 @@ impl AllSettingsFixture {
             mode: UiThemeMode::PiDark,
             scale: 1.,
             focus: Default::default(),
+            last_run_requested: None,
         }
     }
 }
 impl Render for AllSettingsFixture {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tokens = ThemeTokens::for_mode(self.mode);
         tokens.ui_font_scale = self.scale;
         let queries = [String::new(), String::new(), String::new()];
@@ -402,6 +505,26 @@ impl Render for AllSettingsFixture {
             origin_root: "fixture/.quench/skills".into(),
             diagnostic: None,
         }];
+        let scheduled = [serde_json::from_value(serde_json::json!({
+            "id":"fixture-nightly", "name":"夜间测试与回归报告", "workspace":"fixture/workspace",
+            "prompt":"运行测试并报告结果。", "interval_minutes":60,
+        }))
+        .unwrap()];
+        let history = ["completed", "failed"].map(|status| quench_core::ScheduledRunRecord {
+            id: format!("fixture-{status}"),
+            task_id: "fixture-nightly".into(),
+            task_name: "夜间测试".into(),
+            started_at_ms: 0,
+            duration_ms: 3200,
+            status: status.into(),
+            session_id: None,
+            summary: if status == "failed" {
+                "示例：测试未通过"
+            } else {
+                "示例：测试通过"
+            }
+            .into(),
+        });
         let extended = ExtendedSettingsView {
             instructions: &[],
             memory_feedback: None,
@@ -416,8 +539,8 @@ impl Render for AllSettingsFixture {
             mcp_editor_http: false,
             mcp_editor_saving: false,
             mcp_test_status: &tests,
-            scheduled_tasks: &[],
-            scheduled_runs: &[],
+            scheduled_tasks: &scheduled,
+            scheduled_runs: &history,
             webui_status: None,
             webui_error: None,
             latest_release: None,
@@ -442,12 +565,17 @@ impl Render for AllSettingsFixture {
             update_download_feedback: None,
             staged_update_asset: None,
             update_install_failed: false,
+            update_handoff_status: None,
             update_work_busy: false,
             update_queued: false,
             update_silent_supported: false,
             downloading_update: false,
             update_download_bytes: None,
         };
+        let this = cx.weak_entity();
+        let picker = this.clone();
+        let schedule = this.clone();
+        let add = this.clone();
         div().size_full().bg(tokens.canvas).child(render(
             self.width,
             self.height,
@@ -476,6 +604,30 @@ impl Render for AllSettingsFixture {
             None,
             &self.inputs,
             SettingsActions {
+                add_scheduled_task: Some(Rc::new(move |_, cx| {
+                    let _ = add.update(cx, |f, cx| {
+                        f.last_run_requested = Some("fixture-submit".into());
+                        cx.notify();
+                    });
+                })),
+                run_scheduled_task: Some(Rc::new(move |id, _, cx| {
+                    let _ = schedule.update(cx, |f, cx| {
+                        f.last_run_requested = Some(id);
+                        cx.notify();
+                    });
+                })),
+                select_tab: Some(Rc::new(move |tab, _, cx| {
+                    let _ = this.update(cx, |f, cx| {
+                        f.tab = tab;
+                        cx.notify();
+                    });
+                })),
+                set_theme: Some(Rc::new(move |mode, _, cx| {
+                    let _ = picker.update(cx, |f, cx| {
+                        f.mode = mode;
+                        cx.notify();
+                    });
+                })),
                 focus: self.focus.clone(),
                 ..Default::default()
             },
@@ -501,6 +653,7 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
     for (width, mode, scale) in [
         (1024., UiThemeMode::PiDark, 1.),
         (680., UiThemeMode::PureWhite, 1.),
+        (480., UiThemeMode::PiDark, 1.),
         (1000., UiThemeMode::PureWhite, 1.5),
     ] {
         v.simulate_resize(gpui_kit::size(px(width), px(760.)));
@@ -533,11 +686,29 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
                 "{tab:?}: search icon misaligned"
             );
             assert!(
-                search.right() < pane.left()
-                    && heading.left() >= pane.left()
+                (if width < 600. {
+                    v.debug_bounds("settings-compact-destinations").is_some()
+                        && search.bottom() <= pane.top()
+                        && pane.size.width >= px(width - 32.)
+                } else {
+                    search.right() < pane.left()
+                        && v.debug_bounds("settings-compact-destinations").is_none()
+                }) && heading.left() >= pane.left()
                     && heading.right() <= pane.right() + px(1.),
                 "{tab:?}: rail/body overlap"
             );
+            if tab == SettingsTab::Appearance {
+                let first = v.debug_bounds("settings-theme-choice-0").unwrap();
+                let ninth = v.debug_bounds("settings-theme-choice-8").unwrap();
+                let tenth = v.debug_bounds("settings-theme-choice-9").unwrap();
+                let last = v.debug_bounds("settings-theme-choice-17").unwrap();
+                assert!(
+                    first.top() == ninth.top()
+                        && tenth.top() == last.top()
+                        && last.top() > first.top(),
+                    "unaligned palette at {width}/{scale}: {first:?} {ninth:?} {tenth:?} {last:?}"
+                );
+            }
             if tab == SettingsTab::Network {
                 for id in [
                     "net-vault-toggle",
@@ -592,6 +763,96 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
     );
 }
 
+#[gpui_kit::test]
+fn compact_settings_picker_and_palette_tiles_apply_real_actions(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    cx.update(gpui_kit::init);
+    let state = Rc::new(RefCell::new(None));
+    let save = state.clone();
+    let (_, v) = cx.add_window_view(move |w, cx| {
+        let entity = cx.new(|cx| {
+            let mut f = AllSettingsFixture::new(w, cx);
+            f.width = 480.;
+            f.tab = SettingsTab::Appearance;
+            f
+        });
+        save.borrow_mut().replace(entity.clone());
+        Root::new(entity, w, cx)
+    });
+    let entity = state.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(480.), px(760.)));
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let tile = v.debug_bounds("settings-theme-choice-3").unwrap();
+    assert!(tile.size.width >= px(32.) && tile.size.height >= px(32.));
+    v.simulate_click(tile.center(), Default::default());
+    v.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        assert_eq!(entity.read(cx).mode, UiThemeMode::ALL[3]);
+    });
+    let picker = v.debug_bounds("settings-compact-destinations").unwrap();
+    v.simulate_click(picker.center(), Default::default());
+    v.simulate_keystrokes("down down enter");
+    v.update(|w, cx| {
+        w.draw(cx).clear(cx);
+        assert_ne!(entity.read(cx).tab, SettingsTab::Appearance);
+    });
+}
+
+#[gpui_kit::test]
+fn populated_automation_stays_actionable_at_large_type(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    cx.update(gpui_kit::init);
+    let state = Rc::new(RefCell::new(None));
+    let save = state.clone();
+    let (_, v) = cx.add_window_view(move |w, cx| {
+        let entity = cx.new(|cx| {
+            let mut f = AllSettingsFixture::new(w, cx);
+            f.width = 480.;
+            f.scale = 1.5;
+            f.tab = SettingsTab::Automation;
+            f
+        });
+        save.borrow_mut().replace(entity.clone());
+        Root::new(entity, w, cx)
+    });
+    let entity = state.borrow_mut().take().unwrap();
+    v.simulate_resize(gpui_kit::size(px(480.), px(760.)));
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    let target = v.debug_bounds("scheduled-run-now-0").unwrap();
+    assert!(
+        v.debug_bounds("settings-body-viewport")
+            .unwrap()
+            .contains(&target.center())
+    );
+    v.simulate_click(target.center(), Default::default());
+    v.update(|_, cx| {
+        assert_eq!(
+            entity.read(cx).last_run_requested.as_deref(),
+            Some("fixture-nightly")
+        )
+    });
+    v.update(|w, cx| {
+        let scroll = entity.read(cx).focus.scroll.clone();
+        scroll.set_offset(gpui_kit::point(px(0.), -scroll.max_offset().y));
+        w.draw(cx).clear(cx);
+    });
+    let submit = v.debug_bounds("scheduled-form-submit").unwrap();
+    let last = v.debug_bounds("settings-caption-sched_permission").unwrap();
+    assert!(
+        submit.top() > last.bottom()
+            && v.debug_bounds("settings-body-viewport")
+                .unwrap()
+                .contains(&submit.center())
+    );
+    v.simulate_click(submit.center(), Default::default());
+    v.update(|_, cx| {
+        assert_eq!(
+            entity.read(cx).last_run_requested.as_deref(),
+            Some("fixture-submit")
+        )
+    });
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "synthetic native GPU capture of all 17 actual Settings destinations, no user preferences"]
@@ -636,6 +897,7 @@ fn capture_all_settings_destinations() {
                 for (width, mode, label) in [
                     (1024., UiThemeMode::PiDark, "dark"),
                     (680., UiThemeMode::PureWhite, "light-narrow"),
+                    (480., UiThemeMode::PiDark, "dark-compact"),
                 ] {
                     cx.update(|cx| crate::theme::apply_to_gpui(mode, cx));
                     cx.update_window(handle.into(), |_, w, _| w.resize(size(px(width), px(760.))))

@@ -14,7 +14,9 @@ mod cache;
 #[cfg(windows)]
 mod installed;
 #[cfg(windows)]
-pub use installed::{ArmedUpdate, PreparedUpdate, confirm_installed_update_after_relaunch};
+pub use installed::{
+    ArmedUpdate, CommitReadyUpdate, PreparedUpdate, confirm_installed_update_after_relaunch,
+};
 mod transfer;
 #[cfg(test)]
 use cache::inspect_with_client;
@@ -39,6 +41,9 @@ use crate::llm::build_http_client_builder;
 
 /// Default GitHub repository checked for Quench releases.
 pub const DEFAULT_RELEASE_REPO: &str = "clockclock1/Quench";
+/// Maximum wait after successfully launching Setup for the READY acknowledgement.
+#[cfg(windows)]
+pub const INSTALLER_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum update download size accepted (512 MiB).
 pub const MAX_UPDATE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
 

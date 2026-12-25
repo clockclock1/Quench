@@ -18,18 +18,22 @@ struct Panel {
     release: ReleaseInfo,
     case: Case,
     clicks: Rc<Cell<usize>>,
+    reveals: Rc<Cell<usize>>,
 }
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let c = self.case;
         let clicks = self.clicks.clone();
+        let reveals = self.reveals.clone();
         let a = Rc::new(SettingsActions {
             download_install_update: Some(Rc::new(move |_, _, _| clicks.set(clicks.get() + 1))),
+            reveal_cached_update: Some(Rc::new(move |_, _, _| reveals.set(reveals.get() + 1))),
             ..Default::default()
         });
         div().w(px(680.)).child(render_update_installer(
             Locale::ZhCn,
             Some(&self.release),
+            None,
             None,
             c.saved.then(|| &self.release.assets[0]),
             c.failed,
@@ -164,11 +168,14 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
     ] {
         let clicks = Rc::new(Cell::new(0));
         let tracker = clicks.clone();
+        let reveals = Rc::new(Cell::new(0));
+        let reveal_tracker = reveals.clone();
         let (_, w) = cx.add_window_view(move |window, cx| {
             let p = cx.new(|_| Panel {
                 release: release(case.verified),
                 case,
                 clicks: tracker,
+                reveals: reveal_tracker,
             });
             gpui_kit::base::Root::new(p, window, cx)
         });
@@ -177,6 +184,16 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
             w.debug_bounds("settings-update-bytes-4-10").is_some(),
             case.paused
         );
+        let show = w.debug_bounds("settings-reveal-verified-update");
+        assert_eq!(
+            show.is_some(),
+            case.verified && case.saved && !case.queued && case.supported
+        );
+        if let Some(bounds) = show {
+            w.simulate_click(bounds.center(), Default::default());
+            assert_eq!(reveals.get(), 1);
+            assert_eq!(clicks.get(), 0, "opening the folder must not install");
+        }
         if case.verified {
             let bounds = w
                 .debug_bounds(selector)

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-25
+
+### Fixed
+
+- Replace the Windows update-only waiting screen with bounded preparation, idle, installer authorization, and state-saving phases, elapsed-time feedback, and cancellation before authorization. Preserve staged verified packages and return to the update settings when a handoff fails.
+- Harden the Windows Setup handoff: detect a failed launcher early, prevent duplicate launches while the known process is still active, cancel uncommitted attempts, reject expired or stale authorization, and persist the update receipt and window/session-browser state before committing. Keep package validation, installation scope, and rollback protections.
+
+- Redesign the project/session sidebar, workspace tool dock and all 17 Settings destinations with a consistent hierarchy, compact controls, clearer selection and status feedback, responsive navigation and usable narrow file previews. Keep all existing actions, permissions, persisted choices and native browser bounds.
+
+### 中文摘要
+
+- Windows 自动更新显示校验、等待空闲、安装器授权、保存状态等阶段及耗时；提交前可取消，超时或失败返回设置，保留已校验安装包供重试。
+- 加固安装程序交接：尽早检测启动失败，阻止已知安装器进程仍在运行时重复启动，拒绝过期授权；确认升级收据及窗口、侧栏浏览器状态已写入后才提交，保留安装包校验、安装范围和回滚保护。
+
+- 统一项目/会话侧栏、工作区七类工具面板和全部 17 个设置页面的层级、状态与控件样式；窄窗口设置顶部导航、长名称及文件预览自适应，保留原有功能、权限、配置及浏览器原生边界。
+
 ## [0.19.3] - 2026-12-25
 
 ### Added

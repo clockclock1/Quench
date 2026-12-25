@@ -23,6 +23,7 @@ impl Render for Sessions {
                 "fixture",
                 RowView {
                     row_height: session_row_height(self.width),
+                    stack_metadata: stack_metadata(self.width, 1.),
                     active,
                     animate_running: !cx.reduce_motion()
                         && self
@@ -69,6 +70,263 @@ fn fixture_workbench() -> WorkbenchState {
         wb.sessions.push(meta);
     }
     wb
+}
+
+/// A full production rail with private in-memory callbacks, no folder picker or real settings.
+struct RailProbe {
+    wb: WorkbenchState,
+    actions: SidebarActions,
+    rename: Entity<InputState>,
+    filter: Entity<InputState>,
+    width: f32,
+    mode: UiThemeMode,
+}
+impl Render for RailProbe {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::render(
+            &self.wb,
+            "fixture",
+            self.rename.clone(),
+            self.filter.clone(),
+            self.actions.clone(),
+            &ThemeTokens::for_mode(self.mode),
+            self.width,
+            w,
+            cx,
+        )
+    }
+}
+
+#[gpui_kit::test]
+fn rail_destinations_and_footer_remain_actionable_across_widths(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (width, mode) in [(180., UiThemeMode::PureWhite), (320., UiThemeMode::PiDark)] {
+        let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let labels = calls.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            let view = cx.new(|cx| {
+                let mut actions = noop_actions(cx.new(|cx| InputState::new(w, cx)));
+                let pressed = labels.clone();
+                actions.new_task = Rc::new(move |_, _| pressed.borrow_mut().push("new"));
+                let pressed = labels.clone();
+                actions.open_scheduled_tasks =
+                    Rc::new(move |_, _| pressed.borrow_mut().push("schedule"));
+                let pressed = labels.clone();
+                actions.updates = Rc::new(move |_, _| pressed.borrow_mut().push("version"));
+                RailProbe {
+                    wb: fixture_workbench(),
+                    actions,
+                    width,
+                    mode,
+                    rename: cx.new(|cx| InputState::new(w, cx)),
+                    filter: cx.new(|cx| InputState::new(w, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(view, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let search = v.debug_bounds("rail-search-field").unwrap();
+        for id in [
+            "sidebar-nav-new-task",
+            "sidebar-nav-scheduled",
+            "rail-version-label",
+        ] {
+            let hit = v.debug_bounds(id).expect(id);
+            assert!(hit.size.width > px(12.) && hit.size.width <= px(width));
+            if id == "rail-version-label" {
+                assert!(hit.top() >= search.bottom());
+            } else {
+                assert!(hit.bottom() <= search.top());
+            }
+            v.simulate_click(hit.center(), Default::default());
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        assert_eq!(&*calls.borrow(), &["new", "schedule", "version"]);
+        // A pointer press on a native GPUI button does not steal text focus.
+        // Traverse the real keyboard stops and activate the two destinations.
+        calls.borrow_mut().clear();
+        for _ in 0..24 {
+            v.update(|w, cx| {
+                w.focus_next(cx);
+                w.draw(cx).clear(cx);
+            });
+            let key = gpui_kit::Keystroke::parse("enter").unwrap();
+            v.simulate_event(gpui_kit::KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            v.simulate_event(gpui_kit::KeyUpEvent { keystroke: key });
+            let seen = calls.borrow();
+            if seen.contains(&"new") && seen.contains(&"schedule") {
+                break;
+            }
+        }
+        let seen = calls.borrow();
+        assert!(
+            seen.contains(&"new") && seen.contains(&"schedule"),
+            "keyboard did not reach both destinations: {seen:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn rail_empty_add_and_project_disclosure_work_in_compact_and_roomy_modes(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (width, mode) in [
+        (180., UiThemeMode::PiDark),
+        (200., UiThemeMode::PureWhite),
+        (248., UiThemeMode::PiDark),
+        (320., UiThemeMode::PureWhite),
+    ] {
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            cx.set_reduce_motion(true);
+            let view = cx.new(|cx: &mut Context<RailProbe>| {
+                let mut actions = noop_actions(cx.new(|cx| InputState::new(w, cx)));
+                let owner = cx.weak_entity();
+                actions.projects = Rc::new(move |_, cx| {
+                    let _ = owner.update(cx, |rail, cx| {
+                        let mut project = ProjectRecord::new(
+                            "sample-project",
+                            "Quench Studio",
+                            "very-long-local-project-name",
+                        );
+                        project.pinned = true;
+                        rail.wb.projects.push(project);
+                        rail.wb.sessions.push(fixture_session(
+                            "sample",
+                            "very-long-local-project-name",
+                            "多语言示例 Session 名称",
+                            1,
+                            false,
+                        ));
+                        cx.notify();
+                    });
+                });
+                let owner = cx.weak_entity();
+                actions.project = Rc::new(move |path, cx| {
+                    let _ = owner.update(cx, |rail, cx| {
+                        if rail.wb.settings.collapsed_projects.contains(&path) {
+                            rail.wb.settings.collapsed_projects.retain(|p| p != &path);
+                        } else {
+                            rail.wb.settings.collapsed_projects.push(path);
+                        }
+                        cx.notify();
+                    });
+                });
+                RailProbe {
+                    wb: WorkbenchState::new("repo", "fixture"),
+                    actions,
+                    width,
+                    mode,
+                    rename: cx.new(|cx| InputState::new(w, cx)),
+                    filter: cx.new(|cx| InputState::new(w, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(view, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let cta = v.debug_bounds("rail-empty-add-cta").unwrap();
+        v.simulate_click(cta.center(), Default::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("rail-empty-projects").is_none());
+        for (before, after) in [(true, false), (false, true)] {
+            assert_eq!(
+                v.debug_bounds("session-title-preview-sample").is_some(),
+                before
+            );
+            let toggle = v
+                .debug_bounds("rail-project-toggle-very-long-local-project-name")
+                .unwrap();
+            assert!(toggle.size.width > px(48.) && toggle.right() < px(width));
+            let title = v
+                .debug_bounds("rail-project-name-very-long-local-project-name")
+                .unwrap();
+            assert!(
+                title.size.width >= px(if width >= 248. { 85. } else { 52. }),
+                "project name hit area too small at {width}: {:?}",
+                title.size.width
+            );
+            v.simulate_click(toggle.center(), Default::default());
+            v.update(|w, cx| w.draw(cx).clear(cx));
+            assert_eq!(
+                v.debug_bounds("session-title-preview-sample").is_some(),
+                after
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn rail_timestamps_reflow_and_orphans_preserve_footer_and_session_access(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (width, mode) in [
+        (180., UiThemeMode::PureWhite),
+        (260., UiThemeMode::PiDark),
+        (320., UiThemeMode::PiDark),
+    ] {
+        let selected = Rc::new(std::cell::RefCell::new(None));
+        let pressed = selected.clone();
+        let (_, v) = cx.add_window_view(move |w, cx| {
+            cx.set_reduce_motion(true);
+            let rail = cx.new(|cx| {
+                let mut actions = noop_actions(cx.new(|cx| InputState::new(w, cx)));
+                actions.select = Rc::new(move |id, _, _| *pressed.borrow_mut() = Some(id));
+                let mut wb = WorkbenchState::new("fixture", "fixture");
+                wb.settings.sidebar_session_timestamps = Some(true);
+                wb.sessions.push(fixture_session(
+                    "long",
+                    "group",
+                    "非常长的会话名称 long localized title",
+                    42,
+                    false,
+                ));
+                for i in 0..12 {
+                    wb.orphan_worktrees.push(WorktreeRecord {
+                        short_id: format!("old-{i}"),
+                        title: None,
+                        branch: format!("quench/very-long-abandoned-branch-{i}"),
+                        base_branch: "main".into(),
+                        path: PathBuf::from("fixture"),
+                        created_ms: 0,
+                    });
+                }
+                RailProbe {
+                    wb,
+                    actions,
+                    mode,
+                    width,
+                    rename: cx.new(|cx| InputState::new(w, cx)),
+                    filter: cx.new(|cx| InputState::new(w, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(rail, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let title = v.debug_bounds("session-title-preview-long").unwrap();
+        let time = v
+            .debug_bounds(if width < 280. {
+                "rail-time-stacked-long"
+            } else {
+                "rail-time-inline-long"
+            })
+            .unwrap();
+        let orphan_list = v.debug_bounds("rail-orphan-list").unwrap();
+        let version = v.debug_bounds("rail-version-label").unwrap();
+        assert!(orphan_list.size.height <= px(176.) && orphan_list.size.height > px(30.));
+        assert!(title.bottom() < orphan_list.top() && orphan_list.bottom() <= version.top());
+        assert!(title.size.width >= px(50.));
+        if width < 280. {
+            assert!(time.left() >= title.left() && time.right() <= title.right());
+        } else {
+            assert!(time.left() >= title.right());
+        }
+        v.simulate_click(title.center(), Default::default());
+        assert_eq!(
+            selected.borrow().as_ref().map(|id| id.as_str()),
+            Some("long")
+        );
+    }
 }
 
 /// Mount the production project rail, not the isolated row fixture below. A busy,
@@ -160,6 +418,7 @@ fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut 
                     "fixture",
                     RowView {
                         row_height: session_row_height(self.0.width),
+                        stack_metadata: stack_metadata(self.0.width, 1.),
                         active: self.0.workbench.active_session_id.as_ref() == Some(&meta.id),
                         animate_running: !cx.reduce_motion()
                             && self
