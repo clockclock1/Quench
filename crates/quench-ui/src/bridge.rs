@@ -2018,7 +2018,7 @@ impl TokioAgentBridge {
     }
 
     /// Force-close running tasks, terminals, and background jobs before holding dispatch for update.
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn request_force_update_exit_guard(&self) -> Option<UpdateExitCheck> {
         self.request_update_exit_guard_inner(true)
     }

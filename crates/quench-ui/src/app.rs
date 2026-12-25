@@ -7477,6 +7477,7 @@ impl QuenchApp {
                 .is_some_and(|(a, p)| a == asset && p == package)
     }
 
+    #[cfg(windows)]
     fn deferred_exit_blockers(&self, cx: &App) -> Vec<&'static str> {
         let locale = self.workbench.locale;
         let pick = |zh: &'static str, tw: &'static str, en: &'static str| match locale {
