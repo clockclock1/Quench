@@ -15558,6 +15558,9 @@ impl Render for QuenchApp {
                     .strip_prefix("data:")
                     .and_then(|rest| rest.split(';').next())
                     .unwrap_or("image");
+                let viewport = window.viewport_size();
+                let (card_max_w, card_max_h, img_max_w, img_max_h) =
+                    image_lightbox_bounds(f32::from(viewport.width), f32::from(viewport.height));
                 let lightbox_scrim = tokens.scrim;
                 div()
                     .id("image-lightbox-overlay")
@@ -15567,7 +15570,7 @@ impl Render for QuenchApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .p(px(32.0))
+                    .p(px(24.0))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         let _ = close_scrim.update(cx, |app, cx| {
                             app.workbench.lightbox_image = None;
@@ -15580,10 +15583,11 @@ impl Render for QuenchApp {
                             .id("image-lightbox-card")
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
-                            .w(px(460.0))
-                            .max_w_full()
-                            .p(px(16.0))
+                            .gap(px(10.0))
+                            .min_w(px(320.0))
+                            .max_w(px(card_max_w))
+                            .max_h(px(card_max_h))
+                            .p(px(14.0))
                             .rounded(px(crate::theme::CARD_RADIUS))
                             .bg(tokens.surface)
                             .border_1()
@@ -15601,11 +15605,31 @@ impl Render for QuenchApp {
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(12.0))
                                     .child(
-                                        Label::new(t(locale, TextKey::ImagePreviewTitle))
-                                            .id("lightbox-title")
-                                            .text_size(px(crate::theme::TEXT_UI_PX))
-                                            .text_color(tokens.text_primary),
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_baseline()
+                                            .gap(px(8.0))
+                                            .min_w(px(0.0))
+                                            .child(
+                                                Label::new(t(locale, TextKey::ImagePreviewTitle))
+                                                    .id("lightbox-title")
+                                                    .text_size(px(crate::theme::TEXT_UI_PX))
+                                                    .text_color(tokens.text_primary),
+                                            )
+                                            .child(
+                                                Label::new(SharedString::from(format!(
+                                                    "{mime} · {}",
+                                                    crate::attachments::image_size_label(
+                                                        size_bytes
+                                                    )
+                                                )))
+                                                .id("lightbox-meta")
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(tokens.text_muted),
+                                            ),
                                     )
                                     .child(
                                         Button::new("lightbox-close")
@@ -15624,14 +15648,14 @@ impl Render for QuenchApp {
                             .child({
                                 let decoded = crate::views::gpui_image_from_data_url(url);
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .min_h(px(0.0))
                                     .flex()
-                                    .flex_col()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(8.0))
-                                    .min_h(px(200.0))
-                                    .max_h(px(480.0))
-                                    .p(px(10.0))
+                                    .overflow_hidden()
+                                    .p(px(6.0))
                                     .rounded(px(crate::theme::ITEM_RADIUS))
                                     .bg(tokens.surface_deep)
                                     .border_1()
@@ -15643,23 +15667,15 @@ impl Render for QuenchApp {
                                                     .child(t(locale, TextKey::ImagePreviewFailed))
                                                     .into_any_element()
                                             })
-                                            .max_w_full()
-                                            .max_h(px(400.0))
+                                            .max_w(px(img_max_w))
+                                            .max_h(px(img_max_h))
+                                            .object_fit(gpui_kit::ObjectFit::Contain)
                                             .rounded(px(crate::theme::ITEM_RADIUS))
                                             .into_any_element(),
                                         None => div()
                                             .child(t(locale, TextKey::ImagePreviewFailed))
                                             .into_any_element(),
                                     })
-                                    .child(
-                                        Label::new(SharedString::from(format!(
-                                            "{mime} · {}",
-                                            crate::attachments::image_size_label(size_bytes)
-                                        )))
-                                        .id("lightbox-meta")
-                                        .text_size(px(TEXT_SMALL_PX))
-                                        .text_color(tokens.text_secondary),
-                                    )
                             }),
                     )
                     .with_animation(
@@ -15672,8 +15688,43 @@ impl Render for QuenchApp {
     }
 }
 
+/// Computes responsive `(card_max_w, card_max_h, img_max_w, img_max_h)` for the
+/// image preview lightbox so high-resolution images fill most of the viewport
+/// while narrow windows stay padded and usable.
+fn image_lightbox_bounds(viewport_w: f32, viewport_h: f32) -> (f32, f32, f32, f32) {
+    const OVERLAY_PAD: f32 = 24.0;
+    const CARD_PAD: f32 = 14.0;
+    const FRAME_PAD: f32 = 6.0;
+    const HEADER_CHROME_H: f32 = 40.0;
+    const MAX_CARD_W: f32 = 1600.0;
+
+    let card_max_w = (viewport_w - OVERLAY_PAD * 2.0).clamp(320.0, MAX_CARD_W);
+    let card_max_h = (viewport_h - OVERLAY_PAD * 2.0).max(260.0);
+    let img_max_w = (card_max_w - CARD_PAD * 2.0 - FRAME_PAD * 2.0).max(240.0);
+    let img_max_h = (card_max_h - CARD_PAD * 2.0 - FRAME_PAD * 2.0 - HEADER_CHROME_H).max(180.0);
+    (card_max_w, card_max_h, img_max_w, img_max_h)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_lightbox_bounds_scale_with_viewport_and_stay_padded() {
+        let (card_w, card_h, img_w, img_h) = super::image_lightbox_bounds(1280.0, 800.0);
+        assert_eq!((card_w, card_h), (1232.0, 752.0));
+        assert_eq!((img_w, img_h), (1192.0, 672.0));
+
+        let (wide_card_w, wide_card_h, wide_img_w, wide_img_h) =
+            super::image_lightbox_bounds(2560.0, 1440.0);
+        assert_eq!(wide_card_w, 1600.0);
+        assert_eq!(wide_card_h, 1392.0);
+        assert_eq!(wide_img_w, 1560.0);
+        assert_eq!(wide_img_h, 1312.0);
+
+        let (tiny_card_w, tiny_card_h, tiny_img_w, tiny_img_h) =
+            super::image_lightbox_bounds(200.0, 200.0);
+        assert!(tiny_card_w >= 320.0 && tiny_card_h >= 260.0);
+        assert!(tiny_img_w >= 240.0 && tiny_img_h >= 180.0);
+    }
     #[test]
     fn root_frame_demand_stops_when_idle_and_respects_every_active_surface() {
         for mask in 0..8 {

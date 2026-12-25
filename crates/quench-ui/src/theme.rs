@@ -122,8 +122,15 @@ pub const CODE_BLOCK_RADIUS: f32 = 10.0;
 pub const CODE_BLOCK_TOP_INSET: f32 = 34.0;
 /// Corner radius of a Markdown table frame.
 pub const TABLE_RADIUS: f32 = 8.0;
+/// Horizontal and vertical cell padding inside a Markdown table.
+pub const TABLE_CELL_PX: f32 = 14.0;
+pub const TABLE_CELL_PY: f32 = 6.5;
+/// Extra vertical poise added to the Markdown table header band (on top of cell padding).
+pub const TABLE_HEAD_EXTRA_PY: f32 = 1.0;
+/// Corner radius of an inline Markdown code chip.
+pub const INLINE_CODE_RADIUS: f32 = 5.0;
 /// Heading scale (H1..H6) applied on top of the body reading size.
-pub const HEADING_SCALE: [f32; 6] = [1.32, 1.18, 1.08, 1.0, 1.0, 1.0];
+pub const HEADING_SCALE: [f32; 6] = [1.40, 1.22, 1.10, 1.0, 1.0, 1.0];
 pub const ITEM_RADIUS: f32 = 8.0;
 pub const STEP_RADIUS: f32 = 6.0;
 pub const PILL_RADIUS: f32 = 999.0;
@@ -1114,21 +1121,27 @@ pub struct TablePalette {
 
 /// Derives the [`TablePalette`] for `tokens`.
 pub fn table_palette(tokens: &ThemeTokens) -> TablePalette {
+    let row_border = gpui_kit::base::animation::Lerp::lerp(&tokens.surface, &tokens.border, 0.65);
     TablePalette {
         surface: tokens.surface,
         even: tokens.surface,
-        head: tokens.tile_deep,
+        head: tokens.inset_control_surface(),
         head_foreground: tokens.text_primary,
         foot: tokens.tile,
         foot_foreground: tokens.text_secondary,
-        row_border: tokens.border,
+        row_border,
         hover: tokens.hover,
         active: tokens.active,
         active_border: tokens.border_focus,
     }
 }
 
-/// Rich-text / Markdown [`TextViewStyle`] tuned for the warm Claude reading column.
+/// Soft border colour shared by Markdown code blocks and embedded code headers.
+pub fn markdown_frame_border(tokens: &ThemeTokens) -> Hsla {
+    gpui_kit::base::animation::Lerp::lerp(&tokens.surface_deep, &tokens.border, 0.65)
+}
+
+/// Rich-text / Markdown [`TextViewStyle`] tuned for calm, high-contrast reading across themes.
 pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyle {
     // `gpui-base` reserves 28px of top padding only when it draws its own
     // language badge; supplying `code_block_actions` suppresses that badge and
@@ -1137,7 +1150,7 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
     let code_block = StyleRefinement::default()
         .bg(tokens.surface_deep)
         .border_1()
-        .border_color(tokens.border)
+        .border_color(markdown_frame_border(tokens))
         .pt(px(CODE_BLOCK_TOP_INSET))
         .px(px(14.0))
         .pb(px(12.0))
@@ -1146,22 +1159,31 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
     // Markdown tables: fit their content while the reading column is wide
     // enough, wrap when it narrows and scroll horizontally below that floor, so
     // cells are never clipped vertically in a narrow column.
+    let palette = table_palette(tokens);
     let mut table = StyleRefinement::default()
         .bg(tokens.surface)
         .border_1()
-        .border_color(tokens.border)
+        .border_color(palette.row_border)
         .rounded(px(TABLE_RADIUS));
     table.overflow.x = Some(Overflow::Scroll);
 
-    let palette = table_palette(tokens);
+    // `gpui-base` nests table cells inside the header row container, so keep
+    // header vertical padding minimal instead of stacking full padding twice.
+    let head_border = gpui_kit::base::animation::Lerp::lerp(&tokens.surface, &tokens.border, 0.90);
     let mut table_head = StyleRefinement::default()
         .bg(palette.head)
         .text_color(palette.head_foreground)
-        .pt(px(9.0))
-        .pb(px(9.0));
-    table_head.text.font_weight = Some(FontWeight::BOLD);
+        .border_color(head_border)
+        .pt(px(TABLE_HEAD_EXTRA_PY))
+        .pb(px(TABLE_HEAD_EXTRA_PY));
+    table_head.text.font_weight = Some(FontWeight::SEMIBOLD);
 
-    let table_cell = StyleRefinement::default().px(px(12.0)).py(px(8.0));
+    // Use a transparent cell border color to quiet `gpui-base`'s vertical
+    // column dividers while keeping horizontal row separators clean.
+    let table_cell = StyleRefinement::default()
+        .px(px(TABLE_CELL_PX))
+        .py(px(TABLE_CELL_PY))
+        .border_color(gpui_kit::transparent_black());
 
     type HeadingSizeFn =
         Arc<dyn Fn(u8, gpui_kit::Pixels) -> gpui_kit::Pixels + Send + Sync + 'static>;
@@ -1186,12 +1208,49 @@ pub fn text_view_style(tokens: &ThemeTokens, gpui_theme: &Theme) -> TextViewStyl
         table_cell,
         inline_code: HighlightStyle {
             color: Some(tokens.text_primary),
-            background_color: Some(tokens.tile_deep),
+            background_color: Some(tokens.tile_hover),
             ..Default::default()
         },
         is_dark: tokens.mode.is_dark(),
         ..Default::default()
     }
+}
+
+/// Applies shared inline-code, blockquote and list-marker chrome onto a [`TextView`].
+///
+/// Kept translucent on inline code and quotes so the same refinement blends
+/// cleanly over the reading canvas, user bubbles, cards and drawer previews.
+pub fn apply_markdown_chrome(
+    view: gpui_kit::component::text::TextView,
+    tokens: &ThemeTokens,
+) -> gpui_kit::component::text::TextView {
+    let quote_bar = gpui_kit::base::animation::Lerp::lerp(
+        &tokens.surface,
+        &tokens.border_focus,
+        if tokens.mode.is_dark() { 0.55 } else { 0.65 },
+    );
+    view.inline_code_style(
+        StyleRefinement::default()
+            .bg(tokens.tile_hover)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .rounded(px(INLINE_CODE_RADIUS))
+            .px(px(5.0))
+            .py(px(1.0))
+            .text_color(tokens.text_primary),
+    )
+    .blockquote_style(
+        StyleRefinement::default()
+            .bg(tokens.tile)
+            .border_l_2()
+            .border_color(quote_bar)
+            .rounded_r(px(6.0))
+            .pl(px(14.0))
+            .pr(px(12.0))
+            .py(px(8.0))
+            .text_color(tokens.text_secondary),
+    )
+    .list_style(StyleRefinement::default().text_color(tokens.text_muted))
 }
 
 /// Applies the interface scale to GPUI components that use native rem text.
@@ -1574,16 +1633,50 @@ mod tests {
             assert_eq!(style.table.overflow.x, Some(Overflow::Scroll), "{mode:?}");
             assert_eq!(style.table.background, Some(tokens.surface.into()));
 
-            // Header text is the primary ink over a tonal band, never body-surface ink.
+            // Header text is the primary ink over a calm inset tonal band, never
+            // body-surface ink, and must not stack full vertical padding on top
+            // of the nested cell padding.
             let palette = table_palette(&tokens);
-            assert_eq!(palette.head, tokens.tile_deep);
+            let expected_head = tokens.inset_control_surface();
+            let expected_row_border =
+                gpui_kit::base::animation::Lerp::lerp(&tokens.surface, &tokens.border, 0.65);
+            assert_eq!(palette.head, expected_head);
             assert_eq!(palette.head_foreground, tokens.text_primary);
-            assert_eq!(palette.row_border, tokens.border);
+            assert_eq!(palette.row_border, expected_row_border);
+            assert_eq!(style.table.border_color, Some(palette.row_border));
             assert_eq!(style.table_head.background, Some(palette.head.into()));
             assert_eq!(style.table_head.text.color, Some(palette.head_foreground));
-            assert_eq!(style.table_head.text.font_weight, Some(FontWeight::BOLD));
+            assert_eq!(
+                style.table_head.text.font_weight,
+                Some(FontWeight::SEMIBOLD)
+            );
+            assert_eq!(
+                style.table_head.padding.top,
+                Some(px(TABLE_HEAD_EXTRA_PY).into())
+            );
+            assert_eq!(
+                style.table_head.padding.bottom,
+                Some(px(TABLE_HEAD_EXTRA_PY).into())
+            );
+            assert_eq!(
+                style.table_cell.padding.left,
+                Some(px(TABLE_CELL_PX).into())
+            );
+            assert_eq!(style.table_cell.padding.top, Some(px(TABLE_CELL_PY).into()));
+            assert_eq!(
+                style.table_cell.border_color,
+                Some(gpui_kit::transparent_black())
+            );
+            assert_eq!(
+                style.code_block.border_color,
+                Some(markdown_frame_border(&tokens))
+            );
+            assert_eq!(
+                style.code_block.padding.top,
+                Some(px(CODE_BLOCK_TOP_INSET).into())
+            );
             assert_eq!(style.inline_code.color, Some(tokens.text_primary));
-            assert_eq!(style.inline_code.background_color, Some(tokens.tile_deep));
+            assert_eq!(style.inline_code.background_color, Some(tokens.tile_hover));
 
             let heading = style.heading_font_size.as_ref().expect("heading scale");
             let base = px(TEXT_BODY_PX);
@@ -1602,8 +1695,8 @@ mod tests {
         let light_tokens = ThemeTokens::for_mode(UiThemeMode::WarmLight);
         let dark = table_palette(&dark_tokens);
         let light = table_palette(&light_tokens);
-        assert_eq!(dark.head, dark_tokens.tile_deep);
-        assert_eq!(light.head, light_tokens.tile_deep);
+        assert_eq!(dark.head, dark_tokens.inset_control_surface());
+        assert_eq!(light.head, light_tokens.inset_control_surface());
         assert_ne!(format!("{dark:?}"), format!("{light:?}"));
     }
 }

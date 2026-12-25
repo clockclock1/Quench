@@ -509,14 +509,15 @@ pub(crate) fn render(
                                     .child(summary.clone())
                             }),
                         )
-                        .child(
+                        .child(crate::theme::apply_markdown_chrome(
                             TextView::markdown(
                                 ElementId::Name(SharedString::from("approval-args")),
                                 markdown,
                             )
                             .style(rich_style)
                             .selectable(interactive),
-                        )
+                            tokens,
+                        ))
                         .into_any_element(),
                 )
             }

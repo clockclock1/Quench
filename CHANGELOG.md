@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.3] - 2026-12-25
+
+### Changed
+
+- Refine Markdown rendering across all 18 dark and light themes: eliminate double-stacked table header vertical padding (`34px` -> `15px`), replace harsh vertical column grid lines with calm horizontal-only rules, soften table and code-block borders via `markdown_frame_border`, switch table headers to `inset_control_surface()` with `FontWeight::SEMIBOLD`, sharpen `HEADING_SCALE` (`[1.40, 1.22, 1.10, 1.0, 1.0, 1.0]`), and apply shared `apply_markdown_chrome` (inline code chips, blockquotes, muted list markers) across replies, user messages, notices, compaction summaries, drawer previews, and approval arguments.
+- Expand the image preview lightbox dynamically to match the current window viewport (`image_lightbox_bounds`, capped at `1600px` wide with `ObjectFit::Contain`) instead of the cramped `460px × 400px` box, and move `mime · size` metadata inline in the header row to maximize viewing height.
+- Remove redundant non-runtime Python scripts (`evals/diagnostics/` optional Linux-only observer tools and unused `packaging/windows/make_icon.py`), reducing repository Python content by ~85% while keeping CI release asset verification and the model catalog refresh tool intact.
+
+### 中文摘要
+
+- 优化 18 套深/浅色主题的 Markdown 渲染：修复表头双倍垂直内边距（`34px` → `15px`），去除刺眼的列间竖向网格线改用柔和横向分割线，柔化表格与代码块外框，表头改用 `inset_control_surface()` 与 `SEMIBOLD` 字重，微调 `HEADING_SCALE`（`[1.40, 1.22, 1.10, 1.0, 1.0, 1.0]`），并通过统一的 `apply_markdown_chrome` 美化助手回复、用户气泡、通知条、压缩摘要、右侧栏预览和审批参数中的行内代码、引用块与列表标记。
+- 图片预览弹窗改为按当前窗口视口自适应放大（`image_lightbox_bounds`，最大宽 `1600px` 并以 `ObjectFit::Contain` 保持比例清晰显示），取代原先局促的 `460px × 400px` 弹窗；将 `mime · size` 信息内联到标题栏以腾出更多展示高度。
+- 清理多余的非运行时 Python 脚本（`evals/diagnostics/` 可选外部诊断工具与无引用的 `packaging/windows/make_icon.py`），减少约 85% 的仓库 Python 体积，保留 CI 发布校验脚本与模型目录刷新脚本。
+
 ## [0.21.2] - 2026-12-25
 
 ### Fixed

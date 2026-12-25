@@ -4638,14 +4638,15 @@ fn render_preview_pane(
                     .py(px(6.0))
                     .overflow_y_scroll()
                     .text_color(tokens.text_primary)
-                    .child(
+                    .child(crate::theme::apply_markdown_chrome(
                         TextView::markdown(
                             ElementId::Name(format!("drawer-md-{}", path).into()),
                             clamped,
                         )
                         .style(crate::theme::text_view_style(tokens, gpui_theme))
                         .selectable(true),
-                    );
+                        tokens,
+                    ));
                 column.child(md_body).into_any_element()
             } else {
                 let code_view = div()

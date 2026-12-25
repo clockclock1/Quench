@@ -3720,11 +3720,12 @@ fn render_item(
                             .line_height(line_height)
                             .text_color(tokens.text_primary)
                             .child(
-                                ctx.route_message_links(
+                                ctx.route_message_links(crate::theme::apply_markdown_chrome(
                                     ctx.message_markdown(index, id, text, window, cx)
                                         .style(rich_style)
                                         .selectable(true),
-                                ),
+                                    tokens,
+                                )),
                             ),
                     )
                 });
@@ -3825,9 +3826,10 @@ fn render_item(
             // toolbar intrinsic rather than giving it the outer reading column's width:
             // list and quote indentation makes the block narrower than that column.
             let code_header_bg = tokens.inset_control_surface();
+            let code_header_border = crate::theme::markdown_frame_border(tokens);
             let on_preview_code = ctx.on_preview_code.clone();
             let mut view = ctx
-                .route_message_links(
+                .route_message_links(crate::theme::apply_markdown_chrome(
                     ctx.message_markdown(index, id, text, window, cx)
                         .style({
                             let mut style = rich_style;
@@ -3838,7 +3840,8 @@ fn render_item(
                             style
                         })
                         .selectable(true),
-                )
+                    tokens,
+                ))
                 .code_block_actions(move |code_block, _window, _cx| {
                     let lang = code_block
                         .lang()
@@ -3886,7 +3889,7 @@ fn render_item(
                         .rounded(px(ITEM_RADIUS))
                         .bg(code_header_bg)
                         .border_1()
-                        .border_color(border)
+                        .border_color(code_header_border)
                         .child(
                             Label::new(lang)
                                 .min_w(px(0.))
@@ -4175,7 +4178,7 @@ fn render_item(
                             .bg(tokens.tile)
                             .text_size(px(TEXT_SMALL_PX))
                             .text_color(color)
-                            .child(
+                            .child(crate::theme::apply_markdown_chrome(
                                 TextView::markdown(
                                     ElementId::Name(format!("notice-{id}").into()),
                                     text.clone(),
@@ -4185,7 +4188,8 @@ fn render_item(
                                 .max_w_full()
                                 .whitespace_normal()
                                 .selectable(true),
-                            ),
+                                tokens,
+                            )),
                     )
                     .child(div().flex_1().h(px(1.0)).bg(tokens.border_subtle)),
             )
@@ -4255,7 +4259,7 @@ fn render_item(
             };
             let detail = open.then(|| {
                 process_indented(tokens)
-                    .child(
+                    .child(crate::theme::apply_markdown_chrome(
                         TextView::markdown(
                             ElementId::Name(format!("compact-summary-{id}").into()),
                             summary_preview.clone(),
@@ -4264,7 +4268,8 @@ fn render_item(
                         .selectable(true)
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
-                    )
+                        tokens,
+                    ))
                     .into_any_element()
             });
             let row = div()
