@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.4] - 2026-12-25
+
+### Added
+
+- Add a native VSync `ease-out-cubic` glide animation (`smooth_scroll_to_end` / `BottomGlide`) when clicking the timeline jump-to-latest button: glides directly over 180–320ms for nearby positions, stages ~1.6 viewports above the tail for very long histories without laying out thousands of intermediate rows, cancels immediately on manual wheel/click/scrollbar input, and honors `reduce_motion`.
+- Add `TurnLoopGuard` in `quench-core` to detect redundant reads/searches with no intervening edits and escalating identical no-progress tool loops (2 / 3–4 / 5+ repeats with de-sensitized `tracing::warn!`), clearing automatically after successful `edit_file`/`write_file` operations and injecting only transient prompt hints.
+
+### Changed
+
+- Trim standing prompt prose in `network_tools.rs` and `tool_budget.rs` by 57.1% (`7,713 B` -> `3,308 B`, saving `4,405 B` / ~1,100+ tokens on every request) while preserving every safety rule, approval requirement, CAPTCHA/security-challenge boundary, and sandbox constraint.
+- Strengthen DeepSeek `OutputLimit` recovery in `OutputRecovery`: step extended reasoning down to `Minimal` on repeated length truncations (without overriding explicit `Off`/`Low`/`Minimal`), discourage whole-file `write_file`/large heredoc retries, and retain a turn-wide `[Output budget]` reminder after `>= 2` truncations.
+
+### Fixed
+
+- Eliminate upward scroll drift, teleportation, and premature top-edge stalls across both short (`< 512` rows) and large estimated (`>= 512` rows) histories by switching `TranscriptWheel` from global pixel `set_offset_from_scrollbar` lookups to row-anchored `(item_ix, offset_in_item)` relative scrolling backed by an exact `RowHeights` cache and on-demand measurement of newly crossed rows before `gpui::list` paints.
+- Preserve exact row anchors in `remeasure_anchored_range` instead of round-tripping through global pixel Y when already anchored on a real row, cancel pending wheel queues on scrollbar track clicks/drags, and keep symmetric `ScrollBounce` headroom whenever unmeasured rows remain above or below the viewport.
+
+### 中文摘要
+
+- 新增置底按钮平滑下滑动画（`smooth_scroll_to_end` / `BottomGlide`）：近距离按 `ease-out-cubic` 在 180–320ms 内逐帧滑落到底部并自动恢复跟随，超长历史先无感定位到末尾约 1.6 屏处再丝滑下滑（避免强制解析大量历史行）；手动滚轮/点击/拖动立即中断，遵循 `reduce_motion`。
+- 修复向上翻看历史时的位置漂移、跳转与不跟滚轮问题：将滚轮从基于全局像素坐标的 `set_offset_from_scrollbar` 改为基于 `(item_ix, offset_in_item)` 的逐行锚定相对滚动，配合 `RowHeights` 精确行高缓存与跨行前按需实测（同步覆盖 `<512` 与 `>=512` 两种规模），修复 `remeasure_anchored_range` 误走全局 Y 往返以及滚动条点击/拖动未取消残留滚轮队列的问题。
+- 基于 Terminal-Bench 2.1（`v0.21.1`）测评报告优化 Agent 能力：常驻提示词精简 **57.1%**（`7,713 B → 3,308 B`，每次请求直省 `4,405 B` / 约 `1,100+` tokens，完整保留全部安全与审批约束）；新增 `TurnLoopGuard` 无进展循环与重复读取分级提醒（成功编辑后自动清零）；强化 `OutputLimit` 恢复策略（连续截断降级推理档位、禁止整文件重写并保留整轮 `[Output budget]` 提醒）。
+
 ## [0.21.3] - 2026-12-25
 
 ### Changed

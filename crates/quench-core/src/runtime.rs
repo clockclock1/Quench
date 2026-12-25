@@ -11,7 +11,7 @@ mod parallel;
 #[path = "runtime_tool_shape.rs"]
 mod tool_shape;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -168,13 +168,21 @@ impl OutputRecovery {
         // Step down extended reasoning after a length-exhausted step without overriding Off/Low/Minimal.
         match base {
             ThinkingLevel::Max | ThinkingLevel::XHigh | ThinkingLevel::High => {
-                if self.attempts >= 2 {
+                if self.attempts >= 3 {
+                    ThinkingLevel::Minimal
+                } else if self.attempts >= 2 {
                     ThinkingLevel::Low
                 } else {
                     ThinkingLevel::Medium
                 }
             }
-            ThinkingLevel::Medium => ThinkingLevel::Low,
+            ThinkingLevel::Medium => {
+                if self.attempts >= 2 {
+                    ThinkingLevel::Minimal
+                } else {
+                    ThinkingLevel::Low
+                }
+            }
             other => other,
         }
     }
@@ -183,10 +191,10 @@ impl OutputRecovery {
         let kind = self.last?;
         let smaller = match (kind, self.attempts > 1) {
             (UnusableOutput::OutputLimit, true) => {
-                "Previous recovery still hit the output token limit. Stop broad planning immediately. Keep reasoning to at most 2-3 short sentences and emit ONE tiny concrete tool call now (one narrow `grep_search`, a <=120-line `read_file`, or one small `edit_file` hunk). Do not write a whole file or large batch in one response."
+                "Previous recovery still hit the output token limit. Stop broad planning immediately. Keep reasoning to at most 2-3 short sentences and emit ONE tiny concrete tool call now (one narrow `grep_search`, a <=100-line `read_file`, one small `edit_file` hunk, or one short command). Never call `write_file` with a whole file or emit a large heredoc in one response."
             }
             (UnusableOutput::OutputLimit, false) => {
-                "Output hit the token limit before producing a usable action. Do not re-plan the entire solution or dump large code. Keep reasoning brief and emit ONE small concrete tool call now (a narrow read/search or a single small edit hunk); defer remaining steps."
+                "Output hit the token limit before producing a usable action. Do not re-plan the entire solution, dump large code, or rewrite a whole file. Keep reasoning brief and emit ONE small concrete tool call now (a narrow read/search, a single small `edit_file` hunk, or one short check); defer remaining steps."
             }
             (UnusableOutput::Empty, true) => {
                 "The previous smaller-action recovery was still unusable. Use an even smaller action: one narrow read, one local edit, or one short check. Do not generate a large batch or a full solution in one response."
@@ -246,6 +254,149 @@ impl OutputRecovery {
 }
 
 use crate::llm::MAX_STEP_RETRIES;
+
+/// Lightweight per-turn guard against redundant reads, identical no-progress
+/// loops, and repeated command/edit failures. Emits only transient prompt hints
+/// (never persisted and never hard-blocks legitimate retries).
+#[derive(Default)]
+struct TurnLoopGuard {
+    write_epoch: u64,
+    recent_reads: HashMap<u64, u64>,
+    repeat_outcomes: HashMap<u64, usize>,
+    consecutive_failures: usize,
+    last_failed_tool: Option<String>,
+    repeated_read_tool: Option<String>,
+    max_stall_count: usize,
+    stall_tool: Option<String>,
+    total_output_limits: usize,
+}
+
+impl TurnLoopGuard {
+    const MAX_TRACKED: usize = 64;
+
+    fn hash_str(s: &str) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    }
+
+    fn observe_output_limit(&mut self) {
+        self.total_output_limits = self.total_output_limits.saturating_add(1);
+    }
+
+    fn observe_call(&mut self, call: &ToolCall, output: &ToolOutput) {
+        let is_read = matches!(call.name.as_str(), "read_file" | "grep_search" | "glob");
+        let is_write = matches!(call.name.as_str(), "edit_file" | "write_file");
+        let op_sig = operation_fingerprint(call);
+
+        // Clear transient single-step notices before evaluating this call.
+        self.repeated_read_tool = None;
+
+        if is_write && !output.is_error {
+            self.write_epoch = self.write_epoch.saturating_add(1);
+            self.recent_reads.clear();
+            self.repeat_outcomes.clear();
+            self.consecutive_failures = 0;
+            self.last_failed_tool = None;
+            self.max_stall_count = 0;
+            self.stall_tool = None;
+            return;
+        }
+
+        if is_read && !output.is_error {
+            if self.recent_reads.get(&op_sig) == Some(&self.write_epoch) {
+                self.repeated_read_tool = Some(call.name.clone());
+            } else {
+                if self.recent_reads.len() >= Self::MAX_TRACKED {
+                    self.recent_reads.clear();
+                }
+                self.recent_reads.insert(op_sig, self.write_epoch);
+            }
+        }
+
+        let outcome_sig = op_sig.rotate_left(17) ^ Self::hash_str(&output.content);
+        if self.repeat_outcomes.len() >= Self::MAX_TRACKED {
+            self.repeat_outcomes.clear();
+        }
+        let count = self.repeat_outcomes.entry(outcome_sig).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= 2 {
+            self.max_stall_count = *count;
+            self.stall_tool = Some(call.name.clone());
+            if *count >= 3 {
+                tracing::warn!(
+                    tool = %call.name,
+                    repeats = *count,
+                    "no-progress identical tool loop detected"
+                );
+            }
+        } else if !output.is_error && !is_read {
+            self.max_stall_count = 0;
+            self.stall_tool = None;
+        }
+
+        if matches!(
+            call.name.as_str(),
+            "run_command" | "edit_file" | "write_file"
+        ) {
+            if output.is_error {
+                if self.last_failed_tool.as_deref() == Some(call.name.as_str()) {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                } else {
+                    self.last_failed_tool = Some(call.name.clone());
+                    self.consecutive_failures = 1;
+                }
+            } else {
+                self.consecutive_failures = 0;
+                self.last_failed_tool = None;
+            }
+        }
+    }
+
+    fn render_hint(&self) -> Option<String> {
+        let mut hints = Vec::new();
+        if self.max_stall_count >= 5
+            && let Some(tool) = self.stall_tool.as_deref()
+        {
+            hints.push(format!(
+                "[Severe stall: {} identical no-progress `{tool}` calls] Stop repeating this call immediately. Switch to a fundamentally different approach, or stop and report what is verified vs blocked.",
+                self.max_stall_count
+            ));
+        } else if self.max_stall_count >= 3
+            && let Some(tool) = self.stall_tool.as_deref()
+        {
+            hints.push(format!(
+                "[Stall warning: {} identical no-progress `{tool}` calls] Do not repeat this call again. Verify your assumptions with one narrow check or change strategy.",
+                self.max_stall_count
+            ));
+        } else if self.consecutive_failures >= 2
+            && let Some(tool) = self.last_failed_tool.as_deref()
+        {
+            hints.push(format!(
+                "[Recovery hint] The last {} `{tool}` call(s) failed. Read the exact error, inspect the target lines narrowly, and fix the root cause instead of repeating the same command or edit.",
+                self.consecutive_failures
+            ));
+        } else if self.max_stall_count == 2
+            && let Some(tool) = self.stall_tool.as_deref()
+        {
+            hints.push(format!(
+                "[Recovery hint] Identical `{tool}` call returned the same result twice with no intervening edits. Change strategy or inspect why progress stalled."
+            ));
+        }
+        if let Some(tool) = self.repeated_read_tool.as_deref() {
+            hints.push(format!(
+                "[Reuse hint] Exact same `{tool}` call already ran with no intervening edits. Reuse the prior result instead of re-reading."
+            ));
+        }
+        if self.total_output_limits >= 2 {
+            hints.push(format!(
+                "[Output budget: {} length truncations this turn] Keep reasoning terse and make small incremental edits/checks; avoid whole-file rewrites.",
+                self.total_output_limits
+            ));
+        }
+        (!hints.is_empty()).then(|| format!("\n{}", hints.join("\n")))
+    }
+}
 
 /// Optional session persistence wiring for a runtime.
 ///
@@ -1018,8 +1169,7 @@ impl TurnRunner {
         let mut reported_hidden_tool = false;
         let mut committed_ids = HashSet::<String>::new();
         let mut committed_operations = HashSet::<u64>::new();
-        let mut consecutive_tool_failures: usize = 0;
-        let mut last_failed_tool: Option<String> = None;
+        let mut loop_guard = TurnLoopGuard::default();
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
         'steps: while step_limit.is_none_or(|limit| step < limit) {
@@ -1148,15 +1298,10 @@ impl TurnRunner {
                     }
                 }
             }
-            if consecutive_tool_failures >= 2
-                && let Some(tool) = last_failed_tool.as_deref()
+            if let Some(hint) = loop_guard.render_hint()
+                && let Some(system) = messages.first_mut().filter(|m| m.role == Role::System)
             {
-                let hint = format!(
-                    "\n[Recovery hint] The last {consecutive_tool_failures} `{tool}` call(s) failed. Read the exact error, inspect the target lines narrowly, and fix the root cause instead of repeating the same command or edit."
-                );
-                if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
-                    system.content.push_str(&hint);
-                }
+                system.content.push_str(&hint);
             }
             let high_request = dynamic_output.take_high();
             let output_cap = caps
@@ -1698,6 +1843,7 @@ impl TurnRunner {
                         };
                     }
                     Err(crate::error::LlmError::OutputLimit) => {
+                        loop_guard.observe_output_limit();
                         output_recovery.observe(UnusableOutput::OutputLimit, &reasoning);
                         // The incomplete stream is uncommitted. A changed prompt cannot safely
                         // regenerate an already visible answer or an opaque provider continuation.
@@ -2074,23 +2220,7 @@ impl TurnRunner {
                         return TurnOutcome::Cancelled;
                     }
                     ToolOutcome::Output(output) => {
-                        if matches!(
-                            call.name.as_str(),
-                            "run_command" | "edit_file" | "write_file"
-                        ) {
-                            if output.is_error {
-                                if last_failed_tool.as_deref() == Some(call.name.as_str()) {
-                                    consecutive_tool_failures =
-                                        consecutive_tool_failures.saturating_add(1);
-                                } else {
-                                    last_failed_tool = Some(call.name.clone());
-                                    consecutive_tool_failures = 1;
-                                }
-                            } else {
-                                consecutive_tool_failures = 0;
-                                last_failed_tool = None;
-                            }
-                        }
+                        loop_guard.observe_call(&call, &output);
                         self.finish_call(&call, output).await;
                     }
                 }
@@ -3680,6 +3810,55 @@ mod output_recovery_tests {
         assert_eq!(
             empty.effective_thinking_level(ThinkingLevel::High),
             ThinkingLevel::High
+        );
+    }
+
+    #[test]
+    fn turn_loop_guard_detects_redundant_reads_stalls_and_resets_after_edits() {
+        let mut guard = TurnLoopGuard::default();
+        let read = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        };
+        let out = |content: &str, is_error: bool| ToolOutput {
+            content: content.into(),
+            is_error,
+            metadata: None,
+        };
+        guard.observe_call(&read, &out("fn main() {}", false));
+        assert!(guard.render_hint().is_none());
+
+        guard.observe_call(&read, &out("fn main() {}", false));
+        let h2 = guard.render_hint().expect("repeat hint");
+        assert!(h2.contains("Reuse hint"));
+
+        guard.observe_call(&read, &out("fn main() {}", false));
+        let h3 = guard.render_hint().expect("stall warning");
+        assert!(h3.contains("Stall warning: 3 identical"));
+
+        guard.observe_call(&read, &out("fn main() {}", false));
+        guard.observe_call(&read, &out("fn main() {}", false));
+        let h5 = guard.render_hint().expect("severe stall");
+        assert!(h5.contains("Severe stall: 5 identical"));
+
+        // Successful edit clears read/stall history so edit->verify cycles stay quiet.
+        let edit = ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        };
+        guard.observe_call(&edit, &out("ok", false));
+        assert!(guard.render_hint().is_none());
+
+        // Repeated output-limit truncations persist across subsequent steps.
+        guard.observe_output_limit();
+        guard.observe_output_limit();
+        assert!(
+            guard
+                .render_hint()
+                .expect("output budget hint")
+                .contains("Output budget: 2")
         );
     }
 }
