@@ -1,15 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="tile" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
-      <stop offset="0" stop-color="#214DD8"/>
-      <stop offset="1" stop-color="#0A123E"/>
-    </linearGradient>
-    <linearGradient id="tail" x2="100%" y2="100%" gradientUnits="objectBoundingBox">
-      <stop offset="0" stop-color="#FBF8ED"/>
-      <stop offset="0.85" stop-color="#21E7D5"/>
-    </linearGradient>
-  </defs>
-  <rect x="5" y="5" width="118" height="118" rx="26" fill="url(#tile)"/>
-  <circle cx="61" cy="60" r="32" fill="none" stroke="#FBF8ED" stroke-width="16"/>
-  <line x1="66" y1="74" x2="96" y2="102" stroke="url(#tail)" stroke-width="16" stroke-linecap="round"/>
+  <rect x="4" y="4" width="120" height="120" rx="29" fill="#142032"/>
+  <rect x="27" y="25" width="74" height="71" rx="28" fill="none" stroke="#EDF4F5" stroke-width="14"/>
+  <path d="M49 46 L65 60.5 L49 75" fill="none" stroke="#EDF4F5" stroke-width="10" stroke-linecap="butt" stroke-linejoin="miter"/>
+  <path d="M68 78 L80 66 L104 90 L92 102 Z" fill="#54DACE"/>
 </svg>

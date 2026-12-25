@@ -186,6 +186,139 @@ pub(crate) fn image_size_label(bytes: usize) -> String {
     }
 }
 
+/// Formats a canonicalized local filesystem path for prompt display, removing
+/// Windows verbatim prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\share` -> `\\srv\share`).
+pub(crate) fn clean_local_display_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Resolves files and folders explicitly dropped, pasted, or picked by the user.
+///
+/// - Every file type is accepted (documents, archives, media, binaries, unknown extensions,
+///   extensionless files, and directories).
+/// - Supported images that decode cleanly within payload limits are inlined as vision `data:` URLs.
+/// - Non-image files, unsupported/oversized/animated images, images past `MAX_PENDING_IMAGES`,
+///   and directories are attached by path: workspace-relative inside the workspace, or the clean
+///   absolute local path when dragged/picked from elsewhere on disk.
+/// - Non-image external paths are never read here; only existence and display path are resolved.
+pub(crate) fn prepare_dropped(
+    workspace: &std::path::Path,
+    paths: Vec<std::path::PathBuf>,
+) -> (Vec<String>, Vec<String>, bool) {
+    use quench_core::WorkspaceRoot;
+    use std::io::Read as _;
+    let root = WorkspaceRoot::new(workspace).ok();
+    let mut files = Vec::new();
+    let mut images = Vec::new();
+    let mut rejected = false;
+    for path in paths {
+        if path.as_os_str().is_empty() || path.to_string_lossy().contains('\0') {
+            rejected = true;
+            continue;
+        }
+        let in_workspace = root.as_ref().and_then(|r| r.resolve_existing(&path).ok());
+        if let Some(resolved) = in_workspace {
+            if resolved.is_dir() {
+                if let Some(root) = &root {
+                    let rel = root.display_path(&resolved);
+                    if rel == "." || rel.is_empty() {
+                        files.push("./".to_string());
+                    } else if rel.ends_with('/') || rel.ends_with('\\') {
+                        files.push(rel);
+                    } else {
+                        files.push(format!("{rel}/"));
+                    }
+                }
+                continue;
+            }
+            if resolved.is_file() {
+                let ext = resolved
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if IMAGE_EXTENSIONS.contains(&ext.as_str())
+                    && images.len() < crate::app::MAX_PENDING_IMAGES
+                {
+                    let mut bytes = Vec::new();
+                    let url = std::fs::File::open(&resolved)
+                        .and_then(|file| {
+                            file.take(MAX_IMAGE_IMPORT_BYTES as u64 + 1)
+                                .read_to_end(&mut bytes)
+                        })
+                        .ok()
+                        .and_then(|_| encode_image_data_url(&bytes));
+                    if let Some(url) = url {
+                        images.push(url);
+                        continue;
+                    }
+                }
+                if let Some(root) = &root {
+                    files.push(root.display_path(&resolved));
+                }
+                continue;
+            }
+            rejected = true;
+            continue;
+        }
+
+        // External local path explicitly dropped/pasted/picked by the user.
+        let Ok(meta) = std::fs::metadata(&path) else {
+            rejected = true;
+            continue;
+        };
+        let display_target = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let clean = clean_local_display_path(&display_target);
+        if meta.is_dir() {
+            if clean.ends_with('/') || clean.ends_with('\\') {
+                files.push(clean);
+            } else {
+                let sep = std::path::MAIN_SEPARATOR;
+                files.push(format!("{clean}{sep}"));
+            }
+            continue;
+        }
+        if meta.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if IMAGE_EXTENSIONS.contains(&ext.as_str())
+                && images.len() < crate::app::MAX_PENDING_IMAGES
+                && let Some(parent) = path.parent()
+                && let Ok(ext_root) = WorkspaceRoot::new(parent)
+                && let Ok(resolved) = ext_root.resolve_existing(&path)
+            {
+                let mut bytes = Vec::new();
+                let url = std::fs::File::open(&resolved)
+                    .and_then(|file| {
+                        file.take(MAX_IMAGE_IMPORT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .ok()
+                    .and_then(|_| encode_image_data_url(&bytes));
+                if let Some(url) = url {
+                    images.push(url);
+                    continue;
+                }
+            }
+            // Attach the exact local path for all other file types (and fallback images).
+            files.push(clean);
+            continue;
+        }
+        rejected = true;
+    }
+    (files, images, rejected)
+}
+
 /// Resolve all references inside the active workspace. Explicitly picked external
 /// images grant read access only to the selected file under its own parent.
 pub(crate) fn prepare(
@@ -430,5 +563,105 @@ mod tests {
         assert_eq!(image_size_label(2048), "2 KB");
         assert_eq!(image_size_label(1024 * 1024), "1.0 MB");
         assert_eq!(image_size_label(3 * 1024 * 1024 / 2), "1.5 MB");
+    }
+
+    #[test]
+    fn clean_local_display_path_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            clean_local_display_path(std::path::Path::new(r"\\?\C:\Users\demo\report.pdf")),
+            r"C:\Users\demo\report.pdf"
+        );
+        assert_eq!(
+            clean_local_display_path(std::path::Path::new(r"\\?\UNC\server\share\file.zip")),
+            r"\\server\share\file.zip"
+        );
+        assert_eq!(
+            clean_local_display_path(std::path::Path::new("/tmp/notes.md")),
+            "/tmp/notes.md"
+        );
+    }
+
+    #[test]
+    fn prepare_dropped_accepts_every_file_type_external_paths_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let ext_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(workspace.join("docs")).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        let ws_pdf = workspace.join("docs").join("spec.pdf");
+        let ws_dir = workspace.join("docs");
+        let ws_img = workspace.join("pic.png");
+        let ext_zip = ext_dir.join("bundle.zip");
+        let ext_bin = ext_dir.join("Makefile"); // extensionless
+        let ext_bad_img = ext_dir.join("broken.png"); // invalid image bytes -> fall back to path
+        let missing = ext_dir.join("does-not-exist.exe");
+
+        std::fs::write(&ws_pdf, b"%PDF-1.7").unwrap();
+        std::fs::write(&ws_img, sample(image::ImageFormat::Png)).unwrap();
+        std::fs::write(&ext_zip, b"PK\x03\x04").unwrap();
+        std::fs::write(&ext_bin, b"all:\n\techo ok\n").unwrap();
+        std::fs::write(&ext_bad_img, b"not actually a png").unwrap();
+
+        let (files, images, rejected) = prepare_dropped(
+            &workspace,
+            vec![
+                ws_pdf,
+                ws_dir,
+                ws_img,
+                ext_zip.clone(),
+                ext_bin.clone(),
+                ext_bad_img.clone(),
+                ext_dir.clone(),
+                missing,
+            ],
+        );
+        // Only the nonexistent path is rejected.
+        assert!(rejected);
+        // Valid workspace PNG is inlined as a vision attachment.
+        assert_eq!(images.len(), 1);
+        assert!(images[0].starts_with("data:image/png;base64,"));
+        // Workspace file & directory keep relative paths.
+        assert!(files.contains(&"docs/spec.pdf".to_string()), "{files:?}");
+        assert!(files.contains(&"docs/".to_string()), "{files:?}");
+        // External files (zip, extensionless, invalid png) & directory keep exact local paths.
+        let expect_zip = clean_local_display_path(&std::fs::canonicalize(&ext_zip).unwrap());
+        let expect_bin = clean_local_display_path(&std::fs::canonicalize(&ext_bin).unwrap());
+        let expect_bad = clean_local_display_path(&std::fs::canonicalize(&ext_bad_img).unwrap());
+        let expect_dir = format!(
+            "{}{}",
+            clean_local_display_path(&std::fs::canonicalize(&ext_dir).unwrap()),
+            std::path::MAIN_SEPARATOR
+        );
+        assert!(files.contains(&expect_zip), "{files:?}");
+        assert!(files.contains(&expect_bin), "{files:?}");
+        assert!(files.contains(&expect_bad), "{files:?}");
+        assert!(files.contains(&expect_dir), "{files:?}");
+        assert_eq!(files.len(), 6);
+    }
+
+    #[test]
+    fn prepare_dropped_spills_extra_images_beyond_limit_as_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..(crate::app::MAX_PENDING_IMAGES + 2) {
+            let p = workspace.join(format!("img_{i}.png"));
+            std::fs::write(&p, sample(image::ImageFormat::Png)).unwrap();
+            paths.push(p);
+        }
+        let (files, images, rejected) = prepare_dropped(&workspace, paths);
+        assert!(!rejected);
+        assert_eq!(images.len(), crate::app::MAX_PENDING_IMAGES);
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files[0],
+            format!("img_{}.png", crate::app::MAX_PENDING_IMAGES)
+        );
+        assert_eq!(
+            files[1],
+            format!("img_{}.png", crate::app::MAX_PENDING_IMAGES + 1)
+        );
     }
 }

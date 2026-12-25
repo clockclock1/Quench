@@ -1,5 +1,5 @@
 //! Device-local browser UI snapshots. Never part of exported/synced settings or model context.
-use crate::state::{BrowserTabState, DockTab, MAX_BROWSER_TABS, WorkDrawerTab};
+use crate::state::{BrowserTabState, DockTab, MAX_BROWSER_TABS, MAX_PREVIEW_TABS, WorkDrawerTab};
 use quench_core::SessionId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -42,7 +42,40 @@ pub(crate) struct Snapshot {
     pub open_tools: Vec<WorkDrawerTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dock_order: Option<Vec<SavedDockTab>>,
+    /// Relative file paths currently open as preview tabs in the Files drawer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_tabs: Vec<String>,
+    /// Active preview tab path within [`Self::preview_tabs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preview: Option<String>,
 }
+
+/// Validates a workspace-relative preview path before saving or restoring it.
+pub(crate) fn sanitize_preview_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+    {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.len() >= 2
+        && normalized.as_bytes()[1] == b':'
+        && normalized.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    if normalized
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 impl Snapshot {
     pub fn capture(
         tabs: &[BrowserTabState],
@@ -95,6 +128,8 @@ impl Snapshot {
                     })
                     .collect(),
             ),
+            preview_tabs: Vec::new(),
+            active_preview: None,
             tabs: tabs
                 .iter()
                 .take(MAX_BROWSER_TABS)
@@ -110,6 +145,26 @@ impl Snapshot {
                 })
                 .collect(),
         }
+    }
+
+    /// Attaches sanitized workspace-relative file preview tabs to this snapshot.
+    pub fn with_previews(mut self, preview_tabs: &[String], active_preview: Option<&str>) -> Self {
+        let mut clean_previews = Vec::new();
+        for path in preview_tabs {
+            if clean_previews.len() >= MAX_PREVIEW_TABS {
+                break;
+            }
+            if let Some(clean) = sanitize_preview_path(path)
+                && !clean_previews.contains(&clean)
+            {
+                clean_previews.push(clean);
+            }
+        }
+        self.active_preview = active_preview
+            .and_then(sanitize_preview_path)
+            .filter(|p| clean_previews.contains(p));
+        self.preview_tabs = clean_previews;
+        self
     }
     /// Filesystem-dependent checks run on the archive writer, not per GPUI frame.
     /// Revalidate again against the selected owner's current workspace before restoring a page.
@@ -193,6 +248,9 @@ impl Snapshot {
         self.drawer == WorkDrawerTab::Home
             && self.open_tools.is_empty()
             && self.tabs.as_slice() == [(None, 1.)]
+            && self.drawer_open != Some(true)
+            && self.drawer_width_ratio.is_none()
+            && self.preview_tabs.is_empty()
     }
 }
 /// Bounded, owner-keyed launch metadata; loaded before starting the GUI event loop.
@@ -271,6 +329,23 @@ impl Archive {
                     .retain(|i| *i < snap.tabs.len() && snap.tabs[*i].0.is_none());
                 snap.blocked_tabs.sort_unstable();
                 snap.blocked_tabs.dedup();
+                let mut clean_previews = Vec::new();
+                for path in snap.preview_tabs.drain(..) {
+                    if clean_previews.len() >= MAX_PREVIEW_TABS {
+                        break;
+                    }
+                    if let Some(clean) = sanitize_preview_path(&path)
+                        && !clean_previews.contains(&clean)
+                    {
+                        clean_previews.push(clean);
+                    }
+                }
+                snap.preview_tabs = clean_previews;
+                snap.active_preview = snap
+                    .active_preview
+                    .take()
+                    .and_then(|p| sanitize_preview_path(&p))
+                    .filter(|p| snap.preview_tabs.contains(p));
                 out.set(&owner, Some(snap));
             }
             Some(out)
@@ -794,5 +869,56 @@ mod tests {
             durable_url("https://docs.test/search?q=webview&page=2#intro").as_deref(),
             Some("https://docs.test/search?q=webview&page=2#intro")
         );
+    }
+
+    #[test]
+    fn browser_workspace_persists_preview_tabs_and_drawer_ratio_even_without_web_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wb, a, b) = fixture();
+        wb.select_session(&a);
+        wb.set_drawer_width_for_viewport(520., 1040.);
+        wb.open_preview("src/main.rs");
+        wb.open_preview("README.md");
+        wb.select_preview_tab("src/main.rs");
+        let snap = wb.browser_snapshot();
+        assert!(!snap.empty());
+        assert_eq!(snap.preview_tabs, vec!["src/main.rs", "README.md"]);
+        assert_eq!(snap.active_preview.as_deref(), Some("src/main.rs"));
+
+        // Sanitizer blocks traversal, absolute paths, drive letters, and NUL.
+        for bad in ["../secret", "/etc/passwd", "C:\\Windows\\win.ini", "a\0b"] {
+            assert!(sanitize_preview_path(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            sanitize_preview_path("src\\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+
+        let writer = Tracker::start(dir.path().into(), true).unwrap();
+        writer.browser(a.clone(), Some(snap));
+        drop(writer);
+
+        // Cold restart restores preview tabs and active file without leaking to session B.
+        let (mut cold, _, _) = fixture();
+        cold.sessions = wb.sessions.clone();
+        cold.browser_archive = Archive::load(dir.path());
+        cold.select_session(&b);
+        assert!(cold.preview_tabs.is_empty());
+        assert!(cold.preview_path.is_none());
+        cold.select_session(&a);
+        assert!(cold.drawer_open);
+        assert_eq!(cold.drawer_tab, WorkDrawerTab::Files);
+        assert_eq!(cold.drawer_width_ratio, Some(0.5));
+        assert_eq!(cold.preview_tabs, vec!["src/main.rs", "README.md"]);
+        assert_eq!(cold.preview_path.as_deref(), Some("src/main.rs"));
+        assert!(cold.preview.is_none());
+
+        // A session with only drawer_open = true on Home must not be dropped as empty.
+        let (mut home, _, _) = fixture();
+        home.select_session(&b);
+        home.drawer_open = true;
+        home.drawer_tab = WorkDrawerTab::Home;
+        let home_snap = home.browser_snapshot();
+        assert!(!home_snap.empty());
     }
 }

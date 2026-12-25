@@ -1971,8 +1971,9 @@ mod imp {
         }
     }
 
-    /// Creates a hidden 1x1 placeholder parent window so `wry::WebViewBuilder::build_as_child`
-    /// can initialise before GPUI reports its top-level HWND.
+    /// Creates a hidden placeholder parent window so `wry::WebViewBuilder::build_as_child`
+    /// can initialise before GPUI reports its top-level HWND — and so background sessions get a
+    /// realistic desktop viewport for `Page.captureScreenshot` and `Page.getLayoutMetrics`.
     fn create_host_window() -> Result<HWND, String> {
         unsafe {
             CreateWindowExW(
@@ -1982,8 +1983,8 @@ mod imp {
                 WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
-                1,
-                1,
+                1280,
+                800,
                 None,
                 None,
                 None,

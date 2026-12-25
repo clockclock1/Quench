@@ -584,6 +584,7 @@ pub(crate) fn render(
         cx,
     );
     let header_toggle = toggle.clone();
+    let settled_minimal = settled && !expanded;
     let header = Button::new("todo-header")
         .ghost()
         .small()
@@ -594,7 +595,7 @@ pub(crate) fn render(
         .debug_selector(|| "todo-disclosure".into())
         .w_full()
         .min_w(px(0.))
-        .h(tokens.ui_text(24.))
+        .h(tokens.ui_text(if settled_minimal { 22. } else { 24. }))
         .px(px(0.))
         .on_click(move |_, w, cx| header_toggle(w, cx))
         .child(
@@ -627,6 +628,17 @@ pub(crate) fn render(
                         .text_color(tokens.text_primary)
                         .child(title),
                 )
+                .when(settled_minimal, |row| {
+                    row.child(
+                        div()
+                            .debug_selector(move || format!("todo-phase-{phase}"))
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                            .text_color(accent)
+                            .child(SharedString::from(phase_text.clone())),
+                    )
+                })
                 .child(
                     div()
                         .debug_selector(move || {
@@ -780,45 +792,47 @@ pub(crate) fn render(
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(if settled_minimal { 0. } else { 4. }))
         .px(px(10.))
-        .py(px(6.))
+        .py(px(if settled_minimal { 3. } else { 6. }))
         .overflow_hidden()
         .rounded(px(CARD_RADIUS))
         .bg(tokens.surface)
         .border_1()
         .border_color(tokens.border_subtle)
         .child(header)
-        .child(
-            div()
-                .debug_selector(move || format!("todo-phase-{phase}"))
-                .w_full()
-                .min_w(px(0.))
-                .whitespace_nowrap()
-                .overflow_hidden()
-                .text_ellipsis()
-                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(accent)
-                .child(SharedString::from(phase_text)),
-        )
-        .children((total > 0).then(|| {
-            div()
-                .debug_selector(|| "todo-progress-track".into())
-                .flex_none()
-                .w_full()
-                .h(px(3.))
-                .rounded_full()
-                .overflow_hidden()
-                .bg(tokens.tile_deep)
-                .child(
-                    div()
-                        .debug_selector(|| "todo-progress-fill".into())
-                        .h_full()
-                        .w(relative(done as f32 / total as f32))
-                        .rounded_full()
-                        .bg(accent),
-                )
-        }));
+        .when(!settled_minimal, |card| {
+            card.child(
+                div()
+                    .debug_selector(move || format!("todo-phase-{phase}"))
+                    .w_full()
+                    .min_w(px(0.))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                    .text_color(accent)
+                    .child(SharedString::from(phase_text)),
+            )
+            .children((total > 0).then(|| {
+                div()
+                    .debug_selector(|| "todo-progress-track".into())
+                    .flex_none()
+                    .w_full()
+                    .h(px(3.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(tokens.tile_deep)
+                    .child(
+                        div()
+                            .debug_selector(|| "todo-progress-fill".into())
+                            .h_full()
+                            .w(relative(done as f32 / total as f32))
+                            .rounded_full()
+                            .bg(accent),
+                    )
+            }))
+        });
     if expanded {
         let scroll = window
             .use_keyed_state(

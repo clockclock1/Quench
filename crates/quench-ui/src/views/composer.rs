@@ -2391,14 +2391,38 @@ fn render_capsule(
         for (idx, path) in attachments.iter().enumerate() {
             let actions_ref = actions.clone();
             let path_owned = path.clone();
-            let short = std::path::Path::new(path)
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| path.clone());
+            let path_tip = SharedString::from(path.clone());
+            let is_dir = path.ends_with('/') || path.ends_with('\\');
+            let trimmed = path.trim_end_matches(['/', '\\']);
+            let parsed = std::path::Path::new(trimmed);
+            let short = if parsed.is_absolute() {
+                let name = parsed
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
+                let parent = parsed
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty());
+                match (parent, name) {
+                    (Some(p), Some(n)) => format!("{p}{}{n}", std::path::MAIN_SEPARATOR),
+                    (_, Some(n)) => n,
+                    _ => path.clone(),
+                }
+            } else {
+                parsed
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| path.clone())
+            };
             strip = strip.child(
                 div()
                     .id(SharedString::from(format!("att-pill-{idx}")))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(path_tip.clone()).build(w, cx)
+                    })
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2410,11 +2434,15 @@ fn render_capsule(
                     .bg(tokens.surface_deep)
                     .border_1()
                     .border_color(tokens.border)
-                    .child(Icons::file(11.0, tokens.text_secondary))
+                    .child(if is_dir {
+                        Icons::folder(11.0, tokens.accent)
+                    } else {
+                        Icons::file(11.0, tokens.text_secondary)
+                    })
                     .child(
                         Label::new(SharedString::from(short))
                             .id(SharedString::from(format!("att-name-{idx}")))
-                            .max_w(px(180.0))
+                            .max_w(px(220.0))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
@@ -2610,9 +2638,6 @@ fn render_capsule(
             .border_1()
             .border_color(capsule_border)
             .shadow(tokens.shadow_composer_focus(focus_t))
-            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation()
-            })
             .children(attachment_strip)
             .children(image_chip)
             .child(div().debug_selector(|| "composer-command-dock".into())

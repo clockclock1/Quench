@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-25
+
+### Added
+
+- Replace the Quench brand icon across desktop assets, Windows ICO, and Linux SVG.
+- Allow dragging, pasting, or picking any local file type or folder into the composer, attaching exact clean local paths while continuing to inline supported decodable images.
+- Enable background sessions to drive their own isolated parked browser hosts with the same capabilities as the foreground tab, seamlessly adopting live pages when switching back.
+- Persist right-drawer file preview tabs and active preview selection per session across session switches and restarts, and preserve drawer layout snapshots even without open web pages.
+- Display full, untruncated release notes matched to the active UI language inside Settings -> About & Updates (falling back cleanly when only one language is published).
+
+### Fixed
+
+- Sort sidebar projects and sessions by latest user-sent message time instead of latest run time, and refine sidebar/Settings visual density and theme swatch symmetry (`9×2` at ≥32×32px touch targets).
+- Enforce single-instance focusing on Windows, cap rotated `desktop.previous.log` growth, and fix the sidebar filter clear button not triggering filtering.
+- Preserve live activity expansion and folding categories when switching into background running turns, collapsing cleanly when finished.
+- Audit and unify cross-overlay mutual exclusion, global shortcuts, `Esc` z-order dismissal, sub-editor navigation (`Ctrl+K` / `F1` / New Task / Scheduled Tasks), and composer focus restoration.
+- Improve task checklist real-time progress prompts, force-collapse completed checklists to a single minimal row, and prevent post-task session lockups by reaping closed runtimes and resetting `Idle` on `TurnCompleted` / relay exit.
+
+### 中文摘要
+
+- 更换全新 Quench 品牌图标（覆盖桌面端资源、Windows `.ico` 多尺寸图标与 Linux `.svg`）。
+- 加强输入框文件输入：支持拖入、粘贴或选择任意类型的本地文件与文件夹，直接附加干净的本地路径（去除 `\\?\` 前缀），支持的解码图片仍自动内联。
+- 后台会话支持使用独立隐藏的浏览器宿主（导航、执行脚本、截图与布局查询与前台一致，不打扰前台页面），切回时自动对齐标签页并还原实时内容。
+- 加强右侧栏状态保存与恢复：按会话持久化文件预览标签页与当前预览文件（切换与重启均保留），避免空快照丢弃侧栏布局，并防止旧归档覆盖最新宽度/开关状态。
+- 检查更新改为按当前界面语言完整显示更新日志，取消 3 行与 120 字符截断（单语言发布时自动兜底）。
+- 侧边栏按“最新发送”排序，并完成侧边栏与设置页细节美化（含 18 套主题对称 `9×2` 色卡与 `≥32×32` 触控高度）、单实例唤醒、旧日志体积限制及筛选清空修复。
+- 优化对话过程折叠分类与后台会话切回时的展开/收起状态。
+- 全面梳理并修复全局 UI 交互漏洞：统一瞬态菜单与模态互斥、从 Settings 子弹窗按 `Ctrl+K` / `F1` / 定时任务 / 新建任务直接干净退出、`Esc` 层级对齐与关闭后焦点恢复。
+- 优化任务清单实时进度提醒（减少长期停在 `0` 最后突然全完成），全部完成后折叠为单行最小态，并修复任务完成后可能卡死（关闭的 runtime 回收、`TurnCompleted` 与 relay 退出复位 `Idle`）。
+
 ## [0.20.0] - 2026-12-25
 
 ### Fixed

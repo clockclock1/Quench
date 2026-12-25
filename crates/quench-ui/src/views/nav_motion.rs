@@ -33,14 +33,14 @@ impl RenderOnce for RowMark {
             window,
             cx,
         );
-        let height = 18. * t;
+        let height = 14. * t;
         div()
             .absolute()
-            .left(px(3.))
+            .left(px(0.))
             .top(px(self.center_y - height * 0.5))
-            .w(px(3.))
+            .w(px(2.5))
             .h(px(height))
-            .rounded_full()
+            .rounded_r_full()
             .bg(self.color.opacity(t))
     }
 }

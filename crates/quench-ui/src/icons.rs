@@ -3,9 +3,24 @@
 //! Zero color Unicode emojis are permitted anywhere in the UI; every icon goes through these
 //! typed helpers so size and semantic ink colour stay consistent across Warm Dark and Warm Light.
 
+use std::sync::Arc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::{Hsla, Styled as _, px};
+use gpui_kit::{Hsla, Image, ImageFormat, Styled as _, StyledImage as _, img, px};
+
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../assets/quench-brand.png");
+
+/// Cached GPUI image handle for the embedded Quench brand icon (`图标1225.png`).
+pub fn brand_icon_image() -> Arc<Image> {
+    thread_local! {
+        static BRAND: Arc<Image> = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            BRAND_ICON_PNG.to_vec(),
+        ));
+    }
+    BRAND.with(Arc::clone)
+}
 
 /// Typed monochrome icon constructors backed by `gpui-kit-assets`.
 pub struct Icons;
@@ -15,9 +30,18 @@ impl Icons {
         Icon::new(name).size(px(size)).text_color(color)
     }
 
-    /// Minimal brand / sparkle mark used in the integrated titlebar and welcome header.
+    /// Minimal brand / sparkle mark used in previews and secondary chrome.
     pub fn brand(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::Sparkles, size, color)
+    }
+
+    /// Full-color embedded Quench brand logo mark (`Q>` rounded squircle).
+    pub fn brand_mark(size: f32) -> impl gpui_kit::IntoElement {
+        img(brand_icon_image())
+            .w(px(size))
+            .h(px(size))
+            .flex_none()
+            .object_fit(gpui_kit::ObjectFit::Contain)
     }
 
     /// Left sidebar collapse / expand icon.

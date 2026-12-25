@@ -2706,8 +2706,7 @@ impl QuenchApp {
     /// Starts a new session in the active (or first registered) project, or prompts to add a
     /// project folder first when the workbench is completely empty.
     fn start_new_task_or_pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workbench.scheduled_page_open = false;
-        self.workbench.settings_open = false;
+        self.dismiss_modals_for_navigation(window, cx);
         if self.workbench.active_meta().is_some() {
             let workspace = self.workbench.active_base_workspace_path();
             self.create_session(workspace, false, cx);
@@ -2720,6 +2719,53 @@ impl QuenchApp {
         } else {
             self.prompt_add_project_and_start(window, cx);
         }
+    }
+
+    /// Returns `true` when a full-screen modal or dedicated page currently covers the composer.
+    fn is_composer_obscured(&self) -> bool {
+        self.workbench.settings_open
+            || self.workbench.search_open
+            || self.workbench.shortcuts_open
+            || self.workbench.lightbox_image.is_some()
+            || self.workbench.pending_rewind.is_some()
+            || self.workbench.scheduled_page_open
+    }
+
+    /// Force-closes the Settings overlay (including any open sub-editor) without stepping back
+    /// only one level, so switching to another top-level surface never lands behind Settings.
+    fn close_settings_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_inputs.dismiss_project_actions(cx);
+        self.settings_inputs.dismiss_appearance_picker(cx);
+        self.catalog_editor = None;
+        self.clear_provider_setup_draft();
+        self.workbench.provider_editor_open = false;
+        self.workbench.settings_open = false;
+        self.expanded_project_card = None;
+        self.workbench.set_settings_search(String::new());
+        self.settings_focus = Default::default();
+        self.settings_error = None;
+        self.settings_inputs
+            .settings_search
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    /// Closes top-level modals, inline rename, and transient overlays before navigating to a new
+    /// session or dedicated page.
+    fn dismiss_modals_for_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workbench.settings_open {
+            self.close_settings_overlay(window, cx);
+        }
+        self.workbench.scheduled_page_open = false;
+        self.scheduled_create_open = false;
+        self.workbench.close_search();
+        self.workbench.close_shortcuts();
+        self.workbench.lightbox_image = None;
+        let _ = self.workbench.close_rewind_prompt();
+        if self.workbench.renaming_session.is_some() {
+            self.cancel_rename(window, cx);
+        }
+        self.workbench.dirty_delete_prompt = None;
+        self.workbench.close_transient_overlays();
     }
 
     /// Keeps [`MessageScrollerState`] in step with the active [`crate::state::AppState`].
@@ -2867,7 +2913,8 @@ impl QuenchApp {
             return;
         };
         let attachment_owner = match &command {
-            BridgeCommand::PrepareAttachments { session_id, .. } => Some(session_id.clone()),
+            BridgeCommand::PrepareAttachments { session_id, .. }
+            | BridgeCommand::PrepareDroppedPaths { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         if let Err(error) = bridge.send(command) {
@@ -3406,7 +3453,7 @@ impl QuenchApp {
             if paths.is_empty() {
                 return false;
             }
-            self.stage_paths(paths, false, cx);
+            self.stage_dropped_paths(paths, cx);
             return true;
         }
         if !self.can_stage_images_for(&session_id) {
@@ -3474,14 +3521,13 @@ impl QuenchApp {
         self.pick_attachments(true, cx);
     }
 
-    fn stage_paths(&mut self, paths: Vec<PathBuf>, images_only: bool, cx: &mut Context<Self>) {
+    fn stage_dropped_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if let Some(session_id) = self.workbench.active_session_id.clone() {
             self.dispatch(
-                BridgeCommand::PrepareAttachments {
+                BridgeCommand::PrepareDroppedPaths {
                     session_id,
                     workspace: self.workbench.active_workspace_path(),
                     paths,
-                    images_only,
                 },
                 cx,
             );
@@ -3513,15 +3559,21 @@ impl QuenchApp {
             let _ = this.update(cx, |app, cx| {
                 app.attachment_pickers = app.attachment_pickers.saturating_sub(1);
                 if let Ok(Ok(Some(paths))) = result {
-                    app.dispatch(
+                    let cmd = if images_only {
                         BridgeCommand::PrepareAttachments {
                             session_id,
                             workspace,
                             paths,
-                            images_only,
-                        },
-                        cx,
-                    );
+                            images_only: true,
+                        }
+                    } else {
+                        BridgeCommand::PrepareDroppedPaths {
+                            session_id,
+                            workspace,
+                            paths,
+                        }
+                    };
+                    app.dispatch(cmd, cx);
                 }
                 cx.notify();
             });
@@ -3862,12 +3914,16 @@ impl QuenchApp {
         };
         ComposerActions {
             focus_editor: Some(callback(weak.clone(), |app, window, cx| {
+                if app.workbench.has_transient_overlay() {
+                    app.workbench.close_transient_overlays();
+                }
                 app.restore_composer_focus(window, cx);
+                cx.notify();
             })),
             drop_paths: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |paths, cx| {
-                    let _ = weak.update(cx, |app, cx| app.stage_paths(paths, false, cx));
+                    let _ = weak.update(cx, |app, cx| app.stage_dropped_paths(paths, cx));
                 }
             })),
             paste_clipboard: Some(std::rc::Rc::new({
@@ -3982,6 +4038,10 @@ impl QuenchApp {
                 }
             })),
             toggle_context_inspector: Some(callback(weak.clone(), |app, window, cx| {
+                let will_open = !app.workbench.context_inspector_open;
+                if will_open {
+                    app.workbench.close_transient_overlays();
+                }
                 app.workbench.toggle_context_inspector();
                 if app.workbench.context_inspector_open {
                     app.inspector_scroll.set_offset(Default::default());
@@ -4139,23 +4199,9 @@ impl QuenchApp {
         if self.focused_composer_ime(window, cx) {
             return;
         }
-        if self.workbench.file_link_menu.take().is_some() {
-            cx.notify();
-            return;
-        }
         if self.workbench.lightbox_image.take().is_some() {
             self.restore_composer_focus(window, cx);
             cx.notify();
-            return;
-        }
-        if self.workbench.close_rewind_prompt() {
-            self.restore_composer_focus(window, cx);
-            cx.notify();
-            return;
-        }
-        if self.workbench.renaming_session.is_some() {
-            self.cancel_rename(window, cx);
-            self.restore_composer_focus(window, cx);
             return;
         }
         if self.workbench.settings_open {
@@ -4188,6 +4234,11 @@ impl QuenchApp {
             self.restore_composer_focus(window, cx);
             return;
         }
+        if self.workbench.close_rewind_prompt() {
+            self.restore_composer_focus(window, cx);
+            cx.notify();
+            return;
+        }
         if self.workbench.shortcuts_open {
             self.workbench.close_shortcuts();
             self.restore_composer_focus(window, cx);
@@ -4197,6 +4248,19 @@ impl QuenchApp {
         if self.workbench.search_open {
             self.workbench.close_search();
             self.restore_composer_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        if self.workbench.file_link_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.workbench.renaming_session.is_some() {
+            self.cancel_rename(window, cx);
+            self.restore_composer_focus(window, cx);
+            return;
+        }
+        if self.workbench.dirty_delete_prompt.take().is_some() {
             cx.notify();
             return;
         }
@@ -4248,18 +4312,34 @@ impl QuenchApp {
     /// Toggles the `Ctrl+K` Search & Command Palette modal and focuses its input when opened.
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_scroll.set_offset(Default::default());
+        let will_open = !self.workbench.search_open;
+        if will_open {
+            if self.workbench.settings_open {
+                self.close_settings_overlay(window, cx);
+            }
+            self.workbench.close_shortcuts();
+            self.workbench.lightbox_image = None;
+            let _ = self.workbench.close_rewind_prompt();
+            if self.workbench.renaming_session.is_some() {
+                self.cancel_rename(window, cx);
+            }
+            self.workbench.close_transient_overlays();
+        }
         self.workbench.toggle_search();
         if self.workbench.search_open {
             self.search_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
                 state.focus(window, cx);
             });
+        } else {
+            self.restore_composer_focus(window, cx);
         }
         cx.notify();
     }
 
     /// Toggles the right Worktree & Files inspector drawer, loading git diff stats if on a worktree.
     fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        self.workbench.close_transient_overlays();
         self.workbench.toggle_drawer();
         self.workbench
             .record_active_session_drawer_layout(self.layout.width);
@@ -4428,7 +4508,7 @@ impl QuenchApp {
                 let next = self.workbench.theme_mode.toggled();
                 self.set_theme_mode(next, cx);
             }
-            CommandAction::ToggleShortcuts => self.toggle_shortcuts(cx),
+            CommandAction::ToggleShortcuts => self.toggle_shortcuts(window, cx),
             CommandAction::OpenSettings => self.toggle_settings(window, cx),
         }
     }
@@ -4602,6 +4682,13 @@ impl QuenchApp {
         if self.composer_model_blocked() {
             return;
         }
+        let will_open = !self.workbench.model_menu_open;
+        if will_open {
+            self.workbench.close_session_menu();
+            self.workbench.sidebar_project_menu = None;
+            self.workbench.file_link_menu = None;
+            self.workbench.close_context_inspector();
+        }
         self.workbench.toggle_model_menu();
         if self.workbench.model_menu_open {
             self.composer_model_search.update(cx, |state, cx| {
@@ -4644,6 +4731,12 @@ impl QuenchApp {
         if self.composer_controls_blocked() {
             return;
         }
+        if !self.workbench.mode_menu_open {
+            self.workbench.close_session_menu();
+            self.workbench.sidebar_project_menu = None;
+            self.workbench.file_link_menu = None;
+            self.workbench.close_context_inspector();
+        }
         self.workbench.toggle_mode_menu();
         let focus = if self.workbench.mode_menu_open {
             let index = match self.workbench.agent_mode {
@@ -4679,6 +4772,12 @@ impl QuenchApp {
     fn toggle_composer_permission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composer_permission_blocked() {
             return;
+        }
+        if !self.workbench.permission_menu_open {
+            self.workbench.close_session_menu();
+            self.workbench.sidebar_project_menu = None;
+            self.workbench.file_link_menu = None;
+            self.workbench.close_context_inspector();
         }
         self.workbench.toggle_permission_menu();
         if self.workbench.permission_menu_open {
@@ -7535,6 +7634,9 @@ impl QuenchApp {
 
     /// Toggles the sidebar.
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.workbench.close_session_menu();
+        self.workbench.sidebar_project_menu = None;
+        self.workbench.project_feedback = None;
         if self.layout.left == 0. && !self.workbench.sidebar_collapsed && self.workbench.drawer_open
         {
             self.workbench.close_drawer();
@@ -7664,9 +7766,10 @@ impl QuenchApp {
             .and_then(|id| self.image_drafts.remove(id))
             .unwrap_or_default();
         self.workbench.clear_mentions();
-        self.workbench.close_all_composer_popovers();
-        self.workbench.close_session_menu();
+        self.workbench.close_transient_overlays();
         self.workbench.close_search();
+        self.workbench.close_shortcuts();
+        self.workbench.renaming_session = None;
         self.sync_draft = true;
         self.composer_owner_pending = true;
         self.session_epoch = self.session_epoch.wrapping_add(1);
@@ -7857,7 +7960,15 @@ impl QuenchApp {
                     self.refresh_worktree_diff(cx);
                 }
                 WorkDrawerTab::Review => self.refresh_workspace_review(cx),
-                WorkDrawerTab::Files => self.refresh_workspace_tree(cx),
+                WorkDrawerTab::Files => {
+                    self.refresh_workspace_tree(cx);
+                    if self.workbench.preview.is_none()
+                        && let Some(path) = self.workbench.preview_path.clone()
+                        && let Some(command) = self.workbench.select_preview_tab(&path)
+                    {
+                        self.dispatch(command, cx);
+                    }
+                }
                 WorkDrawerTab::Home
                 | WorkDrawerTab::Terminal
                 | WorkDrawerTab::Subagents
@@ -8395,6 +8506,7 @@ impl QuenchApp {
     fn open_preview(&mut self, path: &str, cx: &mut Context<Self>) {
         let was_open = self.workbench.drawer_open;
         if let Some(command) = self.workbench.open_preview(path.to_string()) {
+            self.remember_browser();
             self.save_drawer_visibility_change(was_open, cx);
             self.dispatch(command, cx);
         }
@@ -9148,6 +9260,14 @@ impl QuenchApp {
             self.dismiss_settings(window, cx);
             return;
         }
+        self.workbench.close_search();
+        self.workbench.close_shortcuts();
+        self.workbench.lightbox_image = None;
+        let _ = self.workbench.close_rewind_prompt();
+        if self.workbench.renaming_session.is_some() {
+            self.cancel_rename(window, cx);
+        }
+        self.workbench.close_transient_overlays();
         self.settings_focus = Default::default();
         self.settings_error = None;
         self.workbench.toggle_settings();
@@ -9756,11 +9876,9 @@ impl QuenchApp {
             new_task: plain(weak.clone(), |app, window, cx| {
                 app.start_new_task_or_pick_project(window, cx);
             }),
-            open_scheduled_tasks: plain(weak.clone(), |app, _window, cx| {
-                app.workbench.settings_open = false;
+            open_scheduled_tasks: plain(weak.clone(), |app, window, cx| {
+                app.dismiss_modals_for_navigation(window, cx);
                 app.workbench.scheduled_page_open = true;
-                app.workbench.close_session_menu();
-                app.workbench.sidebar_project_menu = None;
                 app.dispatch(BridgeCommand::LoadScheduledTasks, cx);
                 cx.notify();
             }),
@@ -9794,8 +9912,8 @@ impl QuenchApp {
                             });
                         }
                         app.workbench.project_feedback = None;
+                        app.workbench.close_transient_overlays();
                         app.workbench.sidebar_project_menu = (!same).then_some(path);
-                        app.workbench.close_session_menu();
                         cx.notify();
                     });
                 }
@@ -9946,6 +10064,13 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| {
                         if app.workbench.sidebar_menu_place.as_deref() != Some(place.as_str()) {
                             app.workbench.close_session_menu();
+                        }
+                        let opening = app.workbench.session_menu.as_ref() != Some(&id);
+                        if opening {
+                            app.workbench.close_all_composer_popovers();
+                            app.workbench.sidebar_project_menu = None;
+                            app.workbench.project_feedback = None;
+                            app.workbench.file_link_menu = None;
                         }
                         app.workbench.sidebar_menu_place = Some(place);
                         app.workbench.toggle_session_menu(id);
@@ -10460,8 +10585,20 @@ impl QuenchApp {
             })),
             select_tab: Some(std::rc::Rc::new({
                 let weak = weak.clone();
-                move |tab: SettingsTab, _window: &mut Window, cx: &mut App| {
-                    let _ = weak.update(cx, |app, cx| app.set_settings_tab(tab, cx));
+                move |tab: SettingsTab, window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        // Drop the search focus ring when switching tabs by pointer/click.
+                        if app
+                            .settings_inputs
+                            .settings_search
+                            .read(cx)
+                            .focus_handle(cx)
+                            .is_focused(window)
+                        {
+                            window.blur(cx);
+                        }
+                        app.set_settings_tab(tab, cx);
+                    });
                 }
             })),
             set_theme: Some(std::rc::Rc::new({
@@ -12410,6 +12547,7 @@ impl QuenchApp {
                             && app.workbench.active_workspace_path() == workspace
                             && let Some(command) = app.workbench.select_preview_tab(&path)
                         {
+                            app.remember_browser();
                             app.dispatch(command, cx);
                             cx.notify();
                         }
@@ -12426,6 +12564,7 @@ impl QuenchApp {
                             if let Some(command) = app.workbench.close_preview_tab(&path) {
                                 app.dispatch(command, cx);
                             }
+                            app.remember_browser();
                             cx.notify();
                         }
                     });
@@ -12517,8 +12656,9 @@ impl QuenchApp {
         if !self.workbench.search_open {
             return None;
         }
-        let close = callback(weak.clone(), |app, _, cx| {
+        let close = callback(weak.clone(), |app, window, cx| {
             app.workbench.close_search();
+            app.restore_composer_focus(window, cx);
             cx.notify();
         });
         let select = weak.clone();
@@ -12549,8 +12689,24 @@ impl QuenchApp {
     }
 
     /// Toggles the `F1` keyboard-shortcut cheat sheet.
-    fn toggle_shortcuts(&mut self, cx: &mut Context<Self>) {
+    fn toggle_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let will_open = !self.workbench.shortcuts_open;
+        if will_open {
+            if self.workbench.settings_open {
+                self.close_settings_overlay(window, cx);
+            }
+            self.workbench.close_search();
+            self.workbench.lightbox_image = None;
+            let _ = self.workbench.close_rewind_prompt();
+            if self.workbench.renaming_session.is_some() {
+                self.cancel_rename(window, cx);
+            }
+            self.workbench.close_transient_overlays();
+        }
         self.workbench.toggle_shortcuts();
+        if !self.workbench.shortcuts_open {
+            self.restore_composer_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -12568,9 +12724,10 @@ impl QuenchApp {
             crate::views::shortcuts_overlay::render(
                 &self.workbench,
                 ShortcutsOverlayActions {
-                    close: Some(std::rc::Rc::new(move |_, cx| {
+                    close: Some(std::rc::Rc::new(move |window, cx| {
                         let _ = close_h.update(cx, |app, cx| {
                             app.workbench.close_shortcuts();
+                            app.restore_composer_focus(window, cx);
                             cx.notify();
                         });
                     })),
@@ -14240,8 +14397,7 @@ impl Render for QuenchApp {
                       _window: &mut Window,
                       cx: &mut App| {
                     let _ = context_artifact_link.update(cx, |app, cx| {
-                        app.workbench.close_all_composer_popovers();
-                        app.workbench.close_session_menu();
+                        app.workbench.close_transient_overlays();
                         app.workbench.file_link_menu = Some(crate::state::FileLinkContextMenu {
                             rel_path,
                             line,
@@ -15273,13 +15429,8 @@ impl Render for QuenchApp {
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                 let _ = dismiss_h.update(cx, |app, cx| {
-                    let had_popover = app.workbench.mode_menu_open
-                        || app.workbench.permission_menu_open
-                        || app.workbench.model_menu_open
-                        || app.workbench.session_menu.is_some();
-                    if had_popover {
-                        app.workbench.close_all_composer_popovers();
-                        app.workbench.close_session_menu();
+                    if app.workbench.has_transient_overlay() {
+                        app.workbench.close_transient_overlays();
                         cx.notify();
                     }
                 });
@@ -15311,13 +15462,20 @@ impl Render for QuenchApp {
             .on_action(move |_: &ToggleSearch, window, cx| {
                 let _ = search_h.update(cx, |app, cx| app.toggle_search(window, cx));
             })
-            .on_action(move |_: &ToggleSidebar, _window, cx| {
-                let _ = sidebar_h.update(cx, |app, cx| app.toggle_sidebar(cx));
+            .on_action(move |_: &ToggleSidebar, window, cx| {
+                let _ = sidebar_h.update(cx, |app, cx| {
+                    if app.workbench.renaming_session.is_some() {
+                        app.cancel_rename(window, cx);
+                    }
+                    app.toggle_sidebar(cx);
+                });
             })
-            .on_action(move |_: &NewChat, _window, cx| {
+            .on_action(move |_: &NewChat, window, cx| {
                 let _ = new_chat_h.update(cx, |app, cx| {
+                    app.dismiss_modals_for_navigation(window, cx);
                     let workspace = app.workbench.active_base_workspace_path();
                     app.create_session(workspace, false, cx);
+                    app.restore_composer_focus(window, cx);
                 });
             })
             .on_action(move |_: &ToggleSettings, window, cx| {
@@ -15329,16 +15487,24 @@ impl Render for QuenchApp {
             .on_action(|_: &ToggleFullscreen, window, _cx| window.toggle_fullscreen())
             .on_action(move |_: &PasteImage, _window, cx| {
                 let _ = paste_h.update(cx, |app, cx| {
+                    if app.is_composer_obscured() {
+                        return;
+                    }
                     if app.attach_clipboard_image(cx) {
                         cx.notify();
                     }
                 });
             })
             .on_action(move |_: &AttachImage, _window, cx| {
-                let _ = attach_h.update(cx, |app, cx| app.attach_image_from_dialog(cx));
+                let _ = attach_h.update(cx, |app, cx| {
+                    if app.is_composer_obscured() {
+                        return;
+                    }
+                    app.attach_image_from_dialog(cx);
+                });
             })
-            .on_action(move |_: &ToggleShortcuts, _window, cx| {
-                let _ = shortcuts_h.update(cx, |app, cx| app.toggle_shortcuts(cx));
+            .on_action(move |_: &ToggleShortcuts, window, cx| {
+                let _ = shortcuts_h.update(cx, |app, cx| app.toggle_shortcuts(window, cx));
             })
             .relative()
             .flex()
@@ -15446,9 +15612,10 @@ impl Render for QuenchApp {
                                             .icon(Icons::close(14.0, tokens.text_secondary))
                                             .xsmall()
                                             .ghost()
-                                            .on_click(move |_, _window, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 let _ = close_btn.update(cx, |app, cx| {
                                                     app.workbench.lightbox_image = None;
+                                                    app.restore_composer_focus(window, cx);
                                                     cx.notify();
                                                 });
                                             }),

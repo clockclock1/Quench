@@ -36,7 +36,7 @@ fn start_workbench() -> anyhow::Result<()> {
 fn init_diagnostics() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         if cfg!(windows) {
-            EnvFilter::new("warn,quench_ui::startup=info")
+            EnvFilter::new("warn,quench_ui::startup=info,gpui_windows::directx_devices=error")
         } else {
             EnvFilter::new("warn")
         }
@@ -68,17 +68,47 @@ fn init_diagnostics() {
 #[cfg(windows)]
 fn open_desktop_log(root: &std::path::Path) -> std::io::Result<std::fs::File> {
     const ROTATE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_PREV_BYTES: u64 = 8 * 1024 * 1024;
     std::fs::create_dir_all(root)?;
     let path = root.join("desktop.log");
-    if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES) {
-        // If another process holds an incompatible handle, keep appending
-        // instead of making normal startup depend on optional diagnostics.
-        let _ = std::fs::rename(&path, root.join("desktop.previous.log"));
+    let prev = root.join("desktop.previous.log");
+    if std::fs::metadata(&prev).is_ok_and(|metadata| metadata.len() > MAX_PREV_BYTES) {
+        let _ = std::fs::remove_file(&prev);
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut truncate = false;
+    if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= ROTATE_BYTES) {
+        let _ = std::fs::remove_file(&prev);
+        if std::fs::rename(&path, &prev).is_err() {
+            // If another handle prevents rotation, truncate instead of growing without bound.
+            truncate = true;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    opts.open(path)
+}
+
+#[cfg(windows)]
+fn focus_existing_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::w;
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, w!("Quench"))
+            && !hwnd.0.is_null()
+        {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 fn run_workbench() -> anyhow::Result<()> {
@@ -86,6 +116,18 @@ fn run_workbench() -> anyhow::Result<()> {
     let single_instance = quench_core::data_root()
         .ok()
         .map(|root| quench_ui::tray::SingleInstanceGuard::acquire(&root));
+    if single_instance
+        .as_ref()
+        .is_some_and(quench_ui::tray::SingleInstanceGuard::is_secondary_instance)
+    {
+        tracing::info!(
+            target: "quench_ui::startup",
+            "existing Quench instance detected; focusing existing window and exiting"
+        );
+        #[cfg(windows)]
+        focus_existing_window();
+        return Ok(());
+    }
     let owns_data_directory = single_instance
         .as_ref()
         .is_some_and(quench_ui::tray::SingleInstanceGuard::owns_data_directory);

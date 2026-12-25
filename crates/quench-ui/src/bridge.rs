@@ -282,6 +282,14 @@ pub enum BridgeCommand {
         paths: Vec<PathBuf>,
         images_only: bool,
     },
+    /// Resolves local files or folders dragged, pasted, or picked into the composer.
+    /// Accepts every file type, attaching external local paths verbatim while still
+    /// inlining decodable supported images.
+    PrepareDroppedPaths {
+        session_id: SessionId,
+        workspace: PathBuf,
+        paths: Vec<PathBuf>,
+    },
     /// List persisted sessions and probe the primary workspace git status.
     LoadSessions,
     /// Startup list and read-only navigation target. Only the data-directory owner prunes.
@@ -2148,7 +2156,7 @@ fn run_background_thread(
             connected_mcp: Vec::new(),
             browser: None,
             #[cfg(test)] fixture_browser_profile:tempfile::tempdir().ok(),
-            browser_owner:None,browser_epoch:0,host_epoch:Default::default(), browser_active:1, browser_tabs:vec![(1,None,1.)],browser_materialized:HashSet::new(),parked_browsers:Default::default(),
+            browser_owner:None,browser_epoch:0,host_epoch:Default::default(), browser_active:1, browser_tabs:vec![(1,None,1.)],browser_materialized:HashSet::new(),browser_tab_alias:None,browser_host_alias:Arc::new(std::sync::atomic::AtomicU64::new(0)),parked_browsers:Default::default(),
             browser_cdp_tx,
             browser_binding:watch::channel((None,0)).0,
             browser_parent: 0,
@@ -2382,12 +2390,10 @@ struct Worker {
     /// Native slots which have been deliberately opened in this host. Other saved
     /// tabs remain metadata-only until the user selects them.
     browser_materialized: HashSet<u64>,
-    parked_browsers: std::collections::VecDeque<(
-        SessionId,
-        crate::browser_host::BrowserHost,
-        Arc<std::sync::atomic::AtomicU64>,
-        HashSet<u64>,
-    )>,
+    /// Maximum number of parked background WebView2 hosts kept alive simultaneously.
+    browser_tab_alias: Option<(u64, u64)>,
+    browser_host_alias: Arc<std::sync::atomic::AtomicU64>,
+    parked_browsers: std::collections::VecDeque<ParkedBrowser>,
     /// Runtime sessions enqueue only their fixed browser operations here.
     browser_cdp_tx: UnboundedSender<(SessionId, u64, quench_core::BrowserCdpRequest)>,
     browser_binding: watch::Sender<(Option<SessionId>, u64)>,
@@ -2621,6 +2627,65 @@ fn browser_request_is_current(
 ) -> bool {
     active == Some(caller) && epoch == requested_epoch
 }
+
+const MAX_PARKED_BROWSERS: usize = 6;
+
+struct ParkedBrowser {
+    owner: SessionId,
+    host: crate::browser_host::BrowserHost,
+    life: Arc<std::sync::atomic::AtomicU64>,
+    materialized: HashSet<u64>,
+    active_tab: u64,
+    tabs: Vec<(u64, Option<String>, f64)>,
+    /// Optional `(ui_tab_id, native_tab_id)` alias when a background-created tab is adopted by the UI.
+    alias: Option<(u64, u64)>,
+    /// Shared target ID read by the host's event closure when `alias` is active.
+    host_alias: Arc<std::sync::atomic::AtomicU64>,
+    /// Set once a background session navigated this host while unviewed.
+    bg_navigated: bool,
+}
+
+fn map_browser_host_event(
+    event: crate::browser_host::BrowserHostEvent,
+    native_from: u64,
+    ui_to: u64,
+) -> BridgeEvent {
+    use crate::browser_host::BrowserHostEvent;
+    let map = |id: u64| {
+        if ui_to != 0 && id == native_from {
+            ui_to
+        } else {
+            id
+        }
+    };
+    match event {
+        BrowserHostEvent::State {
+            tab_id,
+            address,
+            can_go_back,
+            can_go_forward,
+        } => BridgeEvent::BrowserState {
+            tab_id: map(tab_id),
+            address,
+            can_go_back,
+            can_go_forward,
+        },
+        BrowserHostEvent::Loading { tab_id, loading } => BridgeEvent::BrowserLoading {
+            tab_id: map(tab_id),
+            loading,
+        },
+        BrowserHostEvent::Title { tab_id, title } => BridgeEvent::BrowserTitle {
+            tab_id: map(tab_id),
+            title,
+        },
+        BrowserHostEvent::NewTabRequested { url } => BridgeEvent::BrowserNewTabRequested { url },
+        BrowserHostEvent::NavigationFailed { tab_id, message } => BridgeEvent::BrowserFailed {
+            tab_id: Some(map(tab_id)),
+            message,
+        },
+    }
+}
+
 impl Worker {
     async fn load_skill_catalog(&self, workspace: PathBuf, scope: SkillScope) {
         let (dir, which) = (workspace.clone(), scope.clone());
@@ -2757,6 +2822,27 @@ impl Worker {
         });
     }
 
+    fn to_native_tab(&self, ui_tab: u64) -> u64 {
+        match self.browser_tab_alias {
+            Some((ui, native)) if ui == ui_tab => native,
+            _ => ui_tab,
+        }
+    }
+
+    fn evict_parked_browser(&mut self) {
+        while self.parked_browsers.len() > MAX_PARKED_BROWSERS {
+            // Prefer evicting the oldest parked host whose session is no longer running.
+            let idx = self
+                .parked_browsers
+                .iter()
+                .position(|p| !self.sessions.contains_key(&p.owner))
+                .unwrap_or(0);
+            if let Some(evicted) = self.parked_browsers.remove(idx) {
+                evicted.life.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
     fn switch_browser_session(
         &mut self,
         owner: Option<SessionId>,
@@ -2771,20 +2857,27 @@ impl Worker {
                     .store(0, std::sync::atomic::Ordering::Release);
                 host.park();
                 if let Some(previous) = self.browser_owner.take() {
-                    self.parked_browsers.push_back((
-                        previous,
+                    self.parked_browsers.push_back(ParkedBrowser {
+                        owner: previous,
                         host,
-                        self.host_epoch.clone(),
-                        std::mem::take(&mut self.browser_materialized),
-                    ));
-                    // Retain live history for recent sessions without keeping an unlimited number of WebViews.
-                    if self.parked_browsers.len() > 3 {
-                        self.parked_browsers.pop_front();
-                    }
+                        life: self.host_epoch.clone(),
+                        materialized: std::mem::take(&mut self.browser_materialized),
+                        active_tab: self.browser_active,
+                        tabs: std::mem::take(&mut self.browser_tabs),
+                        alias: self.browser_tab_alias.take(),
+                        host_alias: std::mem::replace(
+                            &mut self.browser_host_alias,
+                            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                        ),
+                        bg_navigated: false,
+                    });
+                    self.evict_parked_browser();
                 }
             }
             self.browser_owner = owner;
             self.browser_materialized.clear();
+            self.browser_tab_alias = None;
+            self.browser_host_alias = Arc::new(std::sync::atomic::AtomicU64::new(0));
         }
         self.browser_epoch = epoch;
         self.browser_binding
@@ -2799,25 +2892,45 @@ impl Worker {
             && let Some(index) = self
                 .parked_browsers
                 .iter()
-                .position(|(id, _, _, _)| Some(id) == self.browser_owner.as_ref())
-            && let Some((_, host, life, materialized)) = self.parked_browsers.remove(index)
+                .position(|p| Some(&p.owner) == self.browser_owner.as_ref())
+            && let Some(mut parked) = self.parked_browsers.remove(index)
         {
-            if host.is_running() {
-                self.host_epoch = life;
+            if parked.host.is_running() {
+                self.host_epoch = parked.life;
                 self.host_epoch
                     .store(epoch, std::sync::atomic::Ordering::Release);
-                self.browser_materialized = materialized;
+                self.browser_materialized = parked.materialized;
+                self.browser_tab_alias = parked.alias;
+                self.browser_host_alias = parked.host_alias;
+                // If a background session created and navigated a page before the UI ever
+                // opened that session, bind its native tab ID to the UI's active tab ID.
+                if parked.bg_navigated
+                    && self.browser_tab_alias.is_none()
+                    && !self.browser_materialized.contains(&active)
+                    && self.browser_materialized.contains(&parked.active_tab)
+                    && !self
+                        .browser_tabs
+                        .iter()
+                        .any(|(id, _, _)| *id == parked.active_tab)
+                {
+                    self.browser_tab_alias = Some((active, parked.active_tab));
+                    self.browser_host_alias
+                        .store(active, std::sync::atomic::Ordering::Release);
+                    self.browser_materialized.remove(&parked.active_tab);
+                    self.browser_materialized.insert(active);
+                }
                 if self.browser_materialized.contains(&active) {
-                    host.select_tab(active);
+                    parked.host.select_tab(self.to_native_tab(active));
                 }
                 // Replay only already-open native documents. Deferred addresses
                 // are not fetched merely because the conversation was selected.
-                host.replay_state();
-                let hwnd = host.hwnd();
-                self.browser = Some(host);
+                parked.host.replay_state();
+                let hwnd = parked.host.hwnd();
+                self.browser = Some(parked.host);
                 self.browser_receipt(BridgeEvent::BrowserStarted { hwnd });
             } else {
-                life.store(0, std::sync::atomic::Ordering::Release);
+                parked.life.store(0, std::sync::atomic::Ordering::Release);
+                let _ = &mut parked.tabs;
             }
         }
     }
@@ -2836,10 +2949,13 @@ impl Worker {
             self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
         }
         self.browser_materialized.clear();
+        self.browser_tab_alias = None;
         let events = self.events.clone();
         let owner = self.browser_owner.clone();
         self.host_epoch = Arc::new(std::sync::atomic::AtomicU64::new(self.browser_epoch));
+        self.browser_host_alias = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let life = self.host_epoch.clone();
+        let host_alias = self.browser_host_alias.clone();
         let host = crate::browser_host::BrowserHost::spawn(
             initial_tab_id,
             "about:blank",
@@ -2849,39 +2965,19 @@ impl Worker {
                 .ok_or_else(|| "Could not allocate a disposable browser test profile".to_owned())?
                 .path(),
             move |event| {
-                use crate::browser_host::BrowserHostEvent;
-                let event = match event {
-                    BrowserHostEvent::State {
-                        tab_id,
-                        address,
-                        can_go_back,
-                        can_go_forward,
-                    } => BridgeEvent::BrowserState {
-                        tab_id,
-                        address,
-                        can_go_back,
-                        can_go_forward,
-                    },
-                    BrowserHostEvent::Loading { tab_id, loading } => {
-                        BridgeEvent::BrowserLoading { tab_id, loading }
-                    }
-                    BrowserHostEvent::Title { tab_id, title } => {
-                        BridgeEvent::BrowserTitle { tab_id, title }
-                    }
-                    BrowserHostEvent::NewTabRequested { url } => {
-                        BridgeEvent::BrowserNewTabRequested { url }
-                    }
-                    BrowserHostEvent::NavigationFailed { tab_id, message } => {
-                        BridgeEvent::BrowserFailed {
-                            tab_id: Some(tab_id),
-                            message,
-                        }
-                    }
-                };
+                let epoch = life.load(std::sync::atomic::Ordering::Acquire);
+                if epoch == 0 {
+                    return;
+                }
+                let mapped = map_browser_host_event(
+                    event,
+                    initial_tab_id,
+                    host_alias.load(std::sync::atomic::Ordering::Acquire),
+                );
                 let _ = events.send(BridgeEvent::BrowserScoped {
                     owner: owner.clone(),
-                    epoch: life.load(std::sync::atomic::Ordering::Acquire),
-                    event: Box::new(event),
+                    epoch,
+                    event: Box::new(mapped),
                 });
             },
         )?;
@@ -2922,17 +3018,18 @@ impl Worker {
             && let Some(host) = &self.browser
             && zoom.is_finite()
         {
-            host.set_zoom(Some(tab_id), zoom.clamp(0.5, 2.));
+            host.set_zoom(Some(self.to_native_tab(tab_id)), zoom.clamp(0.5, 2.));
         }
     }
 
     /// Only materializes an explicitly chosen tab (or the active tab of a visible pane).
     fn browser_materialize_selected(&mut self, tab_id: u64) -> Result<(), String> {
+        let native_tab = self.to_native_tab(tab_id);
         if self.browser_materialized.contains(&tab_id)
             && self.browser.as_ref().is_some_and(|host| host.is_running())
         {
             if let Some(host) = &self.browser {
-                host.select_tab(tab_id);
+                host.select_tab(native_tab);
             }
             return Ok(());
         }
@@ -2948,8 +3045,9 @@ impl Worker {
             }
         };
         self.ensure_browser(tab_id)?;
+        let native_tab = self.to_native_tab(tab_id);
         if let Some(host) = &self.browser {
-            host.open_tab(tab_id, address, true);
+            host.open_tab(native_tab, address, true);
             self.browser_materialized.insert(tab_id);
             self.browser_apply_tab_zoom(tab_id);
         }
@@ -2975,12 +3073,13 @@ impl Worker {
         if let Some(host) = &self.browser
             && host.is_running()
         {
+            let native_tab = self.to_native_tab(initial_tab);
             if initial_tab != self.browser_active
                 && !self.browser_materialized.contains(&initial_tab)
             {
-                host.open_tab(initial_tab, None, false);
+                host.open_tab(native_tab, None, false);
             }
-            host.navigate(Some(initial_tab), address);
+            host.navigate(Some(native_tab), address);
             self.browser_materialized.insert(initial_tab);
             self.browser_apply_tab_zoom(initial_tab);
             return;
@@ -3055,7 +3154,8 @@ impl Worker {
             return;
         }
         if let Some(host) = &self.browser {
-            host.open_tab(tab_id, normalized, activate);
+            let native_tab = self.to_native_tab(tab_id);
+            host.open_tab(native_tab, normalized, activate);
             self.browser_materialized.insert(tab_id);
             self.browser_apply_tab_zoom(tab_id);
         }
@@ -3088,6 +3188,12 @@ impl Worker {
             return;
         }
         let last = self.browser_tabs.len() == 1;
+        let native_tab = self.to_native_tab(tab_id);
+        if self.browser_tab_alias.is_some_and(|(ui, _)| ui == tab_id) {
+            self.browser_tab_alias = None;
+            self.browser_host_alias
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
         self.browser_tabs.retain(|(id, _, _)| *id != tab_id);
         self.browser_materialized.remove(&tab_id);
         if let Some(fallback) = fallback_active {
@@ -3104,9 +3210,150 @@ impl Worker {
                     .store(0, std::sync::atomic::Ordering::Release);
                 self.browser = None;
             }
+            self.browser_tab_alias = None;
             self.browser_receipt(BridgeEvent::BrowserStarted { hwnd: 0 });
         } else if let Some(host) = &self.browser {
-            host.close_tab(tab_id, fallback_active);
+            let native_fallback = fallback_active.map(|id| self.to_native_tab(id));
+            host.close_tab(native_tab, native_fallback);
+        }
+    }
+
+    fn ensure_parked_browser(&mut self, owner: &SessionId) -> Result<usize, String> {
+        if let Some(index) = self.parked_browsers.iter().position(|p| &p.owner == owner) {
+            if self.parked_browsers[index].host.is_running() {
+                // Move to the back (most recently used).
+                let mut parked = self
+                    .parked_browsers
+                    .remove(index)
+                    .expect("valid parked index");
+                parked.bg_navigated = true;
+                self.parked_browsers.push_back(parked);
+                return Ok(self.parked_browsers.len() - 1);
+            }
+            if let Some(dead) = self.parked_browsers.remove(index) {
+                dead.life.store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let initial_tab_id = 1u64;
+        let events = self.events.clone();
+        let owner_cloned = owner.clone();
+        let life = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let host_alias = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let life_cb = life.clone();
+        let alias_cb = host_alias.clone();
+        let host = crate::browser_host::BrowserHost::spawn(
+            initial_tab_id,
+            "about:blank",
+            #[cfg(test)]
+            self.fixture_browser_profile
+                .as_ref()
+                .ok_or_else(|| "Could not allocate a disposable browser test profile".to_owned())?
+                .path(),
+            move |event| {
+                let epoch = life_cb.load(std::sync::atomic::Ordering::Acquire);
+                if epoch == 0 {
+                    return;
+                }
+                let mapped = map_browser_host_event(
+                    event,
+                    initial_tab_id,
+                    alias_cb.load(std::sync::atomic::Ordering::Acquire),
+                );
+                let _ = events.send(BridgeEvent::BrowserScoped {
+                    owner: Some(owner_cloned.clone()),
+                    epoch,
+                    event: Box::new(mapped),
+                });
+            },
+        )?;
+        // Never reparent under the foreground window and never emit BrowserReveal.
+        self.parked_browsers.push_back(ParkedBrowser {
+            owner: owner.clone(),
+            host,
+            life,
+            materialized: HashSet::new(),
+            active_tab: initial_tab_id,
+            tabs: vec![(initial_tab_id, None, 1.0)],
+            alias: None,
+            host_alias,
+            bg_navigated: true,
+        });
+        self.evict_parked_browser();
+        self.parked_browsers
+            .iter()
+            .position(|p| &p.owner == owner)
+            .ok_or_else(|| "Background browser host was evicted immediately.".to_owned())
+    }
+
+    fn browser_cdp_background(
+        &mut self,
+        owner: &SessionId,
+        request: quench_core::BrowserCdpRequest,
+    ) {
+        let quench_core::BrowserCdpRequest {
+            method,
+            params,
+            reply,
+        } = request;
+        if reply.is_closed() {
+            return;
+        }
+        match method {
+            "Page.navigate" => {
+                let Some(url) = params.get("url").and_then(serde_json::Value::as_str) else {
+                    let _ = reply.send(Err("Browser navigation did not include an address".into()));
+                    return;
+                };
+                let index = match self.ensure_parked_browser(owner) {
+                    Ok(idx) => idx,
+                    Err(message) => {
+                        let _ = reply.send(Err(message));
+                        return;
+                    }
+                };
+                if !reply.is_closed() {
+                    let parked = &mut self.parked_browsers[index];
+                    let ui_tab = parked.active_tab;
+                    let native_tab = match parked.alias {
+                        Some((ui, native)) if ui == ui_tab => native,
+                        _ => ui_tab,
+                    };
+                    parked
+                        .host
+                        .navigate_for_agent(Some(native_tab), url.to_owned(), reply);
+                    parked.materialized.insert(ui_tab);
+                    parked.bg_navigated = true;
+                }
+            }
+            "Runtime.evaluate" | "Page.captureScreenshot" | "Page.getLayoutMetrics" => {
+                let Some(index) = self.parked_browsers.iter().position(|p| &p.owner == owner)
+                else {
+                    let _ = reply.send(Err(
+                        "Quench Browser has no open page. Navigate to an http(s) URL first.".into(),
+                    ));
+                    return;
+                };
+                let parked = &self.parked_browsers[index];
+                if parked.host.is_running() && parked.materialized.contains(&parked.active_tab) {
+                    let native_tab = match parked.alias {
+                        Some((ui, native)) if ui == parked.active_tab => native,
+                        _ => parked.active_tab,
+                    };
+                    match bind_browser_devtools_params(params, native_tab) {
+                        Ok(bound) => parked.host.call_devtools(method.to_owned(), bound, reply),
+                        Err(message) => {
+                            let _ = reply.send(Err(message));
+                        }
+                    }
+                } else {
+                    let _ = reply.send(Err(
+                        "Quench Browser has no open page. Navigate to an http(s) URL first.".into(),
+                    ));
+                }
+            }
+            _ => {
+                let _ = reply.send(Err("Unsupported Quench Browser operation".into()));
+            }
         }
     }
 
@@ -3116,12 +3363,20 @@ impl Worker {
         epoch: u64,
         request: quench_core::BrowserCdpRequest,
     ) {
-        if !browser_request_is_current(
-            self.browser_owner.as_ref(),
-            self.browser_epoch,
-            owner,
-            epoch,
-        ) {
+        if self.browser_owner.as_ref() != Some(owner) {
+            self.browser_cdp_background(owner, request);
+            return;
+        }
+        // If a session switched away and back right as a background request was dispatched,
+        // `epoch == 0` targets the current foreground host seamlessly.
+        if epoch != 0
+            && !browser_request_is_current(
+                self.browser_owner.as_ref(),
+                self.browser_epoch,
+                owner,
+                epoch,
+            )
+        {
             let _ = request
                 .reply
                 .send(Err("This conversation's browser is not active.".into()));
@@ -3162,20 +3417,22 @@ impl Worker {
                     return;
                 }
                 // The caller may have canceled while WebView2 was starting.
+                let native_tab = self.to_native_tab(tab_id);
                 if !reply.is_closed()
                     && let Some(host) = &self.browser
                 {
                     self.browser_receipt(BridgeEvent::BrowserReveal);
-                    host.navigate_for_agent(Some(tab_id), url.to_owned(), reply);
+                    host.navigate_for_agent(Some(native_tab), url.to_owned(), reply);
                     self.browser_materialized.insert(tab_id);
                     self.browser_apply_tab_zoom(tab_id);
                 }
             }
             "Runtime.evaluate" | "Page.captureScreenshot" | "Page.getLayoutMetrics" => {
+                let native_tab = self.to_native_tab(self.browser_active);
                 if let Some(host) = &self.browser
                     && self.browser_materialized.contains(&self.browser_active)
                 {
-                    match bind_browser_devtools_params(params, self.browser_active) {
+                    match bind_browser_devtools_params(params, native_tab) {
                         Ok(bound) => host.call_devtools(method.to_owned(), bound, reply),
                         Err(message) => {
                             let _ = reply.send(Err(message));
@@ -3196,11 +3453,12 @@ impl Worker {
     /// Reloads the page currently shown by the embedded browser.
     fn browser_reload(&mut self) {
         let tab_id = self.browser_active;
+        let native_tab = self.to_native_tab(tab_id);
         if self.browser_materialized.contains(&tab_id)
             && self.browser.as_ref().is_some_and(|host| host.is_running())
         {
             if let Some(host) = self.browser.as_ref() {
-                host.reload(Some(tab_id));
+                host.reload(Some(native_tab));
             }
         } else if self
             .browser_tabs
@@ -3218,10 +3476,11 @@ impl Worker {
 
     /// Moves the native embedded browser history.
     fn browser_go(&mut self, delta: i32) {
+        let native_tab = self.to_native_tab(self.browser_active);
         if let Some(host) = self.browser.as_ref()
             && self.browser_materialized.contains(&self.browser_active)
         {
-            host.go(Some(self.browser_active), delta);
+            host.go(Some(native_tab), delta);
         }
     }
 
@@ -3278,15 +3537,17 @@ impl Worker {
 
     /// Opens the WebView2 DevTools inspector window.
     fn browser_open_devtools(&mut self) {
+        let native_tab = self.to_native_tab(self.browser_active);
         if let Some(host) = self.browser.as_ref()
             && self.browser_materialized.contains(&self.browser_active)
         {
-            host.open_devtools(Some(self.browser_active));
+            host.open_devtools(Some(native_tab));
         }
     }
 
     /// Updates page zoom level on the embedded browser.
     fn browser_set_zoom(&mut self, factor: f64) {
+        let native_tab = self.to_native_tab(self.browser_active);
         if let Some(tab) = self
             .browser_tabs
             .iter_mut()
@@ -3297,7 +3558,7 @@ impl Worker {
         if let Some(host) = self.browser.as_ref()
             && self.browser_materialized.contains(&self.browser_active)
         {
-            host.set_zoom(Some(self.browser_active), factor);
+            host.set_zoom(Some(native_tab), factor);
         }
     }
 
@@ -3311,6 +3572,7 @@ impl Worker {
     /// Destroys the embedded browser and its WebView2 processes.
     fn browser_close(&mut self) {
         self.browser_materialized.clear();
+        self.browser_tab_alias = None;
         self.host_epoch
             .store(0, std::sync::atomic::Ordering::Release);
         if self.browser.take().is_some() {
@@ -3337,6 +3599,23 @@ impl Worker {
                 tokio::task::spawn_blocking(move || {
                     let (files, images, rejected) =
                         crate::attachments::prepare(&workspace, paths, images_only);
+                    let _ = events.send(BridgeEvent::AttachmentsReady {
+                        session_id,
+                        files,
+                        images,
+                        rejected,
+                    });
+                });
+            }
+            BridgeCommand::PrepareDroppedPaths {
+                session_id,
+                workspace,
+                paths,
+            } => {
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (files, images, rejected) =
+                        crate::attachments::prepare_dropped(&workspace, paths);
                     let _ = events.send(BridgeEvent::AttachmentsReady {
                         session_id,
                         files,
@@ -6289,6 +6568,16 @@ impl Worker {
                 worker.report(Some(session_id.clone()), reason);
             }
         };
+        // Reap any dead session handle so a previously exited runtime can never wedge future
+        // prompts in that conversation forever.
+        if self
+            .sessions
+            .get(&session_id)
+            .is_some_and(|session| session.cmd_tx.is_closed())
+        {
+            tracing::warn!(session = %session_id, "reaping closed agent runtime before dispatch");
+            self.sessions.remove(&session_id);
+        }
         // Steering is tied to a live turn. Never spawn a replacement or replay an
         // old addendum on a subsequently selected provider.
         if supplement.is_some() && !self.sessions.contains_key(&session_id) {
@@ -6577,8 +6866,14 @@ impl Worker {
         }
         match store_call(store, move |store| store.delete_session(&id)).await {
             Ok(()) => {
-                self.parked_browsers
-                    .retain(|(owner, _, _, _)| owner != &session_id);
+                self.parked_browsers.retain(|p| {
+                    if p.owner == session_id {
+                        p.life.store(0, std::sync::atomic::Ordering::Release);
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if self.browser_owner.as_ref() == Some(&session_id) {
                     self.browser_close();
                     self.browser_owner = None;
@@ -6820,13 +7115,15 @@ impl Worker {
             let binding = self.browser_binding.subscribe();
             tokio::spawn(async move {
                 while let Some(request) = requests.recv().await {
-                    let (active, epoch) = binding.borrow().clone();
-                    if active.as_ref() != Some(&owner) {
-                        let _ = request
-                            .reply
-                            .send(Err("This conversation's browser is not active.".into()));
-                        continue;
-                    }
+                    let (active, current_epoch) = binding.borrow().clone();
+                    // Allow both foreground and background sessions to drive their own isolated
+                    // browser host; background requests pass epoch 0 so the worker routes them
+                    // to the session's parked WebView without disturbing the visible pane.
+                    let epoch = if active.as_ref() == Some(&owner) {
+                        current_epoch
+                    } else {
+                        0
+                    };
                     if dispatch.send((owner.clone(), epoch, request)).is_err() {
                         break;
                     }
@@ -6963,6 +7260,14 @@ impl Worker {
                 run.duration_ms = now_epoch_ms().saturating_sub(run.started_at_ms);
                 let _ = scheduled_done_tx.send(run);
             }
+            // Guarantee the UI returns to Idle if the runtime exited without emitting a terminal
+            // StateChanged event, so the session never stays permanently busy/stuck.
+            let _ = events.send(BridgeEvent::Agent {
+                session_id,
+                event: AgentEvent::StateChanged {
+                    state: quench_core::AgentState::Idle,
+                },
+            });
         })
     }
 

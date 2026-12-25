@@ -1614,21 +1614,11 @@ fn render_assistant_turn(
         thinking_now,
     );
     let key = ProcessDisclosure::Turn(turn_id);
-    // A text delta may be narration before another tool call. Remember that
-    // this scoped turn was live; neither text nor a transient phase change is
-    // a terminal record. Do not open unrelated, never-observed stale history.
-    let auto_open = known.outcome.is_none() && ctx.display.expand_running && {
-        let observed = window.use_keyed_state(
-            SharedString::from(format!("turn-was-live-{}-{turn_id}", ctx.motion_scope)),
-            cx,
-            |_, _| Cell::new(false),
-        );
-        let seen = observed.read(cx);
-        if active {
-            seen.set(true);
-        }
-        seen.get()
-    };
+    // Use session-owned live tracking instead of ephemeral window keyed state so
+    // a session that started running in the background (or was switched away from
+    // and back) keeps identical expand/collapse behavior across session switches.
+    let auto_open =
+        known.outcome.is_none() && ctx.display.expand_running && (active || known.live_seen);
     // A manual child expansion also keeps its automatic ancestors visible. An
     // explicit closed parent still wins; the compact header reports active work.
     let pinned_child = indices.clone().any(|i| {
@@ -1732,6 +1722,7 @@ fn render_assistant_turn(
                 open,
                 motion.fraction,
                 key,
+                None,
                 ctx.toggle_group.clone(),
             ));
         let parts = collect_process_parts(
@@ -1752,7 +1743,7 @@ fn render_assistant_turn(
                         part,
                         phase,
                         thinking_now.then_some(tail),
-                        ctx.display.expand_running && active,
+                        auto_open,
                         &ctx,
                         window,
                         cx,
@@ -2006,6 +1997,78 @@ impl ProcessPart {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ActivityCategory {
+    Explore,
+    Edit,
+    Command,
+    Web,
+    Agent,
+    Context,
+    Other,
+}
+
+impl ActivityCategory {
+    const ORDER: [Self; 7] = [
+        Self::Explore,
+        Self::Edit,
+        Self::Command,
+        Self::Web,
+        Self::Agent,
+        Self::Context,
+        Self::Other,
+    ];
+
+    fn of_tool(tool_name: &str) -> Self {
+        if crate::state::is_subagent_tool(tool_name) {
+            return Self::Agent;
+        }
+        if tool_name.starts_with("browser_") || matches!(tool_name, "web_search" | "web_fetch") {
+            return Self::Web;
+        }
+        match tool_name {
+            "read_file" | "list_dir" | "list_files" | "grep_search" | "search" | "grep"
+            | "glob" | "search_context" => Self::Explore,
+            "edit_file" | "write_file" => Self::Edit,
+            "run_command" => Self::Command,
+            "compress" | "decompress" | "activate_tools" => Self::Context,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Explore, Locale::ZhCn | Locale::ZhTw) => "探索",
+            (Self::Edit, Locale::ZhCn | Locale::ZhTw) => "修改",
+            (Self::Command, Locale::ZhCn | Locale::ZhTw) => "命令",
+            (Self::Web, Locale::ZhCn) => "联网",
+            (Self::Web, Locale::ZhTw) => "聯網",
+            (Self::Agent, Locale::ZhCn) => "智能体",
+            (Self::Agent, Locale::ZhTw) => "智能體",
+            (Self::Context, Locale::ZhCn | Locale::ZhTw) => "上下文",
+            (Self::Other, Locale::ZhCn | Locale::ZhTw) => "工具",
+            (Self::Explore, _) => "Explore",
+            (Self::Edit, _) => "Edit",
+            (Self::Command, _) => "Run",
+            (Self::Web, _) => "Web",
+            (Self::Agent, _) => "Agents",
+            (Self::Context, _) => "Context",
+            (Self::Other, _) => "Tools",
+        }
+    }
+
+    fn icon(self, size: f32, color: gpui_kit::Hsla) -> gpui_kit::component::Icon {
+        match self {
+            Self::Explore => Icons::search(size, color),
+            Self::Edit => Icons::pencil(size, color),
+            Self::Command => Icons::terminal(size, color),
+            Self::Web => Icons::globe(size, color),
+            Self::Agent => Icons::bot(size, color),
+            Self::Context | Self::Other => Icons::layers(size, color),
+        }
+    }
+}
+
 fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
     div()
         .flex()
@@ -2016,10 +2079,10 @@ fn process_indented(tokens: &ThemeTokens) -> gpui_kit::Div {
         .self_stretch()
         .min_w(px(0.))
         .overflow_x_hidden()
-        .pl(px(6.0))
-        .ml(px(6.0))
+        .pl(px(8.0))
+        .ml(px(8.0))
         .border_l_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.border_subtle.opacity(0.55))
 }
 
 // Virtualized activity rows rebuild when folded; keep keyboard ownership on the
@@ -2052,6 +2115,7 @@ fn process_header(
     open: bool,
     fraction: f32,
     key: ProcessDisclosure,
+    category: Option<ActivityCategory>,
     toggle: ToggleGroupFn,
 ) -> impl IntoElement {
     let color: gpui_kit::Hsla = gpui_kit::rgb(status.summary_ink(tokens.mode.is_dark())).into();
@@ -2069,6 +2133,8 @@ fn process_header(
                 |el, opacity| el.opacity(opacity),
             )
             .into_any_element()
+    } else if let Some(cat) = category {
+        cat.icon(11.5, color).into_any_element()
     } else if matches!(key, ProcessDisclosure::Activity(_)) {
         Icons::layers(12., color).into_any_element()
     } else {
@@ -2086,9 +2152,15 @@ fn process_header(
         .debug_selector(move || selector.clone())
         .w_full()
         .h(px(crate::theme::CONTROL_COMPACT_PX))
-        .px(px(6.))
+        .px(px(7.))
         .rounded(px(ITEM_RADIUS))
-        .when(open, |button| button.bg(tokens.tile))
+        .border_1()
+        .border_color(if open {
+            tokens.border_subtle.opacity(0.65)
+        } else {
+            tokens.border_subtle.opacity(0.)
+        })
+        .when(open, |button| button.bg(tokens.surface.opacity(0.75)))
         .on_click(move |_, window, cx| {
             window.focus(&focus, cx);
             toggle(key, !open, cx);
@@ -2844,10 +2916,23 @@ fn render_activity_group(
         .iter()
         .any(|key| ctx.disclosures.get(key) == Some(&true))
     });
+    let has_running_tool = parts.iter().any(|part| {
+        matches!(
+            part,
+            ProcessPart::Tool(i)
+                if matches!(
+                    &snapshot[*i],
+                    TimelineItem::ToolCallCard {
+                        status: ToolCardStatus::Running,
+                        ..
+                    }
+                )
+        )
+    });
     let locally_running = matches!(
         status,
         ProcessStatus::Thinking | ProcessStatus::Running | ProcessStatus::Stopping
-    );
+    ) || (auto_open && has_running_tool);
     let open = !grouped
         || ctx
             .reveal
@@ -2859,75 +2944,68 @@ fn render_activity_group(
     let header_id = format!("activity-group-{first_id}");
     let motion = grouped.then(|| ctx.sample_disclosure(&header_id, open, window, cx));
     if let Some(motion) = &motion {
-        let mut buckets: Vec<(&'static str, usize)> = Vec::new();
+        let mut counts = [0usize; ActivityCategory::ORDER.len()];
         let mut outcomes = ToolOutcomes::default();
         let mut total_tool_ms = 0u128;
         let mut has_durations = false;
-        for &i in &indices {
-            if let TimelineItem::ToolCallCard {
-                tool_name,
-                summary,
-                status,
-                output,
-                duration_ms,
-                ..
-            } = &snapshot[i]
-            {
-                if let Some(ms) = duration_ms {
-                    total_tool_ms = total_tool_ms.saturating_add(*ms);
-                    has_durations = true;
+        for part in parts {
+            match *part {
+                ProcessPart::Tool(i) => {
+                    if let TimelineItem::ToolCallCard {
+                        tool_name,
+                        status,
+                        output,
+                        duration_ms,
+                        ..
+                    } = &snapshot[i]
+                    {
+                        if let Some(ms) = duration_ms {
+                            total_tool_ms = total_tool_ms.saturating_add(*ms);
+                            has_durations = true;
+                        }
+                        outcomes.record(cached_display_tool_status(
+                            snapshot, i, *status, tool_name, output,
+                        ));
+                        outcomes.record_web(tool_name, output);
+                        let cat = ActivityCategory::of_tool(tool_name);
+                        counts[cat as usize] += 1;
+                    }
                 }
-                outcomes.record(cached_display_tool_status(
-                    snapshot, i, *status, tool_name, output,
-                ));
-                outcomes.record_web(tool_name, output);
-                let (label, _) = tool_verb_and_target(locale, tool_name, summary);
-                if let Some((_, n)) = buckets.iter_mut().find(|(l, _)| *l == label) {
-                    *n += 1;
-                } else {
-                    buckets.push((label, 1));
+                ProcessPart::Compacted(_) => {
+                    counts[ActivityCategory::Context as usize] += 1;
                 }
+                _ => {}
             }
         }
-        let mut title = buckets
+        let non_empty_cats: Vec<(ActivityCategory, usize)> = ActivityCategory::ORDER
+            .into_iter()
+            .filter_map(|cat| {
+                let n = counts[cat as usize];
+                (n > 0).then_some((cat, n))
+            })
+            .collect();
+        let dominant_category = (non_empty_cats.len() == 1).then_some(non_empty_cats[0].0);
+        let mut segments: Vec<String> = non_empty_cats
             .iter()
-            .take(3)
-            .map(|(label, n)| format!("{label} ×{n}"))
-            .collect::<Vec<_>>()
-            .join(" · ");
+            .map(|(cat, n)| format!("{} {n}", cat.label(locale)))
+            .collect();
         let thinking = parts
             .iter()
             .filter(|part| matches!(part, ProcessPart::Thinking(_)))
             .count();
-        let compacted = parts
-            .iter()
-            .filter(|part| matches!(part, ProcessPart::Compacted(_)))
-            .count();
-        for (count, label) in [
-            (thinking, i18n::t(locale, TextKey::ThinkingDoneLabel)),
-            (compacted, i18n::t(locale, TextKey::ContextCompactedLabel)),
-        ] {
-            if count > 0 {
-                if !title.is_empty() {
-                    title.push_str(" · ");
-                }
-                title.push_str(&format!("{label} ×{count}"));
-            }
+        if thinking > 0 {
+            segments.push(format!(
+                "{} {thinking}",
+                i18n::t(locale, TextKey::ThinkingDoneLabel)
+            ));
         }
-        if !indices.is_empty() {
+        let mut title = segments.join(" · ");
+        if !indices.is_empty() && non_empty_cats.len() > 1 {
             title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
         }
         outcomes.append_to(&mut title, locale);
         if ctx.display.tool_durations && has_durations {
-            let label = match locale {
-                Locale::ZhCn => "工具累计耗时",
-                Locale::ZhTw => "工具累計耗時",
-                _ => "Tool time (sum)",
-            };
-            title.push_str(&format!(
-                " · {label} {}",
-                format_duration(Some(total_tool_ms))
-            ));
+            title.push_str(&format!(" · {}", format_duration(Some(total_tool_ms))));
         }
         let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         stack = stack.child(process_header(
@@ -2941,6 +3019,7 @@ fn render_activity_group(
             open,
             motion.fraction,
             key,
+            dominant_category,
             ctx.toggle_group.clone(),
         ));
     }
@@ -7676,6 +7755,126 @@ pub(crate) mod process_window_test {
         assert!(cx.debug_bounds("turn-process-7-Completed").is_some());
         assert!(cx.debug_bounds("activity-group-1-Failed").is_some());
         assert!(cx.debug_bounds("timeline-step-first").is_some());
+    }
+
+    #[test]
+    fn activity_category_classifies_builtin_web_agent_and_custom_tools() {
+        for (tool, expected) in [
+            ("read_file", ActivityCategory::Explore),
+            ("list_dir", ActivityCategory::Explore),
+            ("grep_search", ActivityCategory::Explore),
+            ("search_context", ActivityCategory::Explore),
+            ("edit_file", ActivityCategory::Edit),
+            ("write_file", ActivityCategory::Edit),
+            ("run_command", ActivityCategory::Command),
+            ("web_search", ActivityCategory::Web),
+            ("web_fetch", ActivityCategory::Web),
+            ("browser_navigate", ActivityCategory::Web),
+            ("browser_click", ActivityCategory::Web),
+            ("task", ActivityCategory::Agent),
+            ("compress", ActivityCategory::Context),
+            ("activate_tools", ActivityCategory::Context),
+            ("custom_mcp_tool", ActivityCategory::Other),
+        ] {
+            assert_eq!(ActivityCategory::of_tool(tool), expected, "tool={tool}");
+        }
+        assert_eq!(ActivityCategory::Explore.label(Locale::ZhCn), "探索");
+        assert_eq!(ActivityCategory::Edit.label(Locale::ZhCn), "修改");
+        assert_eq!(ActivityCategory::Command.label(Locale::ZhCn), "命令");
+        assert_eq!(ActivityCategory::Web.label(Locale::ZhCn), "联网");
+    }
+
+    #[gpui_kit::test]
+    fn background_running_turn_expands_on_switch_and_collapses_after_finish(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        // Simulate a turn that received live events in the background while the session was
+        // NOT rendered yet, and is now in a brief Idle gap (still unsettled, outcome == None).
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.apply_event(AgentEvent::ReasoningDelta {
+                    turn_id: 9,
+                    delta: "Analyzing in background".into(),
+                });
+                state.apply_event(AgentEvent::ToolCallRequested {
+                    turn_id: 9,
+                    call_id: "bg-read".into(),
+                    tool_name: "read_file".into(),
+                    arguments: serde_json::json!({"path":"src/main.rs"}),
+                });
+                // Even if agent_state momentarily reports Idle before next step, live_seen keeps
+                // the live background turn expanded when the user switches into it.
+                state.agent_state = AgentState::Idle;
+                assert!(
+                    state.turn_presentation.get(&9).is_some_and(|p| p.live_seen),
+                    "background turn events must mark live_seen on AppState"
+                );
+                TimelineHarness {
+                    scene: None,
+                    display: Default::default(),
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(1, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("timeline-step-bg-read").is_some(),
+            "switching into a live background turn must auto-expand its process"
+        );
+
+        // Once the turn finishes in the background, live_seen clears and disclosures settle closed.
+        let (_, cx2) = cx.add_window_view(|window, cx| {
+            let view =
+                cx.new(|cx| {
+                    let mut state = AppState::new("C:/fixture", "fixture");
+                    state.apply_event(AgentEvent::ReasoningDelta {
+                        turn_id: 9,
+                        delta: "Done thinking".into(),
+                    });
+                    state.apply_event(AgentEvent::ToolCallRequested {
+                        turn_id: 9,
+                        call_id: "bg-cmd".into(),
+                        tool_name: "run_command".into(),
+                        arguments: serde_json::json!({"command":"cargo test"}),
+                    });
+                    state.apply_event(AgentEvent::ToolCallFinished {
+                        turn_id: 9,
+                        call_id: "bg-cmd".into(),
+                        tool_name: "run_command".into(),
+                        output: "ok".into(),
+                        is_error: false,
+                    });
+                    state.apply_event(AgentEvent::TurnCompleted {
+                        turn_id: 9,
+                        final_text: "Finished".into(),
+                    });
+                    assert!(
+                        state.turn_presentation.get(&9).is_some_and(|p| !p.live_seen
+                            && p.outcome == Some(crate::state::TurnOutcome::Completed)),
+                        "completed background turn must clear live_seen"
+                    );
+                    TimelineHarness {
+                        scene: None,
+                        display: Default::default(),
+                        state,
+                        scroller: cx.new(|cx| MessageScrollerState::new(1, cx)),
+                    }
+                });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        cx2.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx2.debug_bounds("turn-process-9-Completed").is_some(),
+            "completed background turn renders its summary header"
+        );
+        assert!(
+            cx2.debug_bounds("timeline-step-bg-cmd").is_none(),
+            "switching into a finished background turn must show it cleanly collapsed"
+        );
     }
 
     #[gpui_kit::test]

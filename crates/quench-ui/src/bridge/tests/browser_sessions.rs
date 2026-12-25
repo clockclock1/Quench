@@ -473,3 +473,137 @@ fn browser_session_last_page_close_resets_host_and_manual_backing_tab_recovers()
     );
     b.shutdown();
 }
+
+#[test]
+fn map_browser_host_event_rewrites_adopted_background_tab_id() {
+    use crate::browser_host::BrowserHostEvent;
+    let state = map_browser_host_event(
+        BrowserHostEvent::State {
+            tab_id: 1,
+            address: Some("https://example.test/".into()),
+            can_go_back: true,
+            can_go_forward: false,
+        },
+        1,
+        5,
+    );
+    assert!(matches!(
+        state,
+        BridgeEvent::BrowserState {
+            tab_id: 5,
+            address: Some(ref url),
+            can_go_back: true,
+            can_go_forward: false,
+        } if url == "https://example.test/"
+    ));
+    let other = map_browser_host_event(
+        BrowserHostEvent::Title {
+            tab_id: 2,
+            title: "Other".into(),
+        },
+        1,
+        5,
+    );
+    assert!(matches!(
+        other,
+        BridgeEvent::BrowserTitle {
+            tab_id: 2,
+            title: ref t,
+        } if t == "Other"
+    ));
+}
+
+#[test]
+fn browser_cdp_routes_background_owner_without_inactive_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
+    let settings_store = Arc::new(FileSettingsStore::open(tmp.path().join("settings.json")));
+    let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (browser_cdp_tx, _cdp_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (bg_change_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (term_change_tx, _term_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (scheduled_done_tx, _sched_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (webui_chat_tx, _webui_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (mcp_oauth_tx, _oauth_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut worker = Worker {
+        detached_workers: Default::default(),
+        base: test_config(tmp.path()),
+        model_settings: AppSettings::default(),
+        store,
+        settings_store,
+        editor_command: None,
+        events,
+        sessions: HashMap::new(),
+        reference_picks: HashMap::new(),
+        continued_failures: HashMap::new(),
+        mcp: McpToolSet::default(),
+        mcp_access: Default::default(),
+        mcp_oauth_tx,
+        mcp_oauth_seq: 0,
+        mcp_oauth_pending: HashMap::new(),
+        mcp_oauth_grants: HashMap::new(),
+        mcp_configs: Vec::new(),
+        connected_mcp: Vec::new(),
+        browser: None,
+        fixture_browser_profile: tempfile::tempdir().ok(),
+        browser_owner: Some(SessionId::generate()),
+        browser_epoch: 7,
+        host_epoch: Default::default(),
+        browser_active: 1,
+        browser_tabs: vec![(1, None, 1.)],
+        browser_materialized: HashSet::new(),
+        browser_tab_alias: None,
+        browser_host_alias: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        parked_browsers: Default::default(),
+        browser_cdp_tx,
+        browser_binding: watch::channel((None, 0)).0,
+        browser_parent: 0,
+        bg_tasks: BackgroundTaskManager::with_notifier(bg_change_tx),
+        terminals: TerminalManager::with_notifier(term_change_tx),
+        scheduled_store: None,
+        scheduled_inflight: HashMap::new(),
+        scheduled_done_tx,
+        webui: None,
+        webui_chat_tx,
+        preview_server: None,
+        preview_seq: 0,
+        voice_recorder: None,
+        voice_job: None,
+        voice_deploy_job: None,
+        voice_deploy_cancel: None,
+    };
+    let bg = SessionId::generate();
+    // Background evaluate before navigating returns the same "no open page" message as foreground,
+    // never "This conversation's browser is not active."
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    worker.browser_cdp(
+        &bg,
+        0,
+        quench_core::BrowserCdpRequest {
+            method: "Runtime.evaluate",
+            params: serde_json::json!({ "expression": "1+1" }),
+            reply: reply_tx,
+        },
+    );
+    let err = reply_rx.blocking_recv().unwrap().unwrap_err();
+    assert!(
+        err.contains("no open page"),
+        "expected background no-page error, got: {err}"
+    );
+    // Missing URL on Page.navigate returns the standard validation error in the background too.
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    worker.browser_cdp(
+        &bg,
+        0,
+        quench_core::BrowserCdpRequest {
+            method: "Page.navigate",
+            params: serde_json::json!({}),
+            reply: reply_tx,
+        },
+    );
+    let err = reply_rx.blocking_recv().unwrap().unwrap_err();
+    assert!(
+        err.contains("did not include an address"),
+        "expected background validation error, got: {err}"
+    );
+}

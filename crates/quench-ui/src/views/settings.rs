@@ -52,19 +52,19 @@ use crate::theme::{
 };
 
 /// Width of the settings rail at the regular breakpoint.
-pub const SETTINGS_NAV_WIDTH: f32 = 216.0;
-/// Height of one settings rail row.
-pub const SETTINGS_ROW_HEIGHT: f32 = crate::theme::ACTION_TARGET_PX;
+pub const SETTINGS_NAV_WIDTH: f32 = 212.0;
+/// Height of one settings rail row (compact so all 17 destinations fit without clipping).
+pub const SETTINGS_ROW_HEIGHT: f32 = 30.0;
 /// Interior padding of the settings content column.
-pub const SETTINGS_CONTENT_PAD_TOP: f32 = 22.0;
+pub const SETTINGS_CONTENT_PAD_TOP: f32 = 20.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
 pub const SETTINGS_CONTENT_PAD_RIGHT: f32 = 28.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
-pub const SETTINGS_CONTENT_PAD_BOTTOM: f32 = 30.0;
+pub const SETTINGS_CONTENT_PAD_BOTTOM: f32 = 28.0;
 /// See SETTINGS_CONTENT_PAD_TOP.
 pub const SETTINGS_CONTENT_PAD_LEFT: f32 = 28.0;
 /// Section heading size inside the content pane.
-pub const SETTINGS_TITLE_PX: f32 = 24.0;
+pub const SETTINGS_TITLE_PX: f32 = 20.0;
 /// Maximum settings dialog width.
 pub const SETTINGS_MAX_WIDTH: f32 = 1080.0;
 /// Maximum settings dialog height.
@@ -1715,20 +1715,24 @@ fn settings_page_heading(
         .w_full()
         .min_w_0()
         .flex()
-        .items_start()
+        .items_center()
         .gap(px(12.))
         .pr(px(if compact_nav { 0. } else { 24. }))
+        .pb(px(14.))
+        .border_b_1()
+        .border_color(tokens.border_subtle.opacity(0.65))
         .child(
             div()
                 .flex_none()
-                .mt(px(2.))
-                .size(tokens.ui_text(40.))
-                .rounded(px(8.))
+                .size(tokens.ui_text(34.))
+                .rounded(px(9.))
                 .bg(tokens.accent_tint)
+                .border_1()
+                .border_color(tokens.accent.opacity(0.18))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(tab_icon(tab, 20., tokens.accent)),
+                .child(tab_icon(tab, 17., tokens.accent)),
         )
         .child(
             div()
@@ -1736,21 +1740,31 @@ fn settings_page_heading(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_secondary)
-                        .child(t(locale, tab.group().text_key())),
-                )
-                .child(
-                    Label::new(title)
-                        .id("settings-section-title")
-                        .line_height(tokens.ui_text(29.))
-                        .text_size(tokens.ui_text(SETTINGS_TITLE_PX))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Label::new(title)
+                                .id("settings-section-title")
+                                .line_height(tokens.ui_text(24.))
+                                .text_size(tokens.ui_text(SETTINGS_TITLE_PX))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(999.))
+                                .bg(tokens.tile)
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child(t(locale, tab.group().text_key())),
+                        ),
                 )
                 .children(
                     (!onboarding)
@@ -1761,7 +1775,7 @@ fn settings_page_heading(
                                 .debug_selector(|| "settings-section-description".into())
                                 .min_w_0()
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                .line_height(tokens.ui_text(18.))
+                                .line_height(tokens.ui_text(17.))
                                 .text_color(tokens.text_secondary)
                                 .child(description)
                         }),
@@ -1782,10 +1796,10 @@ pub(super) fn settings_section(tokens: &ThemeTokens) -> gpui_kit::Div {
         } else {
             FORM_CARD_PADDING
         }))
-        .py(px(12.))
-        .rounded(px(8.))
+        .py(px(10.))
+        .rounded(px(10.))
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.border_subtle.opacity(0.75))
         .bg(tokens.surface)
 }
 
@@ -1859,14 +1873,15 @@ fn render_settings_rail(
         .id("settings-nav-scroll")
         .flex()
         .flex_col()
+        .gap(px(1.))
         .track_scroll(&inputs.rail_scroll)
         .w_full()
         .flex_1()
         .min_h(px(0.0))
         .overflow_y_scroll()
-        .pt(px(11.))
-        .px(px(10.))
-        .pb(px(24.));
+        .pt(px(6.))
+        .px(px(8.))
+        .pb(px(14.));
     if matched_tabs.is_empty() {
         nav = nav.child(
             div()
@@ -1892,15 +1907,15 @@ fn render_settings_rail(
         nav = nav.child(
             div()
                 .flex_none()
-                .pt(px(if index == 0 { 0. } else { 14. }))
+                .pt(px(if index == 0 { 2. } else { 10. }))
                 .child(
                     Label::new(t(locale, group.text_key()))
                         .id(SharedString::from(format!("settings-grp-{group:?}")))
-                        .px(px(10.0))
-                        .pb(px(6.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .text_color(tokens.text_muted),
+                        .px(px(9.0))
+                        .pb(px(3.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_muted.opacity(0.85)),
                 ),
         );
         index += 1;
@@ -1934,7 +1949,7 @@ fn render_settings_rail(
                 .h(px(SETTINGS_ROW_HEIGHT))
                 .tooltip(tab_label(locale, tab))
                 .w_full()
-                .px(px(10.))
+                .px(px(8.))
                 .bg(bg)
                 .child(super::nav_motion::RowMark {
                     key: format!("settings-mark-{tab:?}").into(),
@@ -1952,18 +1967,18 @@ fn render_settings_rail(
                         .w_full()
                         .flex()
                         .items_center()
-                        .pl(px(6.))
-                        .gap(px(8.))
+                        .pl(px(7.))
+                        .gap(px(7.))
                         .child(
                             div()
                                 .flex_none()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .size(px(22.))
+                                .size(px(18.))
                                 .child(tab_icon(
                                     tab,
-                                    15.,
+                                    14.,
                                     if selected { tokens.accent } else { fg },
                                 )),
                         )
@@ -1977,7 +1992,7 @@ fn render_settings_rail(
                                 .text_ellipsis()
                                 .text_size(tokens.ui_text(TEXT_UI_PX))
                                 .text_color(fg)
-                                .when(selected, |label| label.font_weight(FontWeight::SEMIBOLD)),
+                                .when(selected, |label| label.font_weight(FontWeight::MEDIUM)),
                         ),
                 );
             nav = nav.child(super::nav_motion::HoverFill {
@@ -2017,10 +2032,10 @@ fn render_settings_rail(
         .child(
             gpui_kit::base::Scrollbar::vertical(&inputs.rail_scroll)
                 .id("settings-navigation-scrollbar")
-                .mode(gpui_kit::base::ScrollbarMode::Always)
+                .mode(gpui_kit::base::ScrollbarMode::Scrolling)
                 .styles(|s| {
-                    s.thumb(|el| el.bg(tokens.text_muted.opacity(0.42)))
-                        .thumb_hover(|el| el.bg(tokens.text_secondary.opacity(0.75)))
+                    s.thumb(|el| el.bg(tokens.text_muted.opacity(0.36)))
+                        .thumb_hover(|el| el.bg(tokens.text_secondary.opacity(0.72)))
                         .thumb_active(|el| el.bg(tokens.accent))
                 }),
         )
@@ -2479,16 +2494,16 @@ pub fn render(
                     .border_color(tokens.border_subtle)
                     .child(
                         div()
-                            .px(px(16.))
-                            .pt(px(16.))
-                            .pb(px(10.))
-                            .text_size(tokens.ui_text(17.))
+                            .px(px(14.))
+                            .pt(px(14.))
+                            .pb(px(8.))
+                            .text_size(tokens.ui_text(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(tokens.text_primary)
                             .child(t(locale, TextKey::Settings)),
                     )
                     .child(
-                        div().px(px(12.)).pb(px(6.)).child(
+                        div().px(px(10.)).pb(px(4.)).child(
                             search_field("settings-rail-search", &inputs.settings_search, tokens)
                                 .w_full(),
                         ),
@@ -5544,7 +5559,7 @@ fn render_mcp_tab(
 
     if matched_count == 0 {
         server_list = server_list.child(catalog_empty(
-            Icons::layers(16., tokens.text_muted),
+            Icons::layers(18., tokens.text_muted),
             t(
                 locale,
                 if settings.mcp_servers.is_empty() {
@@ -5553,17 +5568,7 @@ fn render_mcp_tab(
                     TextKey::NoMatchingResults
                 },
             ),
-            (settings.mcp_servers.is_empty() && !editor_open).then(|| {
-                catalog_form_button(
-                    "mcp-toggle-editor-empty",
-                    TextKey::AddMcpServer,
-                    false,
-                    locale,
-                    actions,
-                    tokens,
-                )
-                .into_any_element()
-            }),
+            None,
             tokens,
         ));
     } else {
@@ -5598,12 +5603,13 @@ fn render_mcp_tab(
     let import_bar = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .flex_wrap()
+                .items_center()
                 .gap(px(8.))
                 .child(
                     super::controls::form_action(Button::new("mcp-pick-import"), tokens)
@@ -5630,6 +5636,21 @@ fn render_mcp_tab(
                             "掃描本機設定",
                         ))
                         .on_click(move |_, w, c| call(&import_actions.import_external_mcp, w, c)),
+                )
+                .child(
+                    super::controls::form_action(Button::new("mcp-toggle-raw-json"), tokens)
+                        .debug_selector(|| "mcp-toggle-raw-json".into())
+                        .ghost()
+                        .small()
+                        .icon(if raw_json_open {
+                            Icons::chevron_down(12.0, tokens.text_muted)
+                        } else {
+                            Icons::chevron_right(12.0, tokens.text_muted)
+                        })
+                        .label(t(locale, TextKey::McpRawJsonToggle))
+                        .on_click(move |_, window, cx| {
+                            call(&raw_toggle_actions.toggle_mcp_raw_json, window, cx)
+                        }),
                 ),
         )
         .children(import_feedback.map(|msg| {
@@ -5678,39 +5699,51 @@ fn render_mcp_tab(
                 )
         }));
     let new_session_actions = actions.clone();
-    let scope = div().w_full().min_w(px(0.)).flex().flex_col().items_start().gap(px(8.))
-        .child(div().debug_selector(||"mcp-scope-help".into()).w_full().min_w(px(0.))
-            .whitespace_normal().line_height(tokens.ui_text(18.)).text_size(tokens.ui_text(TEXT_SMALL_PX))
-            .text_color(tokens.text_secondary).child(model_copy(locale,
-            "Disabling or removing blocks calls in open sessions. Newly enabled or edited tools are available in a new session.",
-            "停用或删除后，现有会话也不能再调用该服务。新启用、编辑后的工具在新会话中可用。",
-            "停用或刪除後，現有會話也不能再呼叫該服務。新啟用、編輯後的工具在新會話中可用。"
-        )))
-        .child(super::controls::form_action(Button::new("mcp-new-session"), tokens).debug_selector(||"mcp-new-session".into()).small().outline()
-            .label(model_copy(locale,"Start new session","新建会话","新增會話"))
-            .on_click(move|_,w,c|call(&new_session_actions.new_mcp_session,w,c)));
-    let mut raw_section = div()
-        .child(scope)
+    let scope = div()
+        .w_full()
+        .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .w_full()
-        .child(import_bar)
+        .items_start()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.inset_control_surface())
+        .border_1()
+        .border_color(tokens.border_subtle)
         .child(
-            Button::new("mcp-toggle-raw-json")
-                .debug_selector(|| "mcp-toggle-raw-json".into())
-                .ghost()
+            div()
+                .debug_selector(|| "mcp-scope-help".into())
+                .w_full()
+                .min_w(px(0.))
+                .whitespace_normal()
+                .line_height(tokens.ui_text(18.))
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .text_color(tokens.text_secondary)
+                .child(model_copy(
+                    locale,
+                    "Disabling or removing blocks calls in open sessions. Newly enabled or edited tools are available in a new session.",
+                    "停用或删除后，现有会话也不能再调用该服务。新启用、编辑后的工具在新会话中可用。",
+                    "停用或刪除後，現有會話也不能再呼叫該服務。新啟用、編輯後的工具在新會話中可用。",
+                )),
+        )
+        .child(
+            super::controls::form_action(Button::new("mcp-new-session"), tokens)
+                .debug_selector(|| "mcp-new-session".into())
+                .flex_none()
                 .small()
-                .icon(if raw_json_open {
-                    Icons::chevron_down(12.0, tokens.text_muted)
-                } else {
-                    Icons::chevron_right(12.0, tokens.text_muted)
-                })
-                .label(t(locale, TextKey::McpRawJsonToggle))
-                .on_click(move |_, window, cx| {
-                    call(&raw_toggle_actions.toggle_mcp_raw_json, window, cx)
-                }),
+                .outline()
+                .label(model_copy(locale, "Start new session", "新建会话", "新增會話"))
+                .on_click(move |_, w, c| call(&new_session_actions.new_mcp_session, w, c)),
         );
+    let mut raw_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .child(scope)
+        .child(import_bar);
     if raw_json_open {
         raw_section = raw_section.child(
             actions
@@ -7590,7 +7623,8 @@ fn interface_row(
 
 fn type_scale_preset_label(locale: Locale, index: usize) -> &'static str {
     match locale {
-        Locale::ZhCn | Locale::ZhTw => ["中杯", "大杯", "超大杯", "超超大杯"][index],
+        Locale::ZhCn => ["紧凑", "标准", "舒适", "特大"][index],
+        Locale::ZhTw => ["緊湊", "標準", "舒適", "特大"][index],
         _ => [
             t(locale, TextKey::FontCompact),
             t(locale, TextKey::FontDefault),
@@ -8068,17 +8102,17 @@ fn render_appearance_tab(
                         .child(div().size(px(4.)).rounded_full().bg(rgb(palette.accent))),
                 ),
         );
+    // Symmetrical rows: 18 themes pack cleanly into 9x2, 6x3, 3x6, 2x9, or 1x18.
     let tile_width = 34. * tokens.ui_font_scale.max(1.);
     let outer = if tokens.column_width < 400. {
         12.
     } else {
         FORM_CARD_PADDING
     };
-    // Balanced complete rows: a wide dialog must not strand one theme alone.
     let usable_width = (tokens.column_width - 2. * outer - 16.).max(0.);
     let columns = [9, 6, 3, 2, 1]
         .into_iter()
-        .find(|&n| tile_width * n as f32 + 4. * (n - 1) as f32 <= usable_width)
+        .find(|&n| tile_width * n as f32 + 6. * (n - 1) as f32 <= usable_width)
         .unwrap_or(1);
     let mut theme_swatches = div()
         .debug_selector(|| "settings-palette-tray".into())
@@ -8086,8 +8120,8 @@ fn render_appearance_tab(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(4.));
-    let palette_row = || div().w_full().min_w_0().flex().gap(px(4.));
+        .gap(px(6.));
+    let palette_row = || div().w_full().min_w_0().flex().gap(px(6.));
     let mut row = palette_row();
     for (idx, mode) in UiThemeMode::ALL.into_iter().enumerate() {
         let chosen = mode == theme_mode;
@@ -8106,17 +8140,16 @@ fn render_appearance_tab(
                 .selected(chosen)
                 .accessibility_label(caption)
                 .debug_selector(move || format!("settings-theme-choice-{idx}"))
-                // Palette tiles show the canvas, rail and accent rather than repeating
-                // eighteen text labels. The native picker and tooltip expose the full name.
                 .tooltip(caption)
-                .size(px(34. * tokens.ui_font_scale.max(1.)))
-                .p(px(3.))
-                .rounded(px(7.))
+                .w(px(34. * tokens.ui_font_scale.max(1.)))
+                .h(px(32. * tokens.ui_font_scale.max(1.)))
+                .p(px(2.5))
+                .rounded(px(8.))
                 .border_1()
                 .border_color(if chosen {
                     tokens.accent
                 } else {
-                    tokens.border_subtle
+                    tokens.border_subtle.opacity(0.85)
                 })
                 .bg(if chosen {
                     tokens.accent_tint
@@ -8127,13 +8160,14 @@ fn render_appearance_tab(
                     div()
                         .flex()
                         .flex_none()
-                        .size(px(24. * tokens.ui_font_scale.max(1.)))
-                        .rounded(px(4.))
+                        .w(px(26. * tokens.ui_font_scale.max(1.)))
+                        .h(px(24. * tokens.ui_font_scale.max(1.)))
+                        .rounded(px(5.))
                         .overflow_hidden()
                         .bg(rgb(ink.canvas))
                         .border_1()
                         .border_color(rgb(ink.border))
-                        .child(div().w(px(6.)).h_full().bg(rgb(ink.sidebar)))
+                        .child(div().w(px(8.)).h_full().bg(rgb(ink.sidebar)))
                         .child(
                             div()
                                 .flex_1()
@@ -8143,14 +8177,14 @@ fn render_appearance_tab(
                                 .justify_center()
                                 .child(
                                     div()
-                                        .size(px(12.))
+                                        .size(px(11.))
                                         .rounded_full()
                                         .bg(rgb(ink.accent))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .when(chosen, |dot| {
-                                            dot.child(Icons::check(9., rgb(ink.accent_fg).into()))
+                                            dot.child(Icons::check(8., rgb(ink.accent_fg).into()))
                                         }),
                                 ),
                         ),
@@ -9427,61 +9461,151 @@ fn render_notifications(
         )
 }
 
-/// Small, non-interactive excerpt. Release HTML, raw URLs and CI boilerplate do not
-/// belong in Settings; the adjacent release link preserves the full original.
-fn release_note_excerpt(body: &str) -> Vec<String> {
-    let mut notes = Vec::new();
-    for line in body.lines().take(80) {
-        let line = line
-            .trim()
-            .trim_start_matches(['#', ' ', '-', '*', '>'])
-            .trim();
-        let normalized = line.trim_matches('*').to_ascii_lowercase();
-        if line.is_empty()
-            || line.starts_with('<')
-            || line.starts_with("```")
-            || normalized.starts_with("build artifacts from ")
-            || normalized.starts_with("full changelog")
-            || normalized.starts_with("macos arm64 packages are built separately")
-        {
-            continue;
-        }
-        let mut plain = String::new();
-        let mut rest = line;
-        while let Some(start) = rest.find('[') {
-            let Some((caption, dest)) = rest[start + 1..].split_once("](") else {
-                break;
-            };
-            let Some((_, after)) = dest.split_once(')') else {
-                break;
-            };
-            plain.push_str(&rest[..start]);
-            plain.push_str(caption);
-            rest = after;
-        }
-        plain.push_str(rest);
-        let plain = plain
-            .split_whitespace()
-            .filter(|w| !w.contains("://"))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace("**", "")
-            .replace('`', "");
-        let plain = plain.trim().trim_end_matches(':').trim();
-        if plain.is_empty() {
-            continue;
-        }
-        let mut chars = plain.chars();
-        let mut short: String = chars.by_ref().take(120).collect();
-        if chars.next().is_some() {
-            short.push('…');
-        }
-        notes.push(short);
-        if notes.len() == 3 {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReleaseNoteLine {
+    Heading(String),
+    Item(String),
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn clean_release_note_line(raw: &str) -> Option<String> {
+    let line = raw.trim().trim_start_matches(['-', '*', '>']).trim();
+    let normalized = line.trim_matches('*').to_ascii_lowercase();
+    if line.is_empty()
+        || line.starts_with('<')
+        || normalized.starts_with("build artifacts from ")
+        || normalized.starts_with("full changelog")
+        || normalized.starts_with("macos arm64 packages are built separately")
+        || normalized.starts_with("unavailable windows/linux targets:")
+    {
+        return None;
+    }
+    let mut plain = String::new();
+    let mut rest = line;
+    while let Some(start) = rest.find('[') {
+        let Some((caption, dest)) = rest[start + 1..].split_once("](") else {
             break;
+        };
+        let Some((_, after)) = dest.split_once(')') else {
+            break;
+        };
+        plain.push_str(&rest[..start]);
+        plain.push_str(caption);
+        rest = after;
+    }
+    plain.push_str(rest);
+    let plain = plain
+        .split_whitespace()
+        .filter(|w| !w.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("**", "")
+        .replace('`', "");
+    let plain = plain.trim().trim_end_matches(':').trim();
+    (!plain.is_empty()).then(|| plain.to_string())
+}
+
+/// Parses full, untruncated release notes from the release body and selects the section(s)
+/// matching `locale` (falling back to the available language when only one is published).
+/// CI boilerplate and the trailing `## Build and downloads` section are omitted.
+fn release_notes_for_locale(body: &str, locale: Locale) -> Vec<ReleaseNoteLine> {
+    struct Section {
+        heading: Option<String>,
+        items: Vec<String>,
+        is_zh: bool,
+    }
+
+    let mut sections: Vec<Section> = Vec::new();
+    let mut current: Option<Section> = None;
+    let mut in_fence = false;
+
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim();
+            let lower = heading.to_ascii_lowercase();
+            if lower.starts_with("build and downloads")
+                || lower.starts_with("what's changed")
+                    && sections.iter().any(|s| !s.items.is_empty())
+                || lower.starts_with("full changelog")
+            {
+                break;
+            }
+            if let Some(sec) = current.take()
+                && !sec.items.is_empty()
+            {
+                sections.push(sec);
+            }
+            let cleaned = clean_release_note_line(heading);
+            current = Some(Section {
+                is_zh: cleaned.as_deref().is_some_and(contains_cjk),
+                heading: cleaned,
+                items: Vec::new(),
+            });
+            continue;
+        }
+        let Some(item) = clean_release_note_line(trimmed) else {
+            continue;
+        };
+        let sec = current.get_or_insert_with(|| Section {
+            heading: None,
+            items: Vec::new(),
+            is_zh: false,
+        });
+        sec.items.push(item);
+    }
+    if let Some(sec) = current.take()
+        && !sec.items.is_empty()
+    {
+        sections.push(sec);
+    }
+
+    // Classify unheaded sections (or English-headed sections containing Chinese items) by content.
+    for sec in &mut sections {
+        if !sec.is_zh {
+            let cjk_count = sec
+                .items
+                .iter()
+                .flat_map(|s| s.chars())
+                .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+                .count();
+            let latin_count = sec
+                .items
+                .iter()
+                .flat_map(|s| s.chars())
+                .filter(|c| c.is_ascii_alphabetic())
+                .count();
+            if cjk_count > 0 && cjk_count * 2 >= latin_count {
+                sec.is_zh = true;
+            }
         }
     }
-    notes
+
+    let prefer_zh = matches!(locale, Locale::ZhCn | Locale::ZhTw);
+    let has_preferred = sections.iter().any(|s| s.is_zh == prefer_zh);
+    let mut out = Vec::new();
+    for sec in sections {
+        if has_preferred && sec.is_zh != prefer_zh {
+            continue;
+        }
+        if let Some(heading) = sec.heading {
+            out.push(ReleaseNoteLine::Heading(heading));
+        }
+        for item in sec.items {
+            out.push(ReleaseNoteLine::Item(item));
+        }
+    }
+    out
 }
 
 struct UpdateView<'a> {
@@ -9741,7 +9865,7 @@ fn render_info(
         let url = release.html_url.clone();
         let open = actions.open_release_url.clone();
         let notes = if release.verified_metadata && release.has_update {
-            release_note_excerpt(&release.body)
+            release_notes_for_locale(&release.body, locale)
         } else {
             Vec::new()
         };
@@ -9751,15 +9875,36 @@ fn render_info(
                     .flex()
                     .flex_col()
                     .min_w(px(0.))
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .pt(px(8.))
                     .border_t_1()
                     .border_color(tokens.border_subtle)
-                    .children(notes.into_iter().map(|line| {
-                        div()
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                            .child(line)
+                    .children(notes.into_iter().map(|entry| {
+                        match entry {
+                            ReleaseNoteLine::Heading(heading) => div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .pt(px(2.))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_primary)
+                                .whitespace_normal()
+                                .child(heading),
+                            ReleaseNoteLine::Item(line) => div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(6.))
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .line_height(tokens.ui_text(18.))
+                                .text_color(tokens.text_secondary)
+                                .child(div().flex_none().text_color(tokens.text_muted).child("•"))
+                                .child(
+                                    div().flex_1().min_w(px(0.)).whitespace_normal().child(line),
+                                ),
+                        }
                     }))
                     .children((!url.is_empty()).then(|| {
                         div().flex().child(
@@ -9788,21 +9933,55 @@ mod update_info_tests {
     #[test]
     fn release_preview_hides_workflow_plumbing_and_keeps_actual_notes() {
         let body = "Build artifacts from https://github.com/x/actions/runs/1.\n\nmacOS ARM64 packages are built separately and added here when available.\n**Full Changelog**: https://github.com/x/compare/v1...v2";
-        assert!(release_note_excerpt(body).is_empty());
-        let body =
-            "# 修复\n- **改进** [下载](https://example.org/docs) 的重试\n- `Quench` 自恢复\n- 更多";
+        assert!(release_notes_for_locale(body, Locale::ZhCn).is_empty());
+        let body = "# 修复\n- **改进** [下载](https://example.org/docs) 的重试\n- `Quench` 自恢复\n- 更多\n\n## Build and downloads\nBuild artifacts from https://github.com/x/actions/runs/2.";
         assert_eq!(
-            release_note_excerpt(body),
-            ["修复", "改进 下载 的重试", "Quench 自恢复"]
+            release_notes_for_locale(body, Locale::ZhCn),
+            [
+                ReleaseNoteLine::Heading("修复".into()),
+                ReleaseNoteLine::Item("改进 下载 的重试".into()),
+                ReleaseNoteLine::Item("Quench 自恢复".into()),
+                ReleaseNoteLine::Item("更多".into()),
+            ]
         );
     }
+
     #[test]
-    fn excerpt_caps_lines_and_unicode_without_breaking_characters() {
-        let body = format!("{}\n两行\n三行\n四行", "新".repeat(130));
-        let rows = release_note_excerpt(&body);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].chars().count(), 121);
-        assert!(rows[0].ends_with('…'));
+    fn release_notes_select_matching_language_without_truncating() {
+        let long_zh = "详".repeat(220);
+        let body = format!(
+            "### Added\n- English addition one\n- English addition two\n\n### 中文摘要\n- {long_zh}\n- 第二项\n- 第三项\n- 第四项\n\n## Build and downloads\nBuild artifacts from https://github.com/x/actions/runs/3."
+        );
+        let zh = release_notes_for_locale(&body, Locale::ZhCn);
+        assert_eq!(
+            zh,
+            [
+                ReleaseNoteLine::Heading("中文摘要".into()),
+                ReleaseNoteLine::Item(long_zh.clone()),
+                ReleaseNoteLine::Item("第二项".into()),
+                ReleaseNoteLine::Item("第三项".into()),
+                ReleaseNoteLine::Item("第四项".into()),
+            ]
+        );
+        assert_eq!(release_notes_for_locale(&body, Locale::ZhTw), zh);
+        let en = release_notes_for_locale(&body, Locale::En);
+        assert_eq!(
+            en,
+            [
+                ReleaseNoteLine::Heading("Added".into()),
+                ReleaseNoteLine::Item("English addition one".into()),
+                ReleaseNoteLine::Item("English addition two".into()),
+            ]
+        );
+        // Single-language fallback: never leave the user with blank release notes.
+        let en_only = "### Fixed\n- Only English fix";
+        assert_eq!(
+            release_notes_for_locale(en_only, Locale::ZhCn),
+            [
+                ReleaseNoteLine::Heading("Fixed".into()),
+                ReleaseNoteLine::Item("Only English fix".into()),
+            ]
+        );
     }
 }
 
@@ -10127,10 +10306,10 @@ mod tests {
 
     #[test]
     fn modal_geometry_caps_the_surface_and_reduces_margins_at_the_compact_breakpoint() {
-        assert_eq!(dialog_size(1160., 780.), (1080., 732., 216.));
-        assert_eq!(dialog_size(798., 635.), (750., 587., 216.));
-        assert_eq!(dialog_size(1500., 1000.), (1080., 760., 216.));
-        assert_eq!(dialog_size(898., 658.), (850., 610., 216.));
+        assert_eq!(dialog_size(1160., 780.), (1080., 732., SETTINGS_NAV_WIDTH));
+        assert_eq!(dialog_size(798., 635.), (750., 587., SETTINGS_NAV_WIDTH));
+        assert_eq!(dialog_size(1500., 1000.), (1080., 760., SETTINGS_NAV_WIDTH));
+        assert_eq!(dialog_size(898., 658.), (850., 610., SETTINGS_NAV_WIDTH));
         assert_eq!(dialog_size(700., 600.), (676., 552., 176.));
     }
 

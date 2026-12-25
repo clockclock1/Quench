@@ -768,17 +768,9 @@ fn default_permission_row(
     let choices = policies
         .map(|p| (p, SharedString::from(permission_mode_label(locale, p))))
         .to_vec();
-    let mut help = scope.to_owned();
-    for policy in [PermissionMode::AcceptEdits, PermissionMode::Auto] {
-        help.push_str(&format!(
-            "\n{}: {}",
-            permission_mode_label(locale, policy),
-            t(locale, permission_description(policy))
-        ));
-    }
     let row = super::settings::settings_row(
         caption,
-        Some(SharedString::from(help)),
+        Some(SharedString::from(scope)),
         behavior_menu(
             "studio-ai-default-permission",
             caption,
@@ -794,7 +786,7 @@ fn default_permission_row(
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .gap(px(4.))
+        .gap(px(6.))
         .child(row);
     if current != PermissionMode::Ask {
         section = section.child(
@@ -802,13 +794,25 @@ fn default_permission_row(
                 .debug_selector(move || format!("new-session-permission-caution-{current:?}"))
                 .flex()
                 .items_start()
-                .gap(px(6.))
+                .gap(px(8.))
                 .px(px(12.))
-                .child(Icons::alert(13., tokens.status_approval))
+                .py(px(9.))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.status_approval.opacity(0.08))
+                .border_1()
+                .border_color(tokens.status_approval.opacity(0.22))
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(2.))
+                        .child(Icons::alert(13., tokens.status_approval)),
+                )
                 .child(
                     div()
                         .min_w(px(0.))
+                        .flex_1()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .line_height(tokens.ui_text(18.))
                         .text_color(tokens.text_secondary)
                         .child(t(locale, permission_description(current))),
                 ),
@@ -912,44 +916,42 @@ pub fn render_ai_tab(
     let draft = inputs.model_idle_timeout.clone();
     let save = actions.set_model_idle_timeout.clone();
     let disable = save.clone();
-    let timeout_row = div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(field("model-idle-timeout", timeout_label, &draft, tokens))
-        .child(
-            Label::new(timeout_help)
-                .text_color(tokens.text_secondary)
-                .text_size(tokens.ui_text(TEXT_SMALL_PX)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    super::controls::form_action(Button::new("model-idle-timeout-save"), tokens)
-                        .small()
-                        .outline()
-                        .label(t(locale, TextKey::SaveAndApply))
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &save {
-                                cb(draft.read(cx).value().to_string(), window, cx);
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("model-idle-timeout-unlimited")
-                        .small()
-                        .outline()
-                        .label(unlimited)
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &disable {
-                                cb("0".to_string(), window, cx);
-                            }
-                        }),
-                ),
-        );
+    let timeout_row = settings_row(
+        timeout_label,
+        Some(SharedString::from(timeout_help)),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(96.)).child(field_chrome(
+                gpui_kit::component::input::Input::new(&draft).small(),
+                tokens,
+            )))
+            .child(
+                super::controls::form_action(Button::new("model-idle-timeout-save"), tokens)
+                    .small()
+                    .primary()
+                    .label(t(locale, TextKey::SaveAndApply))
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &save {
+                            cb(draft.read(cx).value().to_string(), window, cx);
+                        }
+                    }),
+            )
+            .child(
+                super::controls::form_action(Button::new("model-idle-timeout-unlimited"), tokens)
+                    .small()
+                    .outline()
+                    .label(unlimited)
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &disable {
+                            cb("0".to_string(), window, cx);
+                        }
+                    }),
+            ),
+        tokens,
+    );
     let defaults_card = settings_section(tokens)
         .child(behavior_heading(
             "studio-ai-defaults-heading",

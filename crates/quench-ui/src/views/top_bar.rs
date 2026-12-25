@@ -306,20 +306,8 @@ pub fn render(
         .flex_none()
         .flex_row()
         .items_center()
-        .gap(px(7.0))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(22.0))
-                .rounded(px(6.0))
-                .bg(tokens.accent_tint)
-                .border_1()
-                .border_color(tokens.accent.opacity(0.24))
-                .child(Icons::brand(13.0, tokens.accent)),
-        )
+        .gap(px(8.0))
+        .child(Icons::brand_mark(20.0))
         .child(
             Label::new("Quench")
                 .font_weight(FontWeight::SEMIBOLD)

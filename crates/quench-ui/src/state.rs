@@ -848,6 +848,9 @@ pub struct AppState {
     pub todos_expanded: bool,
     /// Identity and one-shot completion fold for this session's displayed checklist.
     pub(crate) todo_turn_id: Option<TurnId>,
+    /// True after `TurnCompleted` eagerly resets `agent_state` to `Idle`, until the
+    /// matching `StateChanged { Idle }` arrives so its `updated_last` effect is preserved.
+    awaiting_idle_settle: bool,
     pub(crate) todo_revision: u64,
     /// Explicit disclosure overrides automatic folding of this plan.
     todo_manual: Option<bool>,
@@ -912,6 +915,7 @@ impl AppState {
             todos: Vec::new(),
             todos_expanded: false,
             todo_turn_id: None,
+            awaiting_idle_settle: false,
             todo_revision: 0,
             todo_manual: None,
             selected_work_run: None,
@@ -972,11 +976,28 @@ impl AppState {
 
     /// Settle automatic details in this turn. Explicitly opened/closed sections
     /// and an active search reveal are never reset by a terminal event.
+    fn mark_turn_live(&mut self, turn_id: TurnId) {
+        if self
+            .turn_presentation
+            .get(&turn_id)
+            .is_some_and(|p| p.live_seen || p.outcome.is_some())
+        {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.turn_presentation)
+            .entry(turn_id)
+            .or_default()
+            .live_seen = true;
+    }
+
     fn collapse_finished_turn_disclosures(
         &mut self,
         turn_id: TurnId,
         auto_collapse_thinking: bool,
     ) {
+        if let Some(p) = std::sync::Arc::make_mut(&mut self.turn_presentation).get_mut(&turn_id) {
+            p.live_seen = false;
+        }
         // Overrides are deliberate user choices. Automatic settling may change
         // default presentation, never the user's pins or search location.
         let mut collapse_rows = Vec::new();
@@ -1201,9 +1222,24 @@ impl AppState {
         self.todo_min_turn = self.todo_min_turn.max(minimum);
     }
 
+    fn all_todos_settled(&self) -> bool {
+        !self.todos.is_empty()
+            && self.todos.iter().all(|i| {
+                matches!(
+                    i.status,
+                    quench_core::TodoStatus::Completed | quench_core::TodoStatus::Cancelled
+                )
+            })
+    }
+
     fn fold_todos_once(&mut self, turn_id: TurnId) {
         if self.todo_turn_id == Some(turn_id) && !self.todos.is_empty() && !self.todos_auto_folded {
-            if self.todo_manual.is_none() {
+            if self.all_todos_settled() {
+                // When every task is completed/cancelled, always collapse to minimum even if
+                // the user expanded the checklist while it was still running.
+                self.todos_expanded = false;
+                self.todo_manual = None;
+            } else if self.todo_manual.is_none() {
                 self.todos_expanded = false;
             }
             self.todos_auto_folded = true;
@@ -1245,15 +1281,7 @@ impl AppState {
         self.todo_turn_id = Some(turn_id);
         self.todos = items;
         self.todos_auto_folded = false;
-        if owner_terminal
-            || (!self.todos.is_empty()
-                && self.todos.iter().all(|i| {
-                    matches!(
-                        i.status,
-                        quench_core::TodoStatus::Completed | quench_core::TodoStatus::Cancelled
-                    )
-                }))
-        {
+        if owner_terminal || self.all_todos_settled() {
             self.fold_todos_once(turn_id);
         }
         ReduceEffect::REPAINT
@@ -2057,6 +2085,7 @@ impl AppState {
                     self.observe_request_context(turn_id, metrics.context);
                 }
                 self.live_turn_id = Some(turn_id);
+                self.mark_turn_live(turn_id);
                 self.session_metrics.observe_event(&event);
                 self.session_stats_cache.take();
                 ReduceEffect::REPAINT
@@ -2064,7 +2093,10 @@ impl AppState {
             AgentEvent::StateChanged { state } => {
                 let changed = self.agent_state != state;
                 let thinking = state == AgentState::Thinking;
-                let settled = changed && state == AgentState::Idle;
+                let settled = state == AgentState::Idle && (changed || self.awaiting_idle_settle);
+                if state == AgentState::Idle {
+                    self.awaiting_idle_settle = false;
+                }
                 self.agent_state = state;
                 if state == AgentState::Idle {
                     self.live_turn_id = None;
@@ -2091,6 +2123,7 @@ impl AppState {
             }
             AgentEvent::ReasoningDelta { turn_id, delta } => {
                 self.retry_status = None;
+                self.mark_turn_live(turn_id);
                 let can_append = matches!(
                     self.items.last(),
                     Some(TimelineItem::AssistantMessage { turn_id: id, streaming: true, .. })
@@ -2123,6 +2156,7 @@ impl AppState {
             }
             AgentEvent::TextDelta { turn_id, delta } => {
                 self.retry_status = None;
+                self.mark_turn_live(turn_id);
                 self.estimated_context_chars += delta.len();
                 let can_append = matches!(
                     self.items.last(),
@@ -2175,6 +2209,7 @@ impl AppState {
                 arguments,
             } => {
                 self.retry_status = None;
+                self.mark_turn_live(turn_id);
                 self.seal_streaming();
                 let summary = summarize_arguments(&tool_name, &arguments);
                 let arguments_pretty = pretty_arguments(&arguments);
@@ -2312,6 +2347,12 @@ impl AppState {
             } => {
                 self.fold_todos_once(turn_id);
                 self.retry_status = None;
+                self.live_turn_id = None;
+                self.agent_state = AgentState::Idle;
+                self.awaiting_idle_settle = true;
+                if let Some((model, budget)) = self.next_model_budget.take() {
+                    self.configure_next_model(model, budget);
+                }
                 let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
                 let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
                     .entry(turn_id)
@@ -2814,7 +2855,7 @@ pub const FILE_HIT_MIN_QUERY_CHARS: usize = 2;
 /// Files listed in the palette's file section; deeper matches are reachable by typing more.
 pub const FILE_HIT_LIMIT: usize = 8;
 
-const MAX_PREVIEW_TABS: usize = 12;
+pub(crate) const MAX_PREVIEW_TABS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreviewScope {
@@ -3396,6 +3437,9 @@ pub struct TurnPresentation {
     pub interrupted: Option<ModelStopCause>,
     pub outcome: Option<TurnOutcome>,
     pub elapsed_ms: Option<u128>,
+    /// True once this turn received live runtime events in this process (including
+    /// while the session was running in the background) and has not yet settled.
+    pub live_seen: bool,
 }
 
 /// Consecutive assistant and tool records with the same turn share one scroller row.
@@ -5417,6 +5461,7 @@ pub struct WorkbenchState {
     /// Per-session remembered right-hand Work Panel tab so switching sessions restores context.
     pub session_drawer_tabs: HashMap<SessionId, WorkDrawerTab>,
     session_open_tools: HashMap<SessionId, Vec<DockTab>>,
+    session_preview_tabs: HashMap<SessionId, (Vec<String>, Option<String>)>,
     /// Whether the quick radial action menu overlay is open.
     pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
@@ -5694,6 +5739,7 @@ impl WorkbenchState {
             drawer_tab_order: Vec::new(),
             session_drawer_tabs: HashMap::new(),
             session_open_tools: HashMap::new(),
+            session_preview_tabs: HashMap::new(),
             radial_menu_open: false,
             workspace_tree_files: Vec::new(),
             file_link_menu: None,
@@ -6279,6 +6325,26 @@ impl WorkbenchState {
         self.permission_menu_open = false;
         self.model_menu_open = false;
         self.context_inspector_open = false;
+    }
+
+    /// Returns `true` when any transient popover, dropdown, or context menu is open.
+    pub fn has_transient_overlay(&self) -> bool {
+        self.mode_menu_open
+            || self.permission_menu_open
+            || self.model_menu_open
+            || self.context_inspector_open
+            || self.session_menu.is_some()
+            || self.sidebar_project_menu.is_some()
+            || self.file_link_menu.is_some()
+    }
+
+    /// Closes every transient popover, dropdown, and context menu in one step.
+    pub fn close_transient_overlays(&mut self) {
+        self.close_all_composer_popovers();
+        self.close_session_menu();
+        self.sidebar_project_menu = None;
+        self.project_feedback = None;
+        self.file_link_menu = None;
     }
 
     /// Updates the reading text scale used in the conversation timeline.
@@ -7242,8 +7308,9 @@ impl WorkbenchState {
     pub fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
-            self.close_all_composer_popovers();
-            self.search_open = false;
+            self.close_transient_overlays();
+            self.close_search();
+            self.close_shortcuts();
         } else {
             self.settings_search.clear();
             self.provider_editor_open = false;
@@ -7401,6 +7468,7 @@ impl WorkbenchState {
         // Do not carry another conversation's temporary preview into its restored split.
         self.drawer_maximized = false;
         let old_workspace = self.active_workspace_path();
+        self.remember_preview_tabs();
         self.switch_browser_workspace(id.as_ref());
         if let Some(old) = self
             .active_session_id
@@ -7417,6 +7485,7 @@ impl WorkbenchState {
             );
         }
         self.active_session_id = id;
+        self.clear_preview_buffer();
         if let Some(sid) = self.active_session_id.clone() {
             self.restore_session_drawer_tab(&sid);
         } else {
@@ -7430,7 +7499,6 @@ impl WorkbenchState {
         self.restore_session_execution_settings();
         self.lightbox_image = None;
         self.file_revision = self.file_revision.wrapping_add(1);
-        self.close_preview();
         self.workspace_tree_files.clear();
         self.workspace_git_status = None;
         self.file_manager_status = None;
@@ -7568,6 +7636,7 @@ impl WorkbenchState {
             self.drawer_open,
             self.drawer_width_ratio.or(self.settings.drawer_width_ratio),
         )
+        .with_previews(&self.preview_tabs, self.preview_path.as_deref())
     }
 
     /// Toggles the right Worktree & Files drawer.
@@ -7915,7 +7984,7 @@ impl WorkbenchState {
             .browser_archive
             .get(session_id)
             .map(|snap| (snap.drawer_open, snap.drawer_width_ratio));
-        if let Some(saved) = self
+        let has_saved_layout = if let Some(saved) = self
             .settings
             .session_drawer_layouts
             .get(session_id.as_str())
@@ -7924,6 +7993,7 @@ impl WorkbenchState {
             self.sidebar_collapsed = saved.sidebar_collapsed;
             self.drawer_open = saved.open;
             self.drawer_width_ratio = Some(saved.width_ratio.clamp(0.15, 0.85));
+            true
         } else {
             self.sidebar_collapsed = false;
             self.drawer_open = false;
@@ -7931,8 +8001,12 @@ impl WorkbenchState {
                 .settings
                 .drawer_width_ratio
                 .map(|r| r.clamp(0.15, 0.85));
-        }
-        if let Some((open, ratio)) = archived_layout {
+            false
+        };
+        // Only fall back to the browser archive when `settings.session_drawer_layouts`
+        // has no authoritative entry for this session, so a fresh toggle or resize drag
+        // is never overwritten by an older archive snapshot.
+        if !has_saved_layout && let Some((open, ratio)) = archived_layout {
             if let Some(open) = open {
                 self.drawer_open = open;
             }
@@ -7951,10 +8025,74 @@ impl WorkbenchState {
                 );
             }
         }
+        self.restore_preview_tabs_for(session_id);
         if !self.drawer_open {
             self.drawer_maximized = false;
         }
         self.sync_worktree_panel_flag();
+    }
+
+    fn clear_preview_buffer(&mut self) {
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.preview_highlight_line = None;
+        self.preview_path = None;
+        self.preview = None;
+        self.preview_scope = None;
+        self.preview_tabs.clear();
+        self.preview_capacity_reached = false;
+    }
+
+    fn remember_preview_tabs(&mut self) {
+        if let Some(id) = self
+            .active_session_id
+            .clone()
+            .filter(|sid| self.session_meta(sid).is_some())
+        {
+            if self.preview_tabs.is_empty() {
+                self.session_preview_tabs.remove(&id);
+            } else {
+                self.session_preview_tabs
+                    .insert(id, (self.preview_tabs.clone(), self.preview_path.clone()));
+            }
+        }
+    }
+
+    fn restore_preview_tabs_for(&mut self, session_id: &SessionId) {
+        let restored = self
+            .session_preview_tabs
+            .get(session_id)
+            .cloned()
+            .or_else(|| {
+                self.browser_archive
+                    .get(session_id)
+                    .map(|snap| (snap.preview_tabs.clone(), snap.active_preview.clone()))
+            });
+        let Some((tabs, active)) = restored else {
+            return;
+        };
+        let mut clean = Vec::new();
+        for path in tabs {
+            if clean.len() >= MAX_PREVIEW_TABS {
+                break;
+            }
+            if let Some(p) = crate::browser_workspace::sanitize_preview_path(&path)
+                && !clean.contains(&p)
+            {
+                clean.push(p);
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+        let chosen = active
+            .and_then(|p| crate::browser_workspace::sanitize_preview_path(&p))
+            .filter(|p| clean.contains(p))
+            .or_else(|| clean.last().cloned());
+        self.preview_tabs = clean;
+        self.preview_path = chosen;
+        self.preview = None;
+        self.preview_scope = Some(self.current_preview_scope());
+        self.preview_capacity_reached = false;
     }
 
     fn current_preview_scope(&self) -> PreviewScope {
@@ -7996,7 +8134,9 @@ impl WorkbenchState {
             self.preview_tabs.push(path.clone());
         }
         self.preview_capacity_reached = false;
-        Some(self.load_preview(path, scope))
+        let cmd = self.load_preview(path, scope);
+        self.remember_preview_tabs();
+        Some(cmd)
     }
 
     fn load_preview(&mut self, path: String, scope: PreviewScope) -> BridgeCommand {
@@ -8021,7 +8161,9 @@ impl WorkbenchState {
             return None;
         }
         self.preview_capacity_reached = false;
-        Some(self.load_preview(path.to_owned(), self.current_preview_scope()))
+        let cmd = self.load_preview(path.to_owned(), self.current_preview_scope());
+        self.remember_preview_tabs();
+        Some(cmd)
     }
 
     /// Close a tab; preserve the active file on unrelated closes and choose a neighbour otherwise.
@@ -8031,6 +8173,7 @@ impl WorkbenchState {
         self.preview_tabs.remove(index);
         self.preview_capacity_reached = false;
         if self.preview_path.as_deref() != Some(path) {
+            self.remember_preview_tabs();
             return None;
         }
         if self.preview_tabs.is_empty() {
@@ -8038,19 +8181,16 @@ impl WorkbenchState {
             None
         } else {
             let next = self.preview_tabs[index.min(self.preview_tabs.len() - 1)].clone();
-            Some(self.load_preview(next, self.current_preview_scope()))
+            let cmd = self.load_preview(next, self.current_preview_scope());
+            self.remember_preview_tabs();
+            Some(cmd)
         }
     }
 
     /// Drops the scoped preview and returns the Files tab to the file tree.
     pub fn close_preview(&mut self) {
-        self.preview_revision = self.preview_revision.wrapping_add(1);
-        self.preview_highlight_line = None;
-        self.preview_path = None;
-        self.preview = None;
-        self.preview_scope = None;
-        self.preview_tabs.clear();
-        self.preview_capacity_reached = false;
+        self.clear_preview_buffer();
+        self.remember_preview_tabs();
     }
 
     /// Toggles Markdown preview between rendered `TextView::markdown` and raw source lines.
@@ -8111,7 +8251,7 @@ impl WorkbenchState {
         self.search_open = !self.search_open;
         self.set_search_query(String::new());
         if self.search_open {
-            self.close_all_composer_popovers();
+            self.close_transient_overlays();
             self.settings_open = false;
             self.close_shortcuts();
         }
@@ -8150,8 +8290,7 @@ impl WorkbenchState {
         if self.shortcuts_open {
             self.settings_open = false;
             self.close_search();
-            self.close_context_inspector();
-            self.close_all_composer_popovers();
+            self.close_transient_overlays();
         }
     }
 
@@ -9074,6 +9213,7 @@ impl WorkbenchState {
                 self.queued_permission_holds.remove(&session_id);
                 self.session_drawer_tabs.remove(&session_id);
                 self.session_open_tools.remove(&session_id);
+                self.session_preview_tabs.remove(&session_id);
                 self.settings
                     .session_drawer_layouts
                     .remove(session_id.as_str());
@@ -10180,6 +10320,13 @@ impl WorkbenchState {
             .submit_user_message_with_images(text, images)?;
         self.keep_live_transcript(&session_id);
         self.refresh_title(&session_id, text);
+        let sent_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if let Some(meta) = self.sessions.iter_mut().find(|m| m.id == session_id) {
+            meta.last_user_message_at_ms = meta.last_user_message_at_ms.max(sent_ms);
+            meta.updated_at_ms = meta.updated_at_ms.max(sent_ms);
+        }
         // The store, not a global profile currently shown in another chat, is the
         // authoritative source even for a legacy transcript with only a model name.
         Some(BridgeCommand::SendAgentCommand {
@@ -16504,6 +16651,258 @@ mod conversation_presentation_tests {
             summary: None,
         });
         assert!(wb.review_show_snapshots);
+    }
+
+    #[test]
+    fn background_session_events_track_live_seen_and_settle_disclosures() {
+        let mut wb = WorkbenchState::new("/tmp/ws", "test-model");
+        wb.settings.auto_collapse_thinking = Some(true);
+        let fg = SessionMeta::new(SessionId::new("fg").unwrap(), "fg", "/tmp/ws", "test-model");
+        let bg = SessionMeta::new(SessionId::new("bg").unwrap(), "bg", "/tmp/ws", "test-model");
+        wb.apply_bridge_event(BridgeEvent::SessionsLoaded {
+            sessions: vec![fg.clone(), bg.clone()],
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: fg.clone(),
+            records: Vec::new(),
+        });
+        // Open bg in state map without making it active.
+        wb.states
+            .insert(bg.id.clone(), AppState::new("/tmp/ws", "test-model"));
+        assert_eq!(wb.active_session_id.as_ref(), Some(&fg.id));
+
+        wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::ReasoningDelta {
+                turn_id: 3,
+                delta: "thinking silently".into(),
+            },
+        });
+        wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::ToolCallRequested {
+                turn_id: 3,
+                call_id: "c1".into(),
+                tool_name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            },
+        });
+        wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::ToolCallFinished {
+                turn_id: 3,
+                call_id: "c1".into(),
+                tool_name: "read_file".into(),
+                output: "fn main() {}".into(),
+                is_error: false,
+            },
+        });
+        let bg_live = wb.states.get(&bg.id).unwrap();
+        assert!(
+            bg_live
+                .turn_presentation
+                .get(&3)
+                .is_some_and(|p| p.live_seen),
+            "background turn must record live_seen even before switching"
+        );
+
+        // User briefly pins the reasoning block open, then switches away before turn finishes.
+        let reasoning_id = bg_live.items[0].id();
+        wb.states
+            .get_mut(&bg.id)
+            .unwrap()
+            .set_process_disclosure(ProcessDisclosure::Thinking(reasoning_id), true);
+
+        wb.apply_bridge_event(BridgeEvent::Agent {
+            session_id: bg.id.clone(),
+            event: AgentEvent::TurnCompleted {
+                turn_id: 3,
+                final_text: "done".into(),
+            },
+        });
+        let bg_done = wb.states.get(&bg.id).unwrap();
+        assert!(
+            bg_done
+                .turn_presentation
+                .get(&3)
+                .is_some_and(|p| !p.live_seen && p.outcome == Some(TurnOutcome::Completed)),
+            "completed background turn must clear live_seen"
+        );
+        assert!(
+            matches!(
+                bg_done.items[0],
+                TimelineItem::AssistantMessage {
+                    reasoning_expanded: true,
+                    ..
+                }
+            ),
+            "explicit manual pin must survive background completion"
+        );
+        assert!(
+            matches!(
+                bg_done.items[1],
+                TimelineItem::ToolCallCard {
+                    expanded: false,
+                    ..
+                }
+            ),
+            "unpinned tool card must settle collapsed on background completion"
+        );
+    }
+
+    #[test]
+    fn transient_and_modal_overlays_are_mutually_exclusive() {
+        let mut wb = WorkbenchState::new(PathBuf::from("/tmp/ws"), "m");
+        let sid = SessionId::from("s1");
+
+        // Dirty every transient overlay at once and verify has/close helpers.
+        wb.mode_menu_open = true;
+        wb.permission_menu_open = true;
+        wb.model_menu_open = true;
+        wb.context_inspector_open = true;
+        wb.session_menu = Some(sid.clone());
+        wb.sidebar_project_menu = Some("/tmp/ws".into());
+        wb.project_feedback = Some((false, "msg".into()));
+        wb.file_link_menu = Some(FileLinkContextMenu {
+            rel_path: "README.md".into(),
+            line: None,
+            position: (10.0, 20.0),
+        });
+        assert!(wb.has_transient_overlay());
+        wb.close_transient_overlays();
+        assert!(!wb.has_transient_overlay());
+        assert!(wb.project_feedback.is_none());
+
+        // Opening Search clears transient overlays, Settings, and Shortcuts.
+        wb.settings_open = true;
+        wb.shortcuts_open = true;
+        wb.session_menu = Some(sid.clone());
+        wb.sidebar_project_menu = Some("/tmp/ws".into());
+        wb.toggle_search();
+        assert!(wb.search_open);
+        assert!(!wb.settings_open);
+        assert!(!wb.shortcuts_open);
+        assert!(!wb.has_transient_overlay());
+
+        // Opening Settings clears transient overlays, Search, and Shortcuts.
+        wb.shortcuts_open = true;
+        wb.session_menu = Some(sid.clone());
+        wb.file_link_menu = Some(FileLinkContextMenu {
+            rel_path: "a.rs".into(),
+            line: Some(1),
+            position: (0.0, 0.0),
+        });
+        wb.toggle_settings();
+        assert!(wb.settings_open);
+        assert!(!wb.search_open);
+        assert!(!wb.shortcuts_open);
+        assert!(!wb.has_transient_overlay());
+
+        // Opening Shortcuts clears transient overlays, Settings, and Search.
+        wb.search_open = true;
+        wb.sidebar_project_menu = Some("/tmp/ws".into());
+        wb.toggle_shortcuts();
+        assert!(wb.shortcuts_open);
+        assert!(!wb.settings_open);
+        assert!(!wb.search_open);
+        assert!(!wb.has_transient_overlay());
+    }
+
+    #[test]
+    fn drawer_layout_in_settings_wins_over_stale_archive_and_preview_tabs_switch_per_session() {
+        let mut wb = WorkbenchState::new(PathBuf::from("/tmp/ws"), "m");
+        let a = SessionMeta::new(SessionId::from("sa"), "A", "/tmp/ws", "m");
+        let b = SessionMeta::new(SessionId::from("sb"), "B", "/tmp/ws", "m");
+        wb.sessions = vec![a.clone(), b.clone()];
+
+        // Open A with Files preview tabs and a saved drawer layout (open=true, ratio=0.45).
+        wb.select_session(&a.id);
+        wb.open_preview("src/a.rs");
+        wb.open_preview("src/lib.rs");
+        wb.select_preview_tab("src/a.rs");
+        wb.set_drawer_width_for_viewport(450., 1000.);
+        wb.record_active_session_drawer_layout(1000.);
+
+        // Simulate a stale browser_archive claiming A was closed at 0.30.
+        let mut stale = wb.browser_snapshot();
+        stale.drawer_open = Some(false);
+        stale.drawer_width_ratio = Some(0.30);
+        wb.browser_archive.set(&a.id, Some(stale));
+
+        // Switch to B and open a different preview file.
+        wb.select_session(&b.id);
+        assert!(wb.preview_tabs.is_empty());
+        wb.open_preview("src/b.rs");
+
+        // Switch back to A: authoritative settings layout (open=true, 0.45) wins over stale archive,
+        // and A's own preview tabs return intact.
+        wb.select_session(&a.id);
+        assert!(wb.drawer_open);
+        assert_eq!(wb.drawer_width_ratio, Some(0.45));
+        assert_eq!(wb.preview_tabs, vec!["src/a.rs", "src/lib.rs"]);
+        assert_eq!(wb.preview_path.as_deref(), Some("src/a.rs"));
+
+        // Switch back to B: B's preview tab is also intact.
+        wb.select_session(&b.id);
+        assert_eq!(wb.preview_tabs, vec!["src/b.rs"]);
+        assert_eq!(wb.preview_path.as_deref(), Some("src/b.rs"));
+    }
+
+    #[test]
+    fn completed_checklist_collapses_even_after_manual_expand_and_turn_completed_resets_idle() {
+        use quench_core::{TodoItem, TodoStatus as T};
+        let mut s = AppState::new("root", "model");
+        s.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        assert!(s.is_busy());
+        s.apply_event(AgentEvent::TodosUpdated {
+            turn_id: 1,
+            revision: 1,
+            items: vec![
+                TodoItem {
+                    content: "Step 1".into(),
+                    status: T::InProgress,
+                },
+                TodoItem {
+                    content: "Step 2".into(),
+                    status: T::Pending,
+                },
+            ],
+        });
+        // User manually expands while running.
+        s.toggle_checklist();
+        assert!(s.todos_expanded);
+        assert_eq!(s.todo_manual, Some(true));
+
+        // All tasks complete: checklist must auto-collapse to minimum even though manually expanded.
+        s.apply_event(AgentEvent::TodosUpdated {
+            turn_id: 1,
+            revision: 2,
+            items: vec![
+                TodoItem {
+                    content: "Step 1".into(),
+                    status: T::Completed,
+                },
+                TodoItem {
+                    content: "Step 2".into(),
+                    status: T::Completed,
+                },
+            ],
+        });
+        assert!(!s.todos_expanded);
+        assert_eq!(s.todo_manual, None);
+        assert!(s.todos_auto_folded());
+
+        // TurnCompleted alone (even without a following StateChanged::Idle) must return to Idle
+        // so the session can immediately accept the next task.
+        s.apply_event(AgentEvent::TurnCompleted {
+            turn_id: 1,
+            final_text: "done".into(),
+        });
+        assert!(!s.is_busy());
+        assert_eq!(s.agent_state, AgentState::Idle);
+        assert!(s.submit_user_message("next task").is_some());
     }
 }
 

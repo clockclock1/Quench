@@ -304,6 +304,10 @@ pub struct SessionMeta {
     pub created_at_ms: u64,
     /// Last activity in milliseconds since the Unix epoch.
     pub updated_at_ms: u64,
+    /// Timestamp (ms since Unix epoch) of the latest user-sent message or supplement.
+    /// Zero for brand-new empty sessions or legacy entries created before this field existed.
+    #[serde(default)]
+    pub last_user_message_at_ms: u64,
     /// Accumulated prompt tokens.
     pub prompt_tokens: u64,
     /// Accumulated completion tokens.
@@ -372,6 +376,7 @@ impl SessionMeta {
             execution_revision: 0,
             created_at_ms: timestamp,
             updated_at_ms: timestamp,
+            last_user_message_at_ms: 0,
             prompt_tokens: 0,
             archived: false,
             pinned: false,
@@ -410,6 +415,16 @@ impl SessionMeta {
         }
         self.execution = Some(choice);
         Ok(())
+    }
+
+    /// Timestamp used for sidebar ordering: latest user-sent message, falling back to
+    /// creation time for empty drafts or legacy sessions without a recorded send timestamp.
+    pub fn last_sent_at_ms(&self) -> u64 {
+        if self.last_user_message_at_ms > 0 {
+            self.last_user_message_at_ms
+        } else {
+            self.created_at_ms
+        }
     }
 
     /// Logical scope for a display snapshot; the store verifies physical scope before returning it.
@@ -1569,6 +1584,30 @@ impl SessionStore for FileSessionStore {
         let mut revoked = false;
         let mut physical = HashMap::new();
         for meta in &mut sessions {
+            if meta.last_user_message_at_ms == 0 && meta.updated_at_ms > meta.created_at_ms {
+                let path = self.records_path(&meta.id);
+                if let Ok(text) = fs::read_to_string(&path) {
+                    let mut latest = 0u64;
+                    for line in text.lines() {
+                        if !line.contains("\"user_message\"") && !line.contains("\"supplement\"") {
+                            continue;
+                        }
+                        if let Ok(record) = serde_json::from_str::<SessionRecord>(line)
+                            && matches!(
+                                record,
+                                SessionRecord::UserMessage { .. }
+                                    | SessionRecord::Supplement { .. }
+                            )
+                        {
+                            latest = latest.max(record.timestamp_ms());
+                        }
+                    }
+                    if latest > 0 {
+                        meta.last_user_message_at_ms = latest;
+                        revoked = true;
+                    }
+                }
+            }
             if meta.execution.is_some()
                 && !meta.scoped_execution().is_some_and(|e| {
                     physical
@@ -1712,9 +1751,17 @@ impl SessionStore for FileSessionStore {
                 meta.completion_tokens += u64::from(*completion_tokens);
             }
             if let SessionRecord::UserMessage { content, .. } = record {
+                if timestamp > meta.last_user_message_at_ms {
+                    meta.last_user_message_at_ms = timestamp;
+                }
                 if is_placeholder_title(&meta.title) {
                     meta.title = derive_title(content);
                 }
+            }
+            if matches!(record, SessionRecord::Supplement { .. })
+                && timestamp > meta.last_user_message_at_ms
+            {
+                meta.last_user_message_at_ms = timestamp;
             }
             self.write_index(&sessions)?;
         }
@@ -1775,6 +1822,7 @@ impl SessionStore for FileSessionStore {
             .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
+        let mut last_user_message_at_ms = 0u64;
         for record in records {
             if let SessionRecord::UsageUpdated {
                 prompt_tokens: p,
@@ -1785,9 +1833,16 @@ impl SessionStore for FileSessionStore {
                 prompt_tokens += u64::from(*p);
                 completion_tokens += u64::from(*c);
             }
+            if matches!(
+                record,
+                SessionRecord::UserMessage { .. } | SessionRecord::Supplement { .. }
+            ) {
+                last_user_message_at_ms = last_user_message_at_ms.max(record.timestamp_ms());
+            }
         }
         meta.prompt_tokens = prompt_tokens;
         meta.completion_tokens = completion_tokens;
+        meta.last_user_message_at_ms = last_user_message_at_ms;
         if !records
             .iter()
             .any(|record| matches!(record, SessionRecord::UserMessage { .. }))
@@ -2979,5 +3034,155 @@ mod tests {
         assert_eq!(clamp_chars("abcdef".to_string(), 3), "abc…");
         assert_eq!(clamp_chars("轮次轮次".to_string(), 2), "轮次…");
         assert_eq!(clamp_chars("abc".to_string(), 0), "");
+    }
+
+    #[test]
+    fn last_user_message_timestamp_tracks_sends_not_agent_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let id = SessionId::new("s-sort-1").unwrap();
+        let meta = SessionMeta::new(id.clone(), "New chat", dir.path(), "model");
+        store.save_meta(&meta).unwrap();
+        assert_eq!(
+            store
+                .load_meta(&id)
+                .unwrap()
+                .unwrap()
+                .last_user_message_at_ms,
+            0
+        );
+
+        store
+            .append_record(
+                &id,
+                &SessionRecord::UserMessage {
+                    timestamp_ms: 1000,
+                    turn_id: 1,
+                    content: "hello".into(),
+                    images: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .load_meta(&id)
+                .unwrap()
+                .unwrap()
+                .last_user_message_at_ms,
+            1000
+        );
+
+        // Agent completion and usage updates advance updated_at_ms but NOT last_user_message_at_ms.
+        store
+            .append_record(
+                &id,
+                &SessionRecord::AssistantMessage {
+                    timestamp_ms: 5000,
+                    turn_id: 1,
+                    content: "done".into(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                },
+            )
+            .unwrap();
+        store
+            .append_record(
+                &id,
+                &SessionRecord::UsageUpdated {
+                    timestamp_ms: 6000,
+                    turn_id: 1,
+                    prompt_tokens: 10,
+                    completion_tokens: 20,
+                },
+            )
+            .unwrap();
+        let after_run = store.load_meta(&id).unwrap().unwrap();
+        assert!(after_run.updated_at_ms >= 6000);
+        assert_eq!(after_run.last_user_message_at_ms, 1000);
+        assert_eq!(after_run.last_sent_at_ms(), 1000);
+
+        // A follow-up supplement counts as a user send.
+        store
+            .append_record(
+                &id,
+                &SessionRecord::Supplement {
+                    timestamp_ms: 7000,
+                    turn_id: 1,
+                    content: "one more thing".into(),
+                    images: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.load_meta(&id).unwrap().unwrap().last_sent_at_ms(),
+            7000
+        );
+    }
+
+    #[test]
+    fn list_sessions_backfills_legacy_last_user_message_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let id = SessionId::new("s-legacy-1").unwrap();
+        let mut meta = SessionMeta::new(id.clone(), "Legacy", dir.path(), "model");
+        meta.created_at_ms = 100;
+        meta.updated_at_ms = 9000;
+        meta.last_user_message_at_ms = 0;
+        store.save_meta(&meta).unwrap();
+        let path = store.records_path(&id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user_line = serde_json::to_string(&SessionRecord::UserMessage {
+            timestamp_ms: 2500,
+            turn_id: 1,
+            content: "legacy prompt".into(),
+            images: Vec::new(),
+        })
+        .unwrap();
+        let bot_line = serde_json::to_string(&SessionRecord::AssistantMessage {
+            timestamp_ms: 9000,
+            turn_id: 1,
+            content: "legacy reply".into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+        })
+        .unwrap();
+        std::fs::write(&path, format!("{user_line}\n{bot_line}\n")).unwrap();
+
+        let listed = store.list_sessions().unwrap();
+        let found = listed.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(found.last_user_message_at_ms, 2500);
+        assert_eq!(found.last_sent_at_ms(), 2500);
+    }
+
+    #[test]
+    fn last_user_message_timestamp_recomputes_on_replace_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let id = SessionId::new("s-rewind-1").unwrap();
+        store
+            .save_meta(&SessionMeta::new(id.clone(), "Rewind", dir.path(), "model"))
+            .unwrap();
+        let first = SessionRecord::UserMessage {
+            timestamp_ms: 1111,
+            turn_id: 1,
+            content: "first".into(),
+            images: Vec::new(),
+        };
+        let second = SessionRecord::UserMessage {
+            timestamp_ms: 9999,
+            turn_id: 2,
+            content: "second".into(),
+            images: Vec::new(),
+        };
+        store.append_record(&id, &first).unwrap();
+        store.append_record(&id, &second).unwrap();
+        assert_eq!(
+            store.load_meta(&id).unwrap().unwrap().last_sent_at_ms(),
+            9999
+        );
+
+        let rewound = store.replace_records(&id, &[first]).unwrap();
+        assert_eq!(rewound.last_user_message_at_ms, 1111);
+        assert_eq!(rewound.last_sent_at_ms(), 1111);
     }
 }

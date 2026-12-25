@@ -169,17 +169,7 @@ pub(super) fn about_hero(locale: Locale, tokens: &ThemeTokens) -> impl IntoEleme
         .border_1()
         .border_color(tokens.border_subtle)
         .bg(tokens.surface)
-        .child(
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .size(px(42.))
-                .rounded(px(12.))
-                .bg(tokens.accent_tint)
-                .child(crate::icons::Icons::brand(24., tokens.accent)),
-        )
+        .child(crate::icons::Icons::brand_mark(44.))
         .child(
             div()
                 .flex()

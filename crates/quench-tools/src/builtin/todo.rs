@@ -83,8 +83,10 @@ impl Tool for TodoTool {
             name: "todo".to_string(),
             description: "Maintain the current session's ordered checklist for substantial multi-step work. \
                           Each call submits the FULL list; [] intentionally clears it. Continue an existing \
-                          applicable plan rather than restarting it. Update at real milestones, including \
-                          the last completed step before your final response. Use blocked for a real obstacle, \
+                          applicable plan rather than restarting it. Set the active step to in_progress when \
+                          starting it, and call todo IMMEDIATELY after each individual step finishes to mark \
+                          it completed and advance the next step to in_progress—do NOT wait until the end \
+                          to mark multiple tasks completed at once. Use blocked for a real obstacle, \
                           cancelled only for intentionally dropped work; never infer success from turn end. \
                           At most one step is in_progress. Leave unrelated prior plans alone."
                 .to_string(),
