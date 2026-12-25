@@ -110,6 +110,7 @@ pub enum SystemProxySnapshot {
 
 /// Parses Windows `ProxyServer` registry strings (`127.0.0.1:7890`,
 /// `http://127.0.0.1:7890`, `http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892`).
+#[cfg(any(windows, test))]
 pub(crate) fn parse_windows_proxy_server(
     raw: &str,
 ) -> (Option<String>, Option<String>, Option<String>) {
