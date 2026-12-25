@@ -121,33 +121,82 @@ impl LlmError {
             return Some(format!("Provider idle for {seconds}s"));
         }
         if [
+            "malformed sse data frame",
+            "invalid responses event json",
+            "invalid gemini sse payload",
+            "invalid utf-8 in responses event",
+        ]
+        .iter()
+        .any(|x| lower.contains(x))
+        {
+            return Some("Malformed SSE stream frame".into());
+        }
+        if [
+            "stream ended without",
+            "chat stream ended without",
+            "anthropic stream ended without",
+        ]
+        .iter()
+        .any(|x| lower.contains(x))
+        {
+            return Some("Stream ended prematurely".into());
+        }
+        if [
             "unexpected eof",
             "premature eof",
+            "early eof",
             "stream interrupted",
             "stream was interrupted",
-            "stream ended without",
             "stream disconnected",
+            "connection refused",
             "connection reset",
             "connection closed",
             "connection aborted",
             "broken pipe",
+            "incomplete message",
             "timed out",
+            "timeout",
             "upstream timeout",
             "read timeout",
             "connect timeout",
+            "rate limit",
             "rate limited",
             "too many requests",
             "temporarily unavailable",
+            "temporarily",
             "server is overloaded",
+            "server is busy",
+            "overloaded",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+            "resource exhausted",
+            "deadline exceeded",
+            "try again",
+            "tls",
+            "handshake",
+            "dns",
+            "socket",
+            "proxy",
+            "channel closed",
             "服务过载",
+            "服务繁忙",
             "服务暂时不可用",
+            "请稍后重试",
             "response interrupted",
             "服务器响应中断",
             "上游响应中断",
             "连接超时",
+            "请求超时",
+            "连接重置",
+            "连接中断",
+            "连接被关闭",
+            "网络错误",
+            "网关超时",
             "error decoding response body",
             "error reading gemini response",
             "transport interrupted",
+            "eof",
         ]
         .iter()
         .any(|x| lower.contains(x))
@@ -158,11 +207,15 @@ impl LlmError {
                     | "overloaded_error"
                     | "rate_limit_error"
                     | "service_unavailable"
+                    | "bad_gateway"
+                    | "gateway_timeout"
+                    | "timeout"
                     | "internal"
                     | "unavailable"
                     | "deadline_exceeded"
                     | "resource_exhausted"
                     | "provider temporarily unavailable"
+                    | "busy"
             )
         {
             return Some("Temporary provider interruption".into());
@@ -248,7 +301,10 @@ fn http_status(s: &str) -> Option<u16> {
     // Only an adapter's actual status prefix, never an arbitrary number inside a body.
     let rest = s
         .strip_prefix("http ")
-        .or_else(|| s.strip_prefix("responses endpoint returned http "))?;
+        .or_else(|| s.strip_prefix("api error: http "))
+        .or_else(|| s.strip_prefix("responses endpoint returned http "))
+        .or_else(|| s.strip_prefix("upstream returned http "))
+        .or_else(|| s.strip_prefix("status "))?;
     let c = rest.split(|c: char| !c.is_ascii_digit()).next()?;
     if c.len() == 3 { c.parse().ok() } else { None }
 }
@@ -343,5 +399,33 @@ mod retry_tests {
                 .retry_label()
                 .is_none()
         );
+        assert_eq!(
+            LlmError::Api("malformed SSE data frame from provider: junk".into())
+                .retry_label()
+                .as_deref(),
+            Some("Malformed SSE stream frame")
+        );
+        assert_eq!(
+            LlmError::Api("Chat stream ended without a finish reason or [DONE]".into())
+                .retry_label()
+                .as_deref(),
+            Some("Stream ended prematurely")
+        );
+        for text in [
+            "HTTP 520 Cloudflare",
+            "HTTP 524 timeout",
+            "api error: HTTP 502 bad gateway",
+            "upstream returned HTTP 503",
+            "status 429 too many requests",
+            "server is busy, please try again",
+            "TLS handshake eof",
+            "服务繁忙，请稍后重试",
+            "网关超时",
+        ] {
+            assert!(
+                LlmError::Stream(text.into()).retry_label().is_some(),
+                "expected retryable: {text}"
+            );
+        }
     }
 }

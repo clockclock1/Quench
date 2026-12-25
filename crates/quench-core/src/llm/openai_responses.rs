@@ -211,10 +211,17 @@ impl Events {
                 .map_err(|_| LlmError::Stream("invalid UTF-8 in Responses event".into()))?
                 .trim_end_matches(['\r', '\n']);
             if line.is_empty() && !self.data.is_empty() {
-                frames.push(
-                    serde_json::from_str(&std::mem::take(&mut self.data))
-                        .map_err(|_| LlmError::Stream("invalid Responses event JSON".into()))?,
-                );
+                let raw = std::mem::take(&mut self.data);
+                let trimmed = raw.trim();
+                if trimmed == "[DONE]" || super::is_ignorable_sse_noise(trimmed) {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(trimmed)
+                    .map_err(|_| LlmError::Stream("invalid Responses event JSON".into()))?;
+                if super::is_ignorable_sse_json(&parsed) {
+                    continue;
+                }
+                frames.push(parsed);
             } else if let Some(data) = line.strip_prefix("data:") {
                 if !self.data.is_empty() {
                     self.data.push('\n');
@@ -292,15 +299,27 @@ fn completed(
                         LlmError::Api("Responses returned an invalid function call".into())
                     }
                 };
-                let id = nonempty(&item["call_id"]).ok_or_else(invalid)?;
-                let name = nonempty(&item["name"]).ok_or_else(invalid)?;
-                let args = item["arguments"].as_str().ok_or_else(invalid)?;
+                let id = nonempty(&item["call_id"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                let name = nonempty(&item["name"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(invalid)?;
+                let raw_args = match item.get("arguments") {
+                    None | Some(Value::Null) => "{}".to_owned(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) if other.is_object() => other.to_string(),
+                    _ => return Err(invalid()),
+                };
+                let args = super::normalize_tool_arguments(&raw_args);
                 if !ids.insert(id)
-                    || !serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object())
+                    || !serde_json::from_str::<Value>(&args).is_ok_and(|v| v.is_object())
                 {
                     return Err(invalid());
                 }
-                calls.push(ToolCall::new(id, name, args));
+                calls.push(ToolCall::new(id, name, args.clone()));
                 items.push(
                     json!({"type":"function_call","call_id":id,"name":name,"arguments":args}),
                 );
@@ -384,9 +403,11 @@ impl LlmProvider for OpenAiResponsesProvider {
         );
         let mut attempt: u32 = 0;
         let reply = loop {
-            let mut http = client
-                .post(endpoint.clone())
-                .header(header::ACCEPT, "text/event-stream");
+            let mut http = super::apply_client_headers(
+                client
+                    .post(endpoint.clone())
+                    .header(header::ACCEPT, "text/event-stream"),
+            );
             if !self.key.trim().is_empty() {
                 http = http.bearer_auth(&self.key);
             }

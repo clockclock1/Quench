@@ -3699,7 +3699,7 @@ pub fn live_activity(state: &AppState) -> Option<LiveActivity> {
                 TimelineItem::AssistantMessage { id, reasoning, .. }
                     if !reasoning.trim().is_empty() =>
                 {
-                    Some((*id, single_line_preview(reasoning, THINKING_PREVIEW_CHARS)))
+                    Some((*id, thinking_excerpt(reasoning, THINKING_PREVIEW_CHARS)))
                 }
                 _ => None,
             })
@@ -15892,7 +15892,14 @@ mod conversation_presentation_tests {
         let preview = with_reasoning.reasoning_preview.expect("reasoning preview");
         assert!(preview.chars().count() <= THINKING_PREVIEW_CHARS + 1);
         assert!(!preview.contains('\n'));
-        assert!(preview.ends_with('…'));
+        assert!(
+            preview.starts_with('…'),
+            "expected tail-trimmed live reasoning preview, got {preview:?}"
+        );
+        assert!(
+            preview.ends_with("第二行"),
+            "expected newest suffix in live reasoning preview, got {preview:?}"
+        );
 
         state.items.push(tool_row(6, 1, "c1", "run_command"));
         state.agent_state = AgentState::ExecutingTool;

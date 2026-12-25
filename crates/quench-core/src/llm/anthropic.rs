@@ -73,20 +73,23 @@ struct ToolUseBuilder {
 
 impl ToolUseBuilder {
     fn into_call(self, index: u64) -> Option<ToolCall> {
-        if self.name.is_empty() {
+        let name = self.name.trim();
+        if name.is_empty() {
             return None;
         }
-        let arguments = if self.json.trim().is_empty() {
+        let raw_arguments = if self.json.trim().is_empty() {
             self.initial.unwrap_or_else(|| "{}".to_string())
         } else {
             self.json.trim().to_string()
         };
-        let id = if self.id.is_empty() {
+        let arguments = super::normalize_tool_arguments(&raw_arguments);
+        let id = self.id.trim();
+        let id = if id.is_empty() {
             format!("toolu_{index}")
         } else {
-            self.id
+            id.to_string()
         };
-        Some(ToolCall::new(id, self.name, arguments))
+        Some(ToolCall::new(id, name, arguments))
     }
 }
 
@@ -163,12 +166,17 @@ impl AnthropicStreamParser {
             return events;
         };
         let data = raw.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() || data == "[DONE]" || super::is_ignorable_sse_noise(data) {
             return events;
         }
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            let preview: String = data.chars().take(120).collect();
+            tracing::warn!(preview = %preview, "ignoring malformed Anthropic SSE data frame");
             return events;
         };
+        if super::is_ignorable_sse_json(&chunk) {
+            return events;
+        }
         self.absorb(&chunk, &mut events);
         events
     }
@@ -485,14 +493,15 @@ impl AnthropicProvider {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
             }
-            let mut request = self
-                .client
-                .post(&self.messages_url)
-                .header("x-api-key", self.api_key.as_str())
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                // The body is pre-serialised so `content-type` is set exactly once.
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream");
+            let mut request = super::apply_client_headers(
+                self.client
+                    .post(&self.messages_url)
+                    .header("x-api-key", self.api_key.as_str())
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    // The body is pre-serialised so `content-type` is set exactly once.
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream"),
+            );
             // Extra headers come last so a profile can override the defaults above.
             for (name, value) in &self.headers {
                 request = request.header(name.as_str(), value.as_str());

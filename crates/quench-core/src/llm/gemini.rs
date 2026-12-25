@@ -98,6 +98,7 @@ pub(crate) fn authenticate(
     key: &str,
     headers: &[(String, String)],
 ) -> RequestBuilder {
+    req = super::apply_client_headers(req);
     if !key.trim().is_empty() {
         req = req.header("x-goog-api-key", key.trim());
     }
@@ -392,8 +393,16 @@ impl GeminiStream {
             return Ok(());
         }
         let data = std::mem::take(&mut self.data);
-        let value: Value = serde_json::from_slice(&data)
+        let text = String::from_utf8_lossy(&data);
+        let trimmed = text.trim();
+        if trimmed == "[DONE]" || super::is_ignorable_sse_noise(trimmed) {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(trimmed)
             .map_err(|_| LlmError::Stream("invalid Gemini SSE payload".into()))?;
+        if super::is_ignorable_sse_json(&value) {
+            return Ok(());
+        }
         if value.get("error").is_some() {
             return Err(LlmError::Api(crate::error::wire_error(
                 &value["error"],
@@ -458,9 +467,18 @@ impl GeminiStream {
                     let name = call
                         .get("name")
                         .and_then(Value::as_str)
+                        .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| LlmError::Stream("Gemini tool call lacks a name".into()))?;
-                    let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let args = match call.get("args") {
+                        None | Some(Value::Null) => json!({}),
+                        Some(Value::String(s)) => {
+                            let norm = super::normalize_tool_arguments(s);
+                            serde_json::from_str::<Value>(&norm)
+                                .unwrap_or_else(|_| Value::String(s.clone()))
+                        }
+                        Some(other) => other.clone(),
+                    };
                     if !args.is_object() {
                         return Err(LlmError::Stream(
                             "Gemini tool arguments are not an object".into(),

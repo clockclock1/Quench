@@ -169,8 +169,8 @@ impl Wire {
                                 Some("stop")
                             )
                         )
-                    } else if case == Case::Exhausted && (2..=10).contains(&round) {
-                        // A real Retry-After: 0 keeps this 11-request mixed HTTP/SSE test fast.
+                    } else if case == Case::Exhausted && (2..=12).contains(&round) {
+                        // A real Retry-After: 0 keeps this 13-request mixed HTTP/SSE test fast.
                         status = "503 Service Unavailable";
                         ct = "application/json";
                         json!({"error":{"code":"server_error","message":"fixture service unavailable"}}).to_string()
@@ -410,7 +410,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
             Case::Recovered => 3,
             Case::PartialArgs | Case::MatchedText | Case::Cancelled => 1,
             Case::PartialText | Case::PartialReason | Case::UnsupportedField => 2,
-            Case::Exhausted => 10,
+            Case::Exhausted => 12,
             _ => 0,
         };
         assert_eq!(notices.len(), retries, "{case:?} error: {error:?}");
@@ -423,7 +423,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                     if matches!(case, Case::PartialArgs | Case::UnsupportedField) {
                         3
                     } else {
-                        11
+                        13
                     },
                     if case == Case::Exhausted && i > 0 {
                         0
@@ -597,7 +597,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
             Case::Recovered => 4,
             Case::PartialArgs | Case::MatchedText => 2,
             Case::PartialText | Case::PartialReason | Case::UnsupportedField => 3,
-            Case::Exhausted => 11,
+            Case::Exhausted => 13,
             _ => 1,
         };
         assert_eq!(logs.len(), expected, "{case:?}");

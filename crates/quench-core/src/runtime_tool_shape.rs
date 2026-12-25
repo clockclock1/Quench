@@ -1,7 +1,75 @@
 //! Verify the provider's complete batch against the exact per-step catalog before committing any call.
-//! No alias lookup, argument coercion, or reconstruction of a call from provider-controlled text.
+//! Safe canonicalization only resolves unambiguous whitespace, common model namespace prefixes,
+//! unique case/separator variants of advertised tools, and well-formed wrapped JSON arguments.
 use super::{LlmRequest, ToolCall};
 use serde_json::Value;
+
+const TOOL_NAMESPACE_PREFIXES: &[&str] = &["functions.", "default_api:", "tools.", "tool."];
+
+/// Canonicalizes minor model formatting quirks against the exact currently advertised catalog.
+///
+/// Never invents aliases, never guesses among multiple candidates, never touches hidden/denied
+/// tools outside `request.tools`, and never coerces truncated or broken JSON arguments.
+pub(super) fn normalize_calls(request: &LlmRequest, calls: &mut [ToolCall]) {
+    for call in calls {
+        let trimmed_id = call.id.trim();
+        if trimmed_id != call.id {
+            call.id = trimmed_id.to_owned();
+        }
+        if let Some(canonical) = resolve_advertised_name(&request.tools, &call.name)
+            && canonical != call.name
+        {
+            tracing::debug!(raw = %call.name, canonical = %canonical, "normalized tool call name against advertised catalog");
+            call.name = canonical.to_owned();
+        }
+        let normalized_args = crate::llm::normalize_tool_arguments(&call.arguments);
+        if normalized_args != call.arguments {
+            tracing::debug!(tool = %call.name, "normalized tool call arguments");
+            call.arguments = normalized_args;
+        }
+    }
+}
+
+fn resolve_advertised_name<'a>(
+    catalog: &'a [quench_tools::ToolSpec],
+    raw: &str,
+) -> Option<&'a str> {
+    if catalog.iter().any(|t| t.name == raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = catalog.iter().find(|t| t.name == trimmed) {
+        return Some(&exact.name);
+    }
+    let stripped = TOOL_NAMESPACE_PREFIXES
+        .iter()
+        .find_map(|prefix| {
+            let candidate = trimmed
+                .get(..prefix.len())
+                .filter(|head| head.eq_ignore_ascii_case(prefix))
+                .map(|_| trimmed[prefix.len()..].trim())?;
+            (!candidate.is_empty()).then_some(candidate)
+        })
+        .unwrap_or(trimmed);
+    if let Some(exact) = catalog.iter().find(|t| t.name == stripped) {
+        return Some(&exact.name);
+    }
+    let fold = |s: &str| {
+        s.chars()
+            .map(|c| match c {
+                '-' => '_',
+                other => other.to_ascii_lowercase(),
+            })
+            .collect::<String>()
+    };
+    let target = fold(stripped);
+    let mut matches = catalog.iter().filter(|t| fold(&t.name) == target);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.name.as_str())
+}
 
 #[derive(Clone)]
 pub(super) struct InvalidShape {
@@ -233,5 +301,68 @@ mod tests {
                 && !hint.contains("DO_NOT_ECHO")
         );
         assert!(hint.len() < 1024);
+    }
+
+    #[test]
+    fn normalize_calls_resolves_only_unique_catalog_matches_and_safe_arguments() {
+        let request = LlmRequest::new(
+            "fixture",
+            vec![],
+            vec![
+                quench_tools::ToolSpec {
+                    name: "read_file".into(),
+                    description: "test".into(),
+                    parameters_schema: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
+                },
+                quench_tools::ToolSpec {
+                    name: "list_dir".into(),
+                    description: "test".into(),
+                    parameters_schema: json!({"type":"object","properties":{}}),
+                },
+            ],
+        );
+        let mut calls = vec![
+            ToolCall::new(
+                " c1 ",
+                " functions.read_file ",
+                "```json\n{\"path\":\"a.rs\",}\n```",
+            ),
+            ToolCall::new("c2", "default_api:Read-File", r#""{\"path\":\"b.rs\"}""#),
+            ToolCall::new("c3", "tools.list_dir", "null"),
+            ToolCall::new("c4", "missing_tool", "{}"),
+            ToolCall::new("c5", "read_file", "{"),
+        ];
+        normalize_calls(&request, &mut calls);
+        assert_eq!(calls[0].id, "c1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
+        assert_eq!(calls[2].name, "list_dir");
+        assert_eq!(calls[2].arguments, "{}");
+        assert_eq!(calls[3].name, "missing_tool");
+        assert_eq!(calls[4].arguments, "{");
+
+        // Ambiguous case/hyphen collision must NOT guess.
+        let ambiguous_request = LlmRequest::new(
+            "fixture",
+            vec![],
+            vec![
+                quench_tools::ToolSpec {
+                    name: "foo_bar".into(),
+                    description: "test".into(),
+                    parameters_schema: json!({"type":"object"}),
+                },
+                quench_tools::ToolSpec {
+                    name: "foo-bar".into(),
+                    description: "test".into(),
+                    parameters_schema: json!({"type":"object"}),
+                },
+            ],
+        );
+        let mut amb = vec![ToolCall::new("x", "FOO_BAR", "")];
+        normalize_calls(&ambiguous_request, &mut amb);
+        assert_eq!(amb[0].name, "FOO_BAR");
+        assert_eq!(amb[0].arguments, "{}");
     }
 }

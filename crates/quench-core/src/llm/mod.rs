@@ -20,6 +20,57 @@ pub use openai::{
     is_local_endpoint,
 };
 
+/// Dedicated client identifier header sent with every LLM API request.
+pub const CLIENT_ID_HEADER: &str = "x-quench-client";
+/// Dedicated client version header sent with every LLM API request.
+pub const CLIENT_VERSION_HEADER: &str = "x-quench-version";
+/// Per-request unique identifier header sent with every LLM API request attempt.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Canonical client identifier value for Quench.
+pub const CLIENT_ID_VALUE: &str = "quench";
+
+static REQUEST_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Generates a fresh UUIDv4-formatted identifier for `x-request-id`.
+pub fn new_request_id() -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+
+    let seq = REQUEST_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let s1 = RandomState::new().hash_one((seq, now));
+    let s2 = RandomState::new().hash_one((now, seq.wrapping_add(0x9e37_79b9_7f4a_7c15)));
+    let mut hasher = Sha256::new();
+    hasher.update(s1.to_le_bytes());
+    hasher.update(s2.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(now.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // RFC 4122 version 4, variant 10xx.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex::encode(&bytes[0..4]),
+        hex::encode(&bytes[4..6]),
+        hex::encode(&bytes[6..8]),
+        hex::encode(&bytes[8..10]),
+        hex::encode(&bytes[10..16]),
+    )
+}
+
+/// Attaches Quench's dedicated client identity and a fresh per-attempt request ID.
+pub(crate) fn apply_client_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    req.header(CLIENT_ID_HEADER, CLIENT_ID_VALUE)
+        .header(CLIENT_VERSION_HEADER, env!("CARGO_PKG_VERSION"))
+        .header(REQUEST_ID_HEADER, new_request_id())
+}
+
 /// Builds a `reqwest::Client` honouring an optional [`crate::config::NetworkProxyConfig`].
 pub fn build_http_client(
     proxy: Option<&crate::config::NetworkProxyConfig>,
@@ -92,7 +143,7 @@ pub fn provider_for(config: &crate::config::AgentConfig) -> std::sync::Arc<dyn L
 // One combined retry allowance for HTTP setup + later SSE interruption. Direct provider
 // callers retain their configured transport policy outside a supervised runtime step.
 tokio::task_local! {pub(crate) static REMAINING_RETRIES:u32;}
-pub(crate) const MAX_STEP_RETRIES: u32 = 10;
+pub(crate) const MAX_STEP_RETRIES: u32 = 12;
 /// Only retries after already-visible output need a comparison buffer. Never retain
 /// an unbounded extra candidate for a stalled or divergent generation.
 pub(crate) const MAX_REPLAY_BYTES: usize = 512 * 1024;
@@ -158,12 +209,168 @@ impl ReplayPrefix {
     }
 }
 pub(crate) fn step_backoff_ms(number: u32) -> u64 {
-    (500u64 << number.saturating_sub(1).min(3)).min(3000)
+    (500u64 << number.saturating_sub(1).min(4)).min(5000)
 }
 pub(crate) fn retry_budget(configured: u32) -> u32 {
     REMAINING_RETRIES
         .try_with(|n| configured.min(*n))
         .unwrap_or(configured)
+}
+
+/// Returns `true` for exact known non-payload SSE keepalive/heartbeat frames that
+/// OpenAI-compatible proxies occasionally emit inline on `data:` lines.
+///
+/// Genuinely malformed payloads (e.g. `{broken`, `not-json`) return `false` so
+/// stream-integrity checks still catch corrupted tool-argument bytes.
+pub(crate) fn is_ignorable_sse_noise(data: &str) -> bool {
+    let trimmed = data.trim().trim_start_matches('\u{feff}');
+    trimmed.is_empty()
+        || trimmed == "{}"
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "ping" | "keepalive" | "keep-alive" | "heartbeat" | "ok" | "null"
+        )
+}
+
+/// Returns `true` for parsed JSON heartbeat/empty frames that carry no completion payload.
+pub(crate) fn is_ignorable_sse_json(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(map) if map.is_empty() => true,
+        serde_json::Value::Object(map) => {
+            let has_payload = [
+                "choices",
+                "error",
+                "content",
+                "delta",
+                "candidates",
+                "usage",
+            ]
+            .iter()
+            .any(|k| map.contains_key(*k));
+            !has_payload
+                && map
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|t| {
+                        matches!(
+                            t.trim().to_ascii_lowercase().as_str(),
+                            "ping" | "keepalive" | "keep-alive" | "heartbeat"
+                        )
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// Unwraps a single outer Markdown code fence (e.g. ```` ```json\n{...}\n``` ````).
+fn strip_markdown_fence(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix("```")?;
+    let body = rest.strip_suffix("```")?;
+    let first_nl = body.find('\n')?;
+    let lang = body[..first_nl].trim();
+    // Only strip when the fence header is empty or a simple language identifier.
+    if !lang.is_empty()
+        && !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(body[first_nl + 1..].trim())
+}
+
+/// Removes trailing commas immediately before `}` or `]` outside double-quoted JSON strings.
+/// Returns `Some(cleaned)` only when at least one trailing comma was removed.
+fn strip_trailing_commas(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut changed = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next()?;
+        let len = ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let next_non_ws = raw[i + len..].chars().find(|c| !c.is_whitespace());
+            if matches!(next_non_ws, Some('}' | ']')) {
+                changed = true;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+        i += len;
+    }
+    changed.then_some(out)
+}
+
+/// Safely normalizes minor AI/relay formatting quirks in tool-call argument strings
+/// without ever fabricating fields or coercing genuinely truncated JSON.
+///
+/// Handles:
+/// - Empty/whitespace/`"null"` → `"{}"`
+/// - Double-encoded JSON strings (`"\"{\\\"a\\\":1}\""`)
+/// - Outer Markdown code fences (```` ```json { ... } ``` ````)
+/// - Trailing commas before `}` / `]`
+///
+/// Returns the original string unchanged when it cannot be cleanly parsed as a JSON object.
+pub(crate) fn normalize_tool_arguments(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return "{}".to_string();
+    }
+    if serde_json::from_str::<serde_json::Value>(trimmed).is_ok_and(|v| v.is_object()) {
+        return trimmed.to_string();
+    }
+    let mut candidate = trimmed.to_string();
+    for _ in 0..2 {
+        // 1. Unwrap double-encoded JSON string once.
+        if candidate.starts_with('"')
+            && let Ok(unwrapped) = serde_json::from_str::<String>(&candidate)
+        {
+            let inner = unwrapped.trim().trim_start_matches('\u{feff}');
+            if inner.is_empty() || inner.eq_ignore_ascii_case("null") {
+                return "{}".to_string();
+            }
+            if serde_json::from_str::<serde_json::Value>(inner).is_ok_and(|v| v.is_object()) {
+                return inner.to_string();
+            }
+            candidate = inner.to_string();
+            continue;
+        }
+        // 2. Unwrap an outer Markdown code fence.
+        if let Some(inner) = strip_markdown_fence(&candidate) {
+            if serde_json::from_str::<serde_json::Value>(inner).is_ok_and(|v| v.is_object()) {
+                return inner.to_string();
+            }
+            candidate = inner.to_string();
+            continue;
+        }
+        // 3. Strip trailing commas outside string literals.
+        if let Some(cleaned) = strip_trailing_commas(&candidate)
+            && serde_json::from_str::<serde_json::Value>(&cleaned).is_ok_and(|v| v.is_object())
+        {
+            return cleaned;
+        }
+        break;
+    }
+    raw.to_string()
 }
 
 /// One chat-completions request.
@@ -376,5 +583,120 @@ mod idle_timer_tests {
         assert!(!task.is_finished());
         release.send(()).unwrap();
         assert!(task.await.unwrap().unwrap().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod client_header_tests {
+    use super::*;
+
+    #[test]
+    fn request_ids_are_unique_uuid_v4_strings() {
+        let a = new_request_id();
+        let b = new_request_id();
+        assert_ne!(a, b);
+        for id in [&a, &b] {
+            let parts: Vec<_> = id.split('-').collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                vec![8, 4, 4, 4, 12],
+                "unexpected request id shape: {id}"
+            );
+            assert!(
+                parts[2].starts_with('4'),
+                "expected UUIDv4 version nibble: {id}"
+            );
+            assert!(
+                matches!(parts[3].chars().next(), Some('8' | '9' | 'a' | 'b')),
+                "expected RFC 4122 variant nibble: {id}"
+            );
+            assert!(
+                parts
+                    .iter()
+                    .all(|p| p.chars().all(|c| c.is_ascii_hexdigit()))
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod fuzzy_parse_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ignorable_sse_noise_accepts_only_known_heartbeats_and_empty_frames() {
+        for noise in [
+            "",
+            "   ",
+            "ping",
+            "PING",
+            "keepalive",
+            "keep-alive",
+            "heartbeat",
+            "ok",
+            "null",
+            "{}",
+            "\u{feff}ping",
+        ] {
+            assert!(is_ignorable_sse_noise(noise), "expected noise: {noise:?}");
+        }
+        for bad in ["not-json", "{broken", "[1,2", "{\"choices\":[]}"] {
+            assert!(!is_ignorable_sse_noise(bad), "must not ignore: {bad:?}");
+        }
+        assert!(is_ignorable_sse_json(&json!(null)));
+        assert!(is_ignorable_sse_json(&json!({})));
+        assert!(is_ignorable_sse_json(&json!({"type": "ping"})));
+        assert!(is_ignorable_sse_json(&json!({"type": "keep-alive"})));
+        assert!(!is_ignorable_sse_json(
+            &json!({"type": "ping", "error": {"message": "boom"}})
+        ));
+        assert!(!is_ignorable_sse_json(&json!({"choices": []})));
+    }
+
+    #[test]
+    fn normalize_tool_arguments_repairs_safe_wrappers_and_keeps_broken_json() {
+        assert_eq!(normalize_tool_arguments(""), "{}");
+        assert_eq!(normalize_tool_arguments("   \n\t "), "{}");
+        assert_eq!(normalize_tool_arguments("null"), "{}");
+        assert_eq!(normalize_tool_arguments("NULL"), "{}");
+        assert_eq!(
+            normalize_tool_arguments(r#"{"path":"a.rs"}"#),
+            r#"{"path":"a.rs"}"#
+        );
+        // Double-encoded JSON string.
+        assert_eq!(
+            normalize_tool_arguments(r#""{\"path\":\"a.rs\"}""#),
+            r#"{"path":"a.rs"}"#
+        );
+        // Markdown code fence.
+        assert_eq!(
+            normalize_tool_arguments("```json\n{\"path\":\"a.rs\"}\n```"),
+            r#"{"path":"a.rs"}"#
+        );
+        // Trailing comma outside string literal while keeping commas inside strings.
+        assert_eq!(
+            normalize_tool_arguments("{\"msg\":\"a,}\",\"items\":[1,2,],}"),
+            "{\"msg\":\"a,}\",\"items\":[1,2]}"
+        );
+        // Combined fence + trailing comma.
+        assert_eq!(
+            normalize_tool_arguments("```JSON\n{\"path\":\"a.rs\",}\n```"),
+            r#"{"path":"a.rs"}"#
+        );
+        // Genuinely broken / truncated / non-object payloads stay unchanged.
+        for bad in ["{", "{\"path\":", "[1,2,3]", "\"plain text\"", "not json"] {
+            assert_eq!(normalize_tool_arguments(bad), bad, "must not coerce: {bad}");
+        }
+    }
+
+    #[test]
+    fn step_backoff_scales_and_caps_at_five_seconds() {
+        assert_eq!(step_backoff_ms(1), 500);
+        assert_eq!(step_backoff_ms(2), 1000);
+        assert_eq!(step_backoff_ms(3), 2000);
+        assert_eq!(step_backoff_ms(4), 4000);
+        assert_eq!(step_backoff_ms(5), 5000);
+        assert_eq!(step_backoff_ms(12), 5000);
     }
 }

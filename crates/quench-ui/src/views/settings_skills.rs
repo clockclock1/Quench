@@ -1284,6 +1284,9 @@ fn render_editor(
         .w_full()
         .child(editor)
         .children(feedback_panel(feedback, tokens))
+        .with_animation("skills-editor-in", crate::motion::pop_in(), |el, p| {
+            el.opacity(crate::motion::settle_opacity(p))
+        })
         .into_any_element()
 }
 
@@ -1395,5 +1398,8 @@ pub(super) fn render_skills_tab(
         .child(catalog_toolbar(locale, inputs, actions, tokens))
         .children(feedback_panel(feedback, tokens))
         .child(catalog)
+        .with_animation("skills-catalog-in", crate::motion::pop_in(), |el, p| {
+            el.opacity(crate::motion::settle_opacity(p))
+        })
         .into_any_element()
 }

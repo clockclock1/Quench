@@ -179,7 +179,19 @@ pub(super) fn server_card(
                 .bg(ink.opacity(0.10))
                 .px(px(9.))
                 .py(px(4.))
-                .child(div().size(px(6.)).rounded_full().bg(ink))
+                .child({
+                    let dot = div().size(px(6.)).rounded_full().bg(ink);
+                    if testing {
+                        dot.with_animation(
+                            ElementId::Name(format!("mcp-testing-pulse-{idx}").into()),
+                            crate::motion::pulse(),
+                            |el, p| el.opacity(p),
+                        )
+                        .into_any_element()
+                    } else {
+                        dot.into_any_element()
+                    }
+                })
                 .child(
                     Label::new(state)
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
@@ -210,7 +222,12 @@ pub(super) fn server_card(
                 .child(problem(locale, msg))
                 .whitespace_normal()
                 .text_color(tokens.status_error)
-                .text_size(tokens.ui_text(TEXT_SMALL_PX)),
+                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .with_animation(
+                    ElementId::Name(format!("mcp-fail-in-{idx}").into()),
+                    crate::motion::pop_in(),
+                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                ),
         );
     }
     if !disabled && let Some(Some(Ok(count))) = probe {
@@ -220,7 +237,12 @@ pub(super) fn server_card(
                 _ => format!("Connection verified · {count} tools"),
             }))
             .text_color(tokens.status_ok)
-            .text_size(tokens.ui_text(TEXT_SMALL_PX)),
+            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+            .with_animation(
+                ElementId::Name(format!("mcp-ok-in-{idx}").into()),
+                crate::motion::pop_in(),
+                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            ),
         );
     }
     if expanded {
@@ -386,10 +408,19 @@ pub(super) fn server_card(
                                 .ghost()
                                 .on_click(move |_, w, c| call(&cancel, w, c)),
                             ),
+                    )
+                    .with_animation(
+                        ElementId::Name(format!("mcp-confirm-in-{idx}").into()),
+                        crate::motion::pop_in(),
+                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
                     ),
             );
         }
-        card = card.child(body);
+        card = card.child(body.with_animation(
+            ElementId::Name(format!("mcp-details-in-{idx}").into()),
+            crate::motion::pop_in(),
+            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+        ));
     }
     card
 }

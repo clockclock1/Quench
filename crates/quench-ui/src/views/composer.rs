@@ -2944,12 +2944,28 @@ fn render_capsule(
                                 .bg(tokens.surface)
                                 .border_1()
                                 .border_color(tokens.status_approval.opacity(0.5))
-                                .child(Icons::refresh(12.0, tokens.status_approval))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .child(Icons::refresh(12.0, tokens.status_approval))
+                                        .with_animation(
+                                            "composer-retrying-pulse",
+                                            crate::motion::pulse(),
+                                            |el, p| el.opacity(p),
+                                        ),
+                                )
                                 .child(
                                     Label::new(SharedString::from(notice))
                                         .id("composer-retrying-label")
                                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                         .text_color(tokens.text_secondary),
+                                )
+                                .with_animation(
+                                    "composer-retrying-in",
+                                    crate::motion::pop_in(),
+                                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
                                 ),
                         )
                 }))
@@ -2996,7 +3012,12 @@ fn render_capsule(
                         .overflow_hidden()
                         .text_ellipsis()
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted),
+                        .text_color(tokens.text_muted)
+                        .with_animation(
+                            "composer-esc-hint-in",
+                            crate::motion::pop_in(),
+                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        ),
                 )
         }))
 }

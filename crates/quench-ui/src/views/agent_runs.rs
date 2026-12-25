@@ -11,8 +11,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
-    AnyElement, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnimationExt as _, AnyElement, App, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 use quench_core::{
     GENERATION_STALE_AFTER, GenerationState, SessionId, WorkPhase, WorkSnapshot, WorkTraceKind,
@@ -620,14 +621,32 @@ fn row(
     let speed = generation_label(locale, j, generation_age, t);
     let speed_key = key.clone();
     let brief = run_index::preview(j, w);
-    let badge = match j.phase {
-        WorkPhase::Running => Icons::play(11., color),
-        WorkPhase::Queued => Icons::clock(11., color),
-        WorkPhase::Blocked => Icons::shield(11., color),
-        WorkPhase::Returned => Icons::check(11., color),
-        WorkPhase::Failed | WorkPhase::Limited => Icons::alert(11., color),
-        WorkPhase::Cancelled => Icons::stop(11., color),
-        WorkPhase::Unconfirmed => Icons::clock(11., color),
+    let badge = {
+        let icon = match j.phase {
+            WorkPhase::Running => Icons::play(11., color),
+            WorkPhase::Queued => Icons::clock(11., color),
+            WorkPhase::Blocked => Icons::shield(11., color),
+            WorkPhase::Returned => Icons::check(11., color),
+            WorkPhase::Failed | WorkPhase::Limited => Icons::alert(11., color),
+            WorkPhase::Cancelled => Icons::stop(11., color),
+            WorkPhase::Unconfirmed => Icons::clock(11., color),
+        };
+        if active(j.phase) {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon)
+                .with_animation(
+                    gpui_kit::ElementId::Name(format!("agent-badge-pulse:{key}").into()),
+                    crate::motion::pulse(),
+                    |el, p| el.opacity(p),
+                )
+                .into_any_element()
+        } else {
+            icon.into_any_element()
+        }
     };
     let has_preview = brief.is_some();
     let metadata = if subtitle.is_empty() {
@@ -1039,6 +1058,11 @@ fn detail(
             ),
         )
         .child(body)
+        .with_animation(
+            gpui_kit::ElementId::Name(format!("agent-detail-in:{key}").into()),
+            crate::motion::pop_in(),
+            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+        )
         .into_any_element()
 }
 
@@ -1229,6 +1253,9 @@ pub(crate) fn render_with_legacy(
                 ),
         )
         .child(list.flex_1())
+        .with_animation("agent-list-in", crate::motion::pop_in(), |el, p| {
+            el.opacity(crate::motion::settle_opacity(p))
+        })
         .into_any_element()
 }
 

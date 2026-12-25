@@ -164,7 +164,8 @@ fn has_acp(request: &Value) -> bool {
         .any(|message| {
             message["role"] == "system"
                 && message["content"].as_str().is_some_and(|text| {
-                    text.contains("Compression Philosophy:") && text.contains("HOW TO COMPRESS")
+                    text.contains(quench_core::acp::COMPRESS_PHILOSOPHY)
+                        && text.contains("HOW TO COMPRESS")
                 })
         })
 }
@@ -521,9 +522,9 @@ fn dynamic_cap_cli_interrupts_on_repeated_caps_and_visible_text_and_ignores_empt
     let (requests, outcome) = dynamic_run(
         &root.path().join("exhausted"),
         &explicit,
-        ok_responses(vec![REASONING_LENGTH.to_vec(); 3]),
+        ok_responses(vec![REASONING_LENGTH.to_vec(); 5]),
     );
-    assert_eq!(wire_caps(&requests), vec![8192, 16384, 8192]);
+    assert_eq!(wire_caps(&requests), vec![8192, 16384, 8192, 8192, 8192]);
     assert_eq!(outcome["turn_completed"], false);
     assert_eq!(outcome["total_tool_calls"], 0);
     let (requests, outcome) = dynamic_run(

@@ -135,9 +135,9 @@ async fn all_four_protocols_preserve_managed_gateway_interruption_and_use_one_co
             for (first_http,recover) in [(true,true),(false,false)]{
                 let bad=error(kind,false);let first=if first_http{(503,String::new())}else{(200,bad.clone())};
                 let second=if first_http{(200,bad.clone())}else{(503,String::new())};
-                let mut replies=vec![first,second];if !recover {replies.extend((0..8).map(|_|(503,String::new())));}replies.push((200,if recover{ok(kind)}else{bad}));let expected=replies.len();let (hits,events)=run(kind,replies).await;
+                let mut replies=vec![first,second];if !recover {replies.extend((0..10).map(|_|(503,String::new())));}replies.push((200,if recover{ok(kind)}else{bad}));let expected=replies.len();let (hits,events)=run(kind,replies).await;
                 assert_eq!(hits,expected,"{kind:?}: {events:?}");
-                assert_eq!(events.iter().filter_map(|e|if let AgentEvent::Retrying{attempt,max_attempts,..}=e{Some((*attempt,*max_attempts))}else{None}).collect::<Vec<_>>(),(1..expected as u32).map(|n|(n,11)).collect::<Vec<_>>());
+                assert_eq!(events.iter().filter_map(|e|if let AgentEvent::Retrying{attempt,max_attempts,..}=e{Some((*attempt,*max_attempts))}else{None}).collect::<Vec<_>>(),(1..expected as u32).map(|n|(n,13)).collect::<Vec<_>>());
                 if recover{assert!(events.iter().any(|e|matches!(e,AgentEvent::TurnCompleted{final_text,..} if final_text=="ok")),"{kind:?}: {events:?}");}
                 else{assert!(events.iter().any(|e|matches!(e,AgentEvent::ModelInterrupted{exhausted:true,..}))); assert!(events.iter().any(|e|matches!(e,AgentEvent::Error{message,..} if message.contains("受控账号服务器响应中断"))));}
             }
@@ -385,7 +385,7 @@ async fn guarded_replays_emit_only_matching_suffixes_and_never_execute_divergent
                     ..
                 } => {
                     assert_eq!(attempt as usize, delays.len() + 1);
-                    assert_eq!(max_attempts, 11);
+                    assert_eq!(max_attempts, 13);
                     delays.push(delay_ms);
                 }
                 AgentEvent::TextDelta { delta, .. } => answer.push_str(&delta),
@@ -416,7 +416,9 @@ async fn guarded_replays_emit_only_matching_suffixes_and_never_execute_divergent
             Case::Divergent | Case::Unclassified => {
                 assert_eq!(
                     delays,
-                    [500, 1000, 2000, 3000, 3000, 3000, 3000, 3000, 3000, 3000]
+                    [
+                        500, 1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000
+                    ]
                 );
                 assert_eq!(stopped, Some(true));
                 assert_eq!(

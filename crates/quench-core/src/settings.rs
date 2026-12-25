@@ -1653,7 +1653,7 @@ pub async fn fetch_provider_model_catalog(
         format!("{base}/models")
     };
     let fetch = async {
-        let mut request = client.get(&models_url);
+        let mut request = crate::llm::apply_client_headers(client.get(&models_url));
         let key = profile.api_key.trim();
         if !key.is_empty() {
             match profile.kind {

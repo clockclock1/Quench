@@ -1716,6 +1716,7 @@ fn render_assistant_turn(
                 header_id,
                 focus,
                 title,
+                None,
                 clock,
                 label,
                 cx.reduce_motion(),
@@ -1725,13 +1726,20 @@ fn render_assistant_turn(
                 None,
                 ctx.toggle_group.clone(),
             ));
-        let parts = collect_process_parts(
+        let raw_parts = collect_process_parts(
             ctx.snapshot,
             indices,
             final_index,
             ctx.show_thinking,
             thinking_now,
             ctx.command_first,
+        );
+        let parts = consolidate_settled_activity_parts(
+            &raw_parts,
+            ctx.snapshot,
+            phase,
+            thinking_now.then_some(tail),
+            ctx.disclosures,
         );
         let body = open.then(|| {
             let mut body = process_indented(ctx.tokens);
@@ -2109,6 +2117,7 @@ fn process_header(
     id: String,
     focus: gpui_kit::FocusHandle,
     title: String,
+    preview: Option<String>,
     clock: Option<Entity<TurnClock>>,
     status: ProcessStatus,
     reduce_motion: bool,
@@ -2186,7 +2195,8 @@ fn process_header(
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .when(preview.is_some(), |el| el.flex_none().max_w(px(260.)))
+                        .when(preview.is_none(), |el| el.flex_1())
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -2196,6 +2206,16 @@ fn process_header(
                         .text_color(tokens.text_secondary)
                         .child(name),
                 )
+                .children(preview.map(|text| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted)
+                        .child(SharedString::from(text))
+                }))
                 .children(clock.map(|clock| {
                     div()
                         .flex_none()
@@ -2418,6 +2438,95 @@ fn command_exit_code(tool_name: &str, output: &str) -> Option<i64> {
         .ok()
 }
 
+/// Returns a bounded trailing slice (at most `max_chars` Unicode scalar values)
+/// starting on a valid UTF-8 boundary, avoiding full-string scans on large streams.
+fn reasoning_tail_window(text: &str, max_chars: usize) -> (&str, bool) {
+    let mut chars = text.char_indices().rev();
+    if let Some((start, _)) = chars.nth(max_chars.saturating_sub(1)) {
+        (&text[start..], start > 0)
+    } else {
+        (text, false)
+    }
+}
+
+fn fit_measured_tail_excerpt(
+    scope: u64,
+    id: u64,
+    text: &str,
+    available: f32,
+    text_size: f32,
+    locale: Locale,
+    window: &mut Window,
+) -> String {
+    use std::cell::RefCell;
+    type ExcerptCacheEntry = ((u64, u64, u64, i32, Locale), String);
+    thread_local! {
+        static EXCERPT_CACHE: RefCell<Vec<ExcerptCacheEntry>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    let (tail, head_truncated) = reasoning_tail_window(text, 512);
+    let width_bucket = (available / 8.0).round() as i32;
+    let cache_key = (
+        scope,
+        id,
+        fast_text_fingerprint(tail) ^ u64::from(head_truncated),
+        width_bucket,
+        locale,
+    );
+    let cached = EXCERPT_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| *k == cache_key)
+            .map(|(_, v)| v.clone())
+    });
+    if let Some(hit) = cached {
+        return hit;
+    }
+    let text_style = window.text_style();
+    let font = text_style.font();
+    let color = text_style.color;
+    let measure = |value: &str| -> f32 {
+        if value.is_empty() {
+            return 0.0;
+        }
+        let run = gpui_kit::TextRun {
+            len: value.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        f32::from(
+            window
+                .text_system()
+                .shape_line(
+                    SharedString::from(value.to_owned()),
+                    px(text_size),
+                    &[run],
+                    None,
+                )
+                .width,
+        )
+    };
+    let mut fitted = fit_excerpt(tail, |value| measure(value) <= available);
+    if head_truncated && !fitted.is_empty() && !fitted.starts_with('…') {
+        let with_ellipsis = format!("…{fitted}");
+        if measure(&with_ellipsis) <= available {
+            fitted = with_ellipsis;
+        }
+    }
+    EXCERPT_CACHE.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        if entries.len() >= 128 {
+            entries.remove(0);
+        }
+        entries.push((cache_key, fitted.clone()));
+    });
+    fitted
+}
+
 fn fit_excerpt(text: &str, mut fits: impl FnMut(&str) -> bool) -> String {
     let candidate = thinking_excerpt(text, 320);
     if fits(&candidate) {
@@ -2575,74 +2684,33 @@ fn render_thinking_row(
         },
     );
     let excerpt = if ctx.show_thinking && !open {
-        use std::cell::RefCell;
-        type ExcerptCacheEntry = ((u64, u64, u64, i32, Locale), String);
-        thread_local! {
-            static EXCERPT_CACHE: RefCell<Vec<ExcerptCacheEntry>> =
-                const { RefCell::new(Vec::new()) };
-        }
-        // A collapsed stream needs only a small stable prefix. Once filled, later
-        // tokens cannot churn measurement or the excerpt's layout/cache identity.
-        let prefix = &reasoning[..reasoning
-            .char_indices()
-            .nth(256)
-            .map_or(reasoning.len(), |(i, _)| i)];
-        let width_bucket = (ctx.content_width / 8.0).round() as i32;
-        let cache_key = (
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let run = gpui_kit::TextRun {
+            len: title.len(),
+            font,
+            color: tokens.text_muted,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let title_width = f32::from(
+            window
+                .text_system()
+                .shape_line(SharedString::from(title), px(TEXT_SMALL_PX), &[run], None)
+                .width,
+        );
+        // Subtract both disclosure rails and the button chrome from the reading column.
+        let available = (ctx.content_width - 108.0 - title_width).max(0.0);
+        fit_measured_tail_excerpt(
             ctx.motion_scope,
             id,
-            fast_text_fingerprint(prefix),
-            width_bucket,
+            reasoning,
+            available,
+            TEXT_SMALL_PX,
             ctx.locale,
-        );
-        let cached = EXCERPT_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .iter()
-                .find(|(k, _)| *k == cache_key)
-                .map(|(_, v)| v.clone())
-        });
-        if let Some(hit) = cached {
-            hit
-        } else {
-            let text_style = window.text_style();
-            let font = text_style.font();
-            let measure = |value: &str| -> f32 {
-                if value.is_empty() {
-                    return 0.0;
-                }
-                let run = gpui_kit::TextRun {
-                    len: value.len(),
-                    font: font.clone(),
-                    color: tokens.text_muted,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                f32::from(
-                    window
-                        .text_system()
-                        .shape_line(
-                            SharedString::from(value.to_owned()),
-                            px(TEXT_SMALL_PX),
-                            &[run],
-                            None,
-                        )
-                        .width,
-                )
-            };
-            // Subtract both disclosure rails and the button chrome from the reading column.
-            let available = (ctx.content_width - 108.0 - measure(title)).max(0.0);
-            let fitted = fit_excerpt(prefix, |value| measure(value) <= available);
-            EXCERPT_CACHE.with(|cache| {
-                let mut entries = cache.borrow_mut();
-                if entries.len() >= 128 {
-                    entries.remove(0);
-                }
-                entries.push((cache_key, fitted.clone()));
-            });
-            fitted
-        }
+            window,
+        )
     } else {
         String::new()
     };
@@ -2858,6 +2926,83 @@ fn activity_status(
     }
 }
 
+fn part_group_status(
+    parts: &[ProcessPart],
+    snapshot: &TimelineItems,
+    active_thinking: Option<usize>,
+    phase: Option<quench_core::AgentState>,
+) -> ProcessStatus {
+    activity_status(
+        parts.iter().map(|part| match *part {
+            ProcessPart::Tool(i) => match &snapshot[i] {
+                TimelineItem::ToolCallCard {
+                    status,
+                    tool_name,
+                    output,
+                    ..
+                } => match cached_display_tool_status(snapshot, i, *status, tool_name, output) {
+                    ToolCardStatus::PendingApproval => ProcessStatus::Approval,
+                    ToolCardStatus::Running => ProcessStatus::Running,
+                    ToolCardStatus::Succeeded => ProcessStatus::Completed,
+                    ToolCardStatus::Failed => ProcessStatus::Failed,
+                    ToolCardStatus::Rejected => ProcessStatus::Denied,
+                    ToolCardStatus::Cancelled => ProcessStatus::Stopped,
+                },
+                _ => ProcessStatus::Unsettled,
+            },
+            ProcessPart::Thinking(i) if active_thinking == Some(i) => ProcessStatus::Thinking,
+            _ => ProcessStatus::Completed,
+        }),
+        phase,
+    )
+}
+
+/// Merges consecutive settled (`Completed`) non-narration, non-delegation activity batches
+/// into a single compact summary row (PI-Desktop work-log style), so a running turn never
+/// stacks a wall of separate `已完成 · ...` bars above the active step. Errors, approvals,
+/// live steps, narration, and manually toggled groups remain separate.
+fn consolidate_settled_activity_parts(
+    raw_parts: &[Vec<ProcessPart>],
+    snapshot: &TimelineItems,
+    phase: Option<quench_core::AgentState>,
+    active_thinking: Option<usize>,
+    disclosures: &std::collections::HashMap<ProcessDisclosure, bool>,
+) -> Vec<Vec<ProcessPart>> {
+    let mut merged: Vec<Vec<ProcessPart>> = Vec::with_capacity(raw_parts.len());
+    let mut last_can_merge = false;
+
+    for part in raw_parts {
+        if part.is_empty() {
+            continue;
+        }
+        let is_narration = matches!(part.as_slice(), [ProcessPart::Narration(_)]);
+        let is_delegation = part.first().is_some_and(|p| p.is_delegation(snapshot));
+        let first_id = snapshot[part[0].index()].id();
+        let manually_toggled = disclosures.contains_key(&ProcessDisclosure::Activity(first_id))
+            || part.iter().any(|p| {
+                let id = snapshot[p.index()].id();
+                disclosures.get(&ProcessDisclosure::Thinking(id)) == Some(&true)
+                    || disclosures.get(&ProcessDisclosure::Detail(id)) == Some(&true)
+            });
+        let can_merge = !is_narration
+            && !is_delegation
+            && !manually_toggled
+            && part_group_status(part, snapshot, active_thinking, phase)
+                == ProcessStatus::Completed;
+
+        if can_merge
+            && last_can_merge
+            && let Some(prev) = merged.last_mut()
+        {
+            prev.extend_from_slice(part);
+        } else {
+            merged.push(part.clone());
+            last_can_merge = can_merge;
+        }
+    }
+    merged
+}
+
 fn render_activity_group(
     parts: &[ProcessPart],
     phase: Option<quench_core::AgentState>,
@@ -2881,29 +3026,7 @@ fn render_activity_group(
             }
         })
         .collect();
-    let status = activity_status(
-        parts.iter().map(|part| match *part {
-            ProcessPart::Tool(i) => match &snapshot[i] {
-                TimelineItem::ToolCallCard {
-                    status,
-                    tool_name,
-                    output,
-                    ..
-                } => match cached_display_tool_status(snapshot, i, *status, tool_name, output) {
-                    ToolCardStatus::PendingApproval => ProcessStatus::Approval,
-                    ToolCardStatus::Running => ProcessStatus::Running,
-                    ToolCardStatus::Succeeded => ProcessStatus::Completed,
-                    ToolCardStatus::Failed => ProcessStatus::Failed,
-                    ToolCardStatus::Rejected => ProcessStatus::Denied,
-                    ToolCardStatus::Cancelled => ProcessStatus::Stopped,
-                },
-                _ => ProcessStatus::Unsettled,
-            },
-            ProcessPart::Thinking(i) if active_thinking == Some(i) => ProcessStatus::Thinking,
-            _ => ProcessStatus::Completed,
-        }),
-        phase,
-    );
+    let status = part_group_status(parts, snapshot, active_thinking, phase);
     let mut stack = div().flex().flex_col().w_full();
     let key = ProcessDisclosure::Activity(first_id);
     let grouped = parts.len() > 1;
@@ -3000,19 +3123,83 @@ fn render_activity_group(
             ));
         }
         let mut title = segments.join(" · ");
-        if !indices.is_empty() && non_empty_cats.len() > 1 {
-            title.push_str(&format!(" · {}", process_tool_count(locale, indices.len())));
+        // Only fall back to the aggregate tool count when no per-category breakdown was emitted.
+        if !indices.is_empty() && non_empty_cats.is_empty() {
+            title.push_str(&process_tool_count(locale, indices.len()));
         }
         outcomes.append_to(&mut title, locale);
         if ctx.display.tool_durations && has_durations {
             title.push_str(&format!(" · {}", format_duration(Some(total_tool_ms))));
         }
+        let live_preview = (!open && locally_running)
+            .then(|| {
+                let available = (ctx.content_width - 280.0).max(0.0);
+                if available < 48.0 {
+                    return None;
+                }
+                parts.iter().rev().find_map(|part| match *part {
+                    ProcessPart::Thinking(i) if ctx.show_thinking => {
+                        if let TimelineItem::AssistantMessage { id, reasoning, .. } = &snapshot[i]
+                            && !reasoning.trim().is_empty()
+                        {
+                            let fitted = fit_measured_tail_excerpt(
+                                ctx.motion_scope ^ 0xA5A5,
+                                *id,
+                                reasoning,
+                                available,
+                                TEXT_SMALL_PX,
+                                locale,
+                                window,
+                            );
+                            (!fitted.is_empty()).then_some(fitted)
+                        } else {
+                            None
+                        }
+                    }
+                    ProcessPart::Tool(i) => {
+                        if let TimelineItem::ToolCallCard {
+                            id,
+                            tool_name,
+                            summary,
+                            output,
+                            status: ToolCardStatus::Running,
+                            ..
+                        } = &snapshot[i]
+                        {
+                            let raw = if !output.trim().is_empty() {
+                                output.as_str()
+                            } else {
+                                summary.as_str()
+                            };
+                            if raw.trim().is_empty() {
+                                Some(tool_verb_summary(locale, tool_name, summary))
+                            } else {
+                                let fitted = fit_measured_tail_excerpt(
+                                    ctx.motion_scope ^ 0x5A5A,
+                                    *id,
+                                    raw,
+                                    available,
+                                    TEXT_SMALL_PX,
+                                    locale,
+                                    window,
+                                );
+                                (!fitted.is_empty()).then_some(fitted)
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
         let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         stack = stack.child(process_header(
             tokens,
             header_id,
             focus,
             format!("{} · {title}", status.text(locale)),
+            live_preview,
             None,
             status,
             cx.reduce_motion(),
@@ -5296,12 +5483,21 @@ fn render_live_activity(
                 })),
         )
         .children(preview.map(|text| {
+            let available = (ctx.content_width - 40.0).max(0.0);
+            let fitted = fit_measured_tail_excerpt(
+                ctx.motion_scope ^ 0x5151,
+                live.reasoning_item.unwrap_or(block_idx as u64),
+                text,
+                available,
+                TEXT_MICRO_PX,
+                locale,
+                window,
+            );
             div().pl(px(20.0)).w_full().overflow_hidden().child(
-                Label::new(SharedString::from(text.to_owned()))
+                Label::new(SharedString::from(fitted))
                     .id(SharedString::from(format!("live-reasoning-{block_idx}")))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .text_ellipsis()
                     .text_size(px(TEXT_MICRO_PX))
                     .text_color(tokens.text_muted),
             )
@@ -5497,6 +5693,16 @@ mod tests {
         );
         assert_eq!(fit_excerpt("  useful\t tail\n", |_| true), "useful tail");
         assert_eq!(fit_excerpt("word", |_| false), "");
+        let long = format!(
+            "UNIQUE_START_MARKER {}FINAL_LATEST_CHUNK",
+            "middle words ".repeat(80)
+        );
+        let (tail, truncated) = reasoning_tail_window(&long, 512);
+        assert!(truncated);
+        assert!(tail.ends_with("FINAL_LATEST_CHUNK"));
+        assert!(!tail.contains("UNIQUE_START_MARKER"));
+        let fitted = fit_excerpt(tail, |s| s.chars().count() <= 32);
+        assert!(fitted.starts_with('…') && fitted.ends_with("FINAL_LATEST_CHUNK"));
     }
 
     #[test]
@@ -7782,6 +7988,109 @@ pub(crate) mod process_window_test {
         assert_eq!(ActivityCategory::Edit.label(Locale::ZhCn), "修改");
         assert_eq!(ActivityCategory::Command.label(Locale::ZhCn), "命令");
         assert_eq!(ActivityCategory::Web.label(Locale::ZhCn), "联网");
+    }
+
+    #[test]
+    fn consolidate_settled_activity_parts_merges_completed_runs_and_stops_at_boundaries() {
+        let mut s = AppState::new("C:/fixture", "fixture");
+        let cmd_ok = |id: u64, turn: u64, call: &str| TimelineItem::ToolCallCard {
+            id,
+            turn_id: turn,
+            call_id: call.into(),
+            tool_name: "run_command".into(),
+            summary: "ok".into(),
+            file_path: None,
+            line: None,
+            arguments_pretty: "{}".into(),
+            status: ToolCardStatus::Succeeded,
+            output: "ok".into(),
+            command_output: String::new(),
+            command_output_truncated: false,
+            duration_ms: Some(100),
+            started_at: None,
+            expanded: false,
+        };
+        let think = |id: u64, turn: u64| TimelineItem::AssistantMessage {
+            id,
+            turn_id: turn,
+            text: String::new(),
+            reasoning: "thinking".into(),
+            reasoning_expanded: false,
+            streaming: false,
+            elapsed_ms: Some(100),
+            turn_tokens: None,
+        };
+        let fail = |id: u64, turn: u64| TimelineItem::ToolCallCard {
+            id,
+            turn_id: turn,
+            call_id: "cf".into(),
+            tool_name: "run_command".into(),
+            summary: "boom".into(),
+            file_path: None,
+            line: None,
+            arguments_pretty: "{}".into(),
+            status: ToolCardStatus::Failed,
+            output: "err".into(),
+            command_output: String::new(),
+            command_output_truncated: false,
+            duration_ms: Some(50),
+            started_at: None,
+            expanded: false,
+        };
+        s.items.push(think(1, 1));
+        s.items.push(cmd_ok(2, 1, "c1"));
+        s.items.push(think(3, 1));
+        s.items.push(cmd_ok(4, 1, "c2"));
+        s.items.push(think(5, 1)); // live active thinking
+        let raw = vec![
+            vec![ProcessPart::Thinking(0), ProcessPart::Tool(1)],
+            vec![ProcessPart::Thinking(2), ProcessPart::Tool(3)],
+            vec![ProcessPart::Thinking(4)],
+        ];
+        let merged = consolidate_settled_activity_parts(
+            &raw,
+            &s.items,
+            Some(quench_core::AgentState::Thinking),
+            Some(4),
+            &HashMap::new(),
+        );
+        // Steps 1 & 2 merge into one completed group; live thinking stays separate.
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].len(), 4);
+        assert_eq!(merged[1], vec![ProcessPart::Thinking(4)]);
+
+        // A failed step breaks the merge so the failure stays independently visible.
+        s.items.push(fail(6, 1));
+        let raw_with_fail = vec![
+            vec![ProcessPart::Thinking(0), ProcessPart::Tool(1)],
+            vec![ProcessPart::Thinking(2), ProcessPart::Tool(3)],
+            vec![ProcessPart::Tool(5)],
+        ];
+        let merged_fail = consolidate_settled_activity_parts(
+            &raw_with_fail,
+            &s.items,
+            Some(quench_core::AgentState::Thinking),
+            None,
+            &HashMap::new(),
+        );
+        assert_eq!(merged_fail.len(), 2);
+        assert_eq!(merged_fail[0].len(), 4);
+        assert_eq!(merged_fail[1], vec![ProcessPart::Tool(5)]);
+
+        // Narration also breaks the merge.
+        let raw_with_narration = vec![
+            vec![ProcessPart::Thinking(0), ProcessPart::Tool(1)],
+            vec![ProcessPart::Narration(2)],
+            vec![ProcessPart::Tool(3)],
+        ];
+        let merged_nar = consolidate_settled_activity_parts(
+            &raw_with_narration,
+            &s.items,
+            Some(quench_core::AgentState::Thinking),
+            None,
+            &HashMap::new(),
+        );
+        assert_eq!(merged_nar.len(), 3);
     }
 
     #[gpui_kit::test]

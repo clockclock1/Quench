@@ -137,7 +137,9 @@ impl OpenAiStreamParser {
         if self.done {
             return events;
         }
-        let line = line.trim_end_matches(['\r', '\n']);
+        let line = line
+            .trim_end_matches(['\r', '\n'])
+            .trim_start_matches('\u{feff}');
         if line.trim().is_empty() || line.starts_with(':') {
             return events;
         }
@@ -152,20 +154,37 @@ impl OpenAiStreamParser {
             self.terminate(&mut events);
             return events;
         }
+        if crate::llm::is_ignorable_sse_noise(data) {
+            return events;
+        }
 
         let Ok(chunk) = serde_json::from_str::<Value>(data) else {
             // Dropping a broken SSE data frame can silently omit tool-argument bytes.
+            // Only blame ambiguous tool identity when a tool call was already buffered;
+            // otherwise report a plain stream error so the runtime does not strip tools.
+            let preview: String = data.chars().take(120).collect();
+            tracing::warn!(
+                pending_tool_calls = self.tool_calls.len(),
+                preview = %preview,
+                "malformed SSE data frame from OpenAI-compatible provider"
+            );
             self.done = true;
             self.failed = true;
             events.push(if self.filtered {
                 ParsedEvent::ContentFiltered
-            } else {
+            } else if !self.tool_calls.is_empty() {
                 // The malformed frame may have contained an unidentifiable
                 // call. A text-only explanation is safer than a fresh action.
                 ParsedEvent::AmbiguousToolIdentity
+            } else {
+                ParsedEvent::Error(format!("malformed SSE data frame from provider: {preview}"))
             });
             return events;
         };
+
+        if crate::llm::is_ignorable_sse_json(&chunk) {
+            return events;
+        }
 
         if let Some(error) = chunk.get("error") {
             let message = crate::error::wire_error(error, "Unknown provider error", true);
@@ -189,21 +208,39 @@ impl OpenAiStreamParser {
 
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
             for choice in choices {
-                let finish = choice.get("finish_reason").and_then(Value::as_str);
+                let finish_lower = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase());
+                let finish = finish_lower.as_deref();
                 self.finish_reason |= matches!(
                     finish,
-                    Some("stop" | "tool_calls" | "function_call" | "length" | "content_filter")
+                    Some(
+                        "stop"
+                            | "tool_calls"
+                            | "function_call"
+                            | "length"
+                            | "max_tokens"
+                            | "content_filter"
+                            | "end_turn"
+                            | "complete"
+                    )
                 );
                 self.filtered |= finish == Some("content_filter")
                     || choice
                         .pointer("/delta/refusal")
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty());
-                self.truncated |= matches!(finish, Some("length" | "content_filter"));
+                self.truncated |=
+                    matches!(finish, Some("length" | "max_tokens" | "content_filter"));
                 let Some(delta) = choice.get("delta") else {
                     continue;
                 };
-                if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
+                if let Some(reasoning) = delta
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+                {
                     if !reasoning.is_empty() {
                         self.output_started = true;
                         events.push(ParsedEvent::Reasoning(reasoning.to_string()));
@@ -229,6 +266,12 @@ impl OpenAiStreamParser {
                                 .tool_choice_index
                                 .is_some_and(|old| Some(old) != choice_index)
                         {
+                            tracing::warn!(
+                                choices_len = choices.len(),
+                                ?choice_index,
+                                prev_choice_index = ?self.tool_choice_index,
+                                "ambiguous tool call choice index"
+                            );
                             self.ambiguous_identity = true;
                         }
                         self.tool_choice_index = self.tool_choice_index.or(choice_index);
@@ -286,6 +329,11 @@ impl OpenAiStreamParser {
             } else if self.has_identity_conflict()
                 || (!self.tool_calls.is_empty() && self.incomplete_identity())
             {
+                tracing::warn!(
+                    reason = "eof",
+                    diag = %self.identity_diagnostic(),
+                    "ambiguous tool call identities detected at SSE EOF"
+                );
                 ParsedEvent::AmbiguousToolIdentity
             } else if !self.tool_calls.is_empty() {
                 ParsedEvent::InvalidToolBatch
@@ -302,6 +350,11 @@ impl OpenAiStreamParser {
         } else if self.has_identity_conflict()
             || (!self.tool_calls.is_empty() && self.incomplete_identity())
         {
+            tracing::warn!(
+                reason = "interruption",
+                diag = %self.identity_diagnostic(),
+                "ambiguous tool call identities detected on interrupted stream"
+            );
             LlmError::AmbiguousToolIdentity
         } else if !self.tool_calls.is_empty()
             || self.pending.iter().any(|b| !b.is_ascii_whitespace())
@@ -316,6 +369,11 @@ impl OpenAiStreamParser {
         }
     }
     fn terminate(&mut self, events: &mut Vec<ParsedEvent>) {
+        if !self.filtered && !self.truncated {
+            for call in self.tool_calls.values_mut() {
+                call.arguments = crate::llm::normalize_tool_arguments(&call.arguments);
+            }
+        }
         if self.filtered
             || self.truncated
             || self.has_identity_conflict()
@@ -333,11 +391,21 @@ impl OpenAiStreamParser {
             events.push(if self.filtered {
                 ParsedEvent::ContentFiltered
             } else if self.has_identity_conflict() {
+                tracing::warn!(
+                    reason = "terminate_conflict",
+                    diag = %self.identity_diagnostic(),
+                    "ambiguous tool call identities detected on terminate"
+                );
                 ParsedEvent::AmbiguousToolIdentity
             } else if self.truncated {
                 // An explicit limit may cut off a not-yet-present name or id.
                 ParsedEvent::OutputLimit
             } else if self.incomplete_identity() {
+                tracing::warn!(
+                    reason = "terminate_incomplete",
+                    diag = %self.identity_diagnostic(),
+                    "incomplete tool call identity detected on terminate"
+                );
                 ParsedEvent::AmbiguousToolIdentity
             } else {
                 ParsedEvent::InvalidToolBatch
@@ -369,62 +437,141 @@ impl OpenAiStreamParser {
             .any(|call| call.name.is_empty() || (multiple && call.id.is_empty()))
     }
 
+    /// De-sensitized structural diagnostic summary (counts and flags only; never arguments or secrets).
+    fn identity_diagnostic(&self) -> String {
+        let mut seen = std::collections::HashSet::new();
+        let mut dup_ids = 0usize;
+        let mut missing_ids = 0usize;
+        let mut empty_names = 0usize;
+        for call in self.tool_calls.values() {
+            if call.name.is_empty() {
+                empty_names += 1;
+            }
+            if call.id.is_empty() {
+                missing_ids += 1;
+            } else if !seen.insert(&call.id) {
+                dup_ids += 1;
+            }
+        }
+        format!(
+            "ambiguous_flag={} implicit_index={} pending={} empty_names={} missing_ids={} dup_ids={} truncated={} filtered={}",
+            self.ambiguous_identity,
+            self.implicit_index,
+            self.tool_calls.len(),
+            empty_names,
+            missing_ids,
+            dup_ids,
+            self.truncated,
+            self.filtered
+        )
+    }
+
     fn absorb_tool_call(&mut self, call: &Value, frame_calls: usize) {
-        if !call.is_object()
-            || call
-                .get("type")
-                .is_some_and(|value| !value.is_null() && value.as_str() != Some("function"))
-            || call
-                .get("function")
-                .is_some_and(|value| !value.is_null() && !value.is_object())
+        let Some(obj) = call.as_object() else {
+            tracing::warn!("tool_call delta entry is not a JSON object");
+            self.ambiguous_identity = true;
+            return;
+        };
+        let call_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if obj.get("type").is_some_and(|value| {
+            !value.is_null() && !matches!(call_type.as_deref(), Some("function" | ""))
+        }) || obj
+            .get("function")
+            .is_some_and(|value| !value.is_null() && !value.is_object())
         {
+            tracing::warn!(
+                ?call_type,
+                "unsupported or malformed tool_call delta type/function"
+            );
             self.ambiguous_identity = true;
             return;
         }
-        let index = match call.get("index") {
+        // Some OpenAI-compatible relays emit completely empty skeleton deltas before or after
+        // the real tool call frames; ignore them instead of creating phantom entries.
+        let id_str = obj.get("id").and_then(Value::as_str).map(str::trim);
+        let func_obj = obj.get("function").and_then(Value::as_object);
+        let name_str = func_obj
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let args_val = func_obj.and_then(|f| f.get("arguments"));
+        let args_empty = match args_val {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s.is_empty(),
+            _ => false,
+        };
+        if id_str.is_none_or(str::is_empty)
+            && name_str.is_none_or(str::is_empty)
+            && args_empty
+            && obj.get("id").is_none_or(|v| v.is_null() || v.is_string())
+            && func_obj
+                .and_then(|f| f.get("name"))
+                .is_none_or(|v| v.is_null() || v.is_string())
+        {
+            return;
+        }
+        let index = match obj.get("index") {
             None | Some(Value::Null) => {
                 // Retain the historic fallback only for a single unambiguous
                 // builder. Missing indices cannot identify parallel calls.
                 self.implicit_index = true;
                 if frame_calls > 1 || self.tool_calls.len() > 1 {
+                    tracing::warn!(
+                        frame_calls,
+                        buffered = self.tool_calls.len(),
+                        "missing tool_call index on parallel batch"
+                    );
                     self.ambiguous_identity = true;
                     return;
                 }
                 self.tool_calls.keys().next().copied().unwrap_or(0)
             }
-            Some(value) => match value.as_u64() {
+            Some(value) => match value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            {
                 Some(index) => index,
                 None => {
+                    tracing::warn!("non-integer tool_call index");
                     self.ambiguous_identity = true;
                     return;
                 }
             },
         };
         let entry = self.tool_calls.entry(index).or_default();
-        if let Some(id) = call.get("id") {
-            if let Some(id) = id.as_str() {
+        if let Some(id) = obj.get("id") {
+            if let Some(raw_id) = id.as_str() {
+                let id = raw_id.trim();
                 if !id.is_empty() {
                     if !entry.id.is_empty() && entry.id != id {
+                        tracing::warn!(index, prev = %entry.id, next = %id, "tool_call id changed mid-stream");
                         self.ambiguous_identity = true;
                     } else {
                         entry.id = id.to_string();
                     }
                 }
             } else if !id.is_null() {
+                tracing::warn!(index, "tool_call id is not a string");
                 self.ambiguous_identity = true;
             }
         }
-        if let Some(function) = call.get("function") {
+        if let Some(function) = func_obj {
             if let Some(name) = function.get("name") {
-                if let Some(name) = name.as_str() {
+                if let Some(raw_name) = name.as_str() {
+                    let name = raw_name.trim();
                     if !name.is_empty() {
                         if !entry.name.is_empty() && entry.name != name {
+                            tracing::warn!(index, prev = %entry.name, next = %name, "tool_call name changed mid-stream");
                             self.ambiguous_identity = true;
                         } else {
                             entry.name = name.to_string();
                         }
                     }
                 } else if !name.is_null() {
+                    tracing::warn!(index, "tool_call name is not a string");
                     self.ambiguous_identity = true;
                 }
             }
@@ -476,9 +623,9 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_retries: 10,
+            max_retries: 12,
             base_delay: Duration::from_millis(500),
-            max_delay: Duration::from_secs(16),
+            max_delay: Duration::from_secs(20),
             max_retry_after: Duration::from_secs(30),
         }
     }
@@ -586,11 +733,12 @@ impl OpenAiCompatibleProvider {
     ) -> Result<reqwest::Response, LlmError> {
         let mut attempt: u32 = 0;
         loop {
-            let mut request = self
-                .client
-                .post(&self.chat_url)
-                .bearer_auth(&self.api_key)
-                .header("accept", "text/event-stream");
+            let mut request = super::apply_client_headers(
+                self.client
+                    .post(&self.chat_url)
+                    .bearer_auth(&self.api_key)
+                    .header("accept", "text/event-stream"),
+            );
             // Extra headers come last so a profile can override the defaults above.
             for (name, value) in &self.headers {
                 request = request.header(name.as_str(), value.as_str());
@@ -1118,7 +1266,11 @@ pub fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 
 /// Transport-level errors worth retrying (never an HTTP status error).
 pub(crate) fn is_retryable_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
 }
 
 /// Parses a `Retry-After` header, clamped to `max`.
@@ -1862,6 +2014,79 @@ mod tests {
     }
 
     #[test]
+    fn malformed_sse_frame_without_pending_calls_reports_stream_error() {
+        let mut p = OpenAiStreamParser::new();
+        let events = p.push_line("data: not-a-json-frame");
+        assert!(
+            matches!(events.as_slice(), [ParsedEvent::Error(msg)] if msg.contains("malformed SSE")),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
+    fn identity_diagnostic_counts_structural_flags_without_leaking_arguments() {
+        let mut p = OpenAiStreamParser::new();
+        p.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dup","function":{"name":"read_file","arguments":"{\"secret\":\"SENTINEL\"}"}},{"index":1,"id":"dup","function":{"name":"","arguments":"{}"}}]}}]}"#);
+        let diag = p.identity_diagnostic();
+        assert!(diag.contains("dup_ids=1"), "{diag}");
+        assert!(diag.contains("empty_names=1"), "{diag}");
+        assert!(diag.contains("pending=2"), "{diag}");
+        assert!(
+            !diag.contains("SENTINEL"),
+            "diagnostic leaked argument data: {diag}"
+        );
+        assert!(
+            !diag.contains("read_file"),
+            "diagnostic leaked tool name: {diag}"
+        );
+    }
+
+    #[test]
+    fn proxy_keepalives_and_fuzzy_tool_metadata_do_not_abort_stream() {
+        let mut p = OpenAiStreamParser::new();
+        assert!(p.push_line("data: ping").is_empty());
+        assert!(p.push_line("data: keepalive").is_empty());
+        assert!(p.push_line("data: {}").is_empty());
+        assert!(p.push_line("data: null").is_empty());
+        assert!(p.push_line(r#"data: {"type":"heartbeat"}"#).is_empty());
+        assert!(
+            p.push_line(r#"data: {"choices":[{"delta":{"reasoning":"think"}}]}"#)
+                == vec![ParsedEvent::Reasoning("think".into())]
+        );
+        // Uppercase type, string index, wrapped fenced arguments, trailing comma.
+        p.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":"0","id":" c1 ","type":"FUNCTION","function":{"name":" read_file ","arguments":"```json\n{\"path\":\"a.rs\",}\n```"}}]}}]}"#);
+        // Noise right in the middle of a pending tool batch must be safely ignored.
+        assert!(p.push_line("data: keep-alive").is_empty());
+        assert!(p.push_line(r#"data: {"type":"ping"}"#).is_empty());
+        let tail = p.push_line(r#"data: {"choices":[{"delta":{},"finish_reason":"end_turn"}]}"#);
+        assert!(tail.is_empty());
+        let done = p.finish();
+        assert_eq!(
+            done,
+            vec![
+                ParsedEvent::ToolCall(ToolCall::new("c1", "read_file", r#"{"path":"a.rs"}"#)),
+                ParsedEvent::Done,
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_type_placeholder_and_trimmed_identity_chunks_are_accepted() {
+        let mut p = OpenAiStreamParser::new();
+        assert!(p.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"","function":{"name":"","arguments":""}}]}}]}"#).is_empty());
+        assert_eq!(
+            p.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":" call_1 ","type":"function","function":{"name":" read_file ","arguments":"{"}}]}}]}"#),
+            vec![ParsedEvent::OutputStarted]
+        );
+        assert!(p.push_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"","function":{"name":"read_file","arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#).is_empty());
+        let events = p.push_line("data: [DONE]");
+        assert!(
+            matches!(events.as_slice(), [ParsedEvent::ToolCall(call), ParsedEvent::Done] if call.id == "call_1" && call.name == "read_file" && call.arguments == "{}"),
+            "unexpected events: {events:?}"
+        );
+    }
+
+    #[test]
     fn length_without_a_tool_batch_reports_output_limit_and_preserves_usage() {
         for eof in [false, true] {
             let mut parser = OpenAiStreamParser::new();
@@ -1956,9 +2181,10 @@ mod tests {
         assert!(parser.push_line(": keep-alive comment").is_empty());
         assert!(parser.push_line("event: message").is_empty());
         assert!(!parser.is_done());
-        assert_eq!(
-            parser.push_line("data: not-json"),
-            [ParsedEvent::AmbiguousToolIdentity]
+        let events = parser.push_line("data: not-json");
+        assert!(
+            matches!(events.as_slice(), [ParsedEvent::Error(msg)] if msg.contains("malformed SSE")),
+            "expected plain malformed SSE error without pending calls, got: {events:?}"
         );
         assert!(parser.is_done());
     }
@@ -2161,6 +2387,26 @@ mod tests {
         assert!(
             lower.contains("authorization: bearer sk-test"),
             "the bearer token must still be sent:\n{head}"
+        );
+        assert!(
+            lower.contains(&format!(
+                "{}: {}",
+                crate::llm::CLIENT_ID_HEADER,
+                crate::llm::CLIENT_ID_VALUE
+            )),
+            "client id header missing:\n{head}"
+        );
+        assert!(
+            lower.contains(&format!(
+                "{}: {}",
+                crate::llm::CLIENT_VERSION_HEADER,
+                env!("CARGO_PKG_VERSION")
+            )),
+            "client version header missing:\n{head}"
+        );
+        assert!(
+            lower.contains(&format!("{}: ", crate::llm::REQUEST_ID_HEADER)),
+            "request id header missing:\n{head}"
         );
     }
 

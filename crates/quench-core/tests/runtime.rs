@@ -893,6 +893,8 @@ async fn exhausted_empty_responses_interrupt_without_false_completion() {
         ],
         vec![LlmStreamEvent::Done],
         vec![LlmStreamEvent::TextDelta("  ".into()), LlmStreamEvent::Done],
+        vec![LlmStreamEvent::Done],
+        vec![LlmStreamEvent::TextDelta(" ".into()), LlmStreamEvent::Done],
         text_response("resumed from checkpoint"),
     ]));
     let mut harness = Harness::start(provider.clone(), 20);
@@ -921,10 +923,10 @@ async fn exhausted_empty_responses_interrupt_without_false_completion() {
             .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
     );
     let requests = provider.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 5);
     assert_ne!(requests[0][0], requests[1][0]);
     assert_ne!(requests[1][0], requests[2][0]);
-    assert_eq!(requests[0].len(), requests[2].len());
+    assert_eq!(requests[0].len(), requests[4].len());
     harness.wait_for_state(AgentState::Idle).await;
 
     harness.send(UserCommand::SendMessage {
@@ -941,9 +943,9 @@ async fn exhausted_empty_responses_interrupt_without_false_completion() {
         .await;
     assert!(resumed.iter().any(|e| matches!(e, AgentEvent::TurnCompleted { final_text, .. } if final_text == "resumed from checkpoint")));
     let requests = provider.requests();
-    assert_eq!(requests.len(), 4);
-    assert!(requests[3].iter().any(|m| m == "original task"));
-    assert!(!requests[3][0].contains("Current-step recovery attempt"));
+    assert_eq!(requests.len(), 6);
+    assert!(requests[5].iter().any(|m| m == "original task"));
+    assert!(!requests[5][0].contains("Current-step recovery attempt"));
     harness.wait_for_state(AgentState::Idle).await;
     harness.shutdown().await;
 }
@@ -1210,8 +1212,10 @@ async fn dynamic_output_cap_never_dispatches_incomplete_batch_and_exhausts() {
             vec![LlmStreamEvent::ToolCall(unsafe_call)],
             vec![LlmStreamEvent::ReasoningDelta("capped high".into())],
             vec![LlmStreamEvent::ReasoningDelta("capped low".into())],
+            vec![LlmStreamEvent::ReasoningDelta("capped low".into())],
+            vec![LlmStreamEvent::ReasoningDelta("capped low".into())],
         ])
-        .with_output_limit_requests(vec![1, 2, 3]),
+        .with_output_limit_requests(vec![1, 2, 3, 4, 5]),
     );
     let mut harness = Harness::start_dynamic(provider.clone(), 10);
     harness.send(UserCommand::SendMessage {
@@ -1228,7 +1232,7 @@ async fn dynamic_output_cap_never_dispatches_incomplete_batch_and_exhausts() {
         .await;
     assert_eq!(
         provider.output_caps(),
-        vec![Some(8192), Some(16384), Some(8192)]
+        vec![Some(8192), Some(16384), Some(8192), Some(8192), Some(8192)]
     );
     assert!(events.iter().any(|e| matches!(
         e,
@@ -1364,7 +1368,7 @@ async fn retrying_events_are_forwarded_to_the_agent_event_stream() {
         })
         .expect("the retry notice must reach the UI");
     // The provider reports its local setup limit; the UI reports the shared per-step allowance.
-    assert_eq!(retry, (1, 11, 500, "HTTP 429".to_string()));
+    assert_eq!(retry, (1, 13, 500, "HTTP 429".to_string()));
     assert!(
         events
             .iter()

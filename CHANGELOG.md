@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-25
+
+### Added
+
+- Send dedicated Quench client and per-request identifiers (`x-quench-client`, `x-quench-version`, `x-request-id` UUIDv4) on OpenAI Chat, OpenAI Responses, Anthropic, Gemini, and model-discovery requests without overriding user-configured headers.
+- Add structured, de-sensitized `tracing::warn!` diagnostics for OpenAI-compatible ambiguous tool-call identities (counts and flags only; never arguments, tool names, or credentials).
+- Add transient, zero-overhead runtime hints when a turn nears its step budget (`<= 4` remaining) or hits repeated consecutive `run_command`/`edit_file`/`write_file` errors, plus a concise staged-verification rule in `DEFAULT_SYSTEM_PROMPT`.
+
+### Changed
+
+- Consolidate consecutive settled activity groups in the chat timeline into one compact PI-Desktop-style work-log row and remove the redundant aggregate tool-count suffix when per-category counts are shown.
+- Tighten embedded ACP standing system instructions from ~4,700 B down to 2,360 B (2,451 B with CCR) while keeping every safety rule and tool contract intact (~50% smaller per request).
+- Raise transient retry endurance (`MAX_STEP_RETRIES`: `10 -> 12`, `RetryPolicy::default().max_retries`: `10 -> 12`, `max_delay`: `20s`, `step_backoff_ms` cap `5s`, `MAX_EMPTY_RETRIES`: `2 -> 4`) and step down extended reasoning level only during `OutputLimit` recovery requests (without altering saved config or overriding `Off`/`Low`/`Minimal`).
+- Complete native VSync transition animations across the composer retrying/Esc hints, checklist progress bar fill, MCP management cards, Settings save error bar, Skills catalog/editor switches, and subagent runs list/detail views (all idle-zero-cost and `reduce_motion`-safe).
+
+### Fixed
+
+- Stop mapping malformed non-JSON SSE `data:` frames without pending tool calls to `AmbiguousToolIdentity` (which previously stripped tools and aborted after 1 retry), safely ignore proxy keepalive/heartbeat/empty JSON frames across all providers, accept case-insensitive/empty `type`, string `index`, `finish_reason: "end_turn"|"complete"|"max_tokens"`, `delta.reasoning`, and normalize safe tool-argument wrappers (blank/`"null"`, double-encoded JSON, Markdown code fences, trailing commas) while keeping genuinely truncated/conflicting batches rejected.
+- Allow safe unique-catalog fuzzy tool-name canonicalization (trim whitespace, strip `functions.`/`default_api:`/`tools.`/`tool.`, unique case/hyphen fold) strictly within the current step's advertised `request.tools` before permission/shape checks.
+- Allow bounded transient transport retries during text-only recovery (`MAX_TEXT_ONLY_TRANSIENT_RETRIES = 4`) so a single proxy hiccup cannot abort an active explanation.
+- Broaden `LlmError::retry_label()` to recognize transient SSE/proxy/TLS/EOF/gateway/Cloudflare/Chinese interruption messages with clean non-leaking labels while keeping permanent auth/quota/model/policy errors terminal.
+- Fix collapsed reasoning rows, collapsed live activity groups, and standalone live thinking previews so they continuously display the **newest tail** measured against real font width with left-side ellipsis instead of staying frozen on the opening prefix.
+
+### 中文摘要
+
+- 所有模型请求与模型发现接口统一附带 Quench 客户端标识与独立请求 ID（`x-quench-client`、`x-quench-version`、`x-request-id` UUIDv4），不覆盖用户自定义请求头。
+- 对齐 PI-Desktop 视觉观感：连续已完成的活动组自动合并为单行工作日志，已有分类计数时去掉冗余的“N 次工具调用”尾巴。
+- 彻底修复 SSE 假性工具身份冲突与过早中断：无挂起工具时的损坏非 JSON 帧不再误报 `AmbiguousToolIdentity`；跨协议忽略代理心跳/空帧；兼容 `type` 空/大小写、字符串 `index`、`end_turn`/`complete`/`max_tokens`、`delta.reasoning`；安全归一化空/`"null"`、双重编码、代码块包裹及尾随逗号参数；仅在当前已下发工具目录内唯一匹配时归一化工具名，严格保留真实冲突与截断拒绝。
+- 大幅提升瞬态重试韧性：`MAX_STEP_RETRIES` 与默认重试策略提至 `12`（最多 13 次尝试）、`MAX_EMPTY_RETRIES` 提至 `4`、纯文本恢复新增独立瞬态重试、扩展 `retry_label()` 识别并脱敏常见网关/TLS/EOF/中文抖动提示。
+- 新增去敏 `AmbiguousToolIdentity` 结构化诊断日志，并在 `OutputLimit` 恢复时仅对单次请求逐级下调过高推理档位（不改用户配置、不覆盖 `Off`/`Low`/`Minimal`）。
+- 新增仅异常触发的剩余步数（≤4 步）与连续报错提醒，并补充最小目标测试优先提示；ACP 常驻系统提示词由 ~4,700 B 精简至 2,360 B / 2,451 B（缩减近一半且完整保留全部安全规则与工具契约）。
+- 补齐剩余缺失的原生 VSync 过渡动画与脉冲动效（输入框重试条与 Esc 提示、任务进度条平滑推进、MCP 卡片测试脉冲/展开/确认/反馈、设置保存错误条、技能列表与编辑器切换、子代理列表/详情切换与运行中脉冲），确认主窗口保持屏幕最高刷新率且静止零帧开销。
+- 修复折叠思考行、折叠进行中活动组及实时等待行的缩略预览：全部改为按真实字体宽度从左侧省略、实时跟踪最新尾部内容，不再停在开头。
+
 ## [0.21.0] - 2026-12-25
 
 ### Added

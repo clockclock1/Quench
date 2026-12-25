@@ -2586,6 +2586,11 @@ pub fn render(
                                 .text_color(tokens.status_error)
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .child(error)
+                                .with_animation(
+                                    "settings-save-error-in",
+                                    crate::motion::pop_in(),
+                                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                )
                         }),
                 )
                 .children(

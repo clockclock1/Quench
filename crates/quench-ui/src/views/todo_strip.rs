@@ -815,6 +815,19 @@ pub(crate) fn render(
                     .child(SharedString::from(phase_text)),
             )
             .children((total > 0).then(|| {
+                let target_ratio = (done as f32 / total as f32).clamp(0.0, 1.0);
+                let fill_ratio = if cx.reduce_motion() {
+                    target_ratio
+                } else {
+                    gpui_kit::base::motion::transition(
+                        (crate::motion::scoped_id("checklist", scope), "progress"),
+                        target_ratio,
+                        crate::motion::focus_transition().ease(crate::motion::ease_out()),
+                        window,
+                        cx,
+                    )
+                    .clamp(0.0, 1.0)
+                };
                 div()
                     .debug_selector(|| "todo-progress-track".into())
                     .flex_none()
@@ -827,7 +840,7 @@ pub(crate) fn render(
                         div()
                             .debug_selector(|| "todo-progress-fill".into())
                             .h_full()
-                            .w(relative(done as f32 / total as f32))
+                            .w(relative(fill_ratio))
                             .rounded_full()
                             .bg(accent),
                     )

@@ -64,7 +64,7 @@ use crate::session::{SessionId, SessionRecord, SessionStore};
 
 /// Maximum number of new model steps used to recover consecutive unusable outputs.
 /// Unlike a transport replay, each strategy-changing retry counts against the turn budget.
-const MAX_EMPTY_RETRIES: usize = 2;
+const MAX_EMPTY_RETRIES: usize = 4;
 
 // The lease is scoped to a single provider call, not inherited by spawned child tasks.
 // Evaluation wrappers may inspect it to retain their ordinary low cap for all other calls.
@@ -157,12 +157,43 @@ impl OutputRecovery {
         true
     }
 
+    fn effective_thinking_level(
+        &self,
+        base: crate::config::ThinkingLevel,
+    ) -> crate::config::ThinkingLevel {
+        use crate::config::ThinkingLevel;
+        if !matches!(self.last, Some(UnusableOutput::OutputLimit)) || self.attempts == 0 {
+            return base;
+        }
+        // Step down extended reasoning after a length-exhausted step without overriding Off/Low/Minimal.
+        match base {
+            ThinkingLevel::Max | ThinkingLevel::XHigh | ThinkingLevel::High => {
+                if self.attempts >= 2 {
+                    ThinkingLevel::Low
+                } else {
+                    ThinkingLevel::Medium
+                }
+            }
+            ThinkingLevel::Medium => ThinkingLevel::Low,
+            other => other,
+        }
+    }
+
     fn nudge(&self) -> Option<String> {
         let kind = self.last?;
-        let smaller = if self.attempts > 1 {
-            "The previous smaller-action recovery was still unusable. Use an even smaller action: one narrow read, one local edit, or one short check. Do not generate a large batch or a full solution in one response."
-        } else {
-            "Use the existing verified results. If work remains, return exactly one small tool call with only necessary arguments; defer other work to subsequent steps. Avoid long reasoning and large code dumps."
+        let smaller = match (kind, self.attempts > 1) {
+            (UnusableOutput::OutputLimit, true) => {
+                "Previous recovery still hit the output token limit. Stop broad planning immediately. Keep reasoning to at most 2-3 short sentences and emit ONE tiny concrete tool call now (one narrow `grep_search`, a <=120-line `read_file`, or one small `edit_file` hunk). Do not write a whole file or large batch in one response."
+            }
+            (UnusableOutput::OutputLimit, false) => {
+                "Output hit the token limit before producing a usable action. Do not re-plan the entire solution or dump large code. Keep reasoning brief and emit ONE small concrete tool call now (a narrow read/search or a single small edit hunk); defer remaining steps."
+            }
+            (UnusableOutput::Empty, true) => {
+                "The previous smaller-action recovery was still unusable. Use an even smaller action: one narrow read, one local edit, or one short check. Do not generate a large batch or a full solution in one response."
+            }
+            (UnusableOutput::Empty, false) => {
+                "Use the existing verified results. If work remains, return exactly one small tool call with only necessary arguments; defer other work to subsequent steps. Avoid long reasoning and large code dumps."
+            }
         };
         Some(format!(
             "\nCurrent-step recovery attempt {}: {}. {} Never repeat an already executed operation. Only finish with a concise useful answer if the task is complete or genuinely blocked.",
@@ -987,6 +1018,8 @@ impl TurnRunner {
         let mut reported_hidden_tool = false;
         let mut committed_ids = HashSet::<String>::new();
         let mut committed_operations = HashSet::<u64>::new();
+        let mut consecutive_tool_failures: usize = 0;
+        let mut last_failed_tool: Option<String> = None;
         let step_limit = self.config.effective_step_limit();
         let mut step: usize = 0;
         'steps: while step_limit.is_none_or(|limit| step < limit) {
@@ -1102,12 +1135,38 @@ impl TurnRunner {
                     messages.insert(0, Message::system(nudge));
                 }
             }
+            if step > 0
+                && let Some(limit) = step_limit
+            {
+                let remaining = limit.saturating_sub(step);
+                if (1..=4).contains(&remaining) {
+                    let hint = format!(
+                        "\n[Budget: {remaining} step(s) left] Stop broad exploration; run the minimal verification for changes already made and summarize verified vs unverified items."
+                    );
+                    if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
+                        system.content.push_str(&hint);
+                    }
+                }
+            }
+            if consecutive_tool_failures >= 2
+                && let Some(tool) = last_failed_tool.as_deref()
+            {
+                let hint = format!(
+                    "\n[Recovery hint] The last {consecutive_tool_failures} `{tool}` call(s) failed. Read the exact error, inspect the target lines narrowly, and fix the root cause instead of repeating the same command or edit."
+                );
+                if let Some(system) = messages.first_mut().filter(|m| m.role == Role::System) {
+                    system.content.push_str(&hint);
+                }
+            }
             let high_request = dynamic_output.take_high();
             let output_cap = caps
                 .map(|caps| if high_request { caps.high } else { caps.base })
                 .or_else(|| self.config.effective_max_output_tokens());
             let mut request = LlmRequest::new(self.config.model.clone(), messages, active_specs)
-                .with_thinking_level(self.config.effective_thinking_level())
+                .with_thinking_level(
+                    output_recovery
+                        .effective_thinking_level(self.config.effective_thinking_level()),
+                )
                 .with_max_output_tokens(output_cap);
             if !self.config.allows_model_image_input() {
                 request.omit_image_parts();
@@ -1123,6 +1182,8 @@ impl TurnRunner {
             // candidate remains hidden, but may produce a different fresh reply.
             let mut fresh_correction = false;
             let mut text_only_correction = false;
+            let mut text_only_transient_retries: u32 = 0;
+            const MAX_TEXT_ONLY_TRANSIENT_RETRIES: u32 = 4;
             let mut replay: Option<crate::llm::ReplayPrefix> = None;
 
             let (text, reasoning, continuation, tool_calls) = loop {
@@ -1301,20 +1362,44 @@ impl TurnRunner {
                         "llm task failed: {error}"
                     ))),
                 };
-                if text_only_correction
-                    && !self.cancel.is_cancelled()
-                    && (llm_result.is_err() || !tool_calls.is_empty())
-                {
-                    return interrupted(
-                        replay.take().expect("text-only recovery checkpoint"),
-                        true,
-                        Some(
-                            "Correction did not return a text-only answer; the tool batch was not run",
-                        ),
-                    );
+                if text_only_correction && !self.cancel.is_cancelled() {
+                    let retryable_transport = tool_calls.is_empty()
+                        && matches!(
+                            &llm_result,
+                            Err(err) if err.retry_label().is_some() && !err.is_cancelled()
+                        )
+                        && text_only_transient_retries < MAX_TEXT_ONLY_TRANSIENT_RETRIES;
+                    if retryable_transport {
+                        let reason = llm_result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.retry_label())
+                            .unwrap_or_else(|| "Temporary transport error".into());
+                        let mut dummy = text_only_transient_retries;
+                        let cancelled = !self
+                            .retry_step(&mut dummy, MAX_TEXT_ONLY_TRANSIENT_RETRIES, reason)
+                            .await;
+                        text_only_transient_retries = dummy;
+                        if cancelled {
+                            return cancelled_checkpoint(true, replay.take());
+                        }
+                        continue;
+                    }
+                    if llm_result.is_err() || !tool_calls.is_empty() {
+                        return interrupted(
+                            replay.take().expect("text-only recovery checkpoint"),
+                            true,
+                            Some(
+                                "Correction did not return a text-only answer; the tool batch was not run",
+                            ),
+                        );
+                    }
                 }
                 match llm_result {
                     Ok(()) => {
+                        if !text_only_correction {
+                            tool_shape::normalize_calls(&request, &mut tool_calls);
+                        }
                         // An explicitly denied single call already has a local non-executing
                         // refusal result; do not re-request the model just to produce that result.
                         let single_denied = !repairing
@@ -1989,6 +2074,23 @@ impl TurnRunner {
                         return TurnOutcome::Cancelled;
                     }
                     ToolOutcome::Output(output) => {
+                        if matches!(
+                            call.name.as_str(),
+                            "run_command" | "edit_file" | "write_file"
+                        ) {
+                            if output.is_error {
+                                if last_failed_tool.as_deref() == Some(call.name.as_str()) {
+                                    consecutive_tool_failures =
+                                        consecutive_tool_failures.saturating_add(1);
+                                } else {
+                                    last_failed_tool = Some(call.name.clone());
+                                    consecutive_tool_failures = 1;
+                                }
+                            } else {
+                                consecutive_tool_failures = 0;
+                                last_failed_tool = None;
+                            }
+                        }
                         self.finish_call(&call, output).await;
                     }
                 }
@@ -3518,5 +3620,66 @@ impl AgentHandle {
         {
             tracing::warn!(%error, "agent runtime task ended with an error");
         }
+    }
+}
+
+#[cfg(test)]
+mod output_recovery_tests {
+    use super::*;
+    use crate::config::ThinkingLevel;
+
+    #[test]
+    fn output_limit_steps_down_extended_reasoning_without_overriding_off_or_low() {
+        let mut recovery = OutputRecovery::default();
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::High),
+            ThinkingLevel::High
+        );
+        recovery.observe(UnusableOutput::OutputLimit, "long reasoning");
+        let mut step = 0;
+        assert!(recovery.retry(&mut step, Some(10)));
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::Max),
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::High),
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::Medium),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::Low),
+            ThinkingLevel::Low
+        );
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::Off),
+            ThinkingLevel::Off
+        );
+        assert!(
+            recovery
+                .nudge()
+                .unwrap()
+                .contains("ONE small concrete tool call")
+        );
+
+        // Second consecutive length recovery drops High/XHigh/Max all the way to Low.
+        assert!(recovery.retry(&mut step, Some(10)));
+        assert_eq!(
+            recovery.effective_thinking_level(ThinkingLevel::High),
+            ThinkingLevel::Low
+        );
+        assert!(recovery.nudge().unwrap().contains("Stop broad planning"));
+
+        // Plain empty response must NOT downgrade explicit reasoning effort.
+        let mut empty = OutputRecovery::default();
+        empty.observe(UnusableOutput::Empty, "");
+        assert!(empty.retry(&mut step, Some(10)));
+        assert_eq!(
+            empty.effective_thinking_level(ThinkingLevel::High),
+            ThinkingLevel::High
+        );
     }
 }
