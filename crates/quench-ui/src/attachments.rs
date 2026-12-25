@@ -622,8 +622,8 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert!(images[0].starts_with("data:image/png;base64,"));
         // Workspace file & directory keep relative paths.
-        assert!(files.contains(&"docs/spec.pdf".to_string()), "{files:?}");
-        assert!(files.contains(&"docs/".to_string()), "{files:?}");
+        assert!(files.iter().any(|f| f == "docs/spec.pdf"), "{files:?}");
+        assert!(files.iter().any(|f| f == "docs/"), "{files:?}");
         // External files (zip, extensionless, invalid png) & directory keep exact local paths.
         let expect_zip = clean_local_display_path(&std::fs::canonicalize(&ext_zip).unwrap());
         let expect_bin = clean_local_display_path(&std::fs::canonicalize(&ext_bin).unwrap());
