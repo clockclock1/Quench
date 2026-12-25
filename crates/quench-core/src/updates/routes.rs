@@ -174,13 +174,24 @@ async fn confirm_at_official_website(
         })
         .ok_or_else(|| {
             update_error("official GitHub release page did not resolve to a stable tag")
-        })?;
-    let has_update = is_newer_version(current, tag);
+        })?
+        .to_owned();
+    let has_update = is_newer_version(current, &tag);
+    let body = if has_update {
+        bounded_body(latest, MAX_RELEASE_METADATA_BYTES)
+            .await
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|html| extract_release_notes_from_html(&html))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut info = ReleaseInfo {
         verified_metadata: !has_update,
-        tag_name: tag.to_owned(),
-        name: tag.to_owned(),
-        body: String::new(),
+        tag_name: tag.clone(),
+        name: tag.clone(),
+        body,
         html_url: format!("{prefix}{tag}"),
         published_at: String::new(),
         has_update,
@@ -233,6 +244,152 @@ async fn confirm_at_official_website(
         info.verified_metadata = !info.assets.is_empty();
     }
     Ok(info)
+}
+
+/// Extracts plain Markdown-like release notes from the official GitHub release page HTML
+/// (`data-test-selector="body-content"` / `class="markdown-body"`).
+///
+/// Returns an empty string when the response does not contain a release body container,
+/// so plain test stubs and unexpected pages never inject bogus text.
+pub(super) fn extract_release_notes_from_html(html: &str) -> String {
+    let marker_pos = html
+        .find("data-test-selector=\"body-content\"")
+        .or_else(|| html.find("class=\"markdown-body"));
+    let Some(marker) = marker_pos else {
+        return String::new();
+    };
+    let Some(gt_rel) = html[marker..].find('>') else {
+        return String::new();
+    };
+    let content_start = marker + gt_rel + 1;
+    let rest = &html[content_start..];
+    // Find matching closing </div> by tracking nested <div / </div> depth.
+    let mut depth: usize = 1;
+    let mut pos = 0;
+    let mut end = rest.len();
+    while pos < rest.len() {
+        let Some(lt_rel) = rest[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + lt_rel;
+        if rest[tag_start..].starts_with("</div") {
+            let after = rest[tag_start + 5..].chars().next();
+            if matches!(after, Some('>' | ' ' | '\t' | '\n' | '\r')) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = tag_start;
+                    break;
+                }
+            }
+        } else if rest[tag_start..].starts_with("<div") {
+            let after = rest[tag_start + 4..].chars().next();
+            if matches!(after, Some('>' | ' ' | '\t' | '\n' | '\r' | '/')) {
+                depth = depth.saturating_add(1);
+            }
+        }
+        pos = tag_start + 1;
+    }
+    html_fragment_to_markdown(&rest[..end])
+}
+
+fn html_fragment_to_markdown(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len().min(8192));
+    let mut i = 0;
+    let bytes = fragment.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(gt_rel) = fragment[i + 1..].find('>') else {
+                break;
+            };
+            let raw_tag = fragment[i + 1..i + 1 + gt_rel].trim();
+            let lower = raw_tag.to_ascii_lowercase();
+            let tag_name = lower
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            if !lower.starts_with('/') {
+                match tag_name {
+                    "h1" => {
+                        push_newline(&mut out);
+                        out.push_str("# ");
+                    }
+                    "h2" => {
+                        push_newline(&mut out);
+                        out.push_str("## ");
+                    }
+                    "h3" => {
+                        push_newline(&mut out);
+                        out.push_str("### ");
+                    }
+                    "h4" | "h5" | "h6" => {
+                        push_newline(&mut out);
+                        out.push_str("#### ");
+                    }
+                    "li" => {
+                        push_newline(&mut out);
+                        out.push_str("- ");
+                    }
+                    "br" => out.push('\n'),
+                    _ => {}
+                }
+            } else if matches!(
+                tag_name,
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "p" | "ul" | "ol" | "div"
+            ) {
+                push_newline(&mut out);
+            }
+            i += gt_rel + 2;
+        } else if bytes[i] == b'&'
+            && let Some(semi_rel) = fragment[i + 1..].find(';')
+            && semi_rel <= 12
+        {
+            let entity = &fragment[i + 1..i + 1 + semi_rel];
+            if let Some(decoded) = decode_html_entity(entity) {
+                out.push_str(&decoded);
+                i += semi_rel + 2;
+                continue;
+            }
+            out.push('&');
+            i += 1;
+        } else {
+            let ch = fragment[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn push_newline(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn decode_html_entity(entity: &str) -> Option<String> {
+    match entity {
+        "amp" => Some("&".into()),
+        "lt" => Some("<".into()),
+        "gt" => Some(">".into()),
+        "quot" => Some("\"".into()),
+        "apos" | "#39" => Some("'".into()),
+        "nbsp" => Some(" ".into()),
+        s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(String::from),
+        s if s.starts_with('#') => s[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(String::from),
+        _ => None,
+    }
 }
 
 /// Rank the configured routes by time to first usable byte. No probe needs to

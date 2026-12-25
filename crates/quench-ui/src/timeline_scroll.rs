@@ -223,15 +223,35 @@ impl MessageScrollerState {
 }
 
 fn follow_tail(list: &ListState) {
+    let max = list.max_offset_for_scrollbar().y;
+    // Never overwrite an already settled tail anchor with GPUI's `(item_count, 0)`
+    // sentinel: `ListState::scroll_px_offset_for_scrollbar` temporarily reports
+    // `-content_height` (one full viewport past `-max`) until the next prepaint,
+    // which triggers a false scroll change and upward twitch on downward wheel ticks.
+    if list.is_following_tail()
+        && (list.is_scrolled_to_end().unwrap_or(false)
+            || (max > px(0.) && list.offset().y <= -max + px(0.5)))
+    {
+        return;
+    }
     list.set_follow_mode(FollowMode::Tail);
     list.scroll_to_end();
+}
+
+/// Clamp `ListState`'s scrollbar offset to `[-max, 0]` so GPUI's unresolved
+/// `(item_count, 0)` tail sentinel never leaks as `-content_height`.
+fn clamped_list_offset(list: &ListState) -> Point<Pixels> {
+    let mut offset = list.offset();
+    let max = list.max_offset_for_scrollbar().y;
+    offset.y = offset.y.clamp(-max, px(0.));
+    offset
 }
 
 // Test the actual requested position, not the layout of a newly collapsed
 // row. Content reflow must never silently reattach a reader's scroll anchor.
 fn reader_reached_tail(list: &ListState, previous: Pixels, requested: Pixels) -> bool {
     let max = list.max_offset_for_scrollbar().y;
-    max > px(0.) && requested <= previous && requested <= -max
+    max > px(0.) && requested <= previous && requested <= -max + px(0.5)
 }
 
 /// Distribute coarse wheel notches over native frames without changing how
@@ -304,11 +324,11 @@ impl ScrollbarHandle for TranscriptWheel {
         self.motion
             .borrow()
             .projected
-            .unwrap_or_else(|| self.list.offset())
+            .unwrap_or_else(|| clamped_list_offset(&self.list))
     }
     fn set_offset(&self, offset: Point<Pixels>) {
         let mut motion = self.motion.borrow_mut();
-        let before = self.list.offset();
+        let before = clamped_list_offset(&self.list);
         if reader_reached_tail(&self.list, before.y, offset.y) {
             motion.cancel();
             follow_tail(&self.list);
@@ -407,13 +427,16 @@ impl TranscriptWheel {
             motion.last_frame = None;
         }
         drop(motion);
-        let before = self.list.offset();
+        let before = clamped_list_offset(&self.list);
         let max = self.list.max_offset_for_scrollbar().y;
         let y = (before.y + px(delta)).clamp(-max, px(0.));
         if reader_reached_tail(&self.list, before.y, y) {
+            let was_following = self.list.is_following_tail();
             self.motion.borrow_mut().cancel();
             follow_tail(&self.list);
-            window.refresh();
+            if !was_following || y != before.y {
+                window.refresh();
+            }
             return;
         }
         if y == before.y {
@@ -447,25 +470,27 @@ impl ScrollbarHandle for TranscriptScrollbar {
         size
     }
     fn offset(&self) -> Point<Pixels> {
-        let mut offset = self.list.offset();
+        let mut offset = clamped_list_offset(&self.list);
         if let Some((_, y)) = self.divider_thumb {
             offset.y = y;
         }
         offset
     }
     fn set_offset(&self, offset: Point<Pixels>) {
-        let at_end = reader_reached_tail(&self.list, self.list.offset().y, offset.y);
-        ScrollbarHandle::set_offset(&self.list, offset);
+        let before = clamped_list_offset(&self.list).y;
+        let at_end = reader_reached_tail(&self.list, before, offset.y);
         if at_end && !self.list.is_scrollbar_dragging() {
             follow_tail(&self.list);
+            return;
         }
+        ScrollbarHandle::set_offset(&self.list, offset);
     }
     fn start_drag(&self) {
         self.motion.borrow_mut().cancel();
         ScrollbarHandle::start_drag(&self.list);
     }
     fn end_drag(&self) {
-        let y = self.list.offset().y;
+        let y = clamped_list_offset(&self.list).y;
         let at_end = reader_reached_tail(&self.list, y, y);
         ScrollbarHandle::end_drag(&self.list);
         if at_end {
@@ -897,5 +922,62 @@ mod anchor_window_tests {
             (0.0..=16.0).contains(&gap),
             "tail is not pinned: bottom gap {gap}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_down_at_bottom_does_not_clobber_anchor_or_jump_offset(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let height = Rc::new(Cell::new(64.));
+        let scroller = cx.update(|cx| cx.new(|cx| MessageScrollerState::new(40, cx)));
+        let list = scroller.clone();
+        let h = height.clone();
+        let (_, v) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                cx.observe(&list, |_, _, cx| cx.notify()).detach();
+                Harness {
+                    scroller: list.clone(),
+                    height: h.clone(),
+                }
+            });
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        for _ in 0..3 {
+            v.run_until_parked();
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        }
+        let anchor_before = scroller.read_with(v, |s, _| s.logical_scroll_top());
+        let raw_before = scroller.read_with(v, |s, _| s.list.offset().y);
+        let max = scroller.read_with(v, |s, _| s.list.max_offset_for_scrollbar().y);
+        assert!(max > px(0.));
+        assert_eq!(raw_before, -max);
+        assert!(scroller.read_with(v, |s, _| s.is_following_tail()));
+        let center = v.debug_bounds("anchor-viewport").unwrap().center();
+        for delta in [
+            ScrollDelta::Lines(gpui_kit::point(0., -3.)),
+            ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
+            ScrollDelta::Lines(gpui_kit::point(0., -5.)),
+        ] {
+            v.simulate_event(ScrollEvent {
+                position: center,
+                delta,
+                source: ScrollSource::Pointer,
+                ..Default::default()
+            });
+            // Immediately after the downward wheel event (before prepaint),
+            // neither the settled anchor nor the raw scrollbar offset may jump.
+            assert_eq!(
+                scroller.read_with(v, |s, _| s.logical_scroll_top()),
+                anchor_before,
+                "downward scroll at bottom clobbered settled anchor for {delta:?}"
+            );
+            assert_eq!(
+                scroller.read_with(v, |s, _| s.list.offset().y),
+                -max,
+                "downward scroll at bottom jumped raw offset past -max for {delta:?}"
+            );
+            assert!(scroller.read_with(v, |s, _| s.is_following_tail()));
+        }
     }
 }

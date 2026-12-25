@@ -9987,6 +9987,13 @@ mod update_info_tests {
                 ReleaseNoteLine::Item("Only English fix".into()),
             ]
         );
+        // Exact v0.21.1 GitHub HTML-extracted Markdown keeps full localized sections.
+        let v0211 = "### Added\n- Send headers\n- Add diagnostics\n### Changed\n- Consolidate log\n### Fixed\n- Stop false ambiguity\n### 中文摘要\n- 所有模型请求统一附带标识\n- 合并单行工作日志\n- 修复 SSE 假性冲突\n## Build and downloads\nBuild artifacts from https://github.com/clockclock1/Quench/actions/runs/51746046951";
+        let zh_v0211 = release_notes_for_locale(v0211, Locale::ZhCn);
+        assert_eq!(zh_v0211.len(), 4, "{zh_v0211:?}");
+        assert!(matches!(&zh_v0211[0], ReleaseNoteLine::Heading(h) if h == "中文摘要"));
+        let en_v0211 = release_notes_for_locale(v0211, Locale::En);
+        assert_eq!(en_v0211.len(), 7, "{en_v0211:?}");
     }
 }
 

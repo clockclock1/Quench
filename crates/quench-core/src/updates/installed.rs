@@ -85,6 +85,15 @@ pub(super) fn supported() -> bool {
         .is_some_and(|p| current_scope(&p).is_some())
 }
 
+/// Returns `true` when the registered Windows Inno installation lives in per-machine
+/// scope (`HKLM`, typically `Program Files`), meaning Windows UAC will prompt for elevation.
+/// Per-user installations (`HKCU`, `%LOCALAPPDATA%\Programs\Quench`) update silently with no UAC.
+pub(super) fn requires_elevation() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|p| current_scope(&p) == Some(Scope::Machine))
+}
+
 /// A confirmed update may relaunch its new executable while Windows still maps
 /// the cached Setup image. Wait briefly on the blocking worker, then run the
 /// normal path/version/hash checks; a launch alone never grants cleanup.

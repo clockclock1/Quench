@@ -354,3 +354,33 @@ async fn rate_limited_api_can_confirm_up_to_date_without_a_mirror() {
     assert_eq!(info.tag_name, "v2.0.0");
     assert!(!info.has_update && info.verified_metadata && info.assets.is_empty());
 }
+
+#[test]
+fn extracts_bilingual_release_notes_from_official_github_html_and_ignores_plain_text() {
+    assert_eq!(routes::extract_release_notes_from_html("release page"), "");
+    let html = r#"
+        <html><body>
+        <div data-test-selector="body-content" data-view-component="true" class="markdown-body tmp-my-3">
+          <h3>Added</h3>
+          <ul>
+            <li>Added <code>&lt;= 4</code> budget hint &amp; diagnostics.</li>
+          </ul>
+          <h3>中文摘要</h3>
+          <ul>
+            <li>修复 <strong>SSE</strong> 重试并支持 <code>x-request-id</code>。</li>
+          </ul>
+          <div class="nested"><h2>Build and downloads</h2><p>ignored</p></div>
+        </div>
+        <div class="footer">Should not leak</div>
+        </body></html>
+    "#;
+    let md = routes::extract_release_notes_from_html(html);
+    assert!(md.contains("### Added"), "{md}");
+    assert!(
+        md.contains("- Added <= 4 budget hint & diagnostics."),
+        "{md}"
+    );
+    assert!(md.contains("### 中文摘要"), "{md}");
+    assert!(md.contains("- 修复 SSE 重试并支持 x-request-id。"), "{md}");
+    assert!(!md.contains("Should not leak"), "{md}");
+}

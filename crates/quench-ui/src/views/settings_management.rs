@@ -1246,24 +1246,52 @@ pub(super) fn render_update_installer(
                             .min_w(px(0.))
                             .text_size(tokens.ui_text(TEXT_SMALL_PX))
                             .text_color(tokens.text_muted)
-                            .child(t(
-                                locale,
-                                if queued {
-                                    TextKey::UpdateQueuedHint
-                                } else if ready && !silent_supported {
-                                    TextKey::UpdateManualPackageHint
-                                } else if ready && work_busy {
-                                    TextKey::UpdateInstallBusy
-                                } else if ready && install_failed {
-                                    TextKey::UpdateInstallNotConfirmed
-                                } else if ready {
-                                    TextKey::UpdateCachedReady
-                                } else if silent_supported {
-                                    TextKey::UpdateInstallBusy
+                            .child(if silent_supported && !ready && !queued {
+                                if quench_core::updates::install_requires_elevation() {
+                                    match locale {
+                                        Locale::ZhCn => {
+                                            "下载校验期间可继续使用。空闲且无草稿后自动更新并重启。当前安装在系统目录（Program Files），Windows 将请求管理员授权；如需今后无弹窗静默更新，可卸载后改为仅当前用户安装。"
+                                        }
+                                        Locale::ZhTw => {
+                                            "下載驗證期間可繼續使用。閒置且無草稿後自動更新並重新啟動。目前安裝於系統目錄，Windows 將要求系統管理員授權；如需日後無彈窗靜默更新，可解除安裝後改為僅目前使用者安裝。"
+                                        }
+                                        _ => {
+                                            "Continue working during verification. Quench updates automatically when idle with no drafts. Because this copy is installed per-machine (Program Files), Windows will ask for administrator permission; reinstall per-user for zero-UAC silent updates."
+                                        }
+                                    }
                                 } else {
-                                    TextKey::UpdateVerifyHint
-                                },
-                            )),
+                                    match locale {
+                                        Locale::ZhCn => {
+                                            "下载校验期间可继续使用。任务结束、终端关闭且没有待发送草稿后，将静默更新并自动重启（仅当前用户安装，无需管理员授权）。"
+                                        }
+                                        Locale::ZhTw => {
+                                            "下載驗證期間可繼續使用。工作結束、終端機關閉且沒有待傳送草稿後，將靜默更新並自動重新啟動（僅目前使用者安裝，無需管理員授權）。"
+                                        }
+                                        _ => {
+                                            "Continue working during verification. When tasks are finished, terminals closed and no drafts remain, Quench will update silently and restart (per-user install, no admin prompt)."
+                                        }
+                                    }
+                                }
+                            } else {
+                                t(
+                                    locale,
+                                    if queued {
+                                        TextKey::UpdateQueuedHint
+                                    } else if ready && !silent_supported {
+                                        TextKey::UpdateManualPackageHint
+                                    } else if ready && work_busy {
+                                        TextKey::UpdateInstallBusy
+                                    } else if ready && install_failed {
+                                        TextKey::UpdateInstallNotConfirmed
+                                    } else if ready {
+                                        TextKey::UpdateCachedReady
+                                    } else if silent_supported {
+                                        TextKey::UpdateInstallBusy
+                                    } else {
+                                        TextKey::UpdateVerifyHint
+                                    },
+                                )
+                            }),
                     ),
             )
             .child(

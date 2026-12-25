@@ -786,6 +786,21 @@ pub fn supports_silent_in_place() -> bool {
     }
 }
 
+/// Whether silent in-place updates will trigger a Windows UAC elevation prompt.
+///
+/// Returns `true` only for per-machine (`HKLM` / `Program Files`) installations.
+/// Per-user (`HKCU` / `%LOCALAPPDATA%\Programs\Quench`) installations update silently without UAC.
+pub fn install_requires_elevation() -> bool {
+    #[cfg(windows)]
+    {
+        installed::requires_elevation()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Reveals a verified package in its folder; never runs it or quits the application.
 pub fn reveal_downloaded_update(update: &DownloadedUpdate) -> Result<(), CoreError> {
     let _pin = verify_cached_update(update)?;
