@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.2] - 2026-12-25
+
+### Fixed
+
+- Stop the timeline from twitching upward when scrolling further down at the bottom: guard `follow_tail` so an already settled tail anchor is never overwritten by GPUI's `(item_count, 0)` sentinel, and clamp `TranscriptWheel` / `TranscriptScrollbar` offsets to `[-max, 0]`.
+- Extract official bilingual release notes directly from the already-fetched GitHub release page HTML when `api.github.com` is rate-limited or falls back to `confirm_at_official_website()`, with zero extra requests and without trusting mirror bodies.
+- Detect the real Windows Inno Setup installation scope (`install_requires_elevation()`) so per-user installs (`%LOCALAPPDATA%\Programs\Quench`) clearly indicate zero-UAC silent auto-updates while per-machine (`Program Files`) installs accurately explain why Windows asks for admin elevation.
+
+### 中文摘要
+
+- 修复滚动到对话最底部后继续向下滚动会往上抽搐的问题：`follow_tail` 在已处于底部且持续跟随尾部时不再覆盖已落定的锚点，并在 `TranscriptWheel` / `TranscriptScrollbar` 中统一将偏移钳制在 `[-max, 0]`。
+- 修复 `api.github.com` 限流/回退时更新页丢失发布说明的问题：直接从已拉取的官方 GitHub Release 页面 HTML 提取完整双语更新说明（零额外请求、不信任镜像正文）。
+- 新增 `install_requires_elevation()` 按真实 Windows 安装作用域提示更新权限：仅当前用户安装明确提示免管理员授权静默更新，系统目录（Program Files）安装准确说明原因及免弹窗切换方式。
+
 ## [0.21.1] - 2026-12-25
 
 ### Added
