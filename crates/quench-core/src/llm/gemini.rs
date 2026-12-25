@@ -15,8 +15,7 @@ use crate::{
 };
 
 use super::{
-    LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage, RetryPolicy, build_http_client_builder,
-    is_local_endpoint,
+    LlmProvider, LlmRequest, LlmStreamEvent, ProviderUsage, RetryPolicy, is_local_endpoint,
     openai::{backoff_delay, is_retryable_error, is_retryable_status, parse_retry_after},
     token,
 };
@@ -116,7 +115,7 @@ pub(crate) fn authenticate(
 /// Native Gemini streaming transport.
 pub struct GeminiProvider {
     base: Result<Url, LlmError>,
-    client: Result<Client, LlmError>,
+    client: Result<super::AdaptiveHttpClient, LlmError>,
     api_key: String,
     headers: Vec<(String, String)>,
     model_policy: ModelRequestPolicy,
@@ -136,12 +135,8 @@ impl From<&AgentConfig> for GeminiProvider {
     fn from(config: &AgentConfig) -> Self {
         Self {
             base: endpoint(&config.api_base),
-            client: build_http_client_builder(Some(&config.proxy), None).and_then(|builder| {
-                builder
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into()))
-            }),
+            client: super::AdaptiveHttpClient::new(Some(&config.proxy), None, None, true)
+                .map_err(|_| LlmError::Config("failed to build Gemini HTTP client".into())),
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             model_policy: config.model_request_policy.clone(),
@@ -609,7 +604,7 @@ impl LlmProvider for GeminiProvider {
                 "Gemini API key is required for remote endpoints".into(),
             ));
         }
-        let client = self
+        let adaptive = self
             .client
             .as_ref()
             .map_err(|_| LlmError::Config("Gemini HTTP client configuration failed".into()))?;
@@ -619,6 +614,7 @@ impl LlmProvider for GeminiProvider {
         let url = generate_url(base, model, true);
         let mut attempt: u32 = 0;
         let mut res = loop {
+            let client = adaptive.client()?;
             let req = authenticate(
                 client.post(url.clone()).json(&body),
                 &self.api_key,
@@ -658,6 +654,7 @@ impl LlmProvider for GeminiProvider {
                     if !is_retryable_error(&error) {
                         return Err(LlmError::Http("Gemini request failed".into()));
                     }
+                    let _ = adaptive.refresh();
                     (
                         backoff_delay(&self.retry, attempt),
                         "transport error".to_string(),

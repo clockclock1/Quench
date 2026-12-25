@@ -77,6 +77,7 @@ fn busy_model_picker_preserves_tool_continuation_and_switches_next_send_on_wire(
         workspace: root.path().to_owned(),
         title: None,
         use_worktree: false,
+        inherit: NewSessionDefaults::default(),
     })
     .unwrap();
     let id = expect_created(&mut events).id;

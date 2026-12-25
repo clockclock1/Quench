@@ -362,7 +362,9 @@ pub fn render(
         .pl(px(12.0))
         .pr(px(8.0))
         .children(visible_title.map(|title| {
+            let anim_id = SharedString::from(format!("topbar-title-in-{title}"));
             div()
+                .relative()
                 .flex_none()
                 .max_w(px(title_budget))
                 .overflow_hidden()
@@ -375,6 +377,10 @@ pub fn render(
                         .text_size(tokens.ui_text(TEXT_UI_PX))
                         .text_color(tokens.text_primary),
                 )
+                .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 4.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                })
         }))
         .children(show_status_pill.then(|| {
             let color = state_color(agent_state, tokens);

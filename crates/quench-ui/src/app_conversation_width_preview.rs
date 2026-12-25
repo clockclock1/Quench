@@ -148,6 +148,7 @@ impl Render for Host {
             voice_enabled: true,
             voice_recording: false,
             voice_transcribing: false,
+            send_epoch: 0,
         };
         let conversation = div()
             .debug_selector(|| "width-fixture-chat".into())

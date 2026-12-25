@@ -94,14 +94,13 @@ fn check_activity_group_lifecycle(cx: &mut TestAppContext, mode: UiThemeMode) {
                 $turn
             );
             assert!(
-                vcx.debug_bounds("activity-group-1-Completed").is_some(),
-                "finished sibling"
+                vcx.debug_bounds("activity-group-1-Completed").is_none(),
+                "Layer 2 activity group header is removed"
             );
             assert!(
                 vcx.debug_bounds(concat!("activity-group-4-", $tail))
-                    .is_some(),
-                "latest group: {}",
-                $tail
+                    .is_none(),
+                "Layer 2 activity group header is removed"
             );
             assert_eq!(vcx.debug_bounds(TURN_DOT).is_some(), $waiting);
             for dot in [
@@ -118,8 +117,8 @@ fn check_activity_group_lifecycle(cx: &mut TestAppContext, mode: UiThemeMode) {
     draw!();
     headers!("WaitingModel", "Completed", true);
     assert!(
-        vcx.debug_bounds("timeline-step-latest-first").is_none(),
-        "collapsed activity"
+        vcx.debug_bounds("timeline-step-latest-first").is_some(),
+        "steps render directly inside the open turn fold"
     );
     assert_eq!(
         vcx.debug_bounds(TURN_DOT).unwrap().size,
@@ -224,6 +223,7 @@ fn check_activity_group_lifecycle(cx: &mut TestAppContext, mode: UiThemeMode) {
         view.read_with(vcx, |v, _| v.state.tool_card("next-first").unwrap().id()),
         10
     );
-    assert!(vcx.debug_bounds("activity-group-10-Stopped").is_some());
+    assert!(vcx.debug_bounds("activity-group-10-Stopped").is_none());
+    assert!(vcx.debug_bounds("timeline-step-next-first").is_some());
     assert!(vcx.debug_bounds("turn-process-7-Completed").is_some());
 }

@@ -1577,6 +1577,8 @@ pub struct SettingsActions {
     pub confirm_relocate_dir: Option<BoolHandler>,
     /// Downloads, verifies SHA-256, and launches a platform release update.
     pub download_install_update: Option<UpdateAssetHandler>,
+    /// Force-closes active tasks, terminals and draft waits to install a verified update immediately.
+    pub force_install_update: Option<UpdateAssetHandler>,
     /// Opens only the verified package folder, never another installer process.
     pub reveal_cached_update: Option<UpdateAssetHandler>,
 }
@@ -2564,10 +2566,14 @@ pub fn render(
                                     tokens,
                                 ))
                                 .child(body)
+                                .relative()
                                 .with_animation(
                                     ("settings-tab-in", active_tab as usize),
-                                    crate::motion::pop_in(),
-                                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                    crate::motion::enter(180),
+                                    |el, p| {
+                                        el.top(px(crate::motion::slide_up(p, 6.0)))
+                                            .opacity(crate::motion::settle_opacity(p))
+                                    },
                                 ),
                         ),
                 )

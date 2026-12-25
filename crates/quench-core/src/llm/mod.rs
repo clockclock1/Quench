@@ -94,29 +94,505 @@ pub(crate) async fn model_io<F: std::future::Future>(
         .map_err(|_| LlmError::Stream(format!("the provider sent nothing for {seconds}s")))
 }
 
+/// Canonical snapshot of the operating environment's current proxy configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemProxySnapshot {
+    /// No system or environment proxy is active — connect strictly directly.
+    Direct,
+    /// Active system proxy endpoints with optional normalized comma-separated bypass rules.
+    Proxied {
+        http: Option<String>,
+        https: Option<String>,
+        all: Option<String>,
+        no_proxy: String,
+    },
+}
+
+/// Parses Windows `ProxyServer` registry strings (`127.0.0.1:7890`,
+/// `http://127.0.0.1:7890`, `http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892`).
+pub(crate) fn parse_windows_proxy_server(
+    raw: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let normalize = |value: &str, default_scheme: &str| -> Option<String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.contains("://") {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{default_scheme}://{trimmed}"))
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+    if !trimmed.contains('=') {
+        return (None, None, normalize(trimmed, "http"));
+    }
+    let mut http = None;
+    let mut https = None;
+    let mut all = None;
+    for entry in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((scheme, addr)) = entry.split_once('=') else {
+            continue;
+        };
+        let scheme = scheme.trim().to_ascii_lowercase();
+        let addr = addr.trim();
+        match scheme.as_str() {
+            "http" => http = normalize(addr, "http"),
+            "https" => https = normalize(addr, "http"),
+            "socks" | "socks5" | "socks5h" if all.is_none() => {
+                all = normalize(addr, "socks5h");
+            }
+            "socks4" | "socks4a" if all.is_none() => {
+                all = normalize(addr, "socks4a");
+            }
+            _ => {}
+        }
+    }
+    (http, https, all)
+}
+
+/// Normalizes a Windows `ProxyOverride` or `NO_PROXY` string into comma-separated hosts,
+/// translating `<local>` to loopback hosts.
+pub(crate) fn normalize_proxy_override(raw: &str) -> String {
+    let mut out = Vec::new();
+    for part in raw
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if part.eq_ignore_ascii_case("<local>") {
+            for host in ["localhost", "127.0.0.1", "::1"] {
+                if !out.iter().any(|h: &String| h.eq_ignore_ascii_case(host)) {
+                    out.push(host.to_string());
+                }
+            }
+        } else if !out.iter().any(|h: &String| h.eq_ignore_ascii_case(part)) {
+            out.push(part.to_string());
+        }
+    }
+    out.join(",")
+}
+
+fn env_var_non_empty(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy() -> Option<SystemProxySnapshot> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+        let status = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey);
+        if status != 0 {
+            return None;
+        }
+        let read_dword = |name: &str| -> Option<u32> {
+            let name_w = wide(name);
+            let mut val: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let mut kind: u32 = 0;
+            let res = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut len,
+            );
+            (res == 0 && kind == REG_DWORD && len == 4).then_some(val)
+        };
+        let read_string = |name: &str| -> Option<String> {
+            let name_w = wide(name);
+            let mut len: u32 = 0;
+            let mut kind: u32 = 0;
+            let probe = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut len,
+            );
+            if probe != 0 || kind != REG_SZ || len == 0 || len > 16 * 1024 {
+                return None;
+            }
+            let units = (len as usize).div_ceil(2);
+            let mut buf = vec![0u16; units];
+            let res = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut len,
+            );
+            if res != 0 {
+                return None;
+            }
+            let trimmed = buf
+                .iter()
+                .position(|&c| c == 0)
+                .map_or(&buf[..], |end| &buf[..end]);
+            Some(String::from_utf16_lossy(trimmed).trim().to_string())
+        };
+
+        let enabled = read_dword("ProxyEnable").unwrap_or(0) != 0;
+        let server = if enabled {
+            read_string("ProxyServer")
+        } else {
+            None
+        };
+        let override_raw = if enabled {
+            read_string("ProxyOverride").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        RegCloseKey(hkey);
+
+        if !enabled {
+            return Some(SystemProxySnapshot::Direct);
+        }
+        let Some(server) = server.filter(|s| !s.is_empty()) else {
+            return Some(SystemProxySnapshot::Direct);
+        };
+        let (http, https, all) = parse_windows_proxy_server(&server);
+        if http.is_none() && https.is_none() && all.is_none() {
+            return Some(SystemProxySnapshot::Direct);
+        }
+        Some(SystemProxySnapshot::Proxied {
+            http,
+            https,
+            all,
+            no_proxy: normalize_proxy_override(&override_raw),
+        })
+    }
+}
+
+/// Reads the live OS/environment proxy state without caching stale startup snapshots.
+pub fn current_system_proxy() -> SystemProxySnapshot {
+    let http = env_var_non_empty(&["HTTP_PROXY", "http_proxy"]);
+    let https = env_var_non_empty(&["HTTPS_PROXY", "https_proxy"]);
+    let all = env_var_non_empty(&["ALL_PROXY", "all_proxy"]);
+    if http.is_some() || https.is_some() || all.is_some() {
+        let no_proxy = env_var_non_empty(&["NO_PROXY", "no_proxy"])
+            .map(|raw| normalize_proxy_override(&raw))
+            .unwrap_or_default();
+        return SystemProxySnapshot::Proxied {
+            http,
+            https,
+            all,
+            no_proxy,
+        };
+    }
+    #[cfg(windows)]
+    if let Some(snapshot) = read_windows_system_proxy() {
+        return snapshot;
+    }
+    SystemProxySnapshot::Direct
+}
+
+fn apply_proxy_snapshot(
+    mut builder: reqwest::ClientBuilder,
+    snapshot: &SystemProxySnapshot,
+) -> Result<reqwest::ClientBuilder, LlmError> {
+    match snapshot {
+        SystemProxySnapshot::Direct => {
+            builder = builder.no_proxy();
+        }
+        SystemProxySnapshot::Proxied {
+            http,
+            https,
+            all,
+            no_proxy,
+        } => {
+            // Clear reqwest's startup-cached system proxy so we apply the exact live snapshot.
+            builder = builder.no_proxy();
+            let attach_no_proxy = |proxy: reqwest::Proxy| {
+                if no_proxy.trim().is_empty() {
+                    proxy
+                } else {
+                    proxy.no_proxy(reqwest::NoProxy::from_string(no_proxy.trim()))
+                }
+            };
+            if let Some(url) = all {
+                let p = reqwest::Proxy::all(url)
+                    .map_err(|_| LlmError::Config("invalid system ALL_PROXY URL".into()))?;
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+            if let Some(url) = http {
+                let p = reqwest::Proxy::http(url)
+                    .map_err(|_| LlmError::Config("invalid system HTTP_PROXY URL".into()))?;
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+            if let Some(url) = https {
+                let p = reqwest::Proxy::https(url)
+                    .map_err(|_| LlmError::Config("invalid system HTTPS_PROXY URL".into()))?;
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+        }
+    }
+    Ok(builder)
+}
+
+fn redact_proxy_snapshot_for_log(snapshot: &SystemProxySnapshot) -> &'static str {
+    match snapshot {
+        SystemProxySnapshot::Direct => "direct",
+        SystemProxySnapshot::Proxied { .. } => "proxied",
+    }
+}
+
+/// Thread-safe, self-healing HTTP client wrapper that detects live OS system proxy changes
+/// (ON → OFF, OFF → ON, or port updates) and rebuilds the underlying `reqwest::Client`
+/// transparently without dropping the active session.
+#[derive(Clone)]
+pub(crate) struct AdaptiveHttpClient {
+    proxy: Option<crate::config::NetworkProxyConfig>,
+    timeout: Option<std::time::Duration>,
+    connect_timeout: Option<std::time::Duration>,
+    no_redirects: bool,
+    snapshot_fn: std::sync::Arc<dyn Fn() -> SystemProxySnapshot + Send + Sync>,
+    state: std::sync::Arc<std::sync::RwLock<(SystemProxySnapshot, reqwest::Client)>>,
+}
+
+impl AdaptiveHttpClient {
+    pub(crate) fn new(
+        proxy: Option<&crate::config::NetworkProxyConfig>,
+        timeout: Option<std::time::Duration>,
+        connect_timeout: Option<std::time::Duration>,
+        no_redirects: bool,
+    ) -> Result<Self, LlmError> {
+        Self::with_snapshot_source(
+            proxy,
+            timeout,
+            connect_timeout,
+            no_redirects,
+            std::sync::Arc::new(current_system_proxy),
+        )
+    }
+
+    pub(crate) fn with_snapshot_source(
+        proxy: Option<&crate::config::NetworkProxyConfig>,
+        timeout: Option<std::time::Duration>,
+        connect_timeout: Option<std::time::Duration>,
+        no_redirects: bool,
+        snapshot_fn: std::sync::Arc<dyn Fn() -> SystemProxySnapshot + Send + Sync>,
+    ) -> Result<Self, LlmError> {
+        let proxy_owned = proxy.cloned();
+        let initial_snapshot = if matches!(
+            proxy_owned.as_ref().map(|p| p.mode()),
+            None | Some(crate::config::NetworkProxyMode::System)
+        ) {
+            snapshot_fn()
+        } else {
+            SystemProxySnapshot::Direct
+        };
+        let client = Self::build_client(
+            proxy_owned.as_ref(),
+            &initial_snapshot,
+            timeout,
+            connect_timeout,
+            no_redirects,
+        )?;
+        Ok(Self {
+            proxy: proxy_owned,
+            timeout,
+            connect_timeout,
+            no_redirects,
+            snapshot_fn,
+            state: std::sync::Arc::new(std::sync::RwLock::new((initial_snapshot, client))),
+        })
+    }
+
+    pub(crate) fn fallback_error(proxy: Option<&crate::config::NetworkProxyConfig>) -> Self {
+        Self {
+            proxy: proxy.cloned(),
+            timeout: None,
+            connect_timeout: Some(std::time::Duration::from_secs(15)),
+            no_redirects: false,
+            snapshot_fn: std::sync::Arc::new(current_system_proxy),
+            state: std::sync::Arc::new(std::sync::RwLock::new((
+                SystemProxySnapshot::Direct,
+                reqwest::Client::new(),
+            ))),
+        }
+    }
+
+    fn is_system_mode(&self) -> bool {
+        matches!(
+            self.proxy.as_ref().map(|p| p.mode()),
+            None | Some(crate::config::NetworkProxyMode::System)
+        )
+    }
+
+    fn build_client(
+        proxy: Option<&crate::config::NetworkProxyConfig>,
+        snapshot: &SystemProxySnapshot,
+        timeout: Option<std::time::Duration>,
+        connect_timeout: Option<std::time::Duration>,
+        no_redirects: bool,
+    ) -> Result<reqwest::Client, LlmError> {
+        let mut builder =
+            reqwest::Client::builder().user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")));
+        builder = builder
+            .tcp_keepalive(std::time::Duration::from_secs(30))
+            .pool_idle_timeout(std::time::Duration::from_secs(45));
+        if let Some(ct) = connect_timeout {
+            builder = builder.connect_timeout(ct);
+        } else {
+            builder = builder.connect_timeout(std::time::Duration::from_secs(15));
+        }
+        if let Some(t) = timeout {
+            builder = builder.timeout(t);
+        }
+        if no_redirects {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
+        match proxy.map(|c| c.mode()) {
+            Some(crate::config::NetworkProxyMode::Direct) => {
+                builder = builder.no_proxy();
+            }
+            Some(crate::config::NetworkProxyMode::Custom) => {
+                let cfg = proxy.expect("custom mode implies Some");
+                let mut req_proxy = validate_custom_proxy_url(&cfg.url)?;
+                if !cfg.no_proxy.trim().is_empty() {
+                    req_proxy =
+                        req_proxy.no_proxy(reqwest::NoProxy::from_string(cfg.no_proxy.trim()));
+                }
+                builder = builder.proxy(req_proxy);
+            }
+            None | Some(crate::config::NetworkProxyMode::System) => {
+                builder = apply_proxy_snapshot(builder, snapshot)?;
+            }
+        }
+        builder
+            .build()
+            .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))
+    }
+
+    /// Returns a `reqwest::Client` reflecting the latest OS system proxy state.
+    pub(crate) fn client(&self) -> Result<reqwest::Client, LlmError> {
+        if !self.is_system_mode() {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            return Ok(guard.1.clone());
+        }
+        let current = (self.snapshot_fn)();
+        {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == current {
+                return Ok(guard.1.clone());
+            }
+        }
+        let new_client = Self::build_client(
+            self.proxy.as_ref(),
+            &current,
+            self.timeout,
+            self.connect_timeout,
+            self.no_redirects,
+        )?;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != current {
+            tracing::info!(
+                from = redact_proxy_snapshot_for_log(&guard.0),
+                to = redact_proxy_snapshot_for_log(&current),
+                "system proxy changed; switched HTTP client cleanly"
+            );
+            guard.0 = current;
+            guard.1 = new_client.clone();
+            return Ok(new_client);
+        }
+        Ok(guard.1.clone())
+    }
+
+    /// Forces a fresh client rebuild (clearing dead keep-alive sockets after a transport error
+    /// and picking up any concurrent OS proxy toggle).
+    pub(crate) fn refresh(&self) -> Result<reqwest::Client, LlmError> {
+        let current = if self.is_system_mode() {
+            (self.snapshot_fn)()
+        } else {
+            SystemProxySnapshot::Direct
+        };
+        let new_client = Self::build_client(
+            self.proxy.as_ref(),
+            &current,
+            self.timeout,
+            self.connect_timeout,
+            self.no_redirects,
+        )?;
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        tracing::debug!(
+            route = redact_proxy_snapshot_for_log(&current),
+            "refreshed HTTP client after transport interruption"
+        );
+        guard.0 = current;
+        guard.1 = new_client.clone();
+        Ok(new_client)
+    }
+}
+
+fn validate_custom_proxy_url(raw: &str) -> Result<reqwest::Proxy, LlmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LlmError::Config("custom proxy requires a proxy URL".into()));
+    }
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|_| LlmError::Config("invalid custom proxy URL".into()))?;
+    if url.host_str().is_none()
+        || !matches!(
+            url.scheme(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+        )
+    {
+        return Err(LlmError::Config(
+            "invalid custom proxy URL scheme or host".into(),
+        ));
+    }
+    reqwest::Proxy::all(url).map_err(|_| LlmError::Config("invalid custom proxy URL".into()))
+}
+
 pub(crate) fn build_http_client_builder(
     proxy: Option<&crate::config::NetworkProxyConfig>,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::ClientBuilder, LlmError> {
-    let mut builder =
-        reqwest::Client::builder().user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")));
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")))
+        .tcp_keepalive(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(45))
+        .connect_timeout(std::time::Duration::from_secs(15));
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
-    if proxy.is_some_and(|config| config.direct) {
-        builder = builder.no_proxy();
-    } else if let Some(cfg) = proxy
-        && cfg.enabled
-    {
-        if cfg.url.trim().is_empty() {
-            return Err(LlmError::Config("custom proxy requires a proxy URL".into()));
+    match proxy.map(|config| config.mode()) {
+        Some(crate::config::NetworkProxyMode::Direct) => {
+            builder = builder.no_proxy();
         }
-        let mut req_proxy = reqwest::Proxy::all(cfg.url.trim())
-            .map_err(|_| LlmError::Config("invalid custom proxy URL".into()))?;
-        if !cfg.no_proxy.trim().is_empty() {
-            req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(cfg.no_proxy.trim()));
+        Some(crate::config::NetworkProxyMode::Custom) => {
+            let cfg = proxy.expect("custom mode implies Some");
+            let mut req_proxy = validate_custom_proxy_url(&cfg.url)?;
+            if !cfg.no_proxy.trim().is_empty() {
+                req_proxy = req_proxy.no_proxy(reqwest::NoProxy::from_string(cfg.no_proxy.trim()));
+            }
+            builder = builder.proxy(req_proxy);
         }
-        builder = builder.proxy(req_proxy);
+        None | Some(crate::config::NetworkProxyMode::System) => {
+            let snapshot = current_system_proxy();
+            builder = apply_proxy_snapshot(builder, &snapshot)?;
+        }
     }
     Ok(builder)
 }
@@ -541,6 +1017,98 @@ mod network_tests {
         proxy.set_mode(NetworkProxyMode::Custom);
         assert_eq!(proxy.url, "http://127.0.0.1:7890");
         assert_eq!(proxy.no_proxy, "localhost");
+    }
+
+    #[test]
+    fn windows_proxy_server_and_override_parse_all_common_formats() {
+        assert_eq!(
+            super::parse_windows_proxy_server("127.0.0.1:7890"),
+            (None, None, Some("http://127.0.0.1:7890".into()))
+        );
+        assert_eq!(
+            super::parse_windows_proxy_server("socks5h://127.0.0.1:1080"),
+            (None, None, Some("socks5h://127.0.0.1:1080".into()))
+        );
+        assert_eq!(
+            super::parse_windows_proxy_server(
+                "http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892"
+            ),
+            (
+                Some("http://127.0.0.1:7890".into()),
+                Some("http://127.0.0.1:7891".into()),
+                Some("socks5h://127.0.0.1:7892".into()),
+            )
+        );
+        assert_eq!(super::parse_windows_proxy_server("   "), (None, None, None));
+        assert_eq!(
+            super::normalize_proxy_override("localhost;10.*;<local>"),
+            "localhost,10.*,127.0.0.1,::1"
+        );
+    }
+
+    #[test]
+    fn adaptive_http_client_tracks_live_system_proxy_changes() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        };
+        let state = Arc::new(AtomicU8::new(0));
+        let flag = state.clone();
+        let adaptive = super::AdaptiveHttpClient::with_snapshot_source(
+            None,
+            None,
+            Some(std::time::Duration::from_secs(5)),
+            false,
+            Arc::new(move || match flag.load(Ordering::SeqCst) {
+                0 => super::SystemProxySnapshot::Direct,
+                1 => super::SystemProxySnapshot::Proxied {
+                    http: None,
+                    https: None,
+                    all: Some("http://127.0.0.1:7890".into()),
+                    no_proxy: "localhost,127.0.0.1".into(),
+                },
+                _ => super::SystemProxySnapshot::Proxied {
+                    http: None,
+                    https: None,
+                    all: Some("http://127.0.0.1:10809".into()),
+                    no_proxy: "localhost".into(),
+                },
+            }),
+        )
+        .unwrap();
+
+        let _direct = adaptive.client().unwrap();
+        assert_eq!(
+            adaptive.state.read().unwrap().0,
+            super::SystemProxySnapshot::Direct
+        );
+
+        // User turns system proxy ON while app is running.
+        state.store(1, Ordering::SeqCst);
+        let _proxied = adaptive.client().unwrap();
+        assert!(matches!(
+            adaptive.state.read().unwrap().0,
+            super::SystemProxySnapshot::Proxied { .. }
+        ));
+
+        // User switches proxy port while running.
+        state.store(2, Ordering::SeqCst);
+        let _switched = adaptive.client().unwrap();
+        assert!(matches!(
+            &adaptive.state.read().unwrap().0,
+            super::SystemProxySnapshot::Proxied { all: Some(url), .. } if url.ends_with(":10809")
+        ));
+
+        // User turns system proxy OFF while running -> automatically back to Direct.
+        state.store(0, Ordering::SeqCst);
+        let _back_to_direct = adaptive.client().unwrap();
+        assert_eq!(
+            adaptive.state.read().unwrap().0,
+            super::SystemProxySnapshot::Direct
+        );
+
+        // Explicit refresh after transport failure succeeds cleanly.
+        let _refreshed = adaptive.refresh().unwrap();
     }
 
     #[tokio::test]

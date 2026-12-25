@@ -670,6 +670,7 @@ pub struct QuenchApp {
     right_dock: crate::motion::Dock,
     pane_motion: crate::motion::PaneMotion,
     composer_dock: crate::motion::ComposerDockMotion,
+    composer_send_epoch: u64,
     approval_motion: crate::motion::ApprovalMotion,
     motion_trace: Option<crate::motion::DockRenderTrace>,
     approval_trace: Option<crate::motion::DockRenderTrace>,
@@ -682,6 +683,7 @@ pub struct QuenchApp {
     update_launching: bool,
     #[cfg(windows)]
     update_attempt: Option<crate::update_handoff::attempt::Attempt>,
+    last_update_blockers: Vec<&'static str>,
     /// Safe, local-only update notice; never a provider URL or raw OS error.
     update_handoff_notice: Option<String>,
     /// Dropping this process-local one-package consent cancels the pending idle check.
@@ -1361,6 +1363,7 @@ impl QuenchApp {
             right_dock: Default::default(),
             pane_motion: Default::default(),
             composer_dock: Default::default(),
+            composer_send_epoch: 0,
             approval_motion: Default::default(),
             motion_trace: crate::motion::DockRenderTrace::from_env(),
             approval_trace: crate::motion::DockRenderTrace::for_surface("approval"),
@@ -1374,6 +1377,7 @@ impl QuenchApp {
             #[cfg(windows)]
             update_attempt: None,
             update_handoff_notice: None,
+            last_update_blockers: Vec::new(),
             deferred_update: None,
             #[cfg(windows)]
             update_exit_lease: None,
@@ -2402,6 +2406,7 @@ impl QuenchApp {
             self.skill_form_owner = None;
             self.catalog_editor = None;
         }
+        let drafts_loaded = matches!(&event, BridgeEvent::ComposerDraftsLoaded { .. });
         if let BridgeEvent::SkillSaved {
             workspace,
             scope,
@@ -2467,6 +2472,13 @@ impl QuenchApp {
                 BridgeEvent::UpdateDownloadFinished { ok: false, .. }
             );
         let effect = self.workbench.apply_bridge_event(event);
+        if drafts_loaded
+            && let Some(id) = self.draft_owner.as_ref()
+            && !self.workbench.draft_text_for(id).is_empty()
+            && self.textarea.read(cx).value().is_empty()
+        {
+            self.sync_draft = true;
+        }
         if browser_nav {
             self.remember_browser();
         }
@@ -2729,6 +2741,7 @@ impl QuenchApp {
             || self.workbench.lightbox_image.is_some()
             || self.workbench.pending_rewind.is_some()
             || self.workbench.scheduled_page_open
+            || self.exit_confirmation.pending
     }
 
     /// Force-closes the Settings overlay (including any open sub-editor) without stepping back
@@ -2942,17 +2955,59 @@ impl QuenchApp {
         }
     }
 
+    fn inherited_new_session_defaults(&self) -> crate::bridge::NewSessionDefaults {
+        let Some(meta) = self
+            .workbench
+            .active_session_id
+            .as_ref()
+            .and_then(|id| self.workbench.session_meta(id))
+        else {
+            return crate::bridge::NewSessionDefaults::default();
+        };
+        let model_selection = meta
+            .model_selection
+            .clone()
+            .filter(|m| m.available(&self.workbench.settings));
+        let (agent, permission) = meta.execution_modes();
+        let inherited_agent = if agent == AgentMode::Goal {
+            AgentMode::Agent
+        } else {
+            agent
+        };
+        crate::bridge::NewSessionDefaults {
+            model_selection,
+            execution_modes: Some((inherited_agent, permission)),
+        }
+    }
+
+    fn persist_composer_draft(
+        &mut self,
+        session_id: &SessionId,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch(
+            BridgeCommand::SaveComposerDraft {
+                session_id: session_id.clone(),
+                text: text.to_string(),
+            },
+            cx,
+        );
+    }
+
     /// The bridge validates the selected directory before creating a session.
     fn create_session(&mut self, workspace: PathBuf, use_worktree: bool, cx: &mut Context<Self>) {
         self.remember_session_scroll(cx);
         self.workbench.scheduled_page_open = false;
         self.scheduled_create_open = false;
+        let inherit = self.inherited_new_session_defaults();
         if use_worktree {
             self.dispatch(
                 BridgeCommand::CreateSession {
                     workspace,
                     title: None,
                     use_worktree,
+                    inherit,
                 },
                 cx,
             );
@@ -3000,6 +3055,7 @@ impl QuenchApp {
                     workspace,
                     current,
                     protected,
+                    inherit,
                 },
                 cx,
             );
@@ -3336,17 +3392,27 @@ impl QuenchApp {
                 .enqueue_with_images(text.clone(), attachments, images)
                 .is_some()
             {
+                self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
                 self.workbench.clear_active_attachments();
                 self.pending_images.clear();
                 self.workbench.record_history(&text);
+                if let Some(id) = self.workbench.active_session_id.clone() {
+                    self.workbench.save_draft_text(&id, String::new());
+                    self.persist_composer_draft(&id, "", cx);
+                }
                 cx.notify();
                 return true;
             }
             return false;
         }
         if let Some(command) = self.workbench.submit_composer(&text, images) {
+            self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
             self.pending_images.clear();
             self.workbench.record_history(&text);
+            if let Some(id) = self.workbench.active_session_id.clone() {
+                self.workbench.save_draft_text(&id, String::new());
+                self.persist_composer_draft(&id, "", cx);
+            }
             self.dispatch(command, cx);
             self.sync_scroller(APPENDED, cx);
             self.scroller
@@ -3616,6 +3682,7 @@ impl QuenchApp {
         if let Some(session_id) = self.workbench.active_session_id.clone() {
             self.workbench
                 .save_draft_text(&session_id, text.to_string());
+            self.persist_composer_draft(&session_id, text, cx);
         }
         let cursor = self.textarea.read(cx).cursor();
         let query = text
@@ -4197,6 +4264,12 @@ impl QuenchApp {
     fn on_escape_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // An IME candidate Escape belongs to the editor, not Stop or a modal.
         if self.focused_composer_ime(window, cx) {
+            return;
+        }
+        if self.exit_confirmation.pending {
+            let _ = self.exit_confirmation.answer(Some(0));
+            self.restore_composer_focus(window, cx);
+            cx.notify();
             return;
         }
         if self.workbench.lightbox_image.take().is_some() {
@@ -7349,28 +7422,8 @@ impl QuenchApp {
         if let Some(tray) = &self.tray_icon {
             tray.show_for_exit_prompt();
         }
-        let locale = self.workbench.locale;
-        let answer = window.prompt(
-            gpui_kit::PromptLevel::Warning,
-            t(locale, TextKey::ExitWhileRunning),
-            None,
-            &[
-                gpui_kit::PromptButton::cancel(t(locale, TextKey::PromptCancel)),
-                gpui_kit::PromptButton::new(t(locale, TextKey::TrayQuit)),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let response = answer.await.ok();
-            let _ = this.update_in(cx, |app, window, cx| {
-                if app.exit_confirmation.answer(response) {
-                    app.finish_window_placement(window, cx);
-                    // Normal teardown drops the bridge, stops tasks and flushes their records.
-                    window.remove_window();
-                }
-            });
-        })
-        .detach();
+        // Render the themed in-app exit confirmation modal instead of an OS dialog.
+        cx.notify();
         false
     }
 
@@ -7422,6 +7475,77 @@ impl QuenchApp {
                 .staged_update
                 .as_ref()
                 .is_some_and(|(a, p)| a == asset && p == package)
+    }
+
+    fn deferred_exit_blockers(&self, cx: &App) -> Vec<&'static str> {
+        let locale = self.workbench.locale;
+        let pick = |zh: &'static str, tw: &'static str, en: &'static str| match locale {
+            Locale::ZhCn => zh,
+            Locale::ZhTw => tw,
+            _ => en,
+        };
+        let mut out = Vec::new();
+        if self.workbench.exit_interrupts_tasks()
+            || self
+                .bridge
+                .as_ref()
+                .is_some_and(TokioAgentBridge::has_active_workers)
+            || self.manual_rerun.pending.is_some()
+        {
+            out.push(pick("运行中任务", "執行中工作", "active task"));
+        }
+        if self.workbench.terminal_sessions.iter().any(|t| t.running) {
+            out.push(pick("打开的终端", "開啟的終端機", "open terminal"));
+        }
+        if !self.textarea.read(cx).value().is_empty()
+            || self.workbench.draft_texts.values().any(|d| !d.is_empty())
+        {
+            out.push(pick(
+                "未发送草稿（含其他会话）",
+                "未傳送草稿（含其他對話）",
+                "unsent draft",
+            ));
+        }
+        if !self.pending_images.is_empty()
+            || self.image_drafts.values().any(|v| !v.is_empty())
+            || self.workbench.update_has_pending_attachments_or_queue()
+            || self.pending_file_prompt.is_some()
+            || self.attachment_pickers != 0
+            || self.attachment_jobs.values().any(|n| *n != 0)
+        {
+            out.push(pick(
+                "待发送附件或排队消息",
+                "待傳送附件或排隊訊息",
+                "pending attachment or queue",
+            ));
+        }
+        if self.workbench.voice_recording
+            || self.workbench.voice_transcribing
+            || self.workbench.voice_test_busy
+            || self.workbench.voice_deploy_busy
+            || !self.pending_voice_text.is_empty()
+        {
+            out.push(pick("语音任务", "語音工作", "voice task"));
+        }
+        if self.provider_save_pending.is_some()
+            || self.composer_model_save.is_some()
+            || self.workbench.update_has_pending_saves()
+            || (self.workbench.settings_open
+                && (self.workbench.provider_editor_open || self.catalog_editor.is_some()))
+        {
+            out.push(pick(
+                "模型编辑或保存",
+                "模型編輯或儲存",
+                "model editor or pending save",
+            ));
+        }
+        if self.workbench.checking_updates || self.workbench.downloading_update {
+            out.push(pick("更新检查/下载", "更新檢查/下載", "update transfer"));
+        }
+        if self.exit_confirmation.pending {
+            out.push(pick("退出确认", "退出確認", "exit confirmation"));
+        }
+        out
     }
 
     fn deferred_exit_busy(&self, cx: &App) -> bool {
@@ -7709,13 +7833,14 @@ impl QuenchApp {
         }
         if !self.composer_owner_pending
             && !self.sync_draft
-            && let Some(old) = self.draft_owner.as_ref()
-            && self.workbench.session_meta(old).is_some()
+            && let Some(old) = self.draft_owner.clone()
+            && self.workbench.session_meta(&old).is_some()
         {
             // Capture the editor's current preedit as part of the old draft. Some IMEs
             // do not emit Change until their composition is explicitly committed.
-            self.workbench
-                .save_draft_text(old, self.textarea.read(cx).value().to_string());
+            let old_text = self.textarea.read(cx).value().to_string();
+            self.workbench.save_draft_text(&old, old_text.clone());
+            self.persist_composer_draft(&old, &old_text, cx);
         }
         self.pending_hit = None;
         self.highlighted_block = None;
@@ -12025,6 +12150,14 @@ impl QuenchApp {
                     });
                 }
             })),
+            force_install_update: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |asset: quench_core::ReleaseAsset, window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.force_update_now(Some(asset), window, cx);
+                    });
+                }
+            })),
             download_install_update: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |asset: quench_core::ReleaseAsset, _window, cx: &mut App| {
@@ -13831,6 +13964,7 @@ impl Render for QuenchApp {
                     voice_enabled: self.workbench.settings.voice.microphone_enabled,
                     voice_recording: self.workbench.voice_recording,
                     voice_transcribing: self.workbench.voice_transcribing,
+                    send_epoch: self.composer_send_epoch,
                 },
                 actions,
                 &tokens,
@@ -14109,8 +14243,9 @@ impl Render for QuenchApp {
                         _ => Icons::branch(13., tokens.text_muted),
                     };
                     let hover_bg = tokens.hover;
-                    chips = chips.child(
-                        div()
+                    let chip: gpui_kit::AnyElement = {
+                        let base = div()
+                            .relative()
                             .rounded_full()
                             .border_1()
                             .border_color(tokens.border_subtle.opacity(0.85))
@@ -14147,8 +14282,29 @@ impl Render for QuenchApp {
                                         app.fill_suggestion(prompt, window, cx);
                                     });
                                 }),
-                            ),
-                    );
+                            );
+                        if cx.reduce_motion() {
+                            base.into_any_element()
+                        } else {
+                            let delay = (idx as f32 * 0.14).min(0.42);
+                            base.with_animation(
+                                gpui_kit::ElementId::Name(
+                                    format!("welcome-starter-in-{}-{idx}", self.session_epoch)
+                                        .into(),
+                                ),
+                                gpui_kit::Animation::new(std::time::Duration::from_millis(340)),
+                                move |el, p| {
+                                    let local = ((p - delay) / (1.0 - delay)).clamp(0.0, 1.0);
+                                    let inv = 1.0 - local;
+                                    let eased = 1.0 - inv * inv * inv;
+                                    el.top(px(crate::motion::slide_up(eased, 12.0)))
+                                        .opacity(crate::motion::disclosure_opacity(eased))
+                                },
+                            )
+                            .into_any_element()
+                        }
+                    };
+                    chips = chips.child(chip);
                 }
                 welcome_starters_below = Some(
                     div()
@@ -14249,10 +14405,14 @@ impl Render for QuenchApp {
                                 .children(workspace_chip),
                         ),
                 )
+                .relative()
                 .with_animation(
                     crate::motion::scoped_id("welcome-in", self.session_epoch),
-                    crate::motion::surface_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    crate::motion::enter(crate::motion::SLOW_MS),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 16.0)))
+                            .opacity(crate::motion::disclosure_opacity(p))
+                    },
                 )
                 .into_any_element()
         } else {
@@ -14274,18 +14434,29 @@ impl Render for QuenchApp {
             let failure_session = timeline_session.clone();
             let timeline_epoch = self.timeline_epoch;
             let click_items = items.clone();
-            let (disclosures, process_search_reveal, turn_presentation, turn_started_at) = self
-                .workbench
-                .active_state()
-                .map(|s| {
-                    (
-                        s.process_disclosures.clone(),
-                        s.process_search_reveal,
-                        s.turn_presentation.clone(),
-                        s.turn_started_at,
-                    )
-                })
-                .unwrap_or_default();
+            let (
+                disclosures,
+                process_search_reveal,
+                turn_presentation,
+                turn_started_at,
+                fresh_sent_item_id,
+                fresh_sealed_item_id,
+            ) = {
+                let now = std::time::Instant::now();
+                self.workbench
+                    .active_state()
+                    .map(|s| {
+                        (
+                            s.process_disclosures.clone(),
+                            s.process_search_reveal,
+                            s.turn_presentation.clone(),
+                            s.turn_started_at,
+                            s.fresh_sent_item_id(now),
+                            s.fresh_sealed_item_id(now),
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             let generated_preview_owner = self.workbench.active_session_id.clone();
             let live_activity = self
                 .workbench
@@ -14558,6 +14729,8 @@ impl Render for QuenchApp {
                     });
                 },
                 self.timeline_epoch,
+                fresh_sent_item_id,
+                fresh_sealed_item_id,
                 &tokens,
                 &gpui_theme,
                 window,
@@ -14799,8 +14972,8 @@ impl Render for QuenchApp {
                         .inset_0()
                         .with_animation(
                             crate::motion::scoped_id("session-ready-veil", self.session_epoch),
-                            crate::motion::enter(crate::motion::FAST_MS),
-                            move |surface, t| surface.bg(tokens.canvas.opacity(0.28 * (1. - t))),
+                            crate::motion::surface_in(),
+                            move |surface, t| surface.bg(tokens.canvas.opacity(0.48 * (1. - t))),
                         ),
                 );
             div()
@@ -15682,6 +15855,143 @@ impl Render for QuenchApp {
                         "image-lightbox-scrim-in",
                         crate::motion::pop_in(),
                         move |el, p| el.bg(lightbox_scrim.opacity(crate::motion::fade(p))),
+                    )
+            }))
+            .children(self.exit_confirmation.pending.then(|| {
+                let cancel_scrim = weak.clone();
+                let cancel_btn = weak.clone();
+                let quit_btn = weak.clone();
+                let exit_scrim = tokens.scrim;
+                let detail = match locale {
+                    Locale::ZhCn => "退出将中断仍在运行中的任务与后台工作，并保留已有会话记录。",
+                    Locale::ZhTw => "結束將中斷仍在執行中的任務與背景工作，並保留已有會話記錄。",
+                    _ => "Quitting will stop active tasks and background work while keeping your saved session history.",
+                };
+                div()
+                    .id("exit-confirm-overlay")
+                    .debug_selector(|| "exit-confirm-overlay".into())
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(24.0))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let _ = cancel_scrim.update(cx, |app, cx| {
+                            let _ = app.exit_confirmation.answer(Some(0));
+                            app.restore_composer_focus(window, cx);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .id("exit-confirm-card")
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .w(px(400.0))
+                            .max_w_full()
+                            .p(px(20.0))
+                            .rounded(px(crate::theme::CARD_RADIUS))
+                            .bg(tokens.surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .shadow(tokens.shadow_dialog())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(34.0))
+                                            .rounded(px(10.0))
+                                            .bg(tokens.status_approval.opacity(0.14))
+                                            .border_1()
+                                            .border_color(tokens.status_approval.opacity(0.28))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(Icons::alert(17.0, tokens.status_approval)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.0))
+                                            .child(
+                                                Label::new(t(locale, TextKey::ExitWhileRunning))
+                                                    .id("exit-confirm-title")
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_size(tokens.ui_text(crate::theme::TEXT_UI_PX + 1.0))
+                                                    .text_color(tokens.text_primary),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                    .text_color(tokens.text_secondary)
+                                                    .child(detail),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        Button::new("exit-confirm-cancel")
+                                            .debug_selector(|| "exit-confirm-cancel".into())
+                                            .outline()
+                                            .small()
+                                            .label(t(locale, TextKey::PromptCancel))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = cancel_btn.update(cx, |app, cx| {
+                                                    let _ = app.exit_confirmation.answer(Some(0));
+                                                    app.restore_composer_focus(window, cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("exit-confirm-quit")
+                                            .debug_selector(|| "exit-confirm-quit".into())
+                                            .danger()
+                                            .small()
+                                            .label(t(locale, TextKey::TrayQuit))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = quit_btn.update(cx, |app, cx| {
+                                                    if app.exit_confirmation.answer(Some(1)) {
+                                                        app.finish_window_placement(window, cx);
+                                                        window.remove_window();
+                                                    }
+                                                });
+                                            }),
+                                    ),
+                            )
+                            .with_animation(
+                                "exit-confirm-card-in",
+                                crate::motion::surface_in(),
+                                |el, p| {
+                                    el.top(px(crate::motion::slide_up(p, 10.0)))
+                                        .opacity(crate::motion::settle_opacity(p))
+                                },
+                            ),
+                    )
+                    .with_animation(
+                        "exit-confirm-scrim-in",
+                        crate::motion::pop_in(),
+                        move |el, p| el.bg(exit_scrim.opacity(crate::motion::fade(p))),
                     )
             }))
             .into_any_element()

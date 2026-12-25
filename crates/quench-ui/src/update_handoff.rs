@@ -41,6 +41,7 @@ pub(crate) mod attempt {
     /// flag. Dropping it invalidates late completions even when blocking OS work is in flight.
     pub(crate) struct Attempt {
         flag: Arc<AtomicBool>,
+        forced: Arc<AtomicBool>,
         pub phase: Phase,
         since: Instant,
     }
@@ -48,9 +49,16 @@ pub(crate) mod attempt {
         pub fn new(now: Instant) -> Self {
             Self {
                 flag: Arc::new(AtomicBool::new(false)),
+                forced: Arc::new(AtomicBool::new(false)),
                 phase: Phase::Verify,
                 since: now,
             }
+        }
+        pub fn force(&self) {
+            self.forced.store(true, Ordering::Release);
+        }
+        pub fn is_forced(&self) -> bool {
+            self.forced.load(Ordering::Acquire)
         }
         pub fn flag(&self) -> Arc<AtomicBool> {
             self.flag.clone()
@@ -132,6 +140,9 @@ mod tests {
         assert!(retry.advance(&fresh, Phase::Setup, Phase::Save, t));
         assert!(retry.accepts(&fresh, Phase::Save, t));
         assert!(!retry.accepts(&fresh, Phase::Save, t + Phase::Save.budget()));
+        assert!(!retry.is_forced());
+        retry.force();
+        assert!(retry.is_forced());
         drop(retry);
         assert!(fresh.load(Ordering::Acquire));
     }

@@ -748,9 +748,12 @@ struct RichCache {
 
 // Use the native Markdown glyph tracker (it fades rendered leaves, not source bytes)
 // and request frames at the display cadence, independent of its backup 33ms timer.
-const GLYPH_FADE: std::time::Duration = std::time::Duration::from_millis(150);
-const GLYPH_STAGGER: std::time::Duration = std::time::Duration::from_millis(12);
-const GLYPH_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(450);
+// Tuned to match the reference 280ms/10ms wave so both English word chunks and CJK
+// phrases reveal with a continuous velvety gradient instead of flashing whole chunks.
+const GLYPH_FADE: std::time::Duration = std::time::Duration::from_millis(280);
+const GLYPH_STAGGER: std::time::Duration = std::time::Duration::from_millis(10);
+// Exceeds `GLYPH_FADE * 2` so the tail word of the widest staggered burst always finishes.
+const GLYPH_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(620);
 
 fn reply_text_motion(active: bool, reduced: bool) -> gpui_kit::component::text::TextViewMotion {
     let motion = gpui_kit::component::text::TextViewMotion::default();
@@ -758,6 +761,12 @@ fn reply_text_motion(active: bool, reduced: bool) -> gpui_kit::component::text::
         motion
             .with_stream_fade(GLYPH_FADE)
             .with_stream_fade_stagger(GLYPH_STAGGER)
+            .with_stream_fade_easing(gpui_kit::base::Easing::CubicBezier {
+                x1: 0.22,
+                y1: 1.0,
+                x2: 0.36,
+                y2: 1.0,
+            })
     } else {
         motion
     }
@@ -1000,6 +1009,8 @@ struct TimelineRenderCtx<'a> {
     context_readout: Option<(f32, bool)>,
     disclosures: &'a HashMap<ProcessDisclosure, bool>,
     motion_scope: u64,
+    fresh_sent_item_id: Option<crate::state::ItemId>,
+    fresh_sealed_item_id: Option<crate::state::ItemId>,
     reveal: Option<usize>,
     auto_collapse_thinking: bool,
     command_first: bool,
@@ -1208,6 +1219,8 @@ pub(crate) fn render(
     on_inspect_subagent: impl Fn(&mut Window, &mut App) + 'static,
     on_open: impl Fn(String, Option<u32>, &mut Window, &mut App) + 'static,
     motion_scope: u64,
+    fresh_sent_item_id: Option<crate::state::ItemId>,
+    fresh_sealed_item_id: Option<crate::state::ItemId>,
     tokens: &ThemeTokens,
     gpui_theme: &Theme,
     window: &mut Window,
@@ -1326,6 +1339,8 @@ pub(crate) fn render(
                         context_readout,
                         disclosures: &disclosures,
                         motion_scope,
+                        fresh_sent_item_id,
+                        fresh_sealed_item_id,
                         reveal,
                         auto_collapse_thinking,
                         command_first,
@@ -1384,6 +1399,8 @@ pub(crate) fn render(
                     copied_code_key: copied_code_key.as_deref(),
                     disclosures: &disclosures,
                     motion_scope,
+                    fresh_sent_item_id,
+                    fresh_sealed_item_id,
                     reveal,
                     auto_collapse_thinking,
                     command_first,
@@ -1723,7 +1740,6 @@ fn render_assistant_turn(
                 open,
                 motion.fraction,
                 key,
-                None,
                 ctx.toggle_group.clone(),
             ));
         let raw_parts = collect_process_parts(
@@ -2005,6 +2021,7 @@ impl ProcessPart {
     }
 }
 
+#[cfg(all(test, feature = "ui-test-support"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActivityCategory {
     Explore,
@@ -2016,17 +2033,8 @@ enum ActivityCategory {
     Other,
 }
 
+#[cfg(all(test, feature = "ui-test-support"))]
 impl ActivityCategory {
-    const ORDER: [Self; 7] = [
-        Self::Explore,
-        Self::Edit,
-        Self::Command,
-        Self::Web,
-        Self::Agent,
-        Self::Context,
-        Self::Other,
-    ];
-
     fn of_tool(tool_name: &str) -> Self {
         if crate::state::is_subagent_tool(tool_name) {
             return Self::Agent;
@@ -2062,17 +2070,6 @@ impl ActivityCategory {
             (Self::Agent, _) => "Agents",
             (Self::Context, _) => "Context",
             (Self::Other, _) => "Tools",
-        }
-    }
-
-    fn icon(self, size: f32, color: gpui_kit::Hsla) -> gpui_kit::component::Icon {
-        match self {
-            Self::Explore => Icons::search(size, color),
-            Self::Edit => Icons::pencil(size, color),
-            Self::Command => Icons::terminal(size, color),
-            Self::Web => Icons::globe(size, color),
-            Self::Agent => Icons::bot(size, color),
-            Self::Context | Self::Other => Icons::layers(size, color),
         }
     }
 }
@@ -2124,7 +2121,6 @@ fn process_header(
     open: bool,
     fraction: f32,
     key: ProcessDisclosure,
-    category: Option<ActivityCategory>,
     toggle: ToggleGroupFn,
 ) -> impl IntoElement {
     let color: gpui_kit::Hsla = gpui_kit::rgb(status.summary_ink(tokens.mode.is_dark())).into();
@@ -2142,10 +2138,6 @@ fn process_header(
                 |el, opacity| el.opacity(opacity),
             )
             .into_any_element()
-    } else if let Some(cat) = category {
-        cat.icon(11.5, color).into_any_element()
-    } else if matches!(key, ProcessDisclosure::Activity(_)) {
-        Icons::layers(12., color).into_any_element()
     } else {
         dot.into_any_element()
     };
@@ -2764,7 +2756,19 @@ fn render_thinking_row(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(Icons::sparkles(13., tokens.accent)),
+                        .child(if active && !cx.reduce_motion() {
+                            div()
+                                .flex_none()
+                                .child(Icons::sparkles(13., tokens.accent))
+                                .with_animation(
+                                    SharedString::from(format!("thinking-sparkle-pulse-{id}")),
+                                    crate::motion::pulse(),
+                                    |el, opacity| el.opacity(opacity),
+                                )
+                                .into_any_element()
+                        } else {
+                            Icons::sparkles(13., tokens.accent).into_any_element()
+                        }),
                 )
                 .child(
                     div()
@@ -2797,7 +2801,21 @@ fn render_thinking_row(
             .flex_row()
             .items_center()
             .gap(px(7.))
-            .children(active.then(|| Icons::sparkles(13., color)))
+            .children(active.then(|| {
+                if !cx.reduce_motion() {
+                    div()
+                        .flex_none()
+                        .child(Icons::sparkles(13., color))
+                        .with_animation(
+                            SharedString::from(format!("thinking-hidden-pulse-{id}")),
+                            crate::motion::pulse(),
+                            |el, opacity| el.opacity(opacity),
+                        )
+                        .into_any_element()
+                } else {
+                    Icons::sparkles(13., color).into_any_element()
+                }
+            }))
             .children(active.then(|| {
                 Label::new(title)
                     .id(SharedString::from(format!("thinking-status-{id}")))
@@ -3005,9 +3023,9 @@ fn consolidate_settled_activity_parts(
 
 fn render_activity_group(
     parts: &[ProcessPart],
-    phase: Option<quench_core::AgentState>,
+    _phase: Option<quench_core::AgentState>,
     active_thinking: Option<usize>,
-    auto_open: bool,
+    _auto_open: bool,
     ctx: &TimelineRenderCtx<'_>,
     window: &mut Window,
     cx: &mut App,
@@ -3026,202 +3044,9 @@ fn render_activity_group(
             }
         })
         .collect();
-    let status = part_group_status(parts, snapshot, active_thinking, phase);
-    let mut stack = div().flex().flex_col().w_full();
-    let key = ProcessDisclosure::Activity(first_id);
-    let grouped = parts.len() > 1;
-    let pinned_child = parts.iter().any(|part| {
-        let id = snapshot[part.index()].id();
-        [
-            ProcessDisclosure::Thinking(id),
-            ProcessDisclosure::Detail(id),
-        ]
-        .iter()
-        .any(|key| ctx.disclosures.get(key) == Some(&true))
-    });
-    let has_running_tool = parts.iter().any(|part| {
-        matches!(
-            part,
-            ProcessPart::Tool(i)
-                if matches!(
-                    &snapshot[*i],
-                    TimelineItem::ToolCallCard {
-                        status: ToolCardStatus::Running,
-                        ..
-                    }
-                )
-        )
-    });
-    let locally_running = matches!(
-        status,
-        ProcessStatus::Thinking | ProcessStatus::Running | ProcessStatus::Stopping
-    ) || (auto_open && has_running_tool);
-    let open = !grouped
-        || ctx
-            .reveal
-            .is_some_and(|row| parts.iter().any(|p| p.index() == row))
-        || ctx.disclosure_open(
-            key,
-            pinned_child || (auto_open && locally_running) || status == ProcessStatus::Approval,
-        );
-    let header_id = format!("activity-group-{first_id}");
-    let motion = grouped.then(|| ctx.sample_disclosure(&header_id, open, window, cx));
-    if let Some(motion) = &motion {
-        let mut counts = [0usize; ActivityCategory::ORDER.len()];
-        let mut outcomes = ToolOutcomes::default();
-        let mut total_tool_ms = 0u128;
-        let mut has_durations = false;
-        for part in parts {
-            match *part {
-                ProcessPart::Tool(i) => {
-                    if let TimelineItem::ToolCallCard {
-                        tool_name,
-                        status,
-                        output,
-                        duration_ms,
-                        ..
-                    } = &snapshot[i]
-                    {
-                        if let Some(ms) = duration_ms {
-                            total_tool_ms = total_tool_ms.saturating_add(*ms);
-                            has_durations = true;
-                        }
-                        outcomes.record(cached_display_tool_status(
-                            snapshot, i, *status, tool_name, output,
-                        ));
-                        outcomes.record_web(tool_name, output);
-                        let cat = ActivityCategory::of_tool(tool_name);
-                        counts[cat as usize] += 1;
-                    }
-                }
-                ProcessPart::Compacted(_) => {
-                    counts[ActivityCategory::Context as usize] += 1;
-                }
-                _ => {}
-            }
-        }
-        let non_empty_cats: Vec<(ActivityCategory, usize)> = ActivityCategory::ORDER
-            .into_iter()
-            .filter_map(|cat| {
-                let n = counts[cat as usize];
-                (n > 0).then_some((cat, n))
-            })
-            .collect();
-        let dominant_category = (non_empty_cats.len() == 1).then_some(non_empty_cats[0].0);
-        let mut segments: Vec<String> = non_empty_cats
-            .iter()
-            .map(|(cat, n)| format!("{} {n}", cat.label(locale)))
-            .collect();
-        let thinking = parts
-            .iter()
-            .filter(|part| matches!(part, ProcessPart::Thinking(_)))
-            .count();
-        if thinking > 0 {
-            segments.push(format!(
-                "{} {thinking}",
-                i18n::t(locale, TextKey::ThinkingDoneLabel)
-            ));
-        }
-        let mut title = segments.join(" · ");
-        // Only fall back to the aggregate tool count when no per-category breakdown was emitted.
-        if !indices.is_empty() && non_empty_cats.is_empty() {
-            title.push_str(&process_tool_count(locale, indices.len()));
-        }
-        outcomes.append_to(&mut title, locale);
-        if ctx.display.tool_durations && has_durations {
-            title.push_str(&format!(" · {}", format_duration(Some(total_tool_ms))));
-        }
-        let live_preview = (!open && locally_running)
-            .then(|| {
-                let available = (ctx.content_width - 280.0).max(0.0);
-                if available < 48.0 {
-                    return None;
-                }
-                parts.iter().rev().find_map(|part| match *part {
-                    ProcessPart::Thinking(i) if ctx.show_thinking => {
-                        if let TimelineItem::AssistantMessage { id, reasoning, .. } = &snapshot[i]
-                            && !reasoning.trim().is_empty()
-                        {
-                            let fitted = fit_measured_tail_excerpt(
-                                ctx.motion_scope ^ 0xA5A5,
-                                *id,
-                                reasoning,
-                                available,
-                                TEXT_SMALL_PX,
-                                locale,
-                                window,
-                            );
-                            (!fitted.is_empty()).then_some(fitted)
-                        } else {
-                            None
-                        }
-                    }
-                    ProcessPart::Tool(i) => {
-                        if let TimelineItem::ToolCallCard {
-                            id,
-                            tool_name,
-                            summary,
-                            output,
-                            status: ToolCardStatus::Running,
-                            ..
-                        } = &snapshot[i]
-                        {
-                            let raw = if !output.trim().is_empty() {
-                                output.as_str()
-                            } else {
-                                summary.as_str()
-                            };
-                            if raw.trim().is_empty() {
-                                Some(tool_verb_summary(locale, tool_name, summary))
-                            } else {
-                                let fitted = fit_measured_tail_excerpt(
-                                    ctx.motion_scope ^ 0x5A5A,
-                                    *id,
-                                    raw,
-                                    available,
-                                    TEXT_SMALL_PX,
-                                    locale,
-                                    window,
-                                );
-                                (!fitted.is_empty()).then_some(fitted)
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-            })
-            .flatten();
-        let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
-        stack = stack.child(process_header(
-            tokens,
-            header_id,
-            focus,
-            format!("{} · {title}", status.text(locale)),
-            live_preview,
-            None,
-            status,
-            cx.reduce_motion(),
-            open,
-            motion.fraction,
-            key,
-            dominant_category,
-            ctx.toggle_group.clone(),
-        ));
-    }
-    if !open {
-        return stack
-            .children(
-                motion.and_then(|motion| motion.body(None, 4., Some(tokens.border_subtle), 8.)),
-            )
-            .into_any_element();
-    }
-    let mut body = if grouped {
-        process_indented(tokens)
-    } else {
-        div().w_full().flex().flex_col().gap(px(TOOL_STACK_GAP))
-    };
+    // Layer 2 in-turn activity group folding has been removed: every thinking,
+    // tool, compaction, and subagent row renders directly inside Layer 1's turn fold.
+    let mut body = div().w_full().flex().flex_col().gap(px(TOOL_STACK_GAP));
     for part in parts {
         match *part {
             ProcessPart::Thinking(i) => {
@@ -3482,17 +3307,7 @@ fn render_activity_group(
         }
     }
 
-    match motion {
-        Some(motion) => stack
-            .children(motion.body(
-                Some(body.into_any_element()),
-                4.,
-                Some(tokens.border_subtle),
-                8.,
-            ))
-            .into_any_element(),
-        None => stack.child(body).into_any_element(),
-    }
+    body.into_any_element()
 }
 
 /// A bounded, plain-text excerpt of a *sent* prompt. The source is immutable and the
@@ -3614,6 +3429,13 @@ fn render_item(
             let expanded = ctx.disclosure_open(fold, false);
             let toggle = ctx.toggle_group.clone();
             let line_height = px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.prompt);
+            let animate_send = !cx.reduce_motion() && ctx.fresh_sent_item_id == Some(id);
+            let base_border = if supplement {
+                tokens.border_subtle
+            } else {
+                tokens.accent.opacity(0.10)
+            };
+            let accent_color = tokens.accent;
             let bubble = div()
                 .debug_selector(move || format!("user-bubble-{index}"))
                 .flex()
@@ -3631,11 +3453,7 @@ fn render_item(
                 }))
                 .rounded_br(px(6.))
                 .border_1()
-                .border_color(if supplement {
-                    tokens.border_subtle
-                } else {
-                    tokens.accent.opacity(0.10)
-                })
+                .border_color(base_border)
                 .bg(if supplement {
                     tokens.inset_control_surface()
                 } else {
@@ -3730,7 +3548,36 @@ fn render_item(
                     )
                 });
 
+            let bubble: gpui_kit::AnyElement = if animate_send {
+                let glow_id =
+                    ElementId::Name(format!("user-send-glow-{}-{id}", ctx.motion_scope).into());
+                bubble
+                    .with_animation(
+                        glow_id,
+                        crate::motion::enter(crate::motion::MESSAGE_SEND_MS),
+                        move |el, p| {
+                            let glow = crate::motion::send_bubble_glow(p);
+                            if glow <= 0.01 {
+                                el
+                            } else {
+                                el.border_color(accent_color.opacity(0.10 + 0.45 * glow))
+                                    .shadow(vec![gpui_kit::BoxShadow {
+                                        color: accent_color.opacity(0.28 * glow),
+                                        offset: gpui_kit::point(px(0.), px(6. * (1. - p))),
+                                        blur_radius: px(18. * glow),
+                                        spread_radius: px(0.),
+                                        inset: false,
+                                    }])
+                            }
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                bubble.into_any_element()
+            };
+
             let block = div()
+                .relative()
                 .flex()
                 .flex_col()
                 .items_start()
@@ -3784,6 +3631,28 @@ fn render_item(
                                 .children(turn_button(ctx, index, TurnAction::Branch))
                         }),
                 );
+
+            let block: gpui_kit::AnyElement = if animate_send {
+                let distance = if supplement {
+                    crate::motion::SUPPLEMENT_SEND_OFFSET
+                } else {
+                    crate::motion::MESSAGE_SEND_OFFSET
+                };
+                let send_id =
+                    ElementId::Name(format!("user-send-in-{}-{id}", ctx.motion_scope).into());
+                block
+                    .with_animation(
+                        send_id,
+                        crate::motion::enter(crate::motion::MESSAGE_SEND_MS),
+                        move |el, p| {
+                            el.top(px(crate::motion::slide_up(p, distance)))
+                                .opacity(crate::motion::send_bubble_opacity(p))
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                block.into_any_element()
+            };
 
             centered_row(
                 tokens,
@@ -3987,12 +3856,34 @@ fn render_item(
                 .children((!text.is_empty() || !streaming).then_some(view));
 
             if streaming {
+                let reduced = cx.reduce_motion();
+                let label_el =
+                    Label::new(SharedString::from(i18n::t(locale, TextKey::StreamingLabel)))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(accent);
+                let label_node: gpui_kit::AnyElement = if !reduced {
+                    div()
+                        .flex_none()
+                        .child(label_el)
+                        .with_animation(
+                            SharedString::from(format!("streaming-label-pulse-{id}")),
+                            crate::motion::pulse(),
+                            |el, opacity| el.opacity(opacity),
+                        )
+                        .into_any_element()
+                } else {
+                    label_el.into_any_element()
+                };
                 body = body.child(
-                    div().flex().flex_row().items_center().gap(px(6.0)).child(
-                        Label::new(SharedString::from(i18n::t(locale, TextKey::StreamingLabel)))
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(accent),
-                    ),
+                    div()
+                        .debug_selector(move || format!("streaming-indicator-{index}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .pt(px(2.0))
+                        .child(streaming_wave_dots("stream-dot", accent, reduced))
+                        .child(label_node),
                 );
             } else if final_answer {
                 let turn_capsule = ctx
@@ -4069,47 +3960,60 @@ fn render_item(
                     })
                     .children(turn_button(ctx, index, TurnAction::Regenerate))
                     .children(turn_button(ctx, index, TurnAction::Branch));
-                body = body.child(
-                    div()
-                        .debug_selector(move || format!("assistant-footer-{index}"))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .pt(px(2.0))
-                        .child(
-                            div()
-                                .debug_selector(move || {
-                                    format!("assistant-footer-metadata-{index}")
-                                })
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .children(model_capsule)
-                                .children(context_pill)
-                                .children(turn_capsule.map(|meta| {
-                                    div()
-                                        .debug_selector(|| format!("dialogue-turn-stats-{index}"))
-                                        .flex_none()
-                                        .child(
-                                            Label::new(SharedString::from(meta))
-                                                .id(SharedString::from(format!(
-                                                    "turn-stats-{index}"
-                                                )))
-                                                .flex_none()
-                                                .text_size(px(TEXT_MICRO_PX))
-                                                .text_color(text_muted),
-                                        )
-                                })),
-                        )
-                        .child(actions),
-                );
+                let footer_row = div()
+                    .relative()
+                    .debug_selector(move || format!("assistant-footer-{index}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .debug_selector(move || format!("assistant-footer-metadata-{index}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .children(model_capsule)
+                            .children(context_pill)
+                            .children(turn_capsule.map(|meta| {
+                                div()
+                                    .debug_selector(|| format!("dialogue-turn-stats-{index}"))
+                                    .flex_none()
+                                    .child(
+                                        Label::new(SharedString::from(meta))
+                                            .id(SharedString::from(format!("turn-stats-{index}")))
+                                            .flex_none()
+                                            .text_size(px(TEXT_MICRO_PX))
+                                            .text_color(text_muted),
+                                    )
+                            })),
+                    )
+                    .child(actions);
+                let footer_el: gpui_kit::AnyElement =
+                    if !cx.reduce_motion() && ctx.fresh_sealed_item_id == Some(id) {
+                        footer_row
+                            .with_animation(
+                                ElementId::Name(
+                                    format!("assistant-footer-in-{}-{id}", ctx.motion_scope).into(),
+                                ),
+                                crate::motion::surface_in(),
+                                |el, p| {
+                                    el.top(px(crate::motion::slide_up(p, 5.0)))
+                                        .opacity(crate::motion::settle_opacity(p))
+                                },
+                            )
+                            .into_any_element()
+                    } else {
+                        footer_row.into_any_element()
+                    };
+                body = body.child(footer_el);
             }
 
             if ctx.embedded_assistant {
@@ -5369,9 +5273,14 @@ fn notice_max_width(column_width: f32, reading_width: f32) -> f32 {
 /// Height of the compact action toolbar pinned inside each fenced code block.
 const CODE_HEADER_HEIGHT: f32 = 24.0;
 
-/// The first-token wait has its own continuous visual; the fixed-size dot lane
-/// never changes the virtual row's height or pushes on the input below it.
-fn generation_wait_dots(color: gpui_kit::Hsla) -> impl IntoElement {
+/// Continuous three-dot wave indicator driven by the display's native VSync clock.
+/// Renders uniform static dots when reduced motion is requested, and never shifts
+/// the surrounding row height.
+fn streaming_wave_dots(
+    id_prefix: &'static str,
+    color: gpui_kit::Hsla,
+    reduce_motion: bool,
+) -> impl IntoElement {
     let mut row = div()
         .flex_none()
         .flex()
@@ -5379,18 +5288,18 @@ fn generation_wait_dots(color: gpui_kit::Hsla) -> impl IntoElement {
         .gap(px(3.))
         .h(px(12.));
     for i in 0..3 {
-        row = row.child(
-            div()
-                .flex_none()
-                .size(px(4.))
-                .rounded_full()
-                .bg(color)
-                .with_animation(
-                    ("first-token-dot", i),
-                    crate::motion::generation_wait_cycle(),
-                    move |el, phase| el.opacity(crate::motion::generation_dot_opacity(phase, i)),
-                ),
-        );
+        let dot = div().flex_none().size(px(4.)).rounded_full().bg(color);
+        let node: gpui_kit::AnyElement = if reduce_motion {
+            dot.opacity(0.75).into_any_element()
+        } else {
+            dot.with_animation(
+                (id_prefix, i),
+                crate::motion::generation_wait_cycle(),
+                move |el, phase| el.opacity(crate::motion::generation_dot_opacity(phase, i)),
+            )
+            .into_any_element()
+        };
+        row = row.child(node);
     }
     row
 }
@@ -5442,13 +5351,40 @@ fn render_live_activity(
             i18n::state_label(locale, quench_core::AgentState::Cancelling).to_string()
         }
     };
+    let reduced = cx.reduce_motion();
     let badge = match live.kind {
         LiveActivityKind::Thinking if ctx.retry.is_some() => {
-            Icons::refresh(12., tokens.status_approval).into_any_element()
+            if reduced {
+                Icons::refresh(12., tokens.status_approval).into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .child(Icons::refresh(12., tokens.status_approval))
+                    .with_animation(
+                        SharedString::from(format!("live-retry-pulse-{block_idx}")),
+                        crate::motion::pulse(),
+                        |el, opacity| el.opacity(opacity),
+                    )
+                    .into_any_element()
+            }
         }
-        LiveActivityKind::Thinking => generation_wait_dots(tokens.accent).into_any_element(),
+        LiveActivityKind::Thinking => {
+            streaming_wave_dots("first-token-dot", tokens.accent, reduced).into_any_element()
+        }
         LiveActivityKind::ExecutingTool => {
-            Icons::clock(12.0, tokens.status_running).into_any_element()
+            if reduced {
+                Icons::clock(12.0, tokens.status_running).into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .child(Icons::clock(12.0, tokens.status_running))
+                    .with_animation(
+                        SharedString::from(format!("live-tool-pulse-{block_idx}")),
+                        crate::motion::pulse(),
+                        |el, opacity| el.opacity(opacity),
+                    )
+                    .into_any_element()
+            }
         }
         LiveActivityKind::AwaitingApproval => {
             Icons::shield(12.0, tokens.status_approval).into_any_element()
@@ -6202,6 +6138,8 @@ pub(crate) mod process_window_test {
                     |_, _| {},
                     |_, _, _, _| {},
                     1,
+                    None,
+                    None,
                     &tokens,
                     &theme,
                     window,
@@ -6995,14 +6933,7 @@ pub(crate) mod process_window_test {
             }};
         }
         paint!();
-        // The already completed activity is compact by default, even during a live turn.
-        assert!(v.debug_bounds("timeline-step-opening").is_none());
-        let complete_group = v
-            .debug_bounds("activity-group-1-Completed")
-            .unwrap()
-            .center();
-        v.simulate_click(complete_group, Default::default());
-        paint!();
+        // With Layer 2 activity-group folding removed, steps show directly inside the live turn.
         assert!(v.debug_bounds("timeline-step-opening").is_some());
         event!(AgentEvent::TextDelta {
             turn_id: 7,
@@ -7028,14 +6959,14 @@ pub(crate) mod process_window_test {
         });
         paint!();
         assert!(v.debug_bounds("timeline-step-opening").is_some());
-        let group = v.debug_bounds("activity-group-1-Completed").unwrap();
-        v.simulate_click(group.center(), Default::default());
+        let turn_header = v.debug_bounds("turn-process-7-Running").unwrap();
+        v.simulate_click(turn_header.center(), Default::default());
         paint!();
         assert!(v.debug_bounds("timeline-step-opening").is_none());
         v.update(|w, cx| {
             assert!(
                 w.focused(cx).is_some(),
-                "group must retain focus while its body is folded"
+                "turn header must retain focus while its body is folded"
             )
         });
         v.simulate_event(gpui_kit::KeyDownEvent {
@@ -7052,8 +6983,8 @@ pub(crate) mod process_window_test {
             "Space on the same focused header reveals its rows"
         );
         assert_eq!(
-            v.debug_bounds("activity-group-1-Completed").unwrap().size,
-            group.size
+            v.debug_bounds("turn-process-7-Running").unwrap().size,
+            turn_header.size
         );
         v.simulate_event(gpui_kit::KeyDownEvent {
             keystroke: gpui_kit::Keystroke::parse("enter").unwrap(),
@@ -7074,10 +7005,6 @@ pub(crate) mod process_window_test {
         });
         paint!();
         assert!(
-            v.debug_bounds("activity-group-1-Completed").is_some(),
-            "outer turn stays open"
-        );
-        assert!(
             v.debug_bounds("timeline-step-opening").is_none(),
             "next results do not undo a manual toggle"
         );
@@ -7087,7 +7014,7 @@ pub(crate) mod process_window_test {
         });
         assert!(v.debug_bounds("turn-process-7-Completed").is_some());
         assert!(
-            v.debug_bounds("activity-group-1-Completed").is_none(),
+            v.debug_bounds("timeline-step-opening").is_none(),
             "only the terminal record auto-collapses the turn"
         );
     }
@@ -7193,22 +7120,13 @@ pub(crate) mod process_window_test {
             output: "b".into(),
             is_error: true
         });
-        assert!(v.debug_bounds("activity-group-1-Failed").is_some());
-        assert!(
-            v.debug_bounds("timeline-step-parallel-a").is_none(),
-            "settled group folds but failure badge remains"
-        );
+        // With Layer 2 activity-group folding removed, parallel tool steps remain visible directly.
+        assert!(v.debug_bounds("timeline-step-parallel-a").is_some());
         event!(AgentEvent::ReasoningDelta {
             turn_id: 7,
             delta: "Next phase".into()
         });
         assert!(v.debug_bounds("timeline-thinking-4").is_some());
-        assert!(
-            v.debug_bounds("timeline-step-parallel-a").is_none(),
-            "next phase does not reopen history"
-        );
-        click!("activity-group-1-Failed");
-        assert!(v.debug_bounds("timeline-step-parallel-b").is_some());
         assert!(
             v.debug_bounds("timeline-thinking-viewport-1").is_none(),
             "manual thinking collapse survives new phases"
@@ -7224,29 +7142,24 @@ pub(crate) mod process_window_test {
         event!(AgentEvent::StateChanged {
             state: AgentState::Idle
         });
-        assert!(
-            v.debug_bounds("timeline-step-parallel-b").is_some(),
-            "manual group expansion survives completion"
-        );
         assert!(v.debug_bounds("turn-process-7-Completed").is_some());
-        click!("turn-process-7-Completed");
-        assert!(v.debug_bounds("timeline-step-parallel-b").is_none());
         assert!(
             v.debug_bounds("reply-text-body-3").is_some(),
             "final answer is outside the folded process"
         );
-        view.read_with(v, |h, _| {
-            assert_eq!(
-                h.state
-                    .process_disclosures
-                    .get(&ProcessDisclosure::Activity(1)),
-                Some(&true)
-            )
-        });
+        // Opening the turn fold shows every tool step flat without an extra activity group bar.
+        click!("turn-process-7-Completed");
+        assert!(v.debug_bounds("timeline-step-parallel-b").is_some());
+        assert!(
+            v.debug_bounds("timeline-thinking-viewport-1").is_none(),
+            "manual thinking collapse still holds inside the reopened turn"
+        );
+        click!("turn-process-7-Completed");
+        assert!(v.debug_bounds("timeline-step-parallel-b").is_none());
         click!("turn-process-7-Completed");
         assert!(
             v.debug_bounds("timeline-step-parallel-b").is_some(),
-            "reopening parent restores explicit nested choice"
+            "reopening parent restores flat steps"
         );
     }
 
@@ -7407,7 +7320,23 @@ pub(crate) mod process_window_test {
         cx.update(|cx| {
             let now = cx.background_executor().now();
             let pulse = GlyphFramePulse::default();
-            assert!(!reply_text_motion(true, false).stream_fade().is_zero());
+            let active_motion = reply_text_motion(true, false);
+            assert_eq!(
+                active_motion.stream_fade(),
+                std::time::Duration::from_millis(280)
+            );
+            assert_eq!(
+                active_motion.stream_fade_stagger(),
+                std::time::Duration::from_millis(10)
+            );
+            assert!(matches!(
+                active_motion.stream_fade_easing(),
+                gpui_kit::base::Easing::CubicBezier { .. }
+            ));
+            assert!(
+                GLYPH_FRAME_WINDOW >= active_motion.stream_fade() * 2,
+                "frame lease must cover both fade and full staggered wave"
+            );
             assert!(reply_text_motion(true, true).stream_fade().is_zero());
             assert!(reply_text_motion(false, false).stream_fade().is_zero());
             pulse.observe(1, true, false, now);
@@ -7964,7 +7893,6 @@ pub(crate) mod process_window_test {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("turn-process-7-Completed").is_some());
-        assert!(cx.debug_bounds("activity-group-1-Failed").is_some());
         assert!(cx.debug_bounds("timeline-step-first").is_some());
     }
 
@@ -8233,6 +8161,290 @@ pub(crate) mod process_window_test {
         assert!(
             cx.debug_bounds("timeline-detail-ps").is_some(),
             "real button expands the command drawer"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn fresh_sent_message_tracks_flight_and_settles_with_invariant_action_gap(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        struct SendFlightHarness {
+            state: AppState,
+            scroller: Entity<MessageScrollerState>,
+        }
+        impl Render for SendFlightHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme().clone();
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+                let fresh = self.state.fresh_sent_item_id(std::time::Instant::now());
+                div()
+                    .size_full()
+                    .w(px(640.))
+                    .h(px(500.))
+                    .child(super::render(
+                        Locale::ZhCn,
+                        "fixture".into(),
+                        FontScale::Default,
+                        AppearanceTypography {
+                            interface: 1.,
+                            reply: 1.,
+                            prompt: 1.,
+                        },
+                        None,
+                        None,
+                        true,
+                        self.state.items.clone(),
+                        None,
+                        self.scroller.clone(),
+                        None,
+                        self.state.process_disclosures.clone(),
+                        None,
+                        true,
+                        false,
+                        Default::default(),
+                        false,
+                        |_, _, _| {},
+                        std::path::PathBuf::from("C:/fixture"),
+                        Vec::new(),
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        self.state.turn_presentation.clone(),
+                        None,
+                        None,
+                        640.,
+                        self.state.agent_state,
+                        FailureControls {
+                            target: None,
+                            availability: FailureAvailability::Waiting,
+                        },
+                        |_, _, _, _| {},
+                        None,
+                        None,
+                        |_, _| {},
+                        |_, _, _| {},
+                        |_, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        7,
+                        fresh,
+                        self.state.fresh_sealed_item_id(std::time::Instant::now()),
+                        &tokens,
+                        &theme,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        // Direct history items never mark themselves as freshly sent.
+        let mut history = AppState::new("C:/fixture", "fixture");
+        history.items.push(TimelineItem::UserMessage {
+            id: 42,
+            text: "old".into(),
+            images: Vec::new(),
+        });
+        assert_eq!(history.fresh_sent_item_id(std::time::Instant::now()), None);
+
+        let captured = Rc::new(RefCell::new(None));
+        let slot = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.submit_user_message("hello flight").unwrap();
+                let count = state.items.blocks().len();
+                SendFlightHarness {
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                }
+            });
+            slot.replace(Some(view.clone()));
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().unwrap();
+        assert_eq!(
+            view.read_with(vcx, |h, _| h
+                .state
+                .fresh_sent_item_id(std::time::Instant::now())),
+            Some(1)
+        );
+        // First paint starts below resting slot and keeps bubble + actions locked together.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let start_bubble = vcx.debug_bounds("user-bubble-0").unwrap();
+        let start_actions = vcx.debug_bounds("user-actions-0").unwrap();
+        assert!(
+            (start_actions.top() - start_bubble.bottom() - px(4.)).abs() < px(1.),
+            "actions must travel with the bubble during flight"
+        );
+
+        // Advancing past MESSAGE_SEND_MS settles the bubble strictly upward into its slot.
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::motion::MESSAGE_SEND_MS + 60,
+            ));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let end_bubble = vcx.debug_bounds("user-bubble-0").unwrap();
+        let end_actions = vcx.debug_bounds("user-actions-0").unwrap();
+        assert!(
+            end_bubble.top() < start_bubble.top() - px(10.),
+            "bubble should glide upward into place: start={start_bubble:?} end={end_bubble:?}"
+        );
+        assert_eq!(end_bubble.size.height, start_bubble.size.height);
+        assert!((end_actions.top() - end_bubble.bottom() - px(4.)).abs() < px(1.));
+
+        // After the transient freshness window expires, it never replays again.
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        assert_eq!(
+            view.read_with(vcx, |h, _| h.state.fresh_sent_item_id(later)),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    fn streaming_indicator_transitions_smoothly_into_freshly_sealed_footer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        struct StreamIndicatorHarness {
+            state: AppState,
+            scroller: Entity<MessageScrollerState>,
+        }
+        impl Render for StreamIndicatorHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme().clone();
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+                let now = std::time::Instant::now();
+                div()
+                    .size_full()
+                    .w(px(640.))
+                    .h(px(500.))
+                    .child(super::render(
+                        Locale::ZhCn,
+                        "fixture".into(),
+                        FontScale::Default,
+                        AppearanceTypography {
+                            interface: 1.,
+                            reply: 1.,
+                            prompt: 1.,
+                        },
+                        None,
+                        None,
+                        true,
+                        self.state.items.clone(),
+                        None,
+                        self.scroller.clone(),
+                        None,
+                        self.state.process_disclosures.clone(),
+                        None,
+                        true,
+                        false,
+                        Default::default(),
+                        false,
+                        |_, _, _| {},
+                        std::path::PathBuf::from("C:/fixture"),
+                        Vec::new(),
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        self.state.turn_presentation.clone(),
+                        None,
+                        None,
+                        640.,
+                        self.state.agent_state,
+                        FailureControls {
+                            target: None,
+                            availability: FailureAvailability::Waiting,
+                        },
+                        |_, _, _, _| {},
+                        None,
+                        None,
+                        |_, _| {},
+                        |_, _, _| {},
+                        |_, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        11,
+                        self.state.fresh_sent_item_id(now),
+                        self.state.fresh_sealed_item_id(now),
+                        &tokens,
+                        &theme,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let captured = Rc::new(RefCell::new(None));
+        let slot = captured.clone();
+        let (_, vcx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.apply_event(AgentEvent::TextDelta {
+                    turn_id: 1,
+                    delta: "你好，正在流式输出。".into(),
+                });
+                let count = state.items.blocks().len();
+                StreamIndicatorHarness {
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                }
+            });
+            slot.replace(Some(view.clone()));
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().unwrap();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("streaming-indicator-0").is_some());
+        assert!(vcx.debug_bounds("assistant-footer-0").is_none());
+        assert_eq!(
+            view.read_with(vcx, |h, _| h
+                .state
+                .fresh_sealed_item_id(std::time::Instant::now())),
+            None
+        );
+
+        view.update(vcx, |h, cx| {
+            h.state.apply_event(AgentEvent::TurnCompleted {
+                turn_id: 1,
+                final_text: "你好，正在流式输出。".into(),
+            });
+            let count = h.state.items.blocks().len();
+            h.scroller.update(cx, |s, cx| s.reset(count, cx));
+            cx.notify();
+        });
+        let sealed_id = view.read_with(vcx, |h, _| h.state.items[0].id());
+        assert_eq!(
+            view.read_with(vcx, |h, _| h
+                .state
+                .fresh_sealed_item_id(std::time::Instant::now())),
+            Some(sealed_id)
+        );
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("streaming-indicator-0").is_none());
+        let start_footer = vcx.debug_bounds("assistant-footer-0").unwrap();
+
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(
+                crate::motion::NORMAL_MS + 40,
+            ));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let end_footer = vcx.debug_bounds("assistant-footer-0").unwrap();
+        assert!(
+            end_footer.top() < start_footer.top(),
+            "freshly sealed footer should glide softly upward into place: start={start_footer:?} end={end_footer:?}"
+        );
+        assert_eq!(
+            view.read_with(vcx, |h, _| h.state.fresh_sealed_item_id(
+                std::time::Instant::now() + std::time::Duration::from_secs(3)
+            )),
+            None
         );
     }
 }

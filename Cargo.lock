@@ -6249,7 +6249,7 @@ checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quench-cli"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "anyhow",
  "quench-core",
@@ -6264,7 +6264,7 @@ dependencies = [
 
 [[package]]
 name = "quench-core"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6290,7 +6290,7 @@ dependencies = [
 
 [[package]]
 name = "quench-eval"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6307,7 +6307,7 @@ dependencies = [
 
 [[package]]
 name = "quench-tools"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "quench-ui"
-version = "0.21.4"
+version = "0.21.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

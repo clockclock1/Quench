@@ -19,14 +19,17 @@ struct Panel {
     case: Case,
     clicks: Rc<Cell<usize>>,
     reveals: Rc<Cell<usize>>,
+    forces: Rc<Cell<usize>>,
 }
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let c = self.case;
         let clicks = self.clicks.clone();
         let reveals = self.reveals.clone();
+        let forces = self.forces.clone();
         let a = Rc::new(SettingsActions {
             download_install_update: Some(Rc::new(move |_, _, _| clicks.set(clicks.get() + 1))),
+            force_install_update: Some(Rc::new(move |_, _, _| forces.set(forces.get() + 1))),
             reveal_cached_update: Some(Rc::new(move |_, _, _| reveals.set(reveals.get() + 1))),
             ..Default::default()
         });
@@ -170,12 +173,15 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
         let tracker = clicks.clone();
         let reveals = Rc::new(Cell::new(0));
         let reveal_tracker = reveals.clone();
+        let forces = Rc::new(Cell::new(0));
+        let force_tracker = forces.clone();
         let (_, w) = cx.add_window_view(move |window, cx| {
             let p = cx.new(|_| Panel {
                 release: release(case.verified),
                 case,
                 clicks: tracker,
                 reveals: reveal_tracker,
+                forces: force_tracker,
             });
             gpui_kit::base::Root::new(p, window, cx)
         });
@@ -204,6 +210,15 @@ fn settings_shows_resume_or_cached_action_and_never_exits_while_work_is_active(
                 w.debug_bounds(selector).is_none(),
                 "an unverified release must not offer installation"
             );
+        }
+        let force = w.debug_bounds("settings-force-update");
+        assert_eq!(
+            force.is_some(),
+            case.verified && case.supported && (case.queued || (case.saved && case.busy))
+        );
+        if let Some(bounds) = force {
+            w.simulate_click(bounds.center(), Default::default());
+            assert_eq!(forces.get(), 1);
         }
         assert_eq!(
             clicks.get(),

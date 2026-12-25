@@ -182,6 +182,7 @@ fn running_desktop_permission_picker_preserves_pending_approval_and_changes_next
             workspace: ws.clone(),
             current: None,
             protected: vec![],
+            inherit: NewSessionDefaults::default(),
         })
         .unwrap();
     let meta = expect_created(&mut e);
@@ -311,6 +312,7 @@ fn native_search_full_auto_from_new_chat_default_and_explicit_picker_runs_withou
                 workspace: ws.clone(),
                 current: None,
                 protected: vec![],
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
         let meta = expect_created(&mut e);
@@ -468,6 +470,7 @@ fn a_scheduled_full_auto_task_runs_web_search_without_approval() {
         sessions,
         Arc::new(MemorySettingsStore::default()),
         Some(store),
+        None,
     )
     .unwrap();
     b.send(BridgeCommand::RunScheduledTaskNow {
@@ -564,6 +567,7 @@ fn chinese_mcp_lookup_preserves_auto_session_permissions_after_protocol_repair()
             workspace: ws,
             current: None,
             protected: vec![],
+            inherit: NewSessionDefaults::default(),
         })
         .unwrap();
         let m = expect_created(&mut e);

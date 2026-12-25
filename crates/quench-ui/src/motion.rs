@@ -71,6 +71,21 @@ pub fn ease_in() -> impl Fn(f32) -> f32 + 'static {
     }
 }
 
+/// Quintic smootherstep — zero velocity and zero acceleration at both ends, ideal
+/// for auto-collapse accordions and symmetric height transitions.
+pub fn smootherstep() -> impl Fn(f32) -> f32 + 'static {
+    |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+    }
+}
+
+/// Opacity curve for unfolding/retracting disclosure content: avoids washed-out mid-frames.
+pub fn disclosure_opacity(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    p * p * (3.0 - 2.0 * p)
+}
+
 /// One-shot animation lasting `ms` and using [`ease_out`].
 pub fn enter(ms: u64) -> Animation {
     Animation::new(Duration::from_millis(ms)).with_easing(ease_out())
@@ -486,10 +501,63 @@ impl PaneMotion {
     }
 }
 
-/// Duration of smooth measured-height disclosure expand/collapse transitions.
-pub const DISCLOSURE_MS: u64 = 220;
+/// Duration of smooth measured-height disclosure expand transitions.
+pub const DISCLOSURE_OPEN_MS: u64 = 260;
+/// Duration of smooth measured-height disclosure collapse transitions.
+pub const DISCLOSURE_CLOSE_MS: u64 = 200;
+/// Legacy default disclosure duration alias (matches open duration).
+pub const DISCLOSURE_MS: u64 = DISCLOSURE_OPEN_MS;
+/// Duration of the flying user-message entrance after clicking Send.
+pub const MESSAGE_SEND_MS: u64 = 280;
+/// Vertical launch distance (logical pixels) for a freshly sent user bubble.
+pub const MESSAGE_SEND_OFFSET: f32 = 34.0;
+/// Vertical launch distance (logical pixels) for a freshly sent mid-turn supplement.
+pub const SUPPLEMENT_SEND_OFFSET: f32 = 24.0;
+/// Duration of the send-button icon launch-and-reload pulse.
+pub const SEND_BUTTON_PULSE_MS: u64 = 260;
+
 /// Duration of the welcome-center to bottom-dock composer glide on first send.
 pub const COMPOSER_DOCK_MS: u64 = 380;
+
+/// Opacity curve for a freshly sent message bubble: legible immediately, fully opaque quickly.
+pub fn send_bubble_opacity(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    lerp(0.30, 1.0, (p * 1.45).min(1.0))
+}
+
+/// Fading accent halo intensity for a freshly sent message bubble as it lands.
+pub fn send_bubble_glow(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    let inv = 1.0 - p;
+    0.55 * inv * inv
+}
+
+/// Vertical offset for the send-button icon during a launch pulse.
+/// Shoots upward out of the button in the first half, then glides back in from below.
+pub fn send_icon_launch_offset(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    if p < 0.45 {
+        let t = p / 0.45;
+        lerp(0.0, -11.0, t * t)
+    } else {
+        let t = (p - 0.45) / 0.55;
+        let inv = 1.0 - t;
+        lerp(9.0, 0.0, 1.0 - inv * inv * inv)
+    }
+}
+
+/// Opacity for the send-button icon during a launch pulse.
+pub fn send_icon_launch_opacity(progress: f32) -> f32 {
+    let p = progress.clamp(0.0, 1.0);
+    if p < 0.45 {
+        let t = p / 0.45;
+        lerp(1.0, 0.0, t * t)
+    } else {
+        let t = (p - 0.45) / 0.55;
+        let inv = 1.0 - t;
+        lerp(0.0, 1.0, 1.0 - inv * inv)
+    }
+}
 
 /// Computes the bottom spacer height that vertically centers the composer box itself inside
 /// the main conversation area (`viewport_height - TOP_BAR_HEIGHT`), letting the welcome hero
@@ -519,10 +587,12 @@ pub(crate) struct ComposerDockMotion {
 impl ComposerDockMotion {
     /// Samples the current bottom spacer height in logical pixels.
     ///
-    /// - Snaps immediately on initial paint, session switch (`session_epoch` change),
-    ///   `reduced_motion`, or window resize while staying in the same mode.
+    /// - Snaps immediately on initial paint, `reduced_motion`, switching between two empty
+    ///   welcome sessions (`centered && self.centered`), or window resize while staying in the
+    ///   same mode.
     /// - Smoothly glides over [`COMPOSER_DOCK_MS`] using a quartic ease-out curve when
-    ///   `centered` flips within the same session (e.g. clicking Send on a new session).
+    ///   transitioning between the centered welcome layout and the bottom-docked conversation
+    ///   layout (both first send and clicking New Task from an active conversation).
     pub fn sample(
         &mut self,
         session_epoch: u64,
@@ -532,7 +602,9 @@ impl ComposerDockMotion {
         snap: bool,
     ) -> f32 {
         let target = if centered { target.max(0.0) } else { 0.0 };
-        if !self.initialized || snap || self.session_epoch != session_epoch {
+        let switching_between_welcomes =
+            self.session_epoch != session_epoch && centered && self.centered;
+        if !self.initialized || snap || switching_between_welcomes {
             self.initialized = true;
             self.session_epoch = session_epoch;
             self.centered = centered;
@@ -542,6 +614,7 @@ impl ComposerDockMotion {
             self.start = None;
             return target;
         }
+        self.session_epoch = session_epoch;
 
         if let Some(start) = self.start {
             let t = now.saturating_duration_since(start).as_secs_f32() * 1000.0
@@ -759,11 +832,23 @@ impl DisclosureMotion {
             if open { 1.0_f32 } else { 0.0_f32 }
         };
 
+        let (duration, easing_fn): (u64, fn(f32) -> f32) = if open {
+            (duration_ms.max(DISCLOSURE_OPEN_MS), |t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                let inv = 1.0 - t;
+                1.0 - inv * inv * inv
+            })
+        } else {
+            (DISCLOSURE_CLOSE_MS, |t: f32| {
+                let t = t.clamp(0.0, 1.0);
+                t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+            })
+        };
         let sampled = gpui_kit::base::motion::transition_with_status(
             (id, "disclosure-progress"),
             target,
-            gpui_kit::base::motion::Transition::new(Duration::from_millis(duration_ms))
-                .ease(ease_out()),
+            gpui_kit::base::motion::Transition::new(Duration::from_millis(duration))
+                .ease(easing_fn),
             window,
             cx,
         );
@@ -812,7 +897,12 @@ impl DisclosureMotion {
             let alpha = if self.needs_measure_frame {
                 0.0
             } else {
-                self.fraction
+                disclosure_opacity(self.fraction)
+            };
+            let unfurl_y = if clip && !self.needs_measure_frame {
+                slide_down(self.fraction, 6.0)
+            } else {
+                0.0
             };
             return Some(
                 div()
@@ -828,6 +918,7 @@ impl DisclosureMotion {
                             .relative()
                             .w_full()
                             .flex_none()
+                            .when(unfurl_y.abs() > 0.05, |el| el.top(px(unfurl_y)))
                             .when(leading > 0.0, |el| el.pt(px(leading)))
                             .child(content)
                             .child(
@@ -851,12 +942,14 @@ impl DisclosureMotion {
             );
         }
         (self.moving && f32::from(height) > 0.5).then(|| {
-            let mut spacer = div().flex_none().h(height).w_full();
+            let fade = disclosure_opacity(self.fraction);
+            let mut spacer = div().flex_none().h(height).w_full().rounded(px(4.0));
             if let Some(color) = guide_color {
                 spacer = spacer
                     .ml(px(guide_ml))
                     .border_l_1()
-                    .border_color(color.opacity(self.fraction));
+                    .border_color(color.opacity(fade))
+                    .bg(color.opacity(0.06 * fade));
             }
             spacer.into_any_element()
         })
@@ -1217,8 +1310,54 @@ mod tests {
         assert_eq!(motion.sample(1, false, 0.0, end, false), 0.0);
         assert!(!motion.moving());
 
-        // Switching to a different empty session snaps cleanly without bouncing.
-        assert_eq!(motion.sample(2, true, target, end, false), target);
+        // Clicking New Task from a conversation smoothly glides the composer back to center.
+        assert_eq!(motion.sample(2, true, target, end, false), 0.0);
+        assert!(motion.moving());
+        let mid_back = end + Duration::from_millis(super::COMPOSER_DOCK_MS / 2);
+        let mid_back_spacer = motion.sample(2, true, target, mid_back, false);
+        assert!(mid_back_spacer > target * 0.75 && mid_back_spacer < target);
+        let end_back = end + Duration::from_millis(super::COMPOSER_DOCK_MS + 10);
+        assert_eq!(motion.sample(2, true, target, end_back, false), target);
         assert!(!motion.moving());
+
+        // Switching between two different empty welcome sessions snaps cleanly without bouncing.
+        assert_eq!(motion.sample(3, true, target, end_back, false), target);
+        assert!(!motion.moving());
+    }
+
+    #[test]
+    fn message_send_curves_launch_and_settle_cleanly() {
+        assert!((super::send_bubble_opacity(0.0) - 0.30).abs() < 1e-4);
+        assert!(super::send_bubble_opacity(0.5) > 0.8);
+        assert_eq!(super::send_bubble_opacity(1.0), 1.0);
+
+        assert!((super::send_bubble_glow(0.0) - 0.55).abs() < 1e-4);
+        assert!(super::send_bubble_glow(0.5) < super::send_bubble_glow(0.0));
+        assert_eq!(super::send_bubble_glow(1.0), 0.0);
+
+        assert_eq!(super::send_icon_launch_offset(0.0), 0.0);
+        assert!(super::send_icon_launch_offset(0.35) < -5.0);
+        assert!(super::send_icon_launch_offset(0.5) > 0.0);
+        assert_eq!(super::send_icon_launch_offset(1.0), 0.0);
+
+        assert_eq!(super::send_icon_launch_opacity(0.0), 1.0);
+        assert!(super::send_icon_launch_opacity(0.45) < 0.01);
+        assert_eq!(super::send_icon_launch_opacity(1.0), 1.0);
+    }
+
+    #[test]
+    fn disclosure_curves_are_symmetric_and_smooth_at_both_ends() {
+        let s = super::smootherstep();
+        assert_eq!(s(0.0), 0.0);
+        assert_eq!(s(0.5), 0.5);
+        assert_eq!(s(1.0), 1.0);
+        assert!(s(0.1) < 0.02, "close starts gently with zero jerk");
+        assert!(s(0.9) > 0.98, "close lands gently with zero jerk");
+
+        assert_eq!(super::disclosure_opacity(0.0), 0.0);
+        assert_eq!(super::disclosure_opacity(0.5), 0.5);
+        assert_eq!(super::disclosure_opacity(1.0), 1.0);
+        assert!(super::disclosure_opacity(0.2) < 0.2);
+        assert!(super::disclosure_opacity(0.8) > 0.8);
     }
 }

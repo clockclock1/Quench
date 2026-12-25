@@ -269,6 +269,7 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                 workspace: ws.clone(),
                 current: None,
                 protected: vec![],
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
         let meta = expect_created(&mut e);

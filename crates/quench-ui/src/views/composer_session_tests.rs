@@ -256,6 +256,7 @@ impl Render for Fixture {
             voice_enabled: false,
             voice_recording: false,
             voice_transcribing: false,
+            send_epoch: 0,
         };
         div()
             .when(self.preview.is_some(), |r| {

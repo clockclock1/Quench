@@ -388,7 +388,7 @@ fn is_tool_result(block: &Value) -> bool {
 /// `Debug` masks the API key so providers can be logged safely.
 #[derive(Clone)]
 pub struct AnthropicProvider {
-    client: reqwest::Client,
+    client: super::AdaptiveHttpClient,
     config_error: Option<String>,
     messages_url: String,
     api_key: String,
@@ -422,10 +422,7 @@ impl AnthropicProvider {
         if api_base.trim().is_empty() {
             return Err(LlmError::Config("api base url is empty".into()));
         }
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+        let client = super::AdaptiveHttpClient::new(None, None, None, false)?;
         Ok(Self {
             client,
             messages_url: messages_url(&api_base),
@@ -445,9 +442,7 @@ impl AnthropicProvider {
         mut self,
         proxy: &crate::config::NetworkProxyConfig,
     ) -> Result<Self, LlmError> {
-        if proxy.direct || proxy.enabled {
-            self.client = crate::llm::build_http_client(Some(proxy), None)?;
-        }
+        self.client = super::AdaptiveHttpClient::new(Some(proxy), None, None, false)?;
         Ok(self)
     }
 
@@ -493,9 +488,9 @@ impl AnthropicProvider {
             if cancel.is_cancelled() {
                 return Err(LlmError::Cancelled);
             }
+            let http = self.client.client()?;
             let mut request = super::apply_client_headers(
-                self.client
-                    .post(&self.messages_url)
+                http.post(&self.messages_url)
                     .header("x-api-key", self.api_key.as_str())
                     .header("anthropic-version", ANTHROPIC_VERSION)
                     // The body is pre-serialised so `content-type` is set exactly once.
@@ -552,6 +547,7 @@ impl AnthropicProvider {
                     if !is_retryable_error(&error) {
                         return Err(LlmError::Http(error.to_string()));
                     }
+                    let _ = self.client.refresh();
                     (
                         backoff_delay(&self.retry, attempt),
                         format!("transport error: {error}"),
@@ -593,7 +589,7 @@ impl From<&crate::config::AgentConfig> for AnthropicProvider {
                 provider
             }
             Err(_) => Self {
-                client: reqwest::Client::new(),
+                client: super::AdaptiveHttpClient::fallback_error(Some(&config.proxy)),
                 messages_url: messages_url(&config.api_base),
                 api_key: config.api_key.clone(),
                 max_tokens: crate::models::DEFAULT_CAPABILITIES.max_output_tokens,
@@ -835,7 +831,11 @@ fn forward(
 /// `openai.rs` keeps the equivalent helpers private, so this module carries its own copy
 /// instead of widening that module's public surface.
 fn is_retryable_error(error: &reqwest::Error) -> bool {
-    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+    error.is_timeout()
+        || error.is_connect()
+        || error.is_request()
+        || error.is_body()
+        || error.is_decode()
 }
 
 /// Parses a `Retry-After` header, clamped to `max`.

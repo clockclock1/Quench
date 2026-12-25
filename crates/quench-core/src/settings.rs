@@ -1479,10 +1479,7 @@ pub async fn test_provider_connection(
             "api key is not set for a remote provider endpoint".to_string(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+    let client = crate::llm::build_http_client(None, Some(Duration::from_secs(10)))?;
 
     let models_url = format!("{base}/models");
     let started = Instant::now();
@@ -1574,8 +1571,7 @@ async fn test_responses_connection(
             "api key is not set for a remote provider endpoint".into(),
         ));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+    let client = crate::llm::build_http_client_builder(None, Some(Duration::from_secs(10)))?
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| LlmError::Config("failed to build Responses test client".into()))?;
@@ -1634,7 +1630,7 @@ pub async fn fetch_provider_model_catalog(
             "api key is not set for a remote provider endpoint".to_string(),
         ));
     }
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(12));
+    let mut builder = crate::llm::build_http_client_builder(None, Some(Duration::from_secs(12)))?;
     if profile.kind == ProviderKind::OpenAiResponses {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }

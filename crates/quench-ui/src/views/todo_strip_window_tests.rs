@@ -190,6 +190,7 @@ impl Render for Fixture {
                 voice_enabled: false,
                 voice_recording: false,
                 voice_transcribing: false,
+                send_epoch: 0,
             },
             Default::default(),
             &t,

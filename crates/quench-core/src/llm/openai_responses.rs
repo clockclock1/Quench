@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::{Client, Url, header};
+use reqwest::{Url, header};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -55,7 +55,7 @@ pub fn responses_url(base: &str) -> Result<Url, LlmError> {
 
 /// Provider for the native Responses API (API-key or local endpoint).
 pub struct OpenAiResponsesProvider {
-    transport: Result<(Client, Url), LlmError>,
+    transport: Result<(super::AdaptiveHttpClient, Url), LlmError>,
     key: String,
     headers: Vec<(String, String)>,
     policy: ModelRequestPolicy,
@@ -74,14 +74,14 @@ impl OpenAiResponsesProvider {
 impl From<&AgentConfig> for OpenAiResponsesProvider {
     fn from(config: &AgentConfig) -> Self {
         let transport = responses_url(&config.api_base).and_then(|endpoint| {
-            super::build_http_client_builder(Some(&config.proxy), None)?
-                .connect_timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map(|client| (client, endpoint))
-                .map_err(|_| {
-                    LlmError::Config("Responses HTTP client could not be configured".into())
-                })
+            super::AdaptiveHttpClient::new(
+                Some(&config.proxy),
+                None,
+                Some(Duration::from_secs(15)),
+                true,
+            )
+            .map(|client| (client, endpoint))
+            .map_err(|_| LlmError::Config("Responses HTTP client could not be configured".into()))
         });
         Self {
             transport,
@@ -369,7 +369,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         cancel: CancellationToken,
         sink: mpsc::UnboundedSender<LlmStreamEvent>,
     ) -> Result<(), LlmError> {
-        let (client, endpoint) = self
+        let (adaptive, endpoint) = self
             .transport
             .as_ref()
             .map_err(|err| LlmError::Config(err.to_string()))?;
@@ -403,6 +403,7 @@ impl LlmProvider for OpenAiResponsesProvider {
         );
         let mut attempt: u32 = 0;
         let reply = loop {
+            let client = adaptive.client()?;
             let mut http = super::apply_client_headers(
                 client
                     .post(endpoint.clone())
@@ -450,6 +451,7 @@ impl LlmProvider for OpenAiResponsesProvider {
                             "Responses request could not reach the configured API".into(),
                         ));
                     }
+                    let _ = adaptive.refresh();
                     (
                         backoff_delay(&self.retry, attempt),
                         "transport error".to_string(),

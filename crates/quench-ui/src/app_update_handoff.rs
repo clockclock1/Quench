@@ -21,20 +21,90 @@ impl QuenchApp {
     #[cfg(windows)]
     fn update_handoff_status_at(&self, now: Instant) -> Option<String> {
         if let Some(attempt) = &self.update_attempt {
+            if attempt.phase == Phase::Idle && attempt.is_forced() {
+                let label = match self.workbench.locale {
+                    Locale::ZhCn => "正在强制关闭任务与终端并准备更新…",
+                    Locale::ZhTw => "正在強制關閉工作與終端機並準備更新…",
+                    _ => "Force-closing active tasks and terminals to update…",
+                };
+                return Some(format!(
+                    "{label} · {} / {} s",
+                    attempt.elapsed(now).as_secs(),
+                    attempt.phase.budget().as_secs()
+                ));
+            }
             let key = match attempt.phase {
                 Phase::Verify => TextKey::UpdateStageVerify,
                 Phase::Idle => TextKey::UpdateStageIdle,
                 Phase::Setup => TextKey::UpdateStageSetup,
                 Phase::Save => TextKey::UpdateStageSave,
             };
-            return Some(format!(
+            let mut text = format!(
                 "{} · {} / {} s",
                 t(self.workbench.locale, key),
                 attempt.elapsed(now).as_secs(),
                 attempt.phase.budget().as_secs()
-            ));
+            );
+            if attempt.phase == Phase::Idle && !self.last_update_blockers.is_empty() {
+                let sep = match self.workbench.locale {
+                    Locale::ZhCn => format!("（阻塞项：{}）", self.last_update_blockers.join("、")),
+                    Locale::ZhTw => format!("（阻擋項：{}）", self.last_update_blockers.join("、")),
+                    _ => format!(" (blocking: {})", self.last_update_blockers.join(", ")),
+                };
+                text.push_str(&sep);
+            }
+            return Some(text);
         }
         None
+    }
+
+    #[cfg(windows)]
+    pub(super) fn handoff_is_forced(&self, flag: &Arc<AtomicBool>) -> bool {
+        self.update_attempt
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(&a.flag(), flag) && a.is_forced())
+    }
+
+    pub(super) fn force_update_now(
+        &mut self,
+        asset: Option<quench_core::ReleaseAsset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        if self.update_exit_lease.is_some() {
+            return;
+        }
+        // Clear transient UI blockers so the update handoff can proceed immediately.
+        self.workbench.voice_recording = false;
+        self.workbench.voice_transcribing = false;
+        self.workbench.provider_editor_open = false;
+        self.catalog_editor = None;
+        #[cfg(windows)]
+        if let Some(attempt) = &self.update_attempt {
+            tracing::info!(phase=?attempt.phase, "User clicked force update; closing all active work");
+            attempt.force();
+            cx.notify();
+            return;
+        }
+        if let Some(asset) = asset
+            && self.workbench.is_current_update(&asset)
+            && self.workbench.can_install_silently(&asset)
+            && let Some((staged, package)) = self.workbench.staged_update.clone()
+            && staged == asset
+        {
+            self.update_handoff_notice = None;
+            #[cfg(windows)]
+            {
+                self.defer_confirmed_install(asset, package, window, cx);
+                if let Some(attempt) = &self.update_attempt {
+                    attempt.force();
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = (package, window);
+            cx.notify();
+        }
     }
 
     pub(super) fn cancel_update_before_commit(&mut self, cx: &mut Context<Self>) {
@@ -52,6 +122,7 @@ impl QuenchApp {
         self.requested_update = None;
         self.deferred_update = None;
         self.update_launching = false;
+        self.last_update_blockers.clear();
         self.update_handoff_notice =
             Some(t(self.workbench.locale, TextKey::UpdateHandoffCancelled).into());
         cx.notify();
@@ -83,12 +154,25 @@ impl QuenchApp {
                 .into_any_element();
         }
         let weak = cx.weak_entity();
+        let weak_force = cx.weak_entity();
+        #[cfg(windows)]
+        let can_force = self
+            .update_attempt
+            .as_ref()
+            .is_some_and(|a| a.phase == Phase::Idle && !a.is_forced());
+        #[cfg(not(windows))]
+        let can_force = false;
         update_handoff_panel(
             locale,
             &tokens,
             self.update_handoff_status().unwrap_or_default(),
             Rc::new(move |window, cx| {
                 let _ = weak.update(cx, |app, cx| app.cancel_update_and_return(window, cx));
+            }),
+            can_force.then(|| {
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = weak_force.update(cx, |app, cx| app.force_update_now(None, window, cx));
+                }) as CancelHandoff
             }),
         )
         .into_any_element()
@@ -247,11 +331,22 @@ impl QuenchApp {
                         app.cancel_update_before_commit(cx);
                         return None;
                     }
-                    Some(
-                        (!app.deferred_exit_busy(cx))
-                            .then(|| app.bridge.as_ref()?.request_update_exit_guard())
-                            .flatten(),
-                    )
+                    let forced = app.handoff_is_forced(&flag);
+                    if forced {
+                        app.last_update_blockers.clear();
+                        return Some(app.bridge.as_ref()?.request_force_update_exit_guard());
+                    }
+                    let blockers = app.deferred_exit_blockers(cx);
+                    if !blockers.is_empty() {
+                        app.last_update_blockers = blockers;
+                        return Some(None);
+                    }
+                    app.last_update_blockers = vec![match app.workbench.locale {
+                        Locale::ZhCn => "后台运行时",
+                        Locale::ZhTw => "背景執行階段",
+                        _ => "background runtime",
+                    }];
+                    Some(app.bridge.as_ref()?.request_update_exit_guard())
                 }) else {
                     return;
                 };
@@ -263,10 +358,12 @@ impl QuenchApp {
                 };
                 let ready = this
                     .update(cx, |app, cx| {
+                        let forced = app.handoff_is_forced(&flag);
                         if app.matches_update(&asset, &package)
-                            && !app.deferred_exit_busy(cx)
+                            && (forced || !app.deferred_exit_busy(cx))
                             && app.advance_handoff(&flag, Phase::Idle, Phase::Setup, cx)
                         {
+                            app.last_update_blockers.clear();
                             app.update_launching = true;
                             cx.notify();
                             true
@@ -334,7 +431,9 @@ impl QuenchApp {
                     app.open_settings_at(SettingsTab::Info, window, cx);
                     return;
                 }
-                if !app.matches_update(&asset, &package) || app.deferred_exit_busy(cx) {
+                if !app.matches_update(&asset, &package)
+                    || (!app.handoff_is_forced(&flag) && app.deferred_exit_busy(cx))
+                {
                     app.update_launch_failure(
                         t(app.workbench.locale, TextKey::UpdateInstallBusy).into(),
                         cx,
@@ -370,7 +469,13 @@ fn update_handoff_panel(
     tokens: &ThemeTokens,
     status: String,
     cancel: CancelHandoff,
+    force: Option<CancelHandoff>,
 ) -> impl IntoElement {
+    let force_label = match locale {
+        Locale::ZhCn => "强制更新",
+        Locale::ZhTw => "強制更新",
+        _ => "Force update",
+    };
     div()
         .size_full()
         .flex()
@@ -396,12 +501,27 @@ fn update_handoff_panel(
                     Label::new(t(locale, TextKey::UpdateLaunchHint)).text_color(tokens.text_muted),
                 )
                 .child(
-                    Button::new("cancel-update-handoff")
-                        .debug_selector(|| "cancel-update-handoff".into())
-                        .label(t(locale, TextKey::UpdateCancelReturn))
-                        .accessibility_label(t(locale, TextKey::UpdateCancelReturn))
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| cancel(window, cx)),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(force.map(|force| {
+                            Button::new("force-update-handoff")
+                                .debug_selector(|| "force-update-handoff".into())
+                                .danger()
+                                .label(force_label)
+                                .accessibility_label(force_label)
+                                .tab_stop(true)
+                                .on_click(move |_, window, cx| force(window, cx))
+                        }))
+                        .child(
+                            Button::new("cancel-update-handoff")
+                                .debug_selector(|| "cancel-update-handoff".into())
+                                .label(t(locale, TextKey::UpdateCancelReturn))
+                                .accessibility_label(t(locale, TextKey::UpdateCancelReturn))
+                                .tab_stop(true)
+                                .on_click(move |_, window, cx| cancel(window, cx)),
+                        ),
                 ),
         )
 }

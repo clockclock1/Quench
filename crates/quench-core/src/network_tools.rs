@@ -182,42 +182,15 @@ pub(crate) fn bind(
             continue;
         }
         let tool: Arc<dyn Tool> = if name == "web_search" {
-            // A separate search client must never inherit model-provider headers or credentials.
-            if web_proxy(config).mode() == NetworkProxyMode::System {
-                bound.register(Arc::new(WebSearchTool::with_backend(
-                    config.web_search_backend.clone(),
-                )));
+            let Ok(builder) = crate::llm::build_http_client_builder(
+                match web_proxy(config).mode() {
+                    NetworkProxyMode::System => None,
+                    _ => Some(web_proxy(config)),
+                },
+                None,
+            ) else {
                 continue;
-            }
-            let mut builder = reqwest::Client::builder();
-            match web_proxy(config).mode() {
-                NetworkProxyMode::System => {}
-                NetworkProxyMode::Direct => {
-                    builder = builder.no_proxy();
-                }
-                NetworkProxyMode::Custom => {
-                    let Ok(url) = reqwest::Url::parse(web_proxy(config).url.trim()) else {
-                        continue;
-                    };
-                    if url.host_str().is_none()
-                        || !matches!(
-                            url.scheme(),
-                            "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
-                        )
-                    {
-                        continue;
-                    }
-                    let Ok(mut proxy) = reqwest::Proxy::all(url) else {
-                        continue;
-                    };
-                    if !web_proxy(config).no_proxy.trim().is_empty() {
-                        proxy = proxy.no_proxy(reqwest::NoProxy::from_string(
-                            web_proxy(config).no_proxy.trim(),
-                        ));
-                    }
-                    builder = builder.proxy(proxy);
-                }
-            }
+            };
             let Ok(search) =
                 WebSearchTool::with_client_builder(config.web_search_backend.clone(), builder)
             else {

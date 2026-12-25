@@ -531,6 +531,8 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         model_settings: AppSettings::default(),
         store,
         settings_store,
+        drafts_path: None,
+        composer_drafts: HashMap::new(),
         editor_command: None,
         events,
         sessions: HashMap::new(),

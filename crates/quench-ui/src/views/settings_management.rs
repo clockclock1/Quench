@@ -1169,8 +1169,10 @@ pub(super) fn render_update_installer(
     let mut panel = div().flex().flex_col().gap(px(6.)).min_w(px(0.));
     if let Some(target) = asset {
         let install = actions.download_install_update.clone();
+        let force_install = actions.force_install_update.clone();
         let asset_info = format!("{} · {}", target.name, transfer_size(target.size_bytes));
         let manual_target = target.clone();
+        let force_target = target.clone();
         let target = target.clone();
         let key = if queued {
             TextKey::UpdateCancelQueued
@@ -1218,6 +1220,45 @@ pub(super) fn render_update_installer(
                                     cb(target.clone(), window, cx);
                                 }
                             }),
+                    )
+                    .when(
+                        silent_supported
+                            && (queued || (ready && work_busy))
+                            && force_install.is_some(),
+                        |row| {
+                            let force_cb = force_install.clone();
+                            let force_label = match locale {
+                                Locale::ZhCn => "强制更新",
+                                Locale::ZhTw => "強制更新",
+                                _ => "Force update",
+                            };
+                            let force_tip = match locale {
+                                Locale::ZhCn => {
+                                    "直接关闭所有任务、终端与后台工作并跳过草稿等待，立即更新并重启"
+                                }
+                                Locale::ZhTw => {
+                                    "直接關閉所有工作、終端機與背景作業並跳過草稿等待，立即更新並重新啟動"
+                                }
+                                _ => {
+                                    "Immediately close all active tasks, terminals and background jobs, skip draft wait, and restart to install"
+                                }
+                            };
+                            row.child(
+                                Button::new("settings-force-update")
+                                    .debug_selector(|| "settings-force-update".into())
+                                    .accessibility_label(force_label)
+                                    .small()
+                                    .danger()
+                                    .tab_stop(true)
+                                    .label(force_label)
+                                    .tooltip(force_tip)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &force_cb {
+                                            cb(force_target.clone(), window, cx);
+                                        }
+                                    }),
+                            )
+                        },
                     )
                     .when(
                         ready

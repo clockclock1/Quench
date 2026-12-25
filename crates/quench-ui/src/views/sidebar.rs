@@ -1202,8 +1202,41 @@ pub fn render(
         .size_full()
         .overflow_y_scroll();
 
+    // Track already-seen session IDs so initial launch never animates historical rows,
+    // while a freshly created session row (e.g. clicking New Task) glides smoothly into place.
+    #[derive(Default)]
+    struct SeenSessions {
+        initialized: bool,
+        seen: std::collections::HashSet<SessionId>,
+        fresh: std::collections::HashMap<SessionId, std::time::Instant>,
+    }
+    let seen_state = window.use_keyed_state("sidebar-seen-sessions", cx, |_, _| {
+        std::rc::Rc::new(std::cell::RefCell::new(SeenSessions::default()))
+    });
+    let fresh_session_ids: std::collections::HashSet<SessionId> = {
+        let now = std::time::Instant::now();
+        let mut tracker = seen_state.read(cx).borrow_mut();
+        tracker.fresh.retain(|_, at| {
+            now.saturating_duration_since(*at) < std::time::Duration::from_millis(1500)
+        });
+        if !tracker.initialized {
+            tracker.initialized = true;
+            for meta in &workbench.sessions {
+                tracker.seen.insert(meta.id.clone());
+            }
+        } else {
+            for meta in &workbench.sessions {
+                if tracker.seen.insert(meta.id.clone()) {
+                    tracker.fresh.insert(meta.id.clone(), now);
+                }
+            }
+        }
+        tracker.fresh.keys().cloned().collect()
+    };
+    let reduce_motion = cx.reduce_motion();
+
     // Turning off decorative running indicators leaves the static state readable.
-    let animate_running = !cx.reduce_motion()
+    let animate_running = !reduce_motion
         && workbench
             .settings
             .sidebar_running_indicators
@@ -1235,7 +1268,7 @@ pub fn render(
                     .filter(|prompt| prompt.session_id == meta.id)
                     .cloned(),
             };
-            body = body.child(session_row(
+            let row_el = session_row(
                 locale,
                 meta,
                 place,
@@ -1243,7 +1276,33 @@ pub fn render(
                 rename_input.clone(),
                 &actions,
                 tokens,
-            ));
+            );
+            let child: gpui_kit::AnyElement =
+                if !reduce_motion && fresh_session_ids.contains(&meta.id) {
+                    let accent = tokens.accent;
+                    div()
+                        .relative()
+                        .w_full()
+                        .rounded(px(7.))
+                        .child(row_el)
+                        .with_animation(
+                            SharedString::from(format!(
+                                "sidebar-session-in-{place}-{}",
+                                meta.id.as_str()
+                            )),
+                            crate::motion::enter(crate::motion::MESSAGE_SEND_MS),
+                            move |el, p| {
+                                let glow = crate::motion::send_bubble_glow(p);
+                                el.top(px(crate::motion::slide_down(p, 10.0)))
+                                    .opacity(crate::motion::disclosure_opacity(p))
+                                    .bg(accent.opacity(0.18 * glow))
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    row_el.into_any_element()
+                };
+            body = body.child(child);
         }
         body
     };

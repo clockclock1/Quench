@@ -866,6 +866,12 @@ pub struct AppState {
     pub latest_snapshot_summary: Option<(TurnId, usize, usize, usize)>,
     /// Start instant of the currently active turn, used to populate per-turn elapsed time.
     pub(crate) turn_started_at: Option<Instant>,
+    /// Transient `(item_id, sent_at)` for the most recently submitted message or supplement.
+    /// Drives the one-shot send-flight entrance in the timeline; never persisted.
+    pub(crate) last_sent_item: Option<(ItemId, Instant)>,
+    /// Transient `(item_id, sealed_at)` for the most recently sealed streaming assistant reply.
+    /// Drives the one-shot footer settle transition in the timeline; never persisted.
+    pub(crate) last_sealed_item: Option<(ItemId, Instant)>,
     /// Latest `(prompt, completion)` token counts seen during the active turn.
     turn_latest_usage: Option<(u32, u32)>,
     next_id: ItemId,
@@ -925,6 +931,8 @@ impl AppState {
             todos_auto_folded: false,
             latest_snapshot_summary: None,
             turn_started_at: None,
+            last_sent_item: None,
+            last_sealed_item: None,
             turn_latest_usage: None,
             next_id: 1,
         }
@@ -1859,6 +1867,7 @@ impl AppState {
     ) -> ReduceEffect {
         self.seal_streaming();
         let id = self.alloc_id();
+        self.last_sent_item = Some((id, Instant::now()));
         self.push_item(TimelineItem::Supplement {
             id,
             turn_id,
@@ -1871,6 +1880,22 @@ impl AppState {
     pub fn active_turn_elapsed_ms(&self) -> Option<u128> {
         self.turn_started_at
             .map(|started| started.elapsed().as_millis())
+    }
+
+    /// Returns the id of a freshly submitted message or supplement while it is still eligible
+    /// for its one-shot send-flight entrance animation.
+    pub(crate) fn fresh_sent_item_id(&self, now: Instant) -> Option<ItemId> {
+        const FRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        let (id, sent_at) = self.last_sent_item?;
+        (now.saturating_duration_since(sent_at) < FRESH_WINDOW).then_some(id)
+    }
+
+    /// Returns the id of a freshly sealed assistant reply while its footer settle animation
+    /// is still eligible to play.
+    pub(crate) fn fresh_sealed_item_id(&self, now: Instant) -> Option<ItemId> {
+        const FRESH_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+        let (id, sealed_at) = self.last_sealed_item?;
+        (now.saturating_duration_since(sealed_at) < FRESH_WINDOW).then_some(id)
     }
 
     fn alloc_id(&mut self) -> ItemId {
@@ -2006,6 +2031,7 @@ impl AppState {
             .max(self.turn_presentation.keys().copied().max());
         self.start_todo_turn(previous.map(|id| id.saturating_add(1)));
         let id = self.alloc_id();
+        self.last_sent_item = Some((id, Instant::now()));
         self.items.push(TimelineItem::UserMessage {
             id,
             images: images
@@ -2027,11 +2053,13 @@ impl AppState {
         // Seal only tracked live rows without scanning or copying history.
         let mut changed = false;
         while let Some(index) = self.items.streaming_rows.pop() {
-            if let Some(TimelineItem::AssistantMessage { streaming, .. }) =
+            if let Some(TimelineItem::AssistantMessage { id, streaming, .. }) =
                 self.items.row_mut(index)
                 && *streaming
             {
+                let sealed_id = *id;
                 *streaming = false;
+                self.last_sealed_item = Some((sealed_id, Instant::now()));
                 changed = true;
             }
         }
@@ -2382,7 +2410,9 @@ impl AppState {
                     if text.is_empty() && !final_text.is_empty() {
                         text.clone_from(&final_text);
                     }
+                    let sealed_id = *id;
                     *streaming = false;
+                    self.last_sealed_item = Some((sealed_id, Instant::now()));
                     if auto_collapse_thinking
                         && !self
                             .process_disclosures
@@ -5889,11 +5919,18 @@ impl WorkbenchState {
     /// These live inputs are not restored by the installed app's automatic restart.
     pub(crate) fn update_has_unsent_work(&self) -> bool {
         self.draft_texts.values().any(|draft| !draft.is_empty())
-            || self.queued_prompts.values().any(|queue| !queue.is_empty())
+            || self.update_has_pending_attachments_or_queue()
+            || self.update_has_pending_saves()
+    }
+
+    pub(crate) fn update_has_pending_attachments_or_queue(&self) -> bool {
+        self.queued_prompts.values().any(|queue| !queue.is_empty())
             || self.attached_files.values().any(|files| !files.is_empty())
             || !self.pending_supplement_drafts.is_empty()
-            || !self.pending_execution_saves.is_empty()
-            || !self.pending_continuations.is_empty()
+    }
+
+    pub(crate) fn update_has_pending_saves(&self) -> bool {
+        !self.pending_execution_saves.is_empty() || !self.pending_continuations.is_empty()
     }
 
     pub(crate) fn is_current_update(&self, asset: &quench_core::ReleaseAsset) -> bool {
@@ -9869,6 +9906,14 @@ impl WorkbenchState {
                     session_id: None,
                     message,
                 })
+            }
+            BridgeEvent::ComposerDraftsLoaded { drafts } => {
+                for (session_id, text) in drafts {
+                    if !text.is_empty() && self.draft_text_for(&session_id).is_empty() {
+                        self.save_draft_text(&session_id, text);
+                    }
+                }
+                WorkbenchEffect::REPAINT
             }
             BridgeEvent::AudioTranscribed {
                 session_id,

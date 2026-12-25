@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.5] - 2026-12-25
+
+### Added
+
+- Add a danger **Force Update** button (`settings-force-update` and update handoff panel) that immediately stops active tasks, voice jobs, and background runtimes and proceeds with the verified silent update while synchronously flushing drafts.
+- Surface exact localized blocker reasons in update handoff status and `tracing::info!` logs (active task, open terminal, unsent draft in any session, pending attachment/queue, voice job, open provider/catalog editor, pending save, update transfer, or exit confirmation) so users always know why a deferred update is waiting.
+- Inherit the previous page's model selection and execution modes when creating a new session (clamping `Goal` to `Agent` while preserving `PermissionMode`, falling back to configured defaults when empty), and persist per-session composer drafts atomically to `<data_root>/composer-drafts.json` (clearing on submit/empty/delete and flushing synchronously on shutdown).
+- Add a native VSync message send animation: freshly submitted user and supplement bubbles glide smoothly upward into place with a soft fading accent glow while the send button icon performs a launch-and-reload pulse (zero idle frames, invariant `RowHeights` and action gap, `reduce_motion`-safe).
+- Add live `AdaptiveHttpClient` and OS system proxy snapshot detection (`SystemProxySnapshot` / `current_system_proxy`) reading Windows `HKCU\...\Internet Settings` (`ProxyEnable`, `ProxyServer`, `ProxyOverride`) and environment proxy vars dynamically; automatically switches between system proxy, updated proxy ports, and direct connections mid-session without dropping active turns, and refreshes pooled sockets after transport errors across all four LLM providers, model discovery/probes, and `web_search`.
+- Replace the native OS `window.prompt` quit dialog with a themed, animated in-app close confirmation modal (`exit-confirm-overlay`) supporting Escape and scrim dismissal.
+
+### Changed
+
+- Upgrade streaming output animation: align `TextViewMotion` reveal timing to `280ms / 10ms` with `CubicBezier(0.22, 1.0, 0.36, 1.0)` easing and a `620ms` frame lease (so CJK phrases reveal smoothly character by character instead of flashing whole chunks), animate the streaming footer with reusable 3-dot wave + breathing label, gently pulse active thinking/tool/retry icons, and glide freshly sealed answer footers into place (`last_sealed_item`).
+- Refine `DisclosureMotion` expand/collapse transitions: split open (`260ms ease-out` with gentle downward unfurl) and close (`200ms quintic smootherstep` with soft tinted retract guide) with smoothstep opacity curves.
+- Smooth out missing UI transitions: glide `ComposerDockMotion` both ways (sending first message and clicking New Task from a conversation), add upward glide + staggered starter chip entrance on the welcome view, slide in newly created sidebar session rows with a fading accent wash, and polish top bar title swaps, session switch veil, settings tab switches, and queued prompt strip entrances.
+- Simplify timeline folding from 3 layers to 2 by removing the redundant Layer 2 in-turn activity group fold (`activity-group-*`): thinking rows, tool calls, compaction records, and subagent topology rows now render flat and directly inside the Layer 1 turn fold.
+
+### 中文摘要
+
+- 新增「强制更新」按钮（设置页与更新交接栏），可立即终止任务、语音作业与后台运行时并安全落盘草稿后直接执行静默更新；同时精确显示并记录阻塞更新的具体原因（运行中任务、未关闭终端、后台会话草稿、待发送附件/队列、语音任务、编辑器/保存中状态等）。
+- 新建会话自动继承创建前页面的模型与权限模式配置（`Goal` 自动收敛为 `Agent` 并保留权限模式，无前置配置则回退默认值）；新增会话级输入框草稿原子持久化（`composer-drafts.json`，发送/清空/删除会话时清理，退出或强制更新前同步落盘）。
+- 新增消息发送飞行动画（刚发送的用户与补充气泡柔和上浮并带渐隐强调色光晕，发送按钮箭头上弹复位，不影响行高与滚动位置，遵守 `reduce_motion`）。
+- 优化并加固网络自适应能力：新增 `AdaptiveHttpClient` 与实时系统代理检测（Windows 注册表 + 环境变量），在「系统」模式下运行中开关系统代理或变更端口会自动平滑切换（关则直连、开则走代理），传输异常时自动刷新连接池并重试，不断会话；覆盖 OpenAI / Responses / Anthropic / Gemini 四大协议、连接测试、模型拉取与 `web_search`。
+- 运行中关闭窗口的确认弹窗改为应用内主题弹窗（支持点击遮罩或 `Esc` 取消），不再弹出系统原生对话框。
+- 优化流式输出动画（升级至 `280ms / 10ms` 渐变尾迹与 `CubicBezier` 缓动、`620ms` 帧租约，中文分片逐字柔和渐显；底栏三点波浪 + 呼吸文字；思考/工具/重试图标轻呼吸；完成底栏柔和落位）。
+- 优化自动展开/收缩动画（展开 `260ms ease-out` 下展，收缩 `200ms quintic smootherstep` 柔滑收起）并补齐新建任务输入框双向滑移、欢迎页主视觉与建议按钮错峰入场、侧边栏新建会话行滑入高亮、顶栏标题切换、会话切换遮罩、设置 Tab 切换与待发送队列条入场动画。
+- 简化时间线折叠层级：去掉第 2 层轮内活动组折叠（`activity-group-*`），仅保留第 1 层整轮总折叠与第 3 层单条思考/工具详情折叠，过程步骤扁平直显。
+
 ## [0.21.4] - 2026-12-25
 
 ### Added

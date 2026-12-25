@@ -231,6 +231,56 @@ impl FileChange {
     }
 }
 
+/// Model, reasoning effort, and execution modes inherited from the page active
+/// right before creating a new session. Empty fields fall back to defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewSessionDefaults {
+    /// Inherited provider profile, model and reasoning effort.
+    pub model_selection: Option<quench_core::session_model::SessionModel>,
+    /// Inherited `(AgentMode, PermissionMode)`.
+    pub execution_modes: Option<(quench_core::AgentMode, quench_core::PermissionMode)>,
+}
+
+fn load_composer_drafts(path: &Path) -> HashMap<SessionId, String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, String>>(&bytes) else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter(|(id, text)| !id.is_empty() && !text.is_empty())
+        .filter_map(|(id, text)| SessionId::new(id).ok().map(|sid| (sid, text)))
+        .collect()
+}
+
+fn save_composer_drafts(path: &Path, drafts: &HashMap<SessionId, String>) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        tracing::warn!(%error, "could not create composer drafts directory");
+        return;
+    }
+    let map: std::collections::BTreeMap<&str, &str> = drafts
+        .iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(id, text)| (id.as_str(), text.as_str()))
+        .collect();
+    let Ok(json) = serde_json::to_vec(&map) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(error) = std::fs::write(&tmp, json) {
+        tracing::warn!(%error, "could not write composer drafts temp file");
+        return;
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        tracing::warn!(%error, "could not persist composer drafts file");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Commands the GPUI layer sends to the background thread.
 #[derive(Debug, Clone)]
 pub enum BridgeCommand {
@@ -303,6 +353,7 @@ pub enum BridgeCommand {
         workspace: PathBuf,
         current: Option<SessionId>,
         protected: Vec<SessionId>,
+        inherit: NewSessionDefaults,
     },
     /// Create a fresh session, optionally inside an isolated git worktree.
     CreateSession {
@@ -312,6 +363,15 @@ pub enum BridgeCommand {
         title: Option<String>,
         /// Whether the session runs inside a dedicated worktree.
         use_worktree: bool,
+        /// Model and execution settings inherited from the page active before creation.
+        inherit: NewSessionDefaults,
+    },
+    /// Persist one session's unsent composer draft text across restarts.
+    SaveComposerDraft {
+        /// Target session identifier.
+        session_id: SessionId,
+        /// Latest draft text; empty string deletes the persisted entry.
+        text: String,
     },
     /// Open (and lazily resume) an existing session.
     OpenSession {
@@ -733,6 +793,9 @@ pub enum BridgeCommand {
     /// Idle gate requested only *after* an explicit installer confirmation. The actor
     /// holds dispatch while a granted lease exists, so scheduled/remote jobs cannot race exit.
     GuardUpdateExit {
+        /// When true, actively closes tasks, terminals, voice and background jobs
+        /// instead of waiting for them to become idle.
+        force: bool,
         /// The result of the authoritative runtime checks.
         grant: watch::Sender<Option<bool>>,
         /// Dropping the UI sender releases the dispatch hold.
@@ -1729,6 +1792,11 @@ pub enum BridgeEvent {
         /// Page `<title>` text.
         title: String,
     },
+    /// Persisted per-session unsent composer drafts restored at startup.
+    ComposerDraftsLoaded {
+        /// Mapping from session ID to saved non-empty composer text.
+        drafts: HashMap<SessionId, String>,
+    },
     /// A web page requested opening `url` in a new tab (`target="_blank"` / `window.open`).
     BrowserNewTabRequested {
         /// Validated URL to open in a fresh tab.
@@ -1841,6 +1909,9 @@ impl TokioAgentBridge {
             Arc::new(store),
             Arc::new(settings_store),
             ScheduledStore::default_location().ok(),
+            quench_core::data_root()
+                .ok()
+                .map(|root| root.join("composer-drafts.json")),
         )
     }
 
@@ -1866,7 +1937,7 @@ impl TokioAgentBridge {
         store: Arc<dyn SessionStore>,
         settings_store: Arc<dyn SettingsStore>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
-        Self::start_with_scheduler(base_config, store, settings_store, None)
+        Self::start_with_scheduler(base_config, store, settings_store, None, None)
     }
 
     fn start_with_scheduler(
@@ -1874,6 +1945,7 @@ impl TokioAgentBridge {
         store: Arc<dyn SessionStore>,
         settings_store: Arc<dyn SettingsStore>,
         scheduled_store: Option<ScheduledStore>,
+        drafts_path: Option<PathBuf>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<BridgeEvent>)> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (preview_tx, preview_rx) = watch::channel(None);
@@ -1892,6 +1964,7 @@ impl TokioAgentBridge {
                     store,
                     settings_store,
                     scheduled_store,
+                    drafts_path,
                     cmd_rx,
                     preview_rx,
                     event_tx,
@@ -1941,9 +2014,21 @@ impl TokioAgentBridge {
     /// Request an idle barrier in command order; no UI blocking and no post-restart grants.
     #[cfg(any(windows, test))]
     pub(crate) fn request_update_exit_guard(&self) -> Option<UpdateExitCheck> {
+        self.request_update_exit_guard_inner(false)
+    }
+
+    /// Force-close running tasks, terminals, and background jobs before holding dispatch for update.
+    #[cfg(any(windows, test))]
+    pub(crate) fn request_force_update_exit_guard(&self) -> Option<UpdateExitCheck> {
+        self.request_update_exit_guard_inner(true)
+    }
+
+    #[cfg(any(windows, test))]
+    fn request_update_exit_guard_inner(&self, force: bool) -> Option<UpdateExitCheck> {
         let (tx, grant) = watch::channel(None);
         let (hold, rx) = watch::channel(());
         self.send(BridgeCommand::GuardUpdateExit {
+            force,
             grant: tx,
             hold: rx,
         })
@@ -2086,6 +2171,7 @@ fn run_background_thread(
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
     scheduled_store: Option<ScheduledStore>,
+    drafts_path: Option<PathBuf>,
     mut cmd_rx: UnboundedReceiver<BridgeCommand>,
     preview_rx: watch::Receiver<Option<SessionPreviewRequest>>,
     event_tx: UnboundedSender<BridgeEvent>,
@@ -2130,6 +2216,10 @@ fn run_background_thread(
         let (browser_cdp_tx, mut browser_cdp_rx) = tokio::sync::mpsc::unbounded_channel();
         let (term_change_tx, mut term_change_rx) = tokio::sync::mpsc::unbounded_channel();
         let (bg_change_tx, mut bg_change_rx) = tokio::sync::mpsc::unbounded_channel();
+        let composer_drafts = drafts_path
+            .as_deref()
+            .map(load_composer_drafts)
+            .unwrap_or_default();
         let mut worker = Worker {
             detached_workers,
             base: base_config,
@@ -2141,6 +2231,8 @@ fn run_background_thread(
                 .unwrap_or_default(),
             store,
             settings_store,
+            drafts_path,
+            composer_drafts,
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
@@ -2192,9 +2284,18 @@ fn run_background_thread(
             tokio::select! {
                 command = cmd_rx.recv() => match command {
                     Some(BridgeCommand::Shutdown) | None => break,
-                    Some(BridgeCommand::GuardUpdateExit {grant,mut hold}) => {
-                        let idle = tokio::time::timeout(Duration::from_secs(2),worker.can_exit_for_update()).await.unwrap_or(false);
-                        if grant.send(Some(idle)).is_ok() && idle {
+                    Some(BridgeCommand::GuardUpdateExit {force,grant,mut hold}) => {
+                        let ready = if force {
+                            tracing::info!("Force update requested: stopping active sessions, terminals and background jobs");
+                            let _ = tokio::time::timeout(Duration::from_secs(4), worker.force_stop_for_update()).await;
+                            true
+                        } else {
+                            tokio::time::timeout(Duration::from_secs(2),worker.can_exit_for_update()).await.unwrap_or_else(|_| {
+                                tracing::info!("Update idle check timed out after 2s");
+                                false
+                            })
+                        };
+                        if grant.send(Some(ready)).is_ok() && ready {
                             tokio::select! {
                                 _ = hold.changed() => {},
                                 () = &mut stop => break,
@@ -2361,6 +2462,8 @@ struct Worker {
     model_settings: AppSettings,
     store: Arc<dyn SessionStore>,
     settings_store: Arc<dyn SettingsStore>,
+    drafts_path: Option<PathBuf>,
+    composer_drafts: HashMap<SessionId, String>,
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
@@ -2789,9 +2892,10 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|j| !j.is_finished())
         {
+            tracing::info!("Update idle check blocked by active voice task");
             return false;
         }
-        for session in self.sessions.values() {
+        for (id, session) in &self.sessions {
             let (command, mut reply) = quench_core::event::IdleProbe::channel();
             if session.runtime_task.is_finished() {
                 continue;
@@ -2800,13 +2904,41 @@ impl Worker {
                 || reply.changed().await.is_err()
                 || *reply.borrow() != Some(true)
             {
+                tracing::info!(session = %id, "Update idle check blocked by busy session");
                 return false;
             }
         }
-        !self.detached_workers.is_running()
-            && self.scheduled_inflight.is_empty()
-            && !self.terminals.list().iter().any(|t| t.running)
-            && !self.bg_tasks.list().iter().any(|t| t.running)
+        if self.detached_workers.is_running() {
+            tracing::info!("Update idle check blocked by detached worker");
+            return false;
+        }
+        if !self.scheduled_inflight.is_empty() {
+            tracing::info!(
+                count = self.scheduled_inflight.len(),
+                "Update idle check blocked by inflight scheduled task"
+            );
+            return false;
+        }
+        if self.terminals.list().iter().any(|t| t.running) {
+            tracing::info!("Update idle check blocked by running terminal session");
+            return false;
+        }
+        if self.bg_tasks.list().iter().any(|t| t.running) {
+            tracing::info!("Update idle check blocked by running background task");
+            return false;
+        }
+        true
+    }
+
+    async fn force_stop_for_update(&mut self) {
+        self.voice_recorder = None;
+        if let Some(job) = self.voice_job.take() {
+            job.abort();
+        }
+        if let Some(job) = self.voice_deploy_job.take() {
+            job.abort();
+        }
+        self.shutdown_all().await;
     }
     fn emit(&self, event: BridgeEvent) {
         if self.events.send(event).is_err() {
@@ -3906,9 +4038,24 @@ impl Worker {
                 workspace,
                 current,
                 protected,
+                inherit,
             } => {
                 let lookup = workspace.clone();
-                let modes = self.model_settings.new_desktop_session_modes();
+                let (raw_agent, permission) = inherit
+                    .execution_modes
+                    .unwrap_or_else(|| self.model_settings.new_desktop_session_modes());
+                let modes = (
+                    if raw_agent == quench_core::AgentMode::Goal {
+                        quench_core::AgentMode::Agent
+                    } else {
+                        raw_agent
+                    },
+                    permission,
+                );
+                let inherited_model = inherit
+                    .model_selection
+                    .clone()
+                    .filter(|m| m.available(&self.model_settings));
                 let store = self.store.clone();
                 let existing = store_call(store, move |store| {
                     let all = store.list_sessions()?;
@@ -3922,6 +4069,8 @@ impl Worker {
                         .filter(|meta| {
                             meta.primary_workspace == lookup
                                 && meta.execution_modes() == modes
+                                && (inherited_model.is_none()
+                                    || meta.model_selection == inherited_model)
                                 && meta.is_pristine_desktop_placeholder()
                                 && !parents.contains(&meta.id)
                                 && !protected.contains(&meta.id)
@@ -3943,7 +4092,7 @@ impl Worker {
                     Ok(Some(session_id)) => {
                         self.emit(BridgeEvent::DesktopSessionReused { session_id })
                     }
-                    Ok(None) => self.create_session(workspace, None, false).await,
+                    Ok(None) => self.create_session(workspace, None, false, inherit).await,
                     Err(error) => self.report(None, error.to_string()),
                 }
             }
@@ -3951,7 +4100,21 @@ impl Worker {
                 workspace,
                 title,
                 use_worktree,
-            } => self.create_session(workspace, title, use_worktree).await,
+                inherit,
+            } => {
+                self.create_session(workspace, title, use_worktree, inherit)
+                    .await
+            }
+            BridgeCommand::SaveComposerDraft { session_id, text } => {
+                let changed = if text.is_empty() {
+                    self.composer_drafts.remove(&session_id).is_some()
+                } else {
+                    self.composer_drafts.insert(session_id, text.clone()) != Some(text)
+                };
+                if changed {
+                    self.persist_composer_drafts();
+                }
+            }
             BridgeCommand::OpenSession { session_id } => self.open_session(session_id).await,
             BridgeCommand::SendAgentCommand {
                 session_id,
@@ -6186,6 +6349,19 @@ impl Worker {
         }
         self.probe_git(self.base.workspace.clone()).await;
         self.refresh_orphans(self.base.workspace.clone()).await;
+        if !self.composer_drafts.is_empty() {
+            self.emit(BridgeEvent::ComposerDraftsLoaded {
+                drafts: self.composer_drafts.clone(),
+            });
+        }
+    }
+
+    fn persist_composer_drafts(&self) {
+        let Some(path) = self.drafts_path.clone() else {
+            return;
+        };
+        let snapshot = self.composer_drafts.clone();
+        tokio::task::spawn_blocking(move || save_composer_drafts(&path, &snapshot));
     }
 
     async fn probe_git(&mut self, workspace: PathBuf) {
@@ -6338,6 +6514,7 @@ impl Worker {
         workspace: PathBuf,
         title: Option<String>,
         use_worktree: bool,
+        inherit: NewSessionDefaults,
     ) {
         let requested = workspace.clone();
         let fallback = self.base.workspace.clone();
@@ -6391,12 +6568,27 @@ impl Worker {
             }
         }
 
-        // Only this interactive creation path may snapshot the explicit desktop preference.
-        // Imported/forked/adopted sessions and background runs are not new chats.
-        let (agent, permission) = self.model_settings.new_desktop_session_modes();
+        // Inherit the active page's model/execution choices when available;
+        // otherwise fall back to the configured desktop defaults.
+        // (`initialize_desktop_execution` rejects `AgentMode::Goal` for brand-new chats.)
+        let (raw_agent, permission) = inherit
+            .execution_modes
+            .unwrap_or_else(|| self.model_settings.new_desktop_session_modes());
+        let agent = if raw_agent == quench_core::AgentMode::Goal {
+            quench_core::AgentMode::Agent
+        } else {
+            raw_agent
+        };
         if let Err(err) = meta.initialize_desktop_execution(agent, permission) {
             self.report(Some(meta.id), err.to_string());
             return;
+        }
+        if let Some(choice) = inherit
+            .model_selection
+            .filter(|m| m.available(&self.model_settings))
+        {
+            meta.model.clone_from(&choice.model);
+            meta.model_selection = Some(choice);
         }
         self.attach_new_session(meta).await;
     }
@@ -6866,6 +7058,9 @@ impl Worker {
         }
         match store_call(store, move |store| store.delete_session(&id)).await {
             Ok(()) => {
+                if self.composer_drafts.remove(&session_id).is_some() {
+                    self.persist_composer_drafts();
+                }
                 self.parked_browsers.retain(|p| {
                     if p.owner == session_id {
                         p.life.store(0, std::sync::atomic::Ordering::Release);
@@ -8252,6 +8447,9 @@ impl Worker {
     }
 
     async fn shutdown_all(&mut self) {
+        if let Some(path) = self.drafts_path.as_deref() {
+            save_composer_drafts(path, &self.composer_drafts);
+        }
         if let Some(server) = self.webui.take() {
             server.stop();
         }
@@ -9229,6 +9427,7 @@ mod tests {
             sessions.clone(),
             Arc::new(MemorySettingsStore::default()),
             Some(scheduled.clone()),
+            None,
         )
         .unwrap();
         bridge
@@ -9304,6 +9503,7 @@ mod tests {
                 workspace: ws.clone(),
                 current: None,
                 protected: vec![],
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
             let meta = expect_created(e);
@@ -9398,6 +9598,7 @@ mod tests {
             workspace: workspace.clone(),
             current: None,
             protected,
+            inherit: NewSessionDefaults::default(),
         };
         bridge.send(create(Vec::new())).unwrap();
         bridge.send(create(Vec::new())).unwrap();
@@ -9940,6 +10141,7 @@ mod tests {
                 workspace: workspace.join("missing"),
                 title: None,
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
         let result = wait_for(&mut events, |e| {
@@ -10106,6 +10308,7 @@ mod tests {
                 workspace: workspace.clone(),
                 title: Some("first".to_string()),
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create first");
         let first = expect_created(&mut events);
@@ -10119,6 +10322,7 @@ mod tests {
                 workspace: workspace.clone(),
                 title: Some("second".to_string()),
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create second");
         let second = expect_created(&mut events);
@@ -10253,6 +10457,7 @@ mod tests {
                 workspace: repo.clone(),
                 title: Some("worktree".to_string()),
                 use_worktree: true,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create");
         let meta = expect_created(&mut events);
@@ -10538,6 +10743,7 @@ mod tests {
                 workspace: workspace.clone(),
                 title: None,
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create");
         let meta = expect_created(&mut events);
@@ -10624,6 +10830,7 @@ mod tests {
                 workspace: ws.clone(),
                 title: Some("custom".into()),
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
         let meta = expect_created(&mut events);
@@ -10874,6 +11081,7 @@ mod tests {
                 workspace: ws.clone(),
                 title: Some("A".into()),
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .unwrap();
         let a = expect_created(&mut events).id;
@@ -11088,6 +11296,7 @@ mod tests {
                     title: Some(title.into()),
                     workspace: root.path().to_owned(),
                     use_worktree: false,
+                    inherit: NewSessionDefaults::default(),
                 })
                 .unwrap();
             let id = expect_created(&mut events).id;
@@ -11317,6 +11526,7 @@ mod tests {
                 workspace: workspace.clone(),
                 title: Some("hot".to_string()),
                 use_worktree: false,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create");
         let created = expect_created(&mut events);
@@ -11437,6 +11647,7 @@ mod tests {
                 workspace: repo.clone(),
                 title: Some("wt-merge".to_string()),
                 use_worktree: true,
+                inherit: NewSessionDefaults::default(),
             })
             .expect("create");
         let meta = expect_created(&mut events);
@@ -11501,5 +11712,193 @@ mod tests {
         );
 
         bridge.send(BridgeCommand::Shutdown).expect("shutdown");
+    }
+
+    #[test]
+    fn new_session_inherits_previous_model_and_modes_and_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let mut settings = AppSettings::default();
+        let profile = quench_core::ProviderProfile {
+            id: "alt-profile".into(),
+            name: "Alt".into(),
+            kind: quench_core::ProviderKind::default(),
+            api_base: "http://127.0.0.1:9/v1".into(),
+            api_key: String::new(),
+            model: "alt-model".into(),
+            available_models: vec!["alt-model".into()],
+        };
+        settings.profiles.push(profile);
+        let settings_store = Arc::new(MemorySettingsStore {
+            settings: Mutex::new(Some(settings)),
+        });
+        let (bridge, mut events) = TokioAgentBridge::start_with_stores(
+            test_config(&workspace),
+            store.clone(),
+            settings_store,
+        )
+        .unwrap();
+
+        let inherited_model = quench_core::session_model::SessionModel {
+            profile_id: "alt-profile".into(),
+            model: "alt-model".into(),
+            thinking_level: quench_core::ThinkingLevel::High,
+        };
+        // Explicit inheritance from active session before creation (including Goal -> Agent clamping).
+        bridge
+            .send(BridgeCommand::CreateOrReuseDesktopSession {
+                workspace: workspace.clone(),
+                current: None,
+                protected: vec![],
+                inherit: NewSessionDefaults {
+                    model_selection: Some(inherited_model.clone()),
+                    execution_modes: Some((
+                        quench_core::AgentMode::Goal,
+                        quench_core::PermissionMode::Auto,
+                    )),
+                },
+            })
+            .unwrap();
+        let inherited = expect_created(&mut events);
+        assert_eq!(inherited.model_selection, Some(inherited_model.clone()));
+        assert_eq!(
+            inherited.execution_modes(),
+            (
+                quench_core::AgentMode::Agent,
+                quench_core::PermissionMode::Auto
+            )
+        );
+        wait_for(
+            &mut events,
+            |e| matches!(e, BridgeEvent::SessionOpened { meta, .. } if meta.id == inherited.id),
+        );
+
+        // Plan mode + AcceptEdits inherits verbatim.
+        bridge
+            .send(BridgeCommand::CreateOrReuseDesktopSession {
+                workspace: workspace.clone(),
+                current: None,
+                protected: vec![inherited.id.clone()],
+                inherit: NewSessionDefaults {
+                    model_selection: Some(inherited_model.clone()),
+                    execution_modes: Some((
+                        quench_core::AgentMode::Plan,
+                        quench_core::PermissionMode::AcceptEdits,
+                    )),
+                },
+            })
+            .unwrap();
+        let planned = expect_created(&mut events);
+        assert_eq!(planned.model_selection, Some(inherited_model));
+        assert_eq!(
+            planned.execution_modes(),
+            (
+                quench_core::AgentMode::Plan,
+                quench_core::PermissionMode::AcceptEdits
+            )
+        );
+        wait_for(
+            &mut events,
+            |e| matches!(e, BridgeEvent::SessionOpened { meta, .. } if meta.id == planned.id),
+        );
+
+        // No active page -> falls back cleanly to configured defaults.
+        bridge
+            .send(BridgeCommand::CreateOrReuseDesktopSession {
+                workspace: workspace.clone(),
+                current: None,
+                protected: vec![inherited.id.clone(), planned.id.clone()],
+                inherit: NewSessionDefaults::default(),
+            })
+            .unwrap();
+        let fallback = expect_created(&mut events);
+        assert_eq!(
+            fallback.execution_modes(),
+            (
+                quench_core::AgentMode::Agent,
+                quench_core::PermissionMode::Ask
+            )
+        );
+        assert_ne!(
+            fallback
+                .model_selection
+                .as_ref()
+                .map(|m| m.profile_id.as_str()),
+            Some("alt-profile")
+        );
+
+        bridge.send(BridgeCommand::Shutdown).unwrap();
+    }
+
+    #[test]
+    fn composer_drafts_persist_per_session_and_clear_on_empty_or_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let drafts_path = dir.path().join("composer-drafts.json");
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(&workspace),
+            store.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            Some(drafts_path.clone()),
+        )
+        .unwrap();
+
+        let sid_a = SessionId::new("draft-a").unwrap();
+        let sid_b = SessionId::new("draft-b").unwrap();
+        bridge
+            .send(BridgeCommand::SaveComposerDraft {
+                session_id: sid_a.clone(),
+                text: "unsent for A".into(),
+            })
+            .unwrap();
+        bridge
+            .send(BridgeCommand::SaveComposerDraft {
+                session_id: sid_b.clone(),
+                text: "unsent for B".into(),
+            })
+            .unwrap();
+        bridge
+            .send(BridgeCommand::SaveComposerDraft {
+                session_id: sid_b.clone(),
+                text: String::new(),
+            })
+            .unwrap();
+        // Barrier so queued SaveComposerDraft commands are processed before stop_rx wins.
+        bridge.send(BridgeCommand::LoadSessions).unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionsLoaded { .. })
+        });
+        bridge.shutdown();
+
+        let saved = load_composer_drafts(&drafts_path);
+        assert_eq!(saved.get(&sid_a).map(String::as_str), Some("unsent for A"));
+        assert!(!saved.contains_key(&sid_b));
+
+        // Restart bridge and verify persisted drafts are emitted on load.
+        let (bridge2, mut events2) = TokioAgentBridge::start_with_scheduler(
+            test_config(&workspace),
+            store,
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            Some(drafts_path),
+        )
+        .unwrap();
+        bridge2.send(BridgeCommand::LoadSessions).unwrap();
+        match wait_for(&mut events2, |e| {
+            matches!(e, BridgeEvent::ComposerDraftsLoaded { .. })
+        }) {
+            BridgeEvent::ComposerDraftsLoaded { drafts } => {
+                assert_eq!(drafts.get(&sid_a).map(String::as_str), Some("unsent for A"));
+                assert!(!drafts.contains_key(&sid_b));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        bridge2.shutdown();
+        let _ = events.try_recv();
     }
 }

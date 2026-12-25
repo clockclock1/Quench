@@ -644,7 +644,7 @@ pub const STREAM_IDLE_TIMEOUT: Duration =
 /// `Debug` masks the API key so providers can be logged safely.
 #[derive(Clone)]
 pub struct OpenAiCompatibleProvider {
-    client: reqwest::Client,
+    client: super::AdaptiveHttpClient,
     config_error: Option<String>,
     chat_url: String,
     api_key: String,
@@ -676,10 +676,7 @@ impl OpenAiCompatibleProvider {
         if api_base.trim().is_empty() {
             return Err(LlmError::Config("api base url is empty".into()));
         }
-        let client = reqwest::Client::builder()
-            .user_agent(concat!("quench/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|error| LlmError::Config(format!("failed to build http client: {error}")))?;
+        let client = super::AdaptiveHttpClient::new(None, None, None, false)?;
         Ok(Self {
             client,
             chat_url: chat_completions_url(&api_base),
@@ -698,9 +695,7 @@ impl OpenAiCompatibleProvider {
         mut self,
         proxy: &crate::config::NetworkProxyConfig,
     ) -> Result<Self, LlmError> {
-        if proxy.direct || proxy.enabled {
-            self.client = crate::llm::build_http_client(Some(proxy), None)?;
-        }
+        self.client = super::AdaptiveHttpClient::new(Some(proxy), None, None, false)?;
         Ok(self)
     }
 
@@ -733,9 +728,9 @@ impl OpenAiCompatibleProvider {
     ) -> Result<reqwest::Response, LlmError> {
         let mut attempt: u32 = 0;
         loop {
+            let http = self.client.client()?;
             let mut request = super::apply_client_headers(
-                self.client
-                    .post(&self.chat_url)
+                http.post(&self.chat_url)
                     .bearer_auth(&self.api_key)
                     .header("accept", "text/event-stream"),
             );
@@ -788,6 +783,9 @@ impl OpenAiCompatibleProvider {
                     if !is_retryable_error(&error) {
                         return Err(LlmError::Http(error.to_string()));
                     }
+                    // Rebuild the pooled HTTP client to clear dead sockets and pick up live
+                    // OS system proxy toggles before retrying.
+                    let _ = self.client.refresh();
                     (
                         backoff_delay(&self.retry, attempt),
                         format!("transport error: {error}"),
@@ -827,7 +825,7 @@ impl From<&crate::config::AgentConfig> for OpenAiCompatibleProvider {
                 provider
             })
             .unwrap_or_else(|_| Self {
-                client: reqwest::Client::new(),
+                client: super::AdaptiveHttpClient::fallback_error(Some(&config.proxy)),
                 chat_url: chat_completions_url(&config.api_base),
                 idle_secs: config.model_idle_timeout_secs,
                 api_key: config.api_key.clone(),

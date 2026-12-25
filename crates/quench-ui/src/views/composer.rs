@@ -513,6 +513,8 @@ pub struct ComposerProps<'a> {
     pub voice_enabled: bool,
     pub voice_recording: bool,
     pub voice_transcribing: bool,
+    /// Monotonic counter bumped each time a message is accepted, driving the send-button pulse.
+    pub send_epoch: u64,
 }
 
 fn call(action: &Option<Handler>, window: &mut Window, cx: &mut App) {
@@ -994,6 +996,7 @@ fn render_capsule(
         voice_enabled,
         voice_recording,
         voice_transcribing,
+        send_epoch,
     } = props;
 
     let keyboard_controls = window.last_input_was_keyboard();
@@ -1286,7 +1289,22 @@ fn render_capsule(
             );
         }
 
-        strip.child(rows)
+        if cx.reduce_motion() {
+            strip.child(rows).into_any_element()
+        } else {
+            strip
+                .child(rows)
+                .relative()
+                .with_animation(
+                    "composer-queued-strip-in",
+                    crate::motion::pop_in(),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 8.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
+                )
+                .into_any_element()
+        }
     });
 
     // Anchored popovers above shell ────────────────────────────────────
@@ -2294,18 +2312,44 @@ fn render_capsule(
                 .gap(px(5.))
                 // A queue uses its own glyph, so a follow-up is not mistaken for an interrupt.
                 .child(
-                    div().size(px(19.)).relative().flex_none().child(
-                        div()
-                            .absolute()
-                            .debug_selector(|| "composer-submit-ink".into())
-                            .left(px(1. + 1.8 * over_t))
-                            .top(px(2. - 2. * over_t + 2.6 * press_t))
-                            .child(if busy {
-                                Icons::layers(16. - 1.5 * press_t, tint)
+                    div()
+                        .size(px(19.))
+                        .relative()
+                        .flex_none()
+                        .overflow_hidden()
+                        .child({
+                            let base_top = 2. - 2. * over_t + 2.6 * press_t;
+                            let icon_ink = div()
+                                .absolute()
+                                .debug_selector(|| "composer-submit-ink".into())
+                                .left(px(1. + 1.8 * over_t))
+                                .top(px(base_top))
+                                .child(if busy {
+                                    Icons::layers(16. - 1.5 * press_t, tint)
+                                } else {
+                                    Icons::send(16. - 1.5 * press_t, tint)
+                                });
+                            if send_epoch > 0 && !cx.reduce_motion() {
+                                icon_ink
+                                    .with_animation(
+                                        crate::motion::scoped_id(
+                                            "composer-send-launch",
+                                            send_epoch,
+                                        ),
+                                        gpui_kit::Animation::new(std::time::Duration::from_millis(
+                                            crate::motion::SEND_BUTTON_PULSE_MS,
+                                        )),
+                                        move |el, p| {
+                                            el.top(px(base_top
+                                                + crate::motion::send_icon_launch_offset(p)))
+                                                .opacity(crate::motion::send_icon_launch_opacity(p))
+                                        },
+                                    )
+                                    .into_any_element()
                             } else {
-                                Icons::send(16. - 1.5 * press_t, tint)
-                            }),
-                    ),
+                                icon_ink.into_any_element()
+                            }
+                        }),
                 )
                 .children(show_action_label.then(|| {
                     Label::new(composer_submit_label(locale, busy))
