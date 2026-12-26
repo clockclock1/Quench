@@ -302,9 +302,15 @@ async fn fetch_segment(
     let started = std::time::Instant::now();
     let rollback_progress = |counter: &AtomicU64, len: usize| {
         if len > 0 {
-            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(len as u64))
-            });
+            let mut cur = counter.load(Ordering::Relaxed);
+            while let Err(actual) = counter.compare_exchange_weak(
+                cur,
+                cur.saturating_sub(len as u64),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                cur = actual;
+            }
         }
     };
     loop {
