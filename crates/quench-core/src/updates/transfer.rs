@@ -11,14 +11,14 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 /// Minimum remaining transfer size to fan out parallel Range segments.
 pub(super) const PARALLEL_MIN_BYTES: u64 = 1024 * 1024;
-/// Fixed segment size for parallel Range work-stealing across routes.
-pub(super) const SEGMENT_BYTES: u64 = 1024 * 1024;
+/// Fixed segment size for parallel Range work-stealing across distinct routes.
+pub(super) const SEGMENT_BYTES: u64 = 512 * 1024;
 /// Maximum concurrent HTTP Range requests active during parallel download.
 const MAX_PARALLEL_WORKERS: usize = 4;
 /// Grace period before checking sustained speed for slow-route failover.
 const SLOW_STALL_GRACE: Duration = Duration::from_secs(5);
 /// Minimum sustained throughput (bytes/sec) required to stay on a slow route when alternatives exist.
-const SLOW_STALL_MIN_BPS: u64 = 16 * 1024;
+const SLOW_STALL_MIN_BPS: u64 = 32 * 1024;
 /// Per-chunk inactivity timeout while streaming a segment or sequential transfer.
 const SEGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -412,10 +412,14 @@ pub(super) async fn download_parallel(
 
     let mut healthy = vec![true; routes.len()];
     let mut failures = vec![0u32; routes.len()];
+    let mut in_flight_per_route = vec![0usize; routes.len()];
+    // Seed live throughput scores from `routes::ranked()` order so fastest routes run first.
+    let mut route_bps: Vec<u64> = (0..routes.len())
+        .map(|i| 100_000u64.saturating_sub(i as u64 * 10_000))
+        .collect();
     let mut completed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut seg_retries: BTreeMap<u64, u32> = BTreeMap::new();
     let mut in_flight = FuturesUnordered::new();
-    let mut next_route = 0usize;
     let mut last_err: Option<CoreError> = None;
     let mut rejected_range = false;
     let mut active_routes_count = routes.len();
@@ -426,15 +430,17 @@ pub(super) async fn download_parallel(
         .await
         .map_err(|e| update_error(format!("update cache I/O failed: {e}")))?;
 
-    let pick_route = |healthy: &[bool], start_idx: &mut usize| -> Option<usize> {
-        for shift in 0..healthy.len() {
-            let idx = (*start_idx + shift) % healthy.len();
-            if healthy[idx] {
-                *start_idx = (idx + 1) % healthy.len();
-                return Some(idx);
-            }
-        }
-        None
+    // Limit to 1 concurrent Range request per distinct host when multiple routes are healthy
+    // to prevent per-IP mirror throttling while aggregating speed across distinct hosts.
+    let pick_route = |healthy: &[bool],
+                      in_flight_per_route: &[usize],
+                      route_bps: &[u64],
+                      active_routes_count: usize|
+     -> Option<usize> {
+        let per_route_cap = if active_routes_count >= 2 { 1 } else { 2 };
+        (0..healthy.len())
+            .filter(|&i| healthy[i] && in_flight_per_route[i] < per_route_cap)
+            .max_by_key(|&i| route_bps[i])
     };
 
     let worker_cap = MAX_PARALLEL_WORKERS.min(pending.len());
@@ -448,22 +454,29 @@ pub(super) async fn download_parallel(
             let Some((seg_start, seg_end)) = pending.front().copied() else {
                 break;
             };
-            let Some(route_idx) = pick_route(&healthy, &mut next_route) else {
+            let Some(route_idx) = pick_route(
+                &healthy,
+                &in_flight_per_route,
+                &route_bps,
+                active_routes_count,
+            ) else {
                 break;
             };
             pending.pop_front();
+            in_flight_per_route[route_idx] = in_flight_per_route[route_idx].saturating_add(1);
             let url = routes[route_idx].clone();
             let validator = route_validators[route_idx].clone();
             let pc = progress_counter.clone();
             let mr = max_reported.clone();
             let allow_slow = active_routes_count > 1;
             in_flight.push(async move {
+                let seg_started = std::time::Instant::now();
                 let res = fetch_segment(
                     client, &url, seg_start, seg_end, total, route_idx, validator, allow_slow, pc,
                     mr, progress,
                 )
                 .await;
-                (seg_start, seg_end, route_idx, res)
+                (seg_start, seg_end, route_idx, seg_started.elapsed(), res)
             });
         }
 
@@ -476,13 +489,17 @@ pub(super) async fn download_parallel(
             _ = cancel.cancelled() => return Ok((false, Some(update_error("update download cancelled")))),
             item = in_flight.next() => item,
         };
-        let Some((seg_start, seg_end, route_idx, result)) = next else {
+        let Some((seg_start, seg_end, route_idx, seg_elapsed, result)) = next else {
             break;
         };
+        in_flight_per_route[route_idx] = in_flight_per_route[route_idx].saturating_sub(1);
 
         match result {
             Ok(data) => {
                 failures[route_idx] = 0;
+                let sample_bps = (data.len() as u64).saturating_mul(1_000)
+                    / seg_elapsed.as_millis().max(1) as u64;
+                route_bps[route_idx] = (route_bps[route_idx] / 2).saturating_add(sample_bps / 2);
                 completed.insert(seg_start, data);
                 while let Some(chunk) = completed.remove(offset) {
                     file.write_all(&chunk)
@@ -517,6 +534,7 @@ pub(super) async fn download_parallel(
             }
             Err(SegError::RetryRoute(err)) => {
                 last_err = Some(err);
+                route_bps[route_idx] /= 2;
                 failures[route_idx] = failures[route_idx].saturating_add(1);
                 if failures[route_idx] >= 3 && healthy[route_idx] {
                     healthy[route_idx] = false;

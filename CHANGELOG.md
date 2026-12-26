@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.11] - 2026-12-26
+
+### Added
+
+- Add `ghproxy.net` as a third public unauthenticated GitHub release mirror (`MIRRORS = ["gh-proxy.org", "gh-proxy.com", "ghproxy.net"]`) ranked by real measured throughput.
+- Add conservative shell command classification (`ShellCommandKind`: `ReadOnly`, `Verify`, `Mutating`, `Other`) with quote-aware redirection parsing in `TurnLoopGuard` so only real test/build/lint commands mark verification green or clear failure state, while file-mutating shell commands conservatively invalidate prior green checks.
+
+### Changed
+
+- Bypass the Windows system proxy first for public unauthenticated updater mirror hosts in `System` mode (with bounded `1.8s`/`3s` direct timeout and automatic fallback on network error or `403`/`429`/`5xx` status) while keeping `github.com` routed through the system proxy.
+- Replace blind round-robin segment dispatch in `download_parallel` with live EWMA throughput-aware selection capped at 1 concurrent connection per distinct host when multiple routes are healthy, shrink segments from `1 MiB` to `512 KiB`, and raise slow-route failover threshold from `16 KiB/s` to `32 KiB/s`.
+
+### Fixed
+
+- Stop repeated identical passing verification commands from inflating `verified_commands_at_epoch` or falsely triggering strong convergence hints, and cover all counterexamples (`edit -> ls/cat/echo`, `green -> shell write`, `fail -> exit-0 read-only`, duplicate passing tests, quoted `>` comparisons).
+
+### 中文摘要
+
+- **更新下载器实测大幅提速**：
+  - 在默认的「系统代理」模式下，公开无鉴权镜像源自动优先直连（避开代理导致 `gh-proxy.com` 跌至 `3 KB/s`、`gh-proxy.org` 被腰斩的问题），限时 `1.8s/3s` 且在直连失败或返回 `403`/`429`/`5xx` 时自动回退系统代理；官方 `github.com` 仍走系统代理。
+  - 新增 `ghproxy.net` 独立镜像源（按实测速度排序：`gh-proxy.org`、`gh-proxy.com`、`ghproxy.net`）。
+  - 并发 Range 调度由无差别轮询改为「按源限 1 路并发 + EWMA 实时吞吐优先派发」，避免单源多连触发限流；分片从 `1 MiB` 缩小为 `512 KiB`，慢源熔断阈值提高到 `32 KiB/s`。
+- **P0 验证绿灯语义加固（基于 2026-12-26 `v0.21.10` 对比评测）**：
+  - `TurnLoopGuard` 新增保守的 `ShellCommandKind` 分类器与单/双引号感知重定向检测：`ls`、`cat`、`echo` 等只读或未分类 `exit 0` 命令不再误置绿灯或清除失败状态；含写入/重定向的 Shell 命令自动失效旧绿灯（`shell_write_invalidated`）；重复运行同一条已通过测试仅提示 `[Reuse hint]` 而不再虚增已验证计数。
+
 ## [0.21.10] - 2026-12-26
 
 ### Added

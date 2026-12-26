@@ -5,7 +5,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use reqwest::{StatusCode, Url};
 
-const MIRRORS: [&str; 2] = ["gh-proxy.com", "gh-proxy.org"];
+pub(super) const MIRRORS: [&str; 3] = ["gh-proxy.org", "gh-proxy.com", "ghproxy.net"];
 
 pub(super) fn redirect_allowed(from: &Url, to: &Url) -> bool {
     let target = to.host_str().unwrap_or_default();

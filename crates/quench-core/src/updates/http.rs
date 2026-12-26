@@ -8,6 +8,10 @@ use reqwest::{
 
 pub(super) struct Client {
     base: HttpClient,
+    /// Direct (`no_proxy`) client used first for public unauthenticated mirror hosts in `System`
+    /// proxy mode so domestic mirrors bypass slow foreign proxy relays, falling back to the
+    /// system proxy automatically if direct connection fails.
+    direct_base: Option<HttpClient>,
     #[cfg(windows)]
     auto: Option<super::windows_proxy::Resolver>,
 }
@@ -16,6 +20,7 @@ impl From<HttpClient> for Client {
     fn from(base: HttpClient) -> Self {
         Self {
             base,
+            direct_base: None,
             #[cfg(windows)]
             auto: None,
         }
@@ -37,10 +42,21 @@ pub(super) fn update_http_client(
     proxy: Option<&NetworkProxyConfig>,
     timeout: Duration,
 ) -> Result<Client, CoreError> {
+    let system_mode = proxy.is_none_or(|p| p.mode() == crate::config::NetworkProxyMode::System);
+    let direct_base = if system_mode {
+        let direct_cfg = NetworkProxyConfig {
+            direct: true,
+            ..Default::default()
+        };
+        build(Some(&direct_cfg), timeout).ok()
+    } else {
+        None
+    };
     Ok(Client {
         base: build(proxy, timeout)?,
+        direct_base,
         #[cfg(windows)]
-        auto: if proxy.is_none_or(|p| p.mode() == crate::config::NetworkProxyMode::System) {
+        auto: if system_mode {
             super::windows_proxy::Resolver::discover()
         } else {
             None
@@ -60,35 +76,57 @@ impl Client {
         let source = Url::parse(target).map_err(|_| update_error("invalid update URL"))?;
         let mut url = source.clone();
         for _ in 0..=5 {
-            #[cfg(not(windows))]
-            let client = self.base.clone();
-            #[cfg(windows)]
-            let client = if let Some(resolver) = &self.auto
-                && let Some(route) = resolver.route(&url).await?
-            {
-                build(Some(&route), timeout)?
-            } else {
-                self.base.clone()
-            };
-            let mut req = client
-                .get(url.clone())
-                .header(ACCEPT_ENCODING, "identity")
-                .timeout(timeout);
-            if metadata {
-                req = req.header(ACCEPT, "application/vnd.github+json");
-            }
-            if let Some(value) = range {
-                req = req.header(RANGE, value);
-                if let Some((origin, tag)) = validator
-                    && origin == url.origin().ascii_serialization()
-                {
-                    req = req.header(IF_RANGE, tag);
+            let is_mirror = routes::MIRRORS.contains(&url.host_str().unwrap_or_default());
+            let req_builder = |client: &HttpClient| {
+                let mut req = client
+                    .get(url.clone())
+                    .header(ACCEPT_ENCODING, "identity")
+                    .timeout(timeout);
+                if metadata {
+                    req = req.header(ACCEPT, "application/vnd.github+json");
                 }
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| update_error(e.without_url().to_string()))?;
+                if let Some(value) = range {
+                    req = req.header(RANGE, value);
+                    if let Some((origin, tag)) = validator
+                        && origin == url.origin().ascii_serialization()
+                    {
+                        req = req.header(IF_RANGE, tag);
+                    }
+                }
+                req
+            };
+            let direct_resp = if is_mirror && let Some(direct) = &self.direct_base {
+                let direct_cap = if timeout <= Duration::from_secs(4) {
+                    Duration::from_millis(1_800)
+                } else {
+                    Duration::from_secs(3)
+                };
+                tokio::time::timeout(direct_cap, req_builder(direct).send())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .filter(|r| r.status().is_success() || r.status().is_redirection())
+            } else {
+                None
+            };
+            let resp = if let Some(resp) = direct_resp {
+                resp
+            } else {
+                #[cfg(not(windows))]
+                let client = self.base.clone();
+                #[cfg(windows)]
+                let client = if let Some(resolver) = &self.auto
+                    && let Some(route) = resolver.route(&url).await?
+                {
+                    build(Some(&route), timeout)?
+                } else {
+                    self.base.clone()
+                };
+                req_builder(&client)
+                    .send()
+                    .await
+                    .map_err(|e| update_error(e.without_url().to_string()))?
+            };
             if !matches!(
                 resp.status(),
                 StatusCode::MOVED_PERMANENTLY

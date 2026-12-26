@@ -191,7 +191,7 @@ fn trusted_origin_must_never_redirect_to_mirrors_or_foreign_hosts() {
             &reqwest::Url::parse(bad).unwrap()
         ));
     }
-    assert_eq!(routes::sources(src.as_str()).len(), 3);
+    assert_eq!(routes::sources(src.as_str()).len(), 4);
     assert_eq!(
         routes::sources("https://github.com/private/project/releases/download/v1/foo").len(),
         1

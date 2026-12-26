@@ -283,6 +283,229 @@ struct LoopObservation {
     exit_code: Option<i64>,
 }
 
+/// Conservative classification of a `run_command` shell invocation so `TurnLoopGuard` never
+/// confuses read-only exploration or file-mutating shell commands with real test verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellCommandKind {
+    ReadOnly,
+    Verify,
+    Mutating,
+    Other,
+}
+
+fn extract_shell_command(call: &ToolCall) -> String {
+    serde_json::from_str::<serde_json::Value>(&call.arguments)
+        .ok()
+        .and_then(|v| {
+            v.get("command")
+                .or_else(|| v.get("cmd"))
+                .and_then(|s| s.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
+}
+
+fn has_file_redirection(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            // Skip `2>&1`, `>&2`, `->`, `=>`
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            if matches!(prev, Some(b'-' | b'=')) {
+                i += 1;
+                continue;
+            }
+            let after = lower[i + 1..].trim_start_matches('>').trim_start();
+            if after.starts_with('&')
+                || after.starts_with("/dev/null")
+                || after.starts_with("$null")
+                || after.starts_with("nul ")
+                || after == "nul"
+            {
+                i += 1;
+                continue;
+            }
+            if !after.is_empty() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn classify_shell_command(call: &ToolCall) -> ShellCommandKind {
+    let raw = extract_shell_command(call);
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return ShellCommandKind::Other;
+    }
+    // 1. Check mutation indicators first so `echo hi > a.txt` or `python -c "open(...,'w')"`
+    // conservatively invalidates prior green verification.
+    let mutating_tokens = [
+        "set-content",
+        "add-content",
+        "out-file",
+        "new-item",
+        "remove-item",
+        "move-item",
+        "copy-item",
+        "rename-item",
+        "clear-content",
+        "sed -i",
+        "perl -i",
+        "git checkout",
+        "git restore",
+        "git apply",
+        "git reset",
+        "git clean",
+        "git stash",
+        "git revert",
+        "git cherry-pick",
+        "git merge",
+        "writefilesync",
+        "writefile(",
+        ".write_text(",
+        ".write_bytes(",
+        "open(",
+        "shutil.",
+        "fs.write",
+        "fs.unlink",
+        "fs.rm",
+    ];
+    let head = lower
+        .split([';', '\n', '|', '&'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty());
+    let mut has_mutating_verb = false;
+    let mut has_verify_verb = false;
+    let mut all_readonly = true;
+    for seg in head {
+        let first = seg.split_whitespace().next().unwrap_or_default();
+        if matches!(
+            first,
+            "cp" | "mv" | "rm" | "touch" | "truncate" | "tee" | "mkdir" | "rmdir" | "dd" | "patch"
+        ) {
+            has_mutating_verb = true;
+        }
+        if (first == "cargo"
+            && seg.split_whitespace().nth(1).is_some_and(|sub| {
+                matches!(sub, "test" | "check" | "clippy" | "build" | "nextest")
+            }))
+            || matches!(
+                first,
+                "pytest"
+                    | "jest"
+                    | "vitest"
+                    | "mocha"
+                    | "tsc"
+                    | "eslint"
+                    | "ruff"
+                    | "mypy"
+                    | "ctest"
+            )
+            || (matches!(first, "python" | "python3")
+                && (seg.contains("pytest")
+                    || seg.contains("unittest")
+                    || seg.contains("py_compile")))
+            || (matches!(first, "npm" | "pnpm" | "yarn")
+                && seg.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "test" | "build" | "lint" | "typecheck" | "check" | "verify"
+                    )
+                }))
+            || (first == "go"
+                && seg
+                    .split_whitespace()
+                    .nth(1)
+                    .is_some_and(|sub| matches!(sub, "test" | "vet" | "build")))
+            || (first == "node"
+                && (seg.contains("--test")
+                    || seg.contains(" -c ")
+                    || seg.contains("test")
+                    || seg.contains("assert")))
+            || (first == "make"
+                && seg
+                    .split_whitespace()
+                    .any(|w| matches!(w, "test" | "check" | "build" | "lint")))
+            || (first == "dotnet" && seg.split_whitespace().nth(1) == Some("test"))
+            || (first == "mvn" && seg.contains("test"))
+            || (first == "gradle" && seg.contains("test"))
+        {
+            has_verify_verb = true;
+            all_readonly = false;
+        } else if matches!(
+            first,
+            "ls" | "dir"
+                | "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "grep"
+                | "rg"
+                | "find"
+                | "which"
+                | "where"
+                | "pwd"
+                | "echo"
+                | "printf"
+                | "type"
+                | "get-childitem"
+                | "get-content"
+                | "get-location"
+                | "select-string"
+                | "test-path"
+                | "measure-object"
+                | "write-output"
+        ) || (first == "git"
+            && seg.split_whitespace().nth(1).is_some_and(|sub| {
+                matches!(
+                    sub,
+                    "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
+                )
+            }))
+        {
+            // remains read-only
+        } else {
+            all_readonly = false;
+        }
+    }
+    if has_mutating_verb
+        || has_file_redirection(&lower)
+        || mutating_tokens.iter().any(|t| lower.contains(t))
+    {
+        return ShellCommandKind::Mutating;
+    }
+    if has_verify_verb {
+        return ShellCommandKind::Verify;
+    }
+    if all_readonly {
+        ShellCommandKind::ReadOnly
+    } else {
+        ShellCommandKind::Other
+    }
+}
+
 /// Per-turn guard against redundant reads, identical no-progress loops, file content
 /// oscillations (A -> B -> A), no-op writes, and stalled edit-test-fail cycles.
 ///
@@ -331,6 +554,28 @@ impl TurnLoopGuard {
 
     fn observe_output_limit(&mut self) {
         self.total_output_limits = self.total_output_limits.saturating_add(1);
+    }
+
+    fn record_write_progress(&mut self) {
+        self.write_epoch = self.write_epoch.saturating_add(1);
+        self.recent_reads.clear();
+        self.repeat_outcomes.clear();
+        self.consecutive_failures = 0;
+        self.last_failed_tool = None;
+        self.no_op_writes = 0;
+        self.oscillation_writes = 0;
+        self.max_stall_count = 0;
+        self.stall_tool = None;
+        self.pending_edit_since_test = true;
+        self.verified_commands_at_epoch = 0;
+        self.seen_passing_cmds.clear();
+        self.consecutive_cmd_only_calls = 0;
+        if self
+            .last_verified_epoch
+            .is_some_and(|epoch| epoch < self.write_epoch)
+        {
+            self.edited_since_green = true;
+        }
     }
 
     fn observe_call(&mut self, call: &ToolCall, output: &ToolOutput) -> LoopObservation {
@@ -431,25 +676,7 @@ impl TurnLoopGuard {
                 self.seen_write_states.insert(key);
                 // Genuine new file content: clear read/duplicate caches, but keep
                 // `stalled_edit_test_cycles` until verification confirms progress.
-                self.write_epoch = self.write_epoch.saturating_add(1);
-                self.recent_reads.clear();
-                self.repeat_outcomes.clear();
-                self.consecutive_failures = 0;
-                self.last_failed_tool = None;
-                self.no_op_writes = 0;
-                self.oscillation_writes = 0;
-                self.max_stall_count = 0;
-                self.stall_tool = None;
-                self.pending_edit_since_test = true;
-                self.verified_commands_at_epoch = 0;
-                self.seen_passing_cmds.clear();
-                self.consecutive_cmd_only_calls = 0;
-                if self
-                    .last_verified_epoch
-                    .is_some_and(|epoch| epoch < self.write_epoch)
-                {
-                    self.edited_since_green = true;
-                }
+                self.record_write_progress();
                 return LoopObservation {
                     action: "none",
                     reason: "new_file_state",
@@ -462,25 +689,7 @@ impl TurnLoopGuard {
             }
 
             // Legacy/mock tools without digest metadata keep the historical reset semantics.
-            self.write_epoch = self.write_epoch.saturating_add(1);
-            self.recent_reads.clear();
-            self.repeat_outcomes.clear();
-            self.consecutive_failures = 0;
-            self.last_failed_tool = None;
-            self.max_stall_count = 0;
-            self.stall_tool = None;
-            self.no_op_writes = 0;
-            self.oscillation_writes = 0;
-            self.pending_edit_since_test = true;
-            self.verified_commands_at_epoch = 0;
-            self.seen_passing_cmds.clear();
-            self.consecutive_cmd_only_calls = 0;
-            if self
-                .last_verified_epoch
-                .is_some_and(|epoch| epoch < self.write_epoch)
-            {
-                self.edited_since_green = true;
-            }
+            self.record_write_progress();
             return LoopObservation {
                 action: "none",
                 reason: "write_reset_no_digest",
@@ -546,60 +755,83 @@ impl TurnLoopGuard {
         let cmd_failed = call.name == "run_command"
             && (output.is_error || exit_code.is_some_and(|code| code != 0));
         if call.name == "run_command" {
-            if self.write_epoch == 0 {
+            let kind = classify_shell_command(call);
+            if self.write_epoch == 0 && !matches!(kind, ShellCommandKind::Mutating) {
                 self.consecutive_cmd_only_calls = self.consecutive_cmd_only_calls.saturating_add(1);
             }
-            if cmd_failed {
-                if self.pending_edit_since_test && self.last_failed_cmd_fp == Some(norm_fp_u64) {
-                    self.stalled_edit_test_cycles = self.stalled_edit_test_cycles.saturating_add(1);
-                    reason = "stalled_edit_test_cycle";
-                    if self.stalled_edit_test_cycles >= Self::HARD_STOP_EDIT_TEST_CYCLES {
-                        action = "stop";
-                        hard_stop = Some(format!(
-                            "[无进展循环保护已暂停] 连续 {} 轮修改→执行后仍得到相同的失败结果（退出码/规范化输出无变化）。已暂停，请重新定位根因或向用户说明阻塞。",
-                            self.stalled_edit_test_cycles
-                        ));
-                    } else if self.stalled_edit_test_cycles >= 3 {
-                        action = "severe_stall";
+            match kind {
+                ShellCommandKind::Mutating if !cmd_failed => {
+                    // Conservative workspace mutation via shell: invalidate prior green checks
+                    // so subsequent completion requires real re-verification.
+                    self.record_write_progress();
+                    if reason == "normal" {
+                        reason = "shell_write_invalidated";
+                    }
+                }
+                ShellCommandKind::Verify if cmd_failed => {
+                    self.last_verified_epoch = None;
+                    if self.pending_edit_since_test && self.last_failed_cmd_fp == Some(norm_fp_u64)
+                    {
+                        self.stalled_edit_test_cycles =
+                            self.stalled_edit_test_cycles.saturating_add(1);
+                        reason = "stalled_edit_test_cycle";
+                        if self.stalled_edit_test_cycles >= Self::HARD_STOP_EDIT_TEST_CYCLES {
+                            action = "stop";
+                            hard_stop = Some(format!(
+                                "[无进展循环保护已暂停] 连续 {} 轮修改→执行后仍得到相同的失败结果（退出码/规范化输出无变化）。已暂停，请重新定位根因或向用户说明阻塞。",
+                                self.stalled_edit_test_cycles
+                            ));
+                        } else if self.stalled_edit_test_cycles >= 3 {
+                            action = "severe_stall";
+                        } else {
+                            action = "strategy_pivot";
+                        }
                     } else {
-                        action = "strategy_pivot";
+                        self.stalled_edit_test_cycles = 0;
+                        self.last_failed_cmd_fp = Some(norm_fp_u64);
                     }
-                } else {
+                    self.pending_edit_since_test = false;
+                    self.edited_since_green = false;
+                }
+                ShellCommandKind::Verify => {
+                    // Real verification command passed: genuine objective progress.
+                    let was_pending_edit = self.pending_edit_since_test;
                     self.stalled_edit_test_cycles = 0;
-                    self.last_failed_cmd_fp = Some(norm_fp_u64);
-                }
-                self.pending_edit_since_test = false;
-                self.edited_since_green = false;
-            } else {
-                // Command succeeded: genuine objective progress.
-                let was_pending_edit = self.pending_edit_since_test;
-                self.stalled_edit_test_cycles = 0;
-                self.last_failed_cmd_fp = None;
-                self.pending_edit_since_test = false;
-                self.edited_since_green = false;
-                if self.last_verified_epoch != Some(self.write_epoch) {
-                    self.last_verified_epoch = Some(self.write_epoch);
-                    self.verified_commands_at_epoch = 0;
-                    self.seen_passing_cmds.clear();
-                }
-                if self.seen_passing_cmds.contains(&op_sig) {
-                    self.repeated_passing_verify = true;
-                    if action == "none" {
-                        action = "hint";
-                    }
-                    reason = "repeated_passing_verify";
-                } else {
-                    if self.seen_passing_cmds.len() >= Self::MAX_TRACKED {
+                    self.last_failed_cmd_fp = None;
+                    self.pending_edit_since_test = false;
+                    self.edited_since_green = false;
+                    if self.last_verified_epoch != Some(self.write_epoch) {
+                        self.last_verified_epoch = Some(self.write_epoch);
+                        self.verified_commands_at_epoch = 0;
                         self.seen_passing_cmds.clear();
                     }
-                    self.seen_passing_cmds.insert(op_sig);
-                    if reason == "normal" {
-                        reason = "command_passed";
+                    if self.seen_passing_cmds.contains(&op_sig) {
+                        self.repeated_passing_verify = true;
+                        if action == "none" {
+                            action = "hint";
+                        }
+                        reason = "repeated_passing_verify";
+                    } else {
+                        if self.seen_passing_cmds.len() >= Self::MAX_TRACKED {
+                            self.seen_passing_cmds.clear();
+                        }
+                        self.seen_passing_cmds.insert(op_sig);
+                        // Count only distinct passing verification commands at this epoch.
+                        self.verified_commands_at_epoch =
+                            self.verified_commands_at_epoch.saturating_add(1);
+                        if reason == "normal" {
+                            reason = "command_passed";
+                        }
+                    }
+                    if was_pending_edit {
+                        self.just_verified_after_edit = true;
                     }
                 }
-                self.verified_commands_at_epoch = self.verified_commands_at_epoch.saturating_add(1);
-                if was_pending_edit {
-                    self.just_verified_after_edit = true;
+                ShellCommandKind::ReadOnly
+                | ShellCommandKind::Other
+                | ShellCommandKind::Mutating => {
+                    // Read-only or unclassified exit-0 commands NEVER verify correctness or clear
+                    // an active failure/edit-test cycle.
                 }
             }
         }
@@ -4656,39 +4888,99 @@ mod output_recovery_tests {
                 .is_some_and(|h| h.contains("[Efficiency hint]"))
         );
 
-        // 2. P0 edit -> green verification -> redundant repeat -> edit invalidation -> re-green.
+        // 2. P0 edit -> real green verification -> distinct checks -> repeated test reuse ->
+        // edit invalidation -> re-green.
         let mut g = TurnLoopGuard::default();
         g.observe_call(&make_write("e1"), &write_out("sha_1"));
+        // Counterexample A: edit -> ls / cat / echo must NOT mark verification green.
+        for (i, ro) in ["ls", "cat src/lib.rs", "echo ok"].iter().enumerate() {
+            g.observe_call(&make_cmd(&format!("ro{i}"), ro), &pass_out("ok"));
+            assert_eq!(g.last_verified_epoch, None);
+            assert!(
+                g.render_hint()
+                    .is_none_or(|h| !h.contains("[Verification green"))
+            );
+        }
+
         let p1 = g.observe_call(&make_cmd("t1", "cargo test"), &pass_out("ok 4 passed"));
         assert_eq!(p1.reason, "command_passed");
         let h1 = g.render_hint().expect("green hint after edit+pass");
         assert!(h1.contains("[Verification green]"));
+        assert_eq!(g.verified_commands_at_epoch, 1);
 
-        // A second distinct passing check (e.g. clippy + test) stays allowed without strong nag.
-        let p_clippy = g.observe_call(&make_cmd("t1b", "cargo clippy"), &pass_out("ok"));
-        assert_eq!(p_clippy.reason, "command_passed");
+        // Repeating the exact same passing test flags reuse WITHOUT inflating verified count.
+        let p_dup = g.observe_call(&make_cmd("t1dup", "cargo test"), &pass_out("ok 4 passed"));
+        assert_eq!(p_dup.reason, "repeated_passing_verify");
+        assert_eq!(g.verified_commands_at_epoch, 1);
+        let h_dup = g.render_hint().expect("reuse hint");
+        assert!(h_dup.contains("[Reuse hint]"));
+        assert!(!h_dup.contains("[Verification green at current state]"));
+
+        // Distinct checks (clippy + build -> 3 unique passing checks) trigger convergence.
+        g.observe_call(&make_cmd("t1b", "cargo clippy"), &pass_out("ok"));
+        assert_eq!(g.verified_commands_at_epoch, 2);
         assert!(
             g.render_hint()
                 .is_none_or(|h| !h.contains("[Verification green at current state]"))
         );
+        g.observe_call(&make_cmd("t1c", "cargo build"), &pass_out("ok"));
+        assert_eq!(g.verified_commands_at_epoch, 3);
+        assert!(
+            g.render_hint()
+                .is_some_and(|h| h.contains("[Verification green at current state]"))
+        );
 
-        // Repeating the exact same passing command flags reuse + strong convergence (>=3 checks).
-        let p2 = g.observe_call(&make_cmd("t2", "cargo test"), &pass_out("ok 4 passed"));
-        assert_eq!(p2.reason, "repeated_passing_verify");
-        let h2 = g.render_hint().expect("reuse + convergence hint");
-        assert!(h2.contains("[Reuse hint]"));
-        assert!(h2.contains("[Verification green at current state]"));
+        // Counterexample B: green test -> mutating shell command invalidates green state.
+        let sh_mut = g.observe_call(
+            &make_cmd("mw1", "echo patch > src/lib.rs"),
+            &pass_out("written"),
+        );
+        assert_eq!(sh_mut.reason, "shell_write_invalidated");
+        assert!(
+            g.render_hint()
+                .is_some_and(|h| h.contains("[Verification invalidated]"))
+        );
 
-        // Further edit invalidates green verification until re-verified.
-        g.observe_call(&make_write("e2"), &write_out("sha_2"));
-        let h3 = g.render_hint().expect("invalidation hint after edit");
-        assert!(h3.contains("[Verification invalidated]"));
-
-        // Passing check after the new edit restores green convergence.
+        // Passing check after shell write restores green convergence.
         let p3 = g.observe_call(&make_cmd("t3", "cargo test"), &pass_out("ok 4 passed"));
         assert_eq!(p3.reason, "command_passed");
         let h4 = g.render_hint().expect("re-green hint");
         assert!(h4.contains("[Verification green]"));
         assert!(!h4.contains("[Verification invalidated]"));
+
+        // Counterexample C: failing verification -> unrelated exit-0 command (`ls`/`cat`) must NOT
+        // clear the failed verification state or mark the workspace green.
+        let mut fail_g = TurnLoopGuard::default();
+        let fail_out = ToolOutput {
+            content: "assertion failed".into(),
+            is_error: true,
+            metadata: Some(serde_json::json!({ "exit_code": 1 })),
+        };
+        fail_g.observe_call(&make_write("fe1"), &write_out("fsha_1"));
+        fail_g.observe_call(&make_cmd("ft1", "cargo test"), &fail_out);
+        assert_eq!(fail_g.last_verified_epoch, None);
+        assert!(fail_g.last_failed_cmd_fp.is_some());
+        fail_g.observe_call(&make_cmd("fls", "ls -la"), &pass_out("file.rs"));
+        assert_eq!(fail_g.last_verified_epoch, None);
+        assert!(fail_g.last_failed_cmd_fp.is_some());
+        assert!(
+            fail_g
+                .render_hint()
+                .is_none_or(|h| !h.contains("[Verification green"))
+        );
+
+        // Quote-aware redirection must not treat `>` inside quotes as a file write.
+        assert_eq!(
+            classify_shell_command(&make_cmd("q1", "node -e \"assert(5 > 2)\"")),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q2", "cargo test 2>&1 | tail -n 20")),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q3", "echo patch > src/lib.rs")),
+            ShellCommandKind::Mutating
+        );
     }
 }
