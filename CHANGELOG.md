@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.8] - 2026-12-26
+
+### Added
+
+- Add reusable VSync-driven smooth wheel momentum scrolling (`SmoothWheelState`, `smooth_wheel_canvas`, `smooth_wheel_overlay` in `motion.rs`) and enable it across the sidebar session list (`session-list`), Settings navigation rail (`settings-nav-scroll`), Settings body (`settings-body-scroll`, deferring to inner scrollable model panes), and both provider model configuration lists.
+
+### Changed
+
+- Upgrade transcript wheel scrolling (`timeline_scroll.rs`) to shared silky constants (`WHEEL_LEADING_FRACTION = 0.08`, `WHEEL_DECAY_TAU = 0.088s`, `WHEEL_STOP_PX = 0.15`, velocity clamp `(vp_h * 1.8).max(960.)`), eliminate the jarring 22% cold-start lunge, keep frame scheduling active whenever `armed || remaining != 0.`, and notify `MessageScrollerState` directly instead of calling full-window `window.refresh()` on every scroll tick.
+- Tighten `StreamRevealPacer` (`INITIAL_SLICE_CHARS = 3`, `MAX_STEP_CHARS = 3`, `LINE_BREAK_PAUSE = 55ms`, `75..210 chars/s`), gracefully drain remaining lines after a fast model sends `TurnCompleted` instead of dumping multiple lines in one frame, unify `is_revealing` across `RichCache::document` / `reply_text_motion` / `wrap_stream_height_glide` (`tau = 65ms`), and pace collapsed live thinking excerpts (`thinking-excerpt-pacer-*`) left-to-right line-by-line.
+- Retain the active thinking row's `ProgressDocument` entity while `active && show_thinking` so folding and re-expanding a live streaming thought performs only an O(delta) update instead of destroying and synchronously re-parsing the entire Markdown AST; also cache thinking header `title_width` shaping.
+- In `follow_live_items` mode, re-expanding an actively streaming thinking block clears any sticky pin (`set_process_disclosure_with_follow_live` / `toggle_reasoning_with_follow_live`) so it still auto-collapses smoothly once streaming finishes.
+
+### Fixed
+
+- Fix the Windows exit deadlock (`Quench (未响应)`) caused by a three-thread cycle (`UI thread -> TokioAgentBridge::drop::join -> BrowserHost::drop::join -> WebView2 SendMessage -> UI thread`):
+  - Add `QuenchApp::begin_confirmed_exit` (used by both the in-app exit modal and titlebar close) to move `TokioAgentBridge::shutdown()` off the UI thread so the Win32 message pump stays responsive during teardown, bounded to `2.5s` before `window.remove_window()` + `cx.quit()`.
+  - Replace unbounded `thread.join()` in `TokioAgentBridge` (`3s` timeout) and `BrowserHost` (`2s` timeout) with bounded waits and replace `drop(runtime)` with `runtime.shutdown_timeout(Duration::from_millis(500))`.
+- Fix `StreamRevealPacer` misclassifying a single-character `\n` slice as a blank line and skipping `LINE_BREAK_PAUSE`.
+
+### 中文摘要
+
+- 新增统一原生 VSync 平滑滚轮引擎（`motion.rs`：`WHEEL_LEADING_FRACTION = 0.08`、`WHEEL_DECAY_TAU = 0.088s`、`WHEEL_STOP_PX = 0.15`），全面接入：
+  - 主时间线（消除首帧 22% 猛蹿与 36ms 骤停，连续滑行不漏帧，并用局部 `cx.notify()` 替代每帧全窗 `window.refresh()`）。
+  - 侧边栏会话列表、设置页左侧导航 / 正文（自动避开内层模型列表）以及模型目录/配置双列表。
+- 彻底修复流式输出突然弹出多行与缩略行跳变：
+  - 高速模型提前 `TurnCompleted` 封口时，继续逐行左→右平滑排空（每帧 `<= 3` 字、遇 `\n` 严格停顿 `55ms`），不一次性倾倒多行；同时统一 `is_revealing` 推迟文件链接改写与高度裁剪解除（`wrap_stream_height_glide` 缓动优化为 `65ms`）。
+  - 折叠态思考缩略行（`thinking-excerpt-*`）接入独立逐字节奏控制器，左→右逐字流畅滚动。
+  - 修复单字符 `\n` 落帧时被误判为空行而跳过行尾停顿的问题。
+- 优化实时思考折叠体验：
+  - 流式思考期间保活 `ProgressDocument` 并缓存标题测量宽度，消除折叠再展开时的全量同步重解析卡顿。
+  - 开启「实时自动展开当前思考」时，流式思考中先折叠再重新展开不会写入持久置顶标记，思考结束后仍会自动平滑折叠。
+- 修复点击退出确认弹窗「退出」后窗口卡死未响应（`UI → tokio → WebView2 BrowserHost → UI` 三线程死锁）：新增 `begin_confirmed_exit` 后台关闭流程保持 UI 消息泵畅通，并为 `TokioAgentBridge`（`3s`）、`BrowserHost`（`2s`）与 Tokio Runtime（`500ms`）补齐有界超时退出。
+
 ## [0.21.7] - 2026-12-26
 
 ### Changed

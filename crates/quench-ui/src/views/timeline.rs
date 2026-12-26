@@ -815,10 +815,11 @@ struct StreamRevealPacer {
 impl StreamRevealPacer {
     const INITIAL_SLICE_CHARS: usize = 3;
     // Keep every pushed slice tiny so even multiple coalesced background Markdown parses
-    // remain strictly inside `gpui-base`'s 46-unit stagger budget (360ms / 8ms).
-    const MAX_STEP_CHARS: usize = 4;
+    // remain strictly inside `gpui-base`'s 46-unit stagger budget (360ms / 8ms) and never
+    // pop multiple lines onto screen at once.
+    const MAX_STEP_CHARS: usize = 3;
     // Brief breath after finishing a line before revealing the next line from the left edge.
-    const LINE_BREAK_PAUSE: std::time::Duration = std::time::Duration::from_millis(45);
+    const LINE_BREAK_PAUSE: std::time::Duration = std::time::Duration::from_millis(55);
 
     fn advance<'a>(
         &mut self,
@@ -827,12 +828,27 @@ impl StreamRevealPacer {
         reduce_motion: bool,
         now: std::time::Instant,
     ) -> (&'a str, bool) {
-        if !active || reduce_motion || full_text.is_empty() {
+        if reduce_motion || full_text.is_empty() {
             self.shown_len = full_text.len();
             self.carry = 0.0;
             self.last_tick = Some(now);
             self.line_pause_until = None;
             self.seen_active = active;
+            return (full_text, false);
+        }
+
+        // If a fast model finishes (`active` flips `true -> false`) while text is still
+        // draining, keep gliding line-by-line to completion instead of dumping the remaining
+        // lines onto the screen in a single frame. Historical loads (`!seen_active`) always
+        // paint immediately.
+        let draining_after_seal =
+            !active && self.seen_active && self.shown_len > 0 && self.shown_len < full_text.len();
+        if !active && !draining_after_seal {
+            self.shown_len = full_text.len();
+            self.carry = 0.0;
+            self.last_tick = Some(now);
+            self.line_pause_until = None;
+            self.seen_active = false;
             return (full_text, false);
         }
 
@@ -861,6 +877,9 @@ impl StreamRevealPacer {
             self.carry = 0.0;
             self.last_tick = Some(now);
             self.line_pause_until = None;
+            if !active {
+                self.seen_active = false;
+            }
             return (full_text, false);
         }
 
@@ -892,11 +911,11 @@ impl StreamRevealPacer {
                 let slice = &full_text[..self.shown_len];
                 return (slice, self.shown_len < full_text.len());
             }
-            // Crisp reading pace (~90 chars/s for live tokens, smoothly accelerating up to
-            // ~240 chars/s for larger bursts) so text reveals cleanly row by row instead of
-            // dumping a whole paragraph at once. Accumulate fractional chars so 60/120/144/240Hz
+            // Deliberate reading pace (~75 chars/s for live tokens, smoothly accelerating up
+            // to ~210 chars/s for larger bursts) so text reveals cleanly row by row instead of
+            // dumping multiple lines at once. Accumulate fractional chars so 60/120/144/240Hz
             // all advance at identical wall-clock speed while repainting every native VSync frame.
-            let rate_per_sec = 90.0 + (backlog_chars as f32 * 0.9).min(150.0);
+            let rate_per_sec = 75.0 + (backlog_chars as f32 * 0.65).min(135.0);
             self.carry += rate_per_sec * dt.min(0.05);
             let whole = (self.carry.floor() as usize).min(Self::MAX_STEP_CHARS);
             self.carry -= whole as f32;
@@ -913,7 +932,8 @@ impl StreamRevealPacer {
             if let Some(nl_rel) = slice.find('\n') {
                 next_end = self.shown_len + nl_rel + 1;
                 // Only pause once after finishing a non-empty line (skip blank-line runs).
-                let ended_blank = nl_rel == 0 && self.shown_len > 0;
+                let ended_blank = nl_rel == 0
+                    && (self.shown_len == 0 || full_text.as_bytes()[self.shown_len - 1] == b'\n');
                 if !ended_blank && backlog_chars <= 600 && next_end < full_text.len() {
                     self.line_pause_until = Some(now + Self::LINE_BREAK_PAUSE);
                 }
@@ -925,6 +945,9 @@ impl StreamRevealPacer {
         if !catching_up {
             self.carry = 0.0;
             self.line_pause_until = None;
+            if !active {
+                self.seen_active = false;
+            }
         }
         (&full_text[..self.shown_len], catching_up)
     }
@@ -974,8 +997,8 @@ fn wrap_stream_height_glide(
                 .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
                 .unwrap_or(0.016)
                 .clamp(0.001, 0.05);
-            // Exponential ease-out (55ms time constant): identical smoothness across 60–360Hz+.
-            let alpha = 1.0 - (-dt / 0.055).exp();
+            // Exponential ease-out (65ms time constant): identical smoothness across 60–360Hz+.
+            let alpha = 1.0 - (-dt / 0.065).exp();
             displayed = (displayed + (target - displayed) * alpha).min(target);
             if target - displayed <= 0.5 {
                 displayed = target;
@@ -1107,12 +1130,14 @@ impl CachedDocument {
 }
 
 impl RichCache {
+    #[allow(clippy::too_many_arguments)]
     fn document(
         &mut self,
         scope: u64,
         id: crate::state::ItemId,
         row: &Arc<TimelineItem>,
         text: &str,
+        revealing: bool,
         artifacts: &ArtifactLinkIndex,
         cx: &mut App,
     ) -> Entity<TextViewState> {
@@ -1127,13 +1152,14 @@ impl RichCache {
             .iter()
             .position(|e| e.id == id)
             .and_then(|pos| self.entries.remove(pos));
-        let active = matches!(
-            row.as_ref(),
-            TimelineItem::AssistantMessage {
-                streaming: true,
-                ..
-            }
-        );
+        let active = revealing
+            || matches!(
+                row.as_ref(),
+                TimelineItem::AssistantMessage {
+                    streaming: true,
+                    ..
+                }
+            );
         if let Some(ref entry) = previous
             && entry.row.as_ptr() == Arc::as_ptr(row)
             && entry.artifact_hash == artifacts.fingerprint
@@ -1330,6 +1356,17 @@ impl TimelineRenderCtx<'_> {
         window: &mut Window,
         cx: &mut App,
     ) -> TextView {
+        self.message_markdown_paced(index, id, text, window, cx).0
+    }
+
+    fn message_markdown_paced(
+        &self,
+        index: usize,
+        id: crate::state::ItemId,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (TextView, bool) {
         let row = self
             .snapshot
             .row_handle(index)
@@ -1354,19 +1391,21 @@ impl TimelineRenderCtx<'_> {
             pacer
                 .borrow_mut()
                 .advance(text, active, cx.reduce_motion(), now);
+        let revealing = active || catching_up;
         let document = self.rich_cache.borrow_mut().document(
             self.motion_scope,
             id,
             row,
             display_text,
+            revealing,
             self.artifact_index,
             cx,
         );
         if catching_up {
             window.request_animation_frame();
         }
-        paint_stream_glyphs(&document, display_text, active, window, cx);
-        TextView::new(&document)
+        paint_stream_glyphs(&document, display_text, revealing, window, cx);
+        (TextView::new(&document), revealing)
     }
 
     fn route_message_links(&self, view: TextView) -> TextView {
@@ -3138,29 +3177,101 @@ fn render_thinking_row(
             TextKey::ThinkingDoneLabel
         },
     );
+    // While thinking is actively streaming, retain its `ProgressDocument` entity across
+    // manual fold/unfold toggles so re-expanding never destroys or synchronously re-parses
+    // the entire Markdown AST on the UI thread (eliminates the fold/unfold hitch).
+    // Once finished (`!active`), collapsing drops the entity to keep memory bounded.
+    let _retained_live_doc = (active && ctx.show_thinking).then(|| {
+        let row_handle = ctx
+            .snapshot
+            .row_handle(index)
+            .expect("rendered progress row");
+        window.use_keyed_state(
+            SharedString::from(format!("reported-progress-{}-{id}", ctx.motion_scope)),
+            cx,
+            |_, cx| ProgressDocument {
+                row: Arc::downgrade(row_handle),
+                state: cx.new(|cx| {
+                    let motion = reply_text_motion(active, cx.reduce_motion());
+                    if active && reasoning.len() <= 2048 && !motion.stream_fade().is_zero() {
+                        let mut view = TextViewState::markdown("", cx).motion(motion);
+                        view.push_str(reasoning, cx);
+                        view
+                    } else {
+                        TextViewState::markdown(reasoning, cx).motion(motion)
+                    }
+                }),
+                scroll: ProgressScroll::new(),
+            },
+        )
+    });
     let excerpt = if ctx.show_thinking && !open {
         let text_style = window.text_style();
         let font = text_style.font();
-        let run = gpui_kit::TextRun {
-            len: title.len(),
-            font,
-            color: tokens.text_muted,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        let title_width = {
+            use std::cell::RefCell;
+            type TitleWidthEntry = ((&'static str, gpui_kit::SharedString, u32), f32);
+            thread_local! {
+                static TITLE_WIDTH_CACHE: RefCell<Vec<TitleWidthEntry>> =
+                    const { RefCell::new(Vec::new()) };
+            }
+            let key = (title, font.family.clone(), TEXT_SMALL_PX.to_bits());
+            let cached = TITLE_WIDTH_CACHE.with(|cache| {
+                cache
+                    .borrow()
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, w)| *w)
+            });
+            cached.unwrap_or_else(|| {
+                let run = gpui_kit::TextRun {
+                    len: title.len(),
+                    font,
+                    color: tokens.text_muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let width = f32::from(
+                    window
+                        .text_system()
+                        .shape_line(SharedString::from(title), px(TEXT_SMALL_PX), &[run], None)
+                        .width,
+                );
+                TITLE_WIDTH_CACHE.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    if cache.len() >= 32 {
+                        cache.clear();
+                    }
+                    cache.push((key, width));
+                });
+                width
+            })
         };
-        let title_width = f32::from(
-            window
-                .text_system()
-                .shape_line(SharedString::from(title), px(TEXT_SMALL_PX), &[run], None)
-                .width,
-        );
         // Subtract both disclosure rails and the button chrome from the reading column.
         let available = (ctx.content_width - 108.0 - title_width).max(0.0);
+        // Pace collapsed live reasoning excerpts left-to-right, line-by-line so they never
+        // snap forward by an entire sentence or multiple lines in a single frame.
+        let excerpt_pacer = window
+            .use_keyed_state(
+                SharedString::from(format!("thinking-excerpt-pacer-{}-{id}", ctx.motion_scope)),
+                cx,
+                |_, _| Rc::new(RefCell::new(StreamRevealPacer::default())),
+            )
+            .read(cx)
+            .clone();
+        let now = cx.background_executor().now();
+        let (paced_reasoning, excerpt_catching_up) =
+            excerpt_pacer
+                .borrow_mut()
+                .advance(reasoning, active, cx.reduce_motion(), now);
+        if excerpt_catching_up {
+            window.request_animation_frame();
+        }
         fit_measured_tail_excerpt(
             ctx.motion_scope,
             id,
-            reasoning,
+            paced_reasoning,
             available,
             TEXT_SMALL_PX,
             ctx.locale,
@@ -4056,9 +4167,10 @@ fn render_item(
             let code_header_bg = tokens.inset_control_surface();
             let code_header_border = crate::theme::markdown_frame_border(tokens);
             let on_preview_code = ctx.on_preview_code.clone();
+            let (md_view, is_revealing) = ctx.message_markdown_paced(index, id, text, window, cx);
             let mut view = ctx
                 .route_message_links(crate::theme::apply_markdown_chrome(
-                    ctx.message_markdown(index, id, text, window, cx)
+                    md_view
                         .style({
                             let mut style = rich_style;
                             if let Some(family) = ctx.code_font_family {
@@ -4196,13 +4308,13 @@ fn render_item(
                         )
                 });
 
-            view = view.motion(reply_text_motion(streaming, cx.reduce_motion()));
+            view = view.motion(reply_text_motion(is_revealing, cx.reduce_motion()));
 
             let view_el = (!text.is_empty() || !streaming).then(|| {
                 wrap_stream_height_glide(
                     ctx.motion_scope,
                     id,
-                    streaming,
+                    is_revealing,
                     view.into_any_element(),
                     window,
                     cx,
@@ -7956,7 +8068,7 @@ pub(crate) mod process_window_test {
                 text: "history".into(),
                 images: vec![],
             });
-            let past = cache.document(7, 1, &history, "history", &paths, cx);
+            let past = cache.document(7, 1, &history, "history", false, &paths, cx);
             let mut source = "Long answer paragraph. ".repeat(5000);
             let row = |text: &str, streaming| {
                 Arc::new(TimelineItem::AssistantMessage {
@@ -7970,10 +8082,10 @@ pub(crate) mod process_window_test {
                     turn_tokens: None,
                 })
             };
-            let first = cache.document(7, 2, &row(&source, true), &source, &paths, cx);
+            let first = cache.document(7, 2, &row(&source, true), &source, true, &paths, cx);
             for _ in 0..8 {
                 source.push_str(&" More words.".repeat(512));
-                let next = cache.document(7, 2, &row(&source, true), &source, &paths, cx);
+                let next = cache.document(7, 2, &row(&source, true), &source, true, &paths, cx);
                 assert_eq!(
                     next.entity_id(),
                     first.entity_id(),
@@ -7981,12 +8093,12 @@ pub(crate) mod process_window_test {
                 );
                 assert_eq!(
                     cache
-                        .document(7, 1, &history, "history", &paths, cx)
+                        .document(7, 1, &history, "history", false, &paths, cx)
                         .entity_id(),
                     past.entity_id()
                 );
             }
-            let sealed = cache.document(7, 2, &row(&source, false), &source, &paths, cx);
+            let sealed = cache.document(7, 2, &row(&source, false), &source, false, &paths, cx);
             assert_eq!(
                 sealed.entity_id(),
                 first.entity_id(),
@@ -7994,7 +8106,7 @@ pub(crate) mod process_window_test {
             );
             assert_ne!(
                 cache
-                    .document(8, 2, &row(&source, false), &source, &paths, cx)
+                    .document(8, 2, &row(&source, false), &source, false, &paths, cx)
                     .entity_id(),
                 first.entity_id(),
                 "different sessions must not reuse each other's same-numbered messages"
@@ -8962,6 +9074,33 @@ pub(crate) mod process_window_test {
             "active streaming thinking auto-expands in follow-live mode"
         );
 
+        // Re-expanding an actively streaming thinking block in follow-live mode clears the
+        // sticky pin so it still auto-collapses when streaming finishes.
+        view.update(v, |h, cx| {
+            h.state.set_process_disclosure_with_follow_live(
+                ProcessDisclosure::Thinking(1),
+                false,
+                true,
+            );
+            h.state.set_process_disclosure_with_follow_live(
+                ProcessDisclosure::Thinking(1),
+                true,
+                true,
+            );
+            assert!(
+                !h.state
+                    .process_disclosures
+                    .contains_key(&ProcessDisclosure::Thinking(1)),
+                "re-expanding active streaming thinking must not pin it open"
+            );
+            cx.notify();
+        });
+        paint(v);
+        assert!(
+            v.debug_bounds("timeline-thinking-viewport-1").is_some(),
+            "active streaming thinking is expanded again while still streaming"
+        );
+
         view.update(v, |h, cx| {
             h.state.apply_event(AgentEvent::ToolCallRequested {
                 turn_id: 7,
@@ -8977,7 +9116,7 @@ pub(crate) mod process_window_test {
         paint(v);
         assert!(
             v.debug_bounds("timeline-thinking-viewport-1").is_none(),
-            "completed thinking auto-collapses once tool execution starts"
+            "completed thinking auto-collapses once tool execution starts even after manual fold/unfold"
         );
         assert!(
             v.debug_bounds("timeline-detail-live-cmd").is_none(),
@@ -9273,6 +9412,51 @@ pub(crate) mod process_window_test {
         assert!(
             paused_after_line1,
             "must pause briefly after finishing a line before starting line 2"
+        );
+        assert_eq!(prev_shown, multi);
+    }
+
+    #[test]
+    fn stream_reveal_pacer_drains_line_by_line_after_fast_seal_without_dumping() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let multi = "第一行已经开始输出\n第二行不能瞬间弹出来\n第三行也要顺序渐显";
+        let mut pacer = StreamRevealPacer::default();
+
+        // Start actively streaming for one frame.
+        let (first, more) = pacer.advance(multi, true, false, t0);
+        assert!(more);
+        assert!(first.chars().count() <= StreamRevealPacer::INITIAL_SLICE_CHARS);
+
+        // Fast model finishes (`active = false`) while most lines are still unrevealed.
+        let mut now = t0 + Duration::from_micros(16_667);
+        let mut prev_shown = first.to_owned();
+        let mut drain_frames = 0;
+        loop {
+            let (shown, catching_up) = pacer.advance(multi, false, false, now);
+            let added = &shown[prev_shown.len()..];
+            assert!(
+                added.chars().count() <= StreamRevealPacer::MAX_STEP_CHARS,
+                "seal must not dump remaining text at once: added={added:?}"
+            );
+            if let Some(nl) = added.find('\n') {
+                assert_eq!(
+                    nl + 1,
+                    added.len(),
+                    "seal drain must still finish each line cleanly: added={added:?}"
+                );
+            }
+            prev_shown = shown.to_owned();
+            drain_frames += 1;
+            if !catching_up {
+                break;
+            }
+            now += Duration::from_micros(16_667);
+            assert!(drain_frames < 200, "seal drain must complete promptly");
+        }
+        assert!(
+            drain_frames >= 6,
+            "must smoothly drain across multiple frames"
         );
         assert_eq!(prev_shown, multi);
     }

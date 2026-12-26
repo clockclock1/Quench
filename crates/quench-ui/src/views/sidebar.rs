@@ -1194,8 +1194,15 @@ pub fn render(
         show_archived,
     );
 
+    let session_list_scroll = window
+        .use_keyed_state("sidebar-session-list-scroll", cx, |_, _| {
+            gpui_kit::ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
     let mut list = div()
         .id("session-list")
+        .track_scroll(&session_list_scroll)
         .flex()
         .flex_col()
         .gap(px(SESSION_ROW_GAP))
@@ -1784,12 +1791,20 @@ pub fn render(
         )
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
                 .px(px(8.0))
                 .pb(px(6.0))
-                .child(list),
+                .child(list)
+                .child(crate::motion::smooth_wheel_overlay(
+                    "sidebar-session-list-wheel",
+                    &session_list_scroll,
+                    None,
+                    window,
+                    cx,
+                )),
         )
         .child(render_orphans(
             locale,

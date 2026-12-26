@@ -965,7 +965,27 @@ impl AppState {
 
     /// Changes only the selected session's disclosure choice.
     pub fn set_process_disclosure(&mut self, key: ProcessDisclosure, open: bool) {
-        self.process_disclosures.insert(key, open);
+        self.set_process_disclosure_with_follow_live(key, open, false);
+    }
+
+    /// Same as [`Self::set_process_disclosure`], except that when `follow_live_items` is
+    /// enabled and the user re-expands an actively streaming thinking block, no sticky pin is
+    /// recorded so it still auto-collapses once that thinking block finishes streaming.
+    pub fn set_process_disclosure_with_follow_live(
+        &mut self,
+        key: ProcessDisclosure,
+        open: bool,
+        follow_live_items: bool,
+    ) {
+        let is_live_reexpand = follow_live_items
+            && open
+            && self.agent_state != AgentState::Idle
+            && matches!(key, ProcessDisclosure::Thinking(id) if self.is_live_thinking_item(id));
+        if is_live_reexpand {
+            self.process_disclosures.remove(&key);
+        } else {
+            self.process_disclosures.insert(key, open);
+        }
         if let ProcessDisclosure::Thinking(id) | ProcessDisclosure::Detail(id) = key {
             let index = self.items.iter().position(|item| item.id() == id);
             if let Some(index) = index {
@@ -984,6 +1004,19 @@ impl AppState {
         if !open && !matches!(key, ProcessDisclosure::UserPrompt(_)) {
             self.process_search_reveal = None;
         }
+    }
+
+    fn is_live_thinking_item(&self, item_id: ItemId) -> bool {
+        matches!(
+            self.items.last(),
+            Some(TimelineItem::AssistantMessage {
+                id,
+                text,
+                reasoning,
+                streaming: true,
+                ..
+            }) if *id == item_id && text.trim().is_empty() && !reasoning.trim().is_empty()
+        )
     }
 
     /// Settle automatic details in this turn. Explicitly opened/closed sections
@@ -1070,6 +1103,20 @@ impl AppState {
 
     /// Toggles the collapsible thinking block on assistant message `id`.
     pub fn toggle_reasoning(&mut self, item_id: ItemId) -> bool {
+        self.toggle_reasoning_with_follow_live(item_id, false)
+    }
+
+    /// Same as [`Self::toggle_reasoning`], avoiding a sticky pin when re-expanding an
+    /// actively streaming thinking block in `follow_live_items` mode so it still
+    /// auto-collapses when streaming finishes.
+    pub fn toggle_reasoning_with_follow_live(
+        &mut self,
+        item_id: ItemId,
+        follow_live_items: bool,
+    ) -> bool {
+        let is_live = follow_live_items
+            && self.agent_state != AgentState::Idle
+            && self.is_live_thinking_item(item_id);
         let index = self.items.iter().position(
             |item| matches!(item, TimelineItem::AssistantMessage { id, .. } if *id == item_id),
         );
@@ -1078,8 +1125,13 @@ impl AppState {
         }) = index.and_then(|index| self.items.row_mut(index))
         {
             *reasoning_expanded = !*reasoning_expanded;
-            self.process_disclosures
-                .insert(ProcessDisclosure::Thinking(item_id), *reasoning_expanded);
+            if is_live && *reasoning_expanded {
+                self.process_disclosures
+                    .remove(&ProcessDisclosure::Thinking(item_id));
+            } else {
+                self.process_disclosures
+                    .insert(ProcessDisclosure::Thinking(item_id), *reasoning_expanded);
+            }
             if !*reasoning_expanded {
                 self.process_search_reveal = None;
             }

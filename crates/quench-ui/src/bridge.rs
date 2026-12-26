@@ -1882,6 +1882,7 @@ pub struct TokioAgentBridge {
     preview_tx: watch::Sender<Option<SessionPreviewRequest>>,
     cmd_tx: UnboundedSender<BridgeCommand>,
     thread: Option<JoinHandle<()>>,
+    done_rx: Option<mpsc::Receiver<()>>,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -1951,6 +1952,7 @@ impl TokioAgentBridge {
         let (preview_tx, preview_rx) = watch::channel(None);
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (startup_tx, startup_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = oneshot::channel();
         let detached_workers = quench_core::WorkerActivity::default();
         let worker_activity = detached_workers.clone();
@@ -1970,7 +1972,8 @@ impl TokioAgentBridge {
                     event_tx,
                     startup_tx,
                     stop_rx,
-                )
+                );
+                let _ = done_tx.send(());
             })
             .map_err(|error| anyhow::anyhow!("failed to spawn `{RUNTIME_THREAD_NAME}`: {error}"))?;
 
@@ -1981,6 +1984,7 @@ impl TokioAgentBridge {
                     cmd_tx,
                     preview_tx,
                     thread: Some(thread),
+                    done_rx: Some(done_rx),
                     stop_tx: Some(stop_tx),
                 },
                 event_rx,
@@ -2045,12 +2049,9 @@ impl TokioAgentBridge {
             }));
     }
 
-    /// Stops every session and waits for the background thread to exit.
+    /// Stops every session and waits (bounded) for the background thread to exit.
     pub fn shutdown(mut self) {
-        self.stop_inner();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop_and_join_bounded();
     }
 
     fn stop_inner(&mut self) {
@@ -2059,14 +2060,29 @@ impl TokioAgentBridge {
             let _ = stop_tx.send(());
         }
     }
+
+    fn stop_and_join_bounded(&mut self) {
+        self.stop_inner();
+        if let Some(thread) = self.thread.take() {
+            let finished = self
+                .done_rx
+                .take()
+                .map(|rx| rx.recv_timeout(Duration::from_secs(3)).is_ok())
+                .unwrap_or(true);
+            if finished {
+                let _ = thread.join();
+            } else {
+                tracing::warn!(
+                    "agent runtime thread did not exit within 3s during shutdown; detaching to avoid UI freeze"
+                );
+            }
+        }
+    }
 }
 
 impl Drop for TokioAgentBridge {
     fn drop(&mut self) {
-        self.stop_inner();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop_and_join_bounded();
     }
 }
 
@@ -2355,6 +2371,8 @@ fn run_background_thread(
         drop(worker);
         drop(event_tx);
     });
+    // Never block indefinitely on stuck `spawn_blocking` tasks during process shutdown.
+    runtime.shutdown_timeout(Duration::from_millis(500));
 }
 
 /// Dropping a finished or abandoned UI request releases its dispatch barrier.

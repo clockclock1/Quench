@@ -195,6 +195,7 @@ mod imp {
         hwnd: AtomicIsize,
         commands: Sender<HostCommand>,
         worker: Option<JoinHandle<()>>,
+        done_rx: Option<Receiver<()>>,
         accepting_events: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -234,6 +235,7 @@ mod imp {
                 }
             });
             let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
             let (cmd_tx, cmd_rx) = mpsc::channel::<HostCommand>();
             let address = initial_address.to_string();
 
@@ -248,6 +250,7 @@ mod imp {
                         &ready_tx,
                         &cmd_rx,
                     );
+                    let _ = done_tx.send(());
                 })
                 .map_err(|error| format!("could not start the WRY browser host thread: {error}"))?;
 
@@ -256,6 +259,7 @@ mod imp {
                     hwnd: AtomicIsize::new(hwnd),
                     commands: cmd_tx,
                     worker: Some(worker),
+                    done_rx: Some(done_rx),
                     accepting_events,
                 }),
                 Ok(Err(error)) => {
@@ -401,7 +405,18 @@ mod imp {
             self.accepting_events.store(false, Ordering::Release);
             let _ = self.commands.send(HostCommand::Close);
             if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+                let finished = self
+                    .done_rx
+                    .take()
+                    .map(|rx| rx.recv_timeout(Duration::from_secs(2)).is_ok())
+                    .unwrap_or(true);
+                if finished {
+                    let _ = worker.join();
+                } else {
+                    tracing::warn!(
+                        "browser host thread did not exit within 2s during shutdown; detaching to avoid UI deadlock"
+                    );
+                }
             }
             self.hwnd.store(0, Ordering::Release);
         }

@@ -489,6 +489,10 @@ pub struct SettingsInputs {
     pub guide_note: Option<String>,
     settings_scope: FocusHandle,
     rail_scroll: gpui_kit::ScrollHandle,
+    rail_wheel: Rc<RefCell<crate::motion::SmoothWheelState>>,
+    body_wheel: Rc<RefCell<crate::motion::SmoothWheelState>>,
+    catalog_wheel: Rc<RefCell<crate::motion::SmoothWheelState>>,
+    configured_wheel: Rc<RefCell<crate::motion::SmoothWheelState>>,
     rail_focus: [FocusHandle; SettingsTab::ALL.len()],
     rail_last_reveal: Cell<Option<(usize, f32)>>,
     provider_scope: FocusHandle,
@@ -749,6 +753,10 @@ impl SettingsInputs {
         Self {
             settings_scope: cx.focus_handle(),
             rail_scroll: gpui_kit::ScrollHandle::new(),
+            rail_wheel: Default::default(),
+            body_wheel: Default::default(),
+            catalog_wheel: Default::default(),
+            configured_wheel: Default::default(),
             rail_focus: std::array::from_fn(|_| cx.focus_handle()),
             rail_last_reveal: Cell::new(None),
             provider_scope: cx.focus_handle(),
@@ -2032,6 +2040,11 @@ fn render_settings_rail(
         .min_h_0()
         .w_full()
         .child(nav)
+        .child(crate::motion::smooth_wheel_canvas(
+            inputs.rail_wheel.clone(),
+            &inputs.rail_scroll,
+            None,
+        ))
         .child(
             gpui_kit::base::Scrollbar::vertical(&inputs.rail_scroll)
                 .id("settings-navigation-scrollbar")
@@ -2516,6 +2529,7 @@ pub fn render(
         })
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -2523,6 +2537,11 @@ pub fn render(
                 .min_h(px(0.0))
                 .h_full()
                 .bg(tokens.canvas)
+                .child(crate::motion::smooth_wheel_canvas(
+                    inputs.body_wheel.clone(),
+                    &actions.focus.scroll,
+                    Some(inputs.provider_catalog_scroll.clone()),
+                ))
                 .child(
                     div()
                         .id(("settings-body-scroll", active_tab as usize))
@@ -5210,6 +5229,11 @@ fn render_provider_model_panes(
                             )
                             .enabled(false),
                         )
+                        .child(crate::motion::smooth_wheel_canvas(
+                            inputs.catalog_wheel.clone(),
+                            &inputs.provider_catalog_scroll,
+                            None,
+                        ))
                         .child(model_pane_scrollbar(
                             "provider-catalog-visible-scroll",
                             &inputs.provider_catalog_scroll,
@@ -5267,6 +5291,11 @@ fn render_provider_model_panes(
                             )
                             .enabled(false),
                         )
+                        .child(crate::motion::smooth_wheel_canvas(
+                            inputs.configured_wheel.clone(),
+                            &inputs.provider_configured_scroll,
+                            None,
+                        ))
                         .child(model_pane_scrollbar(
                             "provider-configured-visible-scroll",
                             &inputs.provider_configured_scroll,

@@ -507,6 +507,187 @@ pub const DISCLOSURE_OPEN_MS: u64 = 240;
 pub const DISCLOSURE_CLOSE_MS: u64 = 190;
 /// Legacy default disclosure duration alias (matches open duration).
 pub const DISCLOSURE_MS: u64 = DISCLOSURE_OPEN_MS;
+
+/// Fraction of a cold or reversed mouse-wheel notch applied immediately so input
+/// responds on the very next paint without a jarring 20%+ lunge.
+pub const WHEEL_LEADING_FRACTION: f32 = 0.08;
+/// Exponential decay time constant (seconds) for mouse-wheel momentum.
+/// ~88ms bridges the typical 120–200ms gap between discrete wheel notches so
+/// consecutive clicks blend into one unbroken, silky glide across 60–360Hz+.
+pub const WHEEL_DECAY_TAU: f32 = 0.088;
+/// Sub-pixel threshold below which wheel inertia snaps cleanly to rest.
+pub const WHEEL_STOP_PX: f32 = 0.15;
+
+/// Shared VSync-driven mouse-wheel momentum state for standard `ScrollHandle` panes
+/// (sidebar, settings rail/body, drawer lists). Ignores precision trackpads (`Pixels`)
+/// and honors `reduce_motion`.
+#[derive(Default)]
+pub struct SmoothWheelState {
+    remaining: f32,
+    scheduled: bool,
+    last_frame: Option<std::time::Instant>,
+}
+
+impl SmoothWheelState {
+    pub fn cancel(&mut self) {
+        self.remaining = 0.0;
+        self.last_frame = None;
+    }
+
+    pub fn start_packet(&mut self, delta: f32, limit: f32) -> f32 {
+        if delta == 0.0 {
+            return 0.0;
+        }
+        let leading = if self.remaining * delta <= 0.0 {
+            self.remaining = 0.0;
+            delta * WHEEL_LEADING_FRACTION
+        } else {
+            0.0
+        };
+        self.remaining = (self.remaining + (delta - leading)).clamp(-limit, limit);
+        leading
+    }
+
+    pub fn take_step(&mut self, seconds: f32) -> f32 {
+        if self.remaining.abs() <= WHEEL_STOP_PX {
+            return std::mem::take(&mut self.remaining);
+        }
+        let amount = self.remaining * (1.0 - (-seconds.clamp(0.001, 0.06) / WHEEL_DECAY_TAU).exp());
+        self.remaining -= amount;
+        amount
+    }
+}
+
+fn schedule_smooth_wheel_tick(
+    state: std::rc::Rc<std::cell::RefCell<SmoothWheelState>>,
+    handle: ScrollHandle,
+    view: EntityId,
+    window: &mut Window,
+    cx: &App,
+) {
+    let mut s = state.borrow_mut();
+    if s.scheduled || s.remaining == 0.0 {
+        return;
+    }
+    s.scheduled = true;
+    s.last_frame
+        .get_or_insert_with(|| cx.background_executor().now());
+    drop(s);
+    window.on_next_frame(move |window, cx| {
+        let mut s = state.borrow_mut();
+        s.scheduled = false;
+        if cx.reduce_motion() || s.remaining == 0.0 {
+            s.cancel();
+            return;
+        }
+        let now = cx.background_executor().now();
+        let dt = s.last_frame.replace(now).map_or(0.01, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+        let step = s.take_step(dt);
+        if s.remaining == 0.0 {
+            s.last_frame = None;
+        }
+        let max = handle.max_offset().y;
+        let cur = handle.offset();
+        let next_y = (cur.y + px(step)).clamp(-max, px(0.0));
+        let hit_edge = (next_y == px(0.0) && step > 0.0) || (next_y == -max && step < 0.0);
+        if hit_edge {
+            s.cancel();
+        }
+        let keep_going = s.remaining != 0.0;
+        drop(s);
+        handle.set_offset(point(cur.x, next_y));
+        cx.notify(view);
+        if keep_going {
+            schedule_smooth_wheel_tick(state, handle, view, window, cx);
+        }
+    });
+}
+
+/// Non-intrusive capture overlay driven by a caller-owned [`SmoothWheelState`].
+/// Turns discrete Windows `WM_MOUSEWHEEL` line clicks into silky,
+/// refresh-rate-independent momentum scrolling on any container bound to `handle`.
+pub fn smooth_wheel_canvas(
+    state: std::rc::Rc<std::cell::RefCell<SmoothWheelState>>,
+    handle: &ScrollHandle,
+    excluded_bounds: Option<ScrollHandle>,
+) -> AnyElement {
+    let handle = handle.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let view = window.current_view();
+            let cancel_state = state.clone();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, _| {
+                if phase == DispatchPhase::Capture && bounds.contains(&event.position) {
+                    cancel_state.borrow_mut().cancel();
+                }
+            });
+            let scroll_state = state.clone();
+            let handle = handle.clone();
+            let excluded = excluded_bounds.clone();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture
+                    || !bounds.contains(&event.position)
+                    || cx.reduce_motion()
+                    || event.source != ScrollSource::Pointer
+                    || event.modifiers.control
+                    || event.modifiers.alt
+                    || !matches!(event.delta, ScrollDelta::Lines(d) if d.x == 0.0 && d.y != 0.0)
+                {
+                    return;
+                }
+                if let Some(inner) = excluded.as_ref()
+                    && inner.bounds().contains(&event.position)
+                    && inner.max_offset().y > px(0.0)
+                {
+                    return;
+                }
+                let max = handle.max_offset().y;
+                if max <= px(0.0) {
+                    scroll_state.borrow_mut().cancel();
+                    return;
+                }
+                let dy = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                let cur = handle.offset();
+                if (dy > 0.0 && cur.y >= px(-0.5)) || (dy < 0.0 && cur.y <= -max + px(0.5)) {
+                    scroll_state.borrow_mut().cancel();
+                    return;
+                }
+                let limit = f32::from(bounds.size.height).max(480.0) * 1.8;
+                let leading = scroll_state.borrow_mut().start_packet(dy, limit);
+                if leading != 0.0 {
+                    let next_y = (cur.y + px(leading)).clamp(-max, px(0.0));
+                    handle.set_offset(point(cur.x, next_y));
+                }
+                cx.stop_propagation();
+                cx.notify(view);
+                schedule_smooth_wheel_tick(scroll_state.clone(), handle.clone(), view, window, cx);
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// Keyed convenience wrapper around [`smooth_wheel_canvas`] for callers with `window` and `cx`.
+pub fn smooth_wheel_overlay(
+    id: impl Into<ElementId>,
+    handle: &ScrollHandle,
+    excluded_bounds: Option<ScrollHandle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let state = window
+        .use_keyed_state(id.into(), cx, |_, _| {
+            std::rc::Rc::new(std::cell::RefCell::new(SmoothWheelState::default()))
+        })
+        .read(cx)
+        .clone();
+    smooth_wheel_canvas(state, handle, excluded_bounds)
+}
 /// Duration of the flying user-message entrance after clicking Send.
 pub const MESSAGE_SEND_MS: u64 = 280;
 /// Vertical launch distance (logical pixels) for a freshly sent user bubble.

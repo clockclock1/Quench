@@ -418,10 +418,10 @@ impl WheelProgress {
     }
 
     fn start_packet(&mut self, delta: f32, limit: f32) -> f32 {
-        // Cold or reversed wheel input should move on the very next paint,
-        // not wait behind a separately scheduled animation callback.
+        // Cold or reversed wheel input should move on the very next paint with a gentle
+        // nudge (not a jarring 22% lunge), then coast seamlessly across frame ticks.
         let leading = if self.remaining * delta <= 0. {
-            delta * 0.22
+            delta * crate::motion::WHEEL_LEADING_FRACTION
         } else {
             0.0
         };
@@ -430,11 +430,12 @@ impl WheelProgress {
     }
 
     fn take_step(&mut self, seconds: f32) -> f32 {
-        if self.remaining.abs() <= 0.5 {
+        if self.remaining.abs() <= crate::motion::WHEEL_STOP_PX {
             return std::mem::take(&mut self.remaining);
         }
         // Clamp down to 1 ms so 144Hz/240Hz/360Hz displays get exact frame-accurate decay.
-        let amount = self.remaining * (1. - (-seconds.clamp(0.001, 0.06) / 0.036).exp());
+        let amount = self.remaining
+            * (1. - (-seconds.clamp(0.001, 0.06) / crate::motion::WHEEL_DECAY_TAU).exp());
         self.remaining -= amount;
         amount
     }
@@ -762,6 +763,7 @@ struct TranscriptWheel {
     list: ListState,
     motion: Rc<RefCell<WheelProgress>>,
     heights: Rc<RefCell<RowHeights>>,
+    owner: Option<gpui_kit::WeakEntity<MessageScrollerState>>,
 }
 
 impl ScrollbarHandle for TranscriptWheel {
@@ -799,12 +801,8 @@ impl ScrollbarHandle for TranscriptWheel {
             }
         }
         let step = if motion.armed {
-            let limit = self
-                .list
-                .viewport_bounds()
-                .size
-                .height
-                .as_f32()
+            let limit = (self.list.viewport_bounds().size.height.as_f32() * 1.8)
+                .max(960.)
                 .max(dy.abs());
             motion.start_packet(dy, limit)
         } else {
@@ -891,7 +889,11 @@ impl TranscriptWheel {
         motion.pending = unresolved;
         let keep_going = motion.remaining != 0.;
         drop(motion);
-        window.refresh();
+        if let Some(owner) = self.owner.as_ref() {
+            let _ = owner.update(cx, |_, cx| cx.notify());
+        } else {
+            window.refresh();
+        }
         if keep_going {
             self.request_frame(window, cx);
         }
@@ -932,7 +934,11 @@ impl TranscriptWheel {
             motion.cancel();
             drop(motion);
             follow_tail(&self.list);
-            window.refresh();
+            if let Some(owner) = self.owner.as_ref() {
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            } else {
+                window.refresh();
+            }
             return;
         }
         let to_apply = motion.pending - step;
@@ -943,7 +949,11 @@ impl TranscriptWheel {
             motion.cancel();
         }
         drop(motion);
-        window.refresh();
+        if let Some(owner) = self.owner.as_ref() {
+            let _ = owner.update(cx, |_, cx| cx.notify());
+        } else {
+            window.refresh();
+        }
         if !reached_tail {
             self.request_glide_frame(window);
         }
@@ -1093,6 +1103,7 @@ pub(crate) fn render(
                 list: list_state.clone(),
                 motion: wheel_state.clone(),
                 heights: heights.clone(),
+                owner: Some(state.downgrade()),
             };
             glide_wheel.request_glide_frame(window);
         }
@@ -1160,13 +1171,18 @@ pub(crate) fn render(
             list: list_state.clone(),
             motion: wheel_state,
             heights,
+            owner: Some(weak.clone()),
         };
         viewport = viewport
             .child(TranscriptWheel::arm(wheel.motion.clone()))
             .child(
                 ScrollBounce::new(("timeline-bounce", scope), &wheel, list).on_scroll(
                     move |window, cx| {
-                        if wheel.motion.borrow().armed {
+                        let wants_frame = {
+                            let m = wheel.motion.borrow();
+                            m.armed || m.remaining != 0.
+                        };
+                        if wants_frame {
                             wheel.request_frame(window, cx);
                         }
                         let _ = weak.update(cx, |_, cx| cx.notify());
@@ -1252,7 +1268,7 @@ mod tests {
         assert!(first > 0. && first < 80.);
         motion.queue(-50., 400.);
         let mut moved = 0.;
-        for _ in 0..30 {
+        for _ in 0..60 {
             let step = motion.take_step(0.01);
             assert!(step <= 0.);
             moved += step;
@@ -1263,10 +1279,57 @@ mod tests {
         assert_eq!(motion.remaining, 400.);
         motion.cancel();
         assert_eq!(motion.take_step(0.2), 0.);
-        assert!((motion.start_packet(50., 400.) - 11.).abs() < 0.001);
+        assert!(
+            (motion.start_packet(50., 400.) - 50. * crate::motion::WHEEL_LEADING_FRACTION).abs()
+                < 0.001
+        );
         assert_eq!(motion.start_packet(20., 400.), 0.);
-        assert!((motion.start_packet(-50., 400.) + 11.).abs() < 0.001);
-        assert!((motion.remaining + 39.).abs() < 0.001);
+        assert!(
+            (motion.start_packet(-50., 400.) + 50. * crate::motion::WHEEL_LEADING_FRACTION).abs()
+                < 0.001
+        );
+        assert!(
+            (motion.remaining + 50. * (1. - crate::motion::WHEEL_LEADING_FRACTION)).abs() < 0.001
+        );
+    }
+
+    #[test]
+    fn wheel_notch_coasts_continuously_without_lunge_at_60_to_240hz() {
+        let notch = 108.0_f32;
+        for &(hz, step_s) in &[
+            (60u32, 1. / 60.),
+            (120, 1. / 120.),
+            (144, 1. / 144.),
+            (240, 1. / 240.),
+        ] {
+            let mut motion = WheelProgress::default();
+            let leading = motion.start_packet(notch, 960.);
+            assert!(
+                leading > 0. && leading <= notch * 0.10,
+                "{hz}Hz leading nudge must be gentle and immediate: {leading}"
+            );
+            let mut moved = leading;
+            let mut active_frames = 0usize;
+            for _ in 0..400 {
+                let s = motion.take_step(step_s);
+                if s <= 0. {
+                    break;
+                }
+                moved += s;
+                if s > 0.25 {
+                    active_frames += 1;
+                }
+            }
+            assert!(
+                (moved - notch).abs() < 0.05,
+                "{hz}Hz wheel must conserve exact distance: {moved}"
+            );
+            let min_frames = (hz / 8) as usize;
+            assert!(
+                active_frames >= min_frames,
+                "{hz}Hz notch must glide continuously across >= {min_frames} frames (got {active_frames})"
+            );
+        }
     }
 }
 

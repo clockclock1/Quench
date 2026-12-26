@@ -693,6 +693,8 @@ pub struct QuenchApp {
     update_exit_lease: Option<tokio::sync::watch::Sender<()>>,
     /// Coalesce repeated X, Alt+F4 and tray quit requests into one confirmation.
     exit_confirmation: ExitConfirmation,
+    /// True once confirmed shutdown is draining on a helper thread so the UI stays responsive.
+    exit_in_progress: bool,
     unavailable_workspace: Option<(PathBuf, PathBuf)>,
     /// Sidebar session filter input.
     filter_input: Entity<InputState>,
@@ -1382,6 +1384,7 @@ impl QuenchApp {
             #[cfg(windows)]
             update_exit_lease: None,
             exit_confirmation: ExitConfirmation::default(),
+            exit_in_progress: false,
             unavailable_workspace: None,
             filter_input,
             settings_inputs,
@@ -7395,6 +7398,43 @@ impl QuenchApp {
         drop(self.window_placement.take());
     }
 
+    /// Shuts down the background runtime off the UI thread so the Win32 message pump keeps
+    /// servicing WebView2 / `BrowserHost` teardown `SendMessage` calls without `(未响应)`.
+    fn begin_confirmed_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exit_in_progress {
+            return;
+        }
+        self.exit_in_progress = true;
+        self.exit_confirmation.pending = false;
+        self.finish_window_placement(window, cx);
+        let bridge = self.bridge.take();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        if let Some(bridge) = bridge {
+            let _ = std::thread::Builder::new()
+                .name("quench-exit-shutdown".to_string())
+                .spawn(move || {
+                    bridge.shutdown();
+                    let _ = done_tx.send(());
+                });
+        } else {
+            let _ = done_tx.send(());
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |_this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = done_rx.recv_timeout(std::time::Duration::from_millis(2500));
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                window.remove_window();
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+
     /// Called only for a real exit. The Windows tray subclass handles hide before this hook.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         #[cfg(windows)]
@@ -9206,6 +9246,7 @@ impl QuenchApp {
         key: TimelineToggleKey,
         cx: &mut Context<Self>,
     ) {
+        let follow_live = self.workbench.settings.dialogue_display.follow_live_items;
         let Some(state) = self.workbench.active_state_mut() else {
             return;
         };
@@ -9223,7 +9264,7 @@ impl QuenchApp {
                 }
             }
             TimelineToggleKey::Reasoning(id) => {
-                if state.toggle_reasoning(id) {
+                if state.toggle_reasoning_with_follow_live(id, follow_live) {
                     cx.notify();
                 }
             }
@@ -13801,7 +13842,7 @@ impl Render for QuenchApp {
                             .is_some_and(|tray| tray.request_close())
                             && app.may_close(window, cx)
                         {
-                            window.remove_window();
+                            app.begin_confirmed_exit(window, cx);
                         }
                     });
                 },
@@ -14671,11 +14712,12 @@ impl Render for QuenchApp {
                         {
                             return;
                         }
+                        let follow_live = app.workbench.settings.dialogue_display.follow_live_items;
                         if let Some(state) = app.workbench.active_state_mut() {
                             if !state.disclosure_belongs_to_block(block, key) {
                                 return;
                             }
-                            state.set_process_disclosure(key, open);
+                            state.set_process_disclosure_with_follow_live(key, open, follow_live);
                         }
                         let wanted = app
                             .workbench
@@ -15977,8 +16019,7 @@ impl Render for QuenchApp {
                                             .on_click(move |_, window, cx| {
                                                 let _ = quit_btn.update(cx, |app, cx| {
                                                     if app.exit_confirmation.answer(Some(1)) {
-                                                        app.finish_window_placement(window, cx);
-                                                        window.remove_window();
+                                                        app.begin_confirmed_exit(window, cx);
                                                     }
                                                 });
                                             }),
