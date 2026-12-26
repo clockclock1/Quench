@@ -3578,9 +3578,10 @@ pub enum TimelineBlock {
 fn process_turn(item: &TimelineItem) -> Option<TurnId> {
     match item {
         TimelineItem::AssistantMessage { turn_id, .. }
-        | TimelineItem::Supplement { turn_id, .. }
         | TimelineItem::ToolCallCard { turn_id, .. } => Some(*turn_id),
         TimelineItem::ContextCompacted { turn_id, .. } => *turn_id,
+        // `Supplement` is a first-class top-level user row, never nested inside
+        // an assistant process disclosure group.
         _ => None,
     }
 }
@@ -4669,6 +4670,17 @@ pub fn matching_slash_commands_for_locale(locale: Locale, draft: &str) -> Vec<Sl
         .collect()
 }
 
+/// User's requested disposition when withdrawing an unconsumed mid-turn supplement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WithdrawIntent {
+    /// Discard the withdrawn message silently.
+    Discard,
+    /// Restore the withdrawn message back into the composer (or hold if draft changed).
+    Edit,
+    /// Move the withdrawn message to the front of the FIFO queue for the next turn.
+    MoveToQueue,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum QueuedDelivery {
     #[default]
@@ -5496,6 +5508,8 @@ pub struct WorkbenchState {
     pub next_queue_id: u64,
     // Backups are outside the FIFO: a direct supplement is never a subsequent turn.
     pending_supplement_drafts: HashMap<(SessionId, TurnId, u64), QueuedPrompt>,
+    /// Requested disposition for an in-flight `WithdrawSupplement` command.
+    pending_withdraw_intents: HashMap<(SessionId, TurnId, u64), WithdrawIntent>,
     /// Sent prompt history for Up/Down recall in the composer.
     pub input_history: Vec<String>,
     /// Current recall offset inside `input_history`, if browsing history.
@@ -5815,6 +5829,7 @@ impl WorkbenchState {
             queued_prompts: HashMap::new(),
             next_queue_id: 1,
             pending_supplement_drafts: HashMap::new(),
+            pending_withdraw_intents: HashMap::new(),
             input_history: Vec::new(),
             history_cursor: None,
             mention_query: None,
@@ -6897,6 +6912,43 @@ impl WorkbenchState {
         Some(command)
     }
 
+    /// Prepares a `WithdrawSupplement` command for either a direct pending steer or a
+    /// queue-promoted `SupplementPending` item, recording how to dispose of it if the
+    /// runtime confirms withdrawal before consuming it.
+    pub(crate) fn begin_withdraw_supplement(
+        &mut self,
+        turn_id: TurnId,
+        request_id: u64,
+        intent: WithdrawIntent,
+    ) -> Option<BridgeCommand> {
+        let session_id = self.active_session_id.clone()?;
+        let exists_direct =
+            self.pending_supplement_drafts
+                .contains_key(&(session_id.clone(), turn_id, request_id));
+        let exists_queued = self.queued_prompts.get(&session_id).is_some_and(|q| {
+            q.iter().any(|p| {
+                p.delivery
+                    == QueuedDelivery::SupplementPending {
+                        turn_id,
+                        request_id,
+                    }
+            })
+        });
+        if !exists_direct && !exists_queued {
+            return None;
+        }
+        self.pending_withdraw_intents
+            .insert((session_id.clone(), turn_id, request_id), intent);
+        Some(BridgeCommand::SendAgentCommand {
+            session_id,
+            command: UserCommand::WithdrawSupplement {
+                turn_id,
+                request_id,
+            },
+            resume: None,
+        })
+    }
+
     /// Returns a rejected draft to the GUI for recovery into its original session only.
     pub(crate) fn settle_supplement(
         &mut self,
@@ -6905,6 +6957,23 @@ impl WorkbenchState {
         request_id: u64,
         applied: bool,
     ) -> Option<QueuedPrompt> {
+        let (draft, _) =
+            self.settle_supplement_with_intent(session_id, turn_id, request_id, applied);
+        draft
+    }
+
+    /// Settles an in-flight supplement and returns any payload plus the recorded
+    /// [`WithdrawIntent`] when rejected after an explicit user withdrawal.
+    pub(crate) fn settle_supplement_with_intent(
+        &mut self,
+        session_id: &SessionId,
+        turn_id: TurnId,
+        request_id: u64,
+        applied: bool,
+    ) -> (Option<QueuedPrompt>, Option<WithdrawIntent>) {
+        let key = (session_id.clone(), turn_id, request_id);
+        let intent = self.pending_withdraw_intents.remove(&key);
+        let mut from_queue = None;
         if let Some(queue) = self.queued_prompts.get_mut(session_id)
             && let Some(index) = queue.iter().position(|p| {
                 p.delivery
@@ -6917,13 +6986,42 @@ impl WorkbenchState {
             if applied {
                 queue.remove(index);
             } else {
-                queue[index].delivery = QueuedDelivery::Held;
+                match intent {
+                    Some(WithdrawIntent::Discard) => {
+                        queue.remove(index);
+                    }
+                    Some(WithdrawIntent::Edit) => {
+                        let mut item = queue.remove(index);
+                        item.delivery = QueuedDelivery::Held;
+                        from_queue = Some(item);
+                    }
+                    Some(WithdrawIntent::MoveToQueue) => {
+                        queue[index].delivery = QueuedDelivery::Queued;
+                        queue[..=index].rotate_right(1);
+                    }
+                    None => {
+                        queue[index].delivery = QueuedDelivery::Held;
+                    }
+                }
             }
         }
-        let draft =
-            self.pending_supplement_drafts
-                .remove(&(session_id.clone(), turn_id, request_id));
-        if applied { None } else { draft }
+        let draft = self.pending_supplement_drafts.remove(&key);
+        if applied {
+            return (None, None);
+        }
+        let payload = draft.or(from_queue);
+        if let (Some(WithdrawIntent::MoveToQueue), Some(mut item)) = (intent, payload.clone()) {
+            item.delivery = QueuedDelivery::Queued;
+            self.queued_prompts
+                .entry(session_id.clone())
+                .or_default()
+                .insert(0, item);
+            return (None, intent);
+        }
+        if intent == Some(WithdrawIntent::Discard) {
+            return (None, intent);
+        }
+        (payload, intent)
     }
 
     /// Removes queued prompt `id` from the active session.
@@ -6941,7 +7039,8 @@ impl WorkbenchState {
         queue.len() != before
     }
 
-    /// Moves queued prompt `id` one slot closer to the front of the active session's queue.
+    /// Moves queued prompt `id` one slot closer to the front of the active session's FIFO queue,
+    /// skipping non-`Queued` (`Held` or `SupplementPending`) entries so visual rank always changes.
     pub fn promote_queued_prompt(&mut self, id: u64) -> bool {
         let Some(session_id) = self.active_session_id.as_ref() else {
             return false;
@@ -6949,17 +7048,24 @@ impl WorkbenchState {
         let Some(queue) = self.queued_prompts.get_mut(session_id) else {
             return false;
         };
-        let Some(pos) = queue.iter().position(|item| item.id == id) else {
+        let Some(pos) = queue
+            .iter()
+            .position(|item| item.id == id && item.delivery == QueuedDelivery::Queued)
+        else {
             return false;
         };
-        if pos == 0 {
+        let Some(prev) = queue[..pos]
+            .iter()
+            .rposition(|item| item.delivery == QueuedDelivery::Queued)
+        else {
             return false;
-        }
-        queue.swap(pos, pos - 1);
+        };
+        queue.swap(pos, prev);
         true
     }
 
-    /// Moves queued prompt `id` one slot further back in the active session's queue.
+    /// Moves queued prompt `id` one slot further back in the active session's FIFO queue,
+    /// skipping non-`Queued` (`Held` or `SupplementPending`) entries so visual rank always changes.
     pub fn demote_queued_prompt(&mut self, id: u64) -> bool {
         let Some(session_id) = self.active_session_id.as_ref() else {
             return false;
@@ -6967,13 +7073,19 @@ impl WorkbenchState {
         let Some(queue) = self.queued_prompts.get_mut(session_id) else {
             return false;
         };
-        let Some(pos) = queue.iter().position(|item| item.id == id) else {
+        let Some(pos) = queue
+            .iter()
+            .position(|item| item.id == id && item.delivery == QueuedDelivery::Queued)
+        else {
             return false;
         };
-        if pos + 1 >= queue.len() {
+        let Some(rel_next) = queue[pos + 1..]
+            .iter()
+            .position(|item| item.delivery == QueuedDelivery::Queued)
+        else {
             return false;
-        }
-        queue.swap(pos, pos + 1);
+        };
+        queue.swap(pos, pos + 1 + rel_next);
         true
     }
 
@@ -7011,6 +7123,105 @@ impl WorkbenchState {
             item.id == id && !matches!(item.delivery, QueuedDelivery::SupplementPending { .. })
         })?;
         Some(queue.remove(pos))
+    }
+
+    /// Moves queued item `dragged_id` onto `target_id`'s position among `Queued` items
+    /// without disturbing in-flight `SupplementPending` or `Held` items.
+    pub fn move_queued_prompt(&mut self, dragged_id: u64, target_id: u64) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return false;
+        };
+        let Some(queue) = self.queued_prompts.get_mut(session_id) else {
+            return false;
+        };
+        let Some(from) = queue
+            .iter()
+            .position(|item| item.id == dragged_id && item.delivery == QueuedDelivery::Queued)
+        else {
+            return false;
+        };
+        let Some(to) = queue
+            .iter()
+            .position(|item| item.id == target_id && item.delivery == QueuedDelivery::Queued)
+        else {
+            return false;
+        };
+        let item = queue.remove(from);
+        queue.insert(to, item);
+        true
+    }
+
+    /// Exports one session's queued/held prompts in a restart-safe snapshot.
+    /// In-flight `SupplementPending` entries are downgraded to `held = true` so
+    /// restarting never silently replays them as a fresh turn.
+    pub(crate) fn persisted_queued_prompts(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<crate::bridge::PersistedQueuedPrompt> {
+        self.queued_prompts
+            .get(session_id)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| crate::bridge::PersistedQueuedPrompt {
+                        id: item.id,
+                        text: item.text.clone(),
+                        attachments: item.attachments.clone(),
+                        images: item.images.clone(),
+                        held: item.delivery != QueuedDelivery::Queued,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pops queued prompt `id` into the composer, atomically swapping any current draft
+    /// payload (`draft_text`, `active_attachments`, `draft_images`) back into that slot
+    /// so neither message is ever lost.
+    pub(crate) fn swap_queued_prompt_with_draft(
+        &mut self,
+        id: u64,
+        draft_text: String,
+        draft_images: Vec<String>,
+    ) -> Option<QueuedPrompt> {
+        let session_id = self.active_session_id.clone()?;
+        let draft_attachments = self.active_attachments().to_vec();
+        let has_draft = !draft_text.trim().is_empty()
+            || !draft_attachments.is_empty()
+            || !draft_images.is_empty();
+        let pos = self
+            .queued_prompts
+            .get(&session_id)?
+            .iter()
+            .position(|item| {
+                item.id == id && !matches!(item.delivery, QueuedDelivery::SupplementPending { .. })
+            })?;
+        let item = {
+            let queue = self.queued_prompts.get_mut(&session_id)?;
+            if has_draft {
+                let replacement_id = self.next_queue_id;
+                self.next_queue_id = self.next_queue_id.saturating_add(1);
+                let inherited_delivery = queue[pos].delivery;
+                let replacement = QueuedPrompt {
+                    id: replacement_id,
+                    delivery: inherited_delivery,
+                    text: draft_text,
+                    attachments: draft_attachments,
+                    images: draft_images,
+                };
+                std::mem::replace(&mut queue[pos], replacement)
+            } else {
+                queue.remove(pos)
+            }
+        };
+        self.clear_active_attachments();
+        if !item.attachments.is_empty() {
+            self.attach_files(item.attachments.clone());
+        }
+        Some(item)
     }
 
     /// Pops queued prompt `id` back into the active composer (restoring its attachments).
@@ -9383,6 +9594,8 @@ impl WorkbenchState {
                 self.pending_continuations.remove(&session_id);
                 self.pending_supplement_drafts
                     .retain(|(owner, _, _), _| owner != &session_id);
+                self.pending_withdraw_intents
+                    .retain(|(owner, _, _), _| owner != &session_id);
                 self.pinned_sessions.retain(|id| id != &session_id);
                 self.cancel_execution_save(&session_id);
                 self.queued_permission_holds.remove(&session_id);
@@ -10049,6 +10262,38 @@ impl WorkbenchState {
                 for (session_id, text) in drafts {
                     if !text.is_empty() && self.draft_text_for(&session_id).is_empty() {
                         self.save_draft_text(&session_id, text);
+                    }
+                }
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::QueuedPromptsLoaded { queues } => {
+                for (session_id, items) in queues {
+                    // Never clobber prompts already queued during this session launch.
+                    if self
+                        .queued_prompts
+                        .get(&session_id)
+                        .is_some_and(|existing| !existing.is_empty())
+                    {
+                        continue;
+                    }
+                    let mut restored = Vec::with_capacity(items.len());
+                    for item in items {
+                        let id = item.id.max(self.next_queue_id);
+                        self.next_queue_id = self.next_queue_id.max(id.saturating_add(1));
+                        restored.push(QueuedPrompt {
+                            id,
+                            delivery: if item.held {
+                                QueuedDelivery::Held
+                            } else {
+                                QueuedDelivery::Queued
+                            },
+                            text: item.text,
+                            attachments: item.attachments,
+                            images: item.images,
+                        });
+                    }
+                    if !restored.is_empty() {
+                        self.queued_prompts.insert(session_id, restored);
                     }
                 }
                 WorkbenchEffect::REPAINT
@@ -14699,6 +14944,86 @@ mod workbench_tests {
     }
 
     #[test]
+    fn withdraw_intent_handles_discard_edit_and_move_to_queue() {
+        let mut wb = WorkbenchState::new("project", "m");
+        let session = meta("withdraw-ux", "Withdraw UX");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![],
+        });
+        let sid = session.id;
+        let state = wb.active_state_mut().unwrap();
+        state.apply_event(AgentEvent::TurnMetrics {
+            turn_id: 3,
+            metrics: Default::default(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+
+        // 1. Discard a direct pending supplement.
+        let Some(BridgeCommand::SendAgentCommand {
+            command: UserCommand::Supplement { request_id: r1, .. },
+            ..
+        }) = wb.begin_draft_supplement("drop me", &[])
+        else {
+            panic!("expected supplement")
+        };
+        assert!(
+            wb.begin_withdraw_supplement(3, r1, WithdrawIntent::Discard)
+                .is_some()
+        );
+        let (draft, intent) = wb.settle_supplement_with_intent(&sid, 3, r1, false);
+        assert!(draft.is_none());
+        assert_eq!(intent, Some(WithdrawIntent::Discard));
+        assert!(wb.active_pending_supplements().is_empty());
+        assert!(wb.active_queued_prompts().is_empty());
+
+        // 2. Edit a direct pending supplement returns its exact payload.
+        let Some(BridgeCommand::SendAgentCommand {
+            command: UserCommand::Supplement { request_id: r2, .. },
+            ..
+        }) = wb.begin_draft_supplement("edit me", &[])
+        else {
+            panic!("expected supplement")
+        };
+        assert!(
+            wb.begin_withdraw_supplement(3, r2, WithdrawIntent::Edit)
+                .is_some()
+        );
+        let (draft, intent) = wb.settle_supplement_with_intent(&sid, 3, r2, false);
+        assert_eq!(intent, Some(WithdrawIntent::Edit));
+        assert_eq!(draft.unwrap().text, "edit me");
+
+        // 3. MoveToQueue places a direct pending supplement at the front of the FIFO queue.
+        let existing = wb.enqueue_prompt("later".into(), vec![]).unwrap();
+        let Some(BridgeCommand::SendAgentCommand {
+            command: UserCommand::Supplement { request_id: r3, .. },
+            ..
+        }) = wb.begin_draft_supplement("queue me first", &[])
+        else {
+            panic!("expected supplement")
+        };
+        assert!(
+            wb.begin_withdraw_supplement(3, r3, WithdrawIntent::MoveToQueue)
+                .is_some()
+        );
+        let (draft, intent) = wb.settle_supplement_with_intent(&sid, 3, r3, false);
+        assert!(draft.is_none());
+        assert_eq!(intent, Some(WithdrawIntent::MoveToQueue));
+        assert_eq!(wb.active_queued_prompts().len(), 2);
+        assert_eq!(wb.active_queued_prompts()[0].text, "queue me first");
+        assert_eq!(
+            wb.active_queued_prompts()[0].delivery,
+            QueuedDelivery::Queued
+        );
+        assert_eq!(wb.active_queued_prompts()[1].id, existing);
+    }
+
+    #[test]
     fn editing_queued_prompt_preserves_an_unrelated_composer_draft() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         let a = meta("sess-q-draft", "Queue test");
@@ -14724,6 +15049,138 @@ mod workbench_tests {
         assert_eq!(edited.text, "Queued");
         assert_eq!(workbench.active_attachments(), ["queued.rs"]);
         assert!(workbench.active_queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn swap_move_and_top_level_supplement_grouping_work_cleanly() {
+        let mut wb = WorkbenchState::new("project", "m");
+        let session = meta("swap-drag", "Swap and drag");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![],
+        });
+        let q1 = wb
+            .enqueue_with_images(
+                "queued one".into(),
+                vec!["a.rs".into()],
+                vec!["data:image/png;base64,AA==".into()],
+            )
+            .unwrap();
+        let q2 = wb.enqueue_prompt("queued two".into(), vec![]).unwrap();
+        let q3 = wb.enqueue_prompt("queued three".into(), vec![]).unwrap();
+
+        // Drag reorder q3 onto q1's position -> [q3, q1, q2].
+        assert!(wb.move_queued_prompt(q3, q1));
+        let order: Vec<u64> = wb.active_queued_prompts().iter().map(|p| p.id).collect();
+        assert_eq!(order, vec![q3, q1, q2]);
+
+        // Swap q1 with a non-empty draft -> draft replaces q1's slot; q1 + attachments return.
+        wb.attach_files(["draft.rs".into()]);
+        let swapped = wb
+            .swap_queued_prompt_with_draft(
+                q1,
+                "my draft".into(),
+                vec!["data:image/png;base64,BB==".into()],
+            )
+            .unwrap();
+        assert_eq!(swapped.text, "queued one");
+        assert_eq!(swapped.attachments, vec!["a.rs"]);
+        assert_eq!(wb.active_attachments(), ["a.rs"]);
+        assert_eq!(wb.active_queued_prompts()[1].text, "my draft");
+        assert_eq!(wb.active_queued_prompts()[1].attachments, vec!["draft.rs"]);
+
+        // Persisted snapshot downgrades SupplementPending to held = true (never auto-replayed).
+        let state = wb.active_state_mut().unwrap();
+        state.apply_event(AgentEvent::TurnMetrics {
+            turn_id: 2,
+            metrics: Default::default(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        assert!(wb.begin_queued_supplement(q2).is_some());
+        let saved = wb.persisted_queued_prompts(&session.id);
+        assert_eq!(saved.len(), 3);
+        assert!(!saved[0].held);
+        assert!(saved[2].held);
+
+        // Promote / demote skip non-Queued (`Held` / `SupplementPending`) entries cleanly.
+        let draft_id = wb.active_queued_prompts()[1].id;
+        assert!(!wb.promote_queued_prompt(q2));
+        assert!(wb.demote_queued_prompt(q3));
+        let reordered: Vec<u64> = wb
+            .active_queued_prompts()
+            .iter()
+            .filter(|p| p.delivery == QueuedDelivery::Queued)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(reordered, vec![draft_id, q3]);
+        assert!(wb.promote_queued_prompt(q3));
+        let restored: Vec<u64> = wb
+            .active_queued_prompts()
+            .iter()
+            .filter(|p| p.delivery == QueuedDelivery::Queued)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(restored, vec![q3, draft_id]);
+
+        // Swapping a `Held` item with a draft must keep the replacement `Held` (never auto-run).
+        wb.queued_prompts
+            .get_mut(&session.id)
+            .unwrap()
+            .push(QueuedPrompt {
+                id: 99,
+                delivery: QueuedDelivery::Held,
+                text: "held item".into(),
+                attachments: vec![],
+                images: vec![],
+            });
+        let swapped_held = wb
+            .swap_queued_prompt_with_draft(99, "replacement draft".into(), vec![])
+            .unwrap();
+        assert_eq!(swapped_held.text, "held item");
+        let last = wb.active_queued_prompts().last().unwrap();
+        assert_eq!(last.text, "replacement draft");
+        assert_eq!(last.delivery, QueuedDelivery::Held);
+
+        // Top-level Supplement splits AssistantTurn into independent blocks.
+        let mut s = AppState::new("C:/fixture", "fixture");
+        s.submit_user_message("start").unwrap();
+        s.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        s.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "step 1".into(),
+        });
+        s.apply_event(AgentEvent::SupplementApplied {
+            turn_id: 1,
+            request_id: 10,
+            content: "mid-turn steer".into(),
+            images: vec![],
+        });
+        s.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "final".into(),
+        });
+        assert_eq!(
+            s.items.blocks(),
+            &[
+                TimelineBlock::Single(0),
+                TimelineBlock::AssistantTurn {
+                    indices: 1..2,
+                    turn_id: 1
+                },
+                TimelineBlock::Single(2),
+                TimelineBlock::AssistantTurn {
+                    indices: 3..4,
+                    turn_id: 1
+                },
+            ]
+        );
     }
 
     #[test]

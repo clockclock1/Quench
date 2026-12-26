@@ -513,6 +513,7 @@ pub(crate) fn render(
     let close_scrim = actions.close.clone();
     let close_key = actions.close;
 
+    let scrim_color = tokens.scrim;
     div()
         .id("search-modal-overlay")
         .absolute()
@@ -523,7 +524,6 @@ pub(crate) fn render(
         .justify_center()
         .pt(px(top))
         .px(px(16.))
-        .bg(tokens.scrim)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_scrim {
                 cb(window, cx);
@@ -532,6 +532,7 @@ pub(crate) fn render(
         .child(
             div()
                 .id("search-modal")
+                .relative()
                 .flex()
                 .flex_col()
                 .w_full()
@@ -600,9 +601,13 @@ pub(crate) fn render(
                         .child("↵  Enter"),
                 )
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.top(px(crate::motion::slide_up(p, 8.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 }),
         )
+        .with_animation("palette-scrim-in", crate::motion::pop_in(), move |el, p| {
+            el.bg(scrim_color.opacity(crate::motion::fade(p)))
+        })
 }
 
 fn section_label(key: usize, title: &'static str, tokens: &ThemeTokens) -> impl IntoElement {

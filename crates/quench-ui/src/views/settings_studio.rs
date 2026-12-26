@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use super::settings_controls::AnimatedSwitch;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -1423,9 +1424,10 @@ pub fn render_voice(
         .child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(
             if busy {format!("{} {:.1} / ~82 MB", tr("处理中","Working"),actions.voice_deploy_bytes as f64/1_000_000.)}
             else if present {tr("已部署 · 可直接使用","Installed · ready to select").into()}else if !supported{tr("此系统请手工配置","Manual setup on this platform").into()}else{tr("未部署","Not installed").into()}))
-        .when_some(actions.voice_deploy_error.clone(), |el,e|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error).child(e)))
-        .when(actions.voice_remove_confirm, |el|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error)
-            .child(tr("确认删除 Quench 部署的运行时及模型？手工模型和目录不会被修改。","Remove only Quench-managed runtime and model? Manual files and paths are unchanged."))))
+        .when_some(actions.voice_deploy_error.clone(), |el,e|el.child(div().relative().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error).child(e).with_animation("voice-deploy-err-in", crate::motion::pop_in(), |el, p| el.top(px(crate::motion::slide_up(p, 4.0))).opacity(crate::motion::settle_opacity(p)))))
+        .when(actions.voice_remove_confirm, |el|el.child(div().relative().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.status_error)
+            .child(tr("确认删除 Quench 部署的运行时及模型？手工模型和目录不会被修改。","Remove only Quench-managed runtime and model? Manual files and paths are unchanged."))
+            .with_animation("voice-remove-confirm-in", crate::motion::pop_in(), |el, p| el.top(px(crate::motion::slide_down(p, 4.0))).opacity(crate::motion::settle_opacity(p)))))
         .child(div().flex().flex_wrap().gap(px(8.))
             .when(!present && supported && !busy,|el|el.child(super::controls::form_action(Button::new("voice-deploy"),tokens).label(tr("一键部署","Deploy locally")).primary().disabled(controls_disabled).on_click(move|_,w,cx|call(&deploy.deploy_voice,w,cx))))
             .when(present && !busy,|el|el.child(super::controls::form_action(Button::new("voice-use-managed"),tokens).label(if settings.voice.use_managed_whisper&&use_local{tr("正在使用","Selected")}else{tr("使用本地部署","Use managed model")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&managed.use_managed_voice,w,cx)))
@@ -1499,7 +1501,7 @@ pub fn render_voice(
         )
         .when(!use_local, |el| el.child(div().flex().flex_col().gap(px(6.)).child(super::controls::form_action(Button::new("studio-voice-test"),tokens)
             .label(if actions.voice_test_busy{tr("测试中…","Testing…")}else{tr("测试已保存的设置（发送 1 秒静音）","Test saved settings (send 1 second of silence)")}).disabled(controls_disabled).on_click(move|_,w,cx|call(&test.test_voice,w,cx)))
-            .when_some(actions.voice_test_result.clone(),|el,r|el.child(div().text_size(tokens.ui_text(TEXT_SMALL_PX)).child(match r{Ok(())=>tr("连接成功：转录服务已返回响应","Connection succeeded: transcription endpoint responded").to_owned(),Err(e)=>e})))))
+            .when_some(actions.voice_test_result.clone(),|el,r|el.child(div().relative().text_size(tokens.ui_text(TEXT_SMALL_PX)).child(match r{Ok(())=>tr("连接成功：转录服务已返回响应","Connection succeeded: transcription endpoint responded").to_owned(),Err(e)=>e}).with_animation("voice-test-res-in", crate::motion::pop_in(), |el, p| el.top(px(crate::motion::slide_up(p, 4.0))).opacity(crate::motion::settle_opacity(p)))))))
         .child(
             div().flex().justify_end().child(
                 super::controls::form_action(Button::new("studio-voice-save"), tokens)

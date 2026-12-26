@@ -533,6 +533,8 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         settings_store,
         drafts_path: None,
         composer_drafts: HashMap::new(),
+        queues_path: None,
+        queued_prompts: HashMap::new(),
         editor_command: None,
         events,
         sessions: HashMap::new(),

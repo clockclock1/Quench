@@ -51,6 +51,7 @@ fn status_banner(
     Some(
         div()
             .id(id)
+            .relative()
             .flex()
             .items_start()
             .gap(px(8.))
@@ -73,6 +74,14 @@ fn status_banner(
                     .line_height(tokens.ui_text(18.))
                     .text_color(ink)
                     .child(msg.clone()),
+            )
+            .with_animation(
+                gpui_kit::ElementId::Name(format!("{id}-in").into()),
+                crate::motion::pop_in(),
+                |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 4.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                },
             ),
     )
 }
@@ -649,8 +658,10 @@ pub fn render_projects_manager(
                                 actions,
                                 tokens,
                             ))
+                            .relative()
                             .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
-                                el.opacity(crate::motion::settle_opacity(p))
+                                el.top(px(crate::motion::slide_down(p, 5.0)))
+                                    .opacity(crate::motion::disclosure_opacity(p))
                             })
                     })),
             );
@@ -963,6 +974,7 @@ pub fn render_data_relocation(
         )
         .children(destination.map(|path| {
             div()
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(8.))
@@ -1006,6 +1018,10 @@ pub fn render_data_relocation(
                                 }),
                         ),
                 )
+                .with_animation("reloc-confirm-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_down(p, 5.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                })
         }))
         .children(status_banner("reloc-fb", relocate_feedback, tokens))
 }
@@ -1358,8 +1374,13 @@ pub(super) fn render_update_installer(
         panel = panel.child(
             Label::new(status.to_owned())
                 .id("settings-update-handoff-status")
+                .relative()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .text_color(tokens.text_primary),
+                .text_color(tokens.text_primary)
+                .with_animation("update-handoff-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 4.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                }),
         );
     }
     if downloading || paused {

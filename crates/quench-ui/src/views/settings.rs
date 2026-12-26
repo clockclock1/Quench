@@ -2614,10 +2614,14 @@ pub fn render(
                                 .text_color(tokens.status_error)
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .child(error)
+                                .relative()
                                 .with_animation(
                                     "settings-save-error-in",
                                     crate::motion::pop_in(),
-                                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                    |el, p| {
+                                        el.top(px(crate::motion::slide_up(p, 4.0)))
+                                            .opacity(crate::motion::settle_opacity(p))
+                                    },
                                 )
                         }),
                 )
@@ -2788,9 +2792,11 @@ pub fn render(
                     .on_click(move |_, window, cx| call(&close_button.close, window, cx)),
             ),
         )
+        .relative()
         .focus_trap("settings-studio-focus", &inputs.settings_scope)
         .with_animation("settings-modal-in", crate::motion::surface_in(), |el, p| {
-            el.opacity(crate::motion::settle_opacity(p))
+            el.top(px(crate::motion::slide_up(p, 8.0)))
+                .opacity(crate::motion::settle_opacity(p))
         });
 
     let scrim_color = tokens.scrim;
@@ -3070,9 +3076,11 @@ fn render_mcp_editor_dialog(
                                 }),
                         ),
                 )
+                .relative()
                 .focus_trap("mcp-editor-focus", &inputs.mcp_scope)
                 .with_animation("mcp-editor-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.top(px(crate::motion::slide_up(p, 8.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 }),
         )
         .with_animation("mcp-editor-scrim-in", crate::motion::pop_in(), {
@@ -3132,6 +3140,7 @@ fn render_service_dialog(
         )
         .into_any_element()
     };
+    let scrim_color = tokens.scrim;
     div()
         .id("provider-setup-overlay")
         .absolute()
@@ -3140,7 +3149,6 @@ fn render_service_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .bg(tokens.scrim)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(
@@ -3253,6 +3261,7 @@ fn render_service_dialog(
                 )
                 .children(actions.save_error.clone().map(|message| {
                     div()
+                        .relative()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.status_error)
                         .rounded(px(8.))
@@ -3260,12 +3269,25 @@ fn render_service_dialog(
                         .py(px(5.))
                         .bg(tokens.status_error.opacity(0.08))
                         .child(message)
+                        .with_animation("provider-save-err-in", crate::motion::pop_in(), |el, p| {
+                            el.top(px(crate::motion::slide_up(p, 4.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        })
                 }))
                 .children((!connection_text.is_empty() && !chooser).then(|| {
                     div()
+                        .relative()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(connection_color)
                         .child(connection_text.clone())
+                        .with_animation(
+                            "provider-conn-status-in",
+                            crate::motion::pop_in(),
+                            |el, p| {
+                                el.top(px(crate::motion::slide_up(p, 3.0)))
+                                    .opacity(crate::motion::settle_opacity(p))
+                            },
+                        )
                 }))
                 .child(
                     div()
@@ -3288,10 +3310,17 @@ fn render_service_dialog(
                             tokens,
                         )),
                 )
+                .relative()
                 .focus_trap("provider-setup-focus", &inputs.provider_scope)
                 .with_animation("provider-setup-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.top(px(crate::motion::slide_up(p, 8.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 }),
+        )
+        .with_animation(
+            "provider-setup-scrim-in",
+            crate::motion::pop_in(),
+            move |el, p| el.bg(scrim_color.opacity(crate::motion::fade(p))),
         )
 }
 
@@ -4498,6 +4527,7 @@ fn render_model_advanced(
     };
     div()
         .id(("model-advanced-inline", index))
+        .relative()
         .flex()
         .flex_col()
         .flex_none()
@@ -4632,6 +4662,14 @@ fn render_model_advanced(
                         ))
                         .child(div().flex_1()),
                 ),
+        )
+        .with_animation(
+            ElementId::Name(format!("model-adv-in-{index}").into()),
+            crate::motion::pop_in(),
+            |el, p| {
+                el.top(px(crate::motion::slide_down(p, 5.0)))
+                    .opacity(crate::motion::disclosure_opacity(p))
+            },
         )
 }
 
@@ -5208,9 +5246,18 @@ fn render_provider_model_panes(
                 )
                 .children(error.map(|message| {
                     div()
+                        .relative()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.status_error)
                         .child(message.to_owned())
+                        .with_animation(
+                            "provider-fetch-err-in",
+                            crate::motion::pop_in(),
+                            |el, p| {
+                                el.top(px(crate::motion::slide_up(p, 3.0)))
+                                    .opacity(crate::motion::settle_opacity(p))
+                            },
+                        )
                 }))
                 .children(catalog_help.map(|help| {
                     div()
@@ -5699,6 +5746,7 @@ fn render_mcp_tab(
         .children(import_feedback.map(|msg| {
             div()
                 .id("mcp-import-feedback")
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -5740,6 +5788,10 @@ fn render_mcp_tab(
                                 }),
                         ),
                 )
+                .with_animation("mcp-import-fb-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_down(p, 5.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                })
         }));
     let new_session_actions = actions.clone();
     let scope = div()
@@ -5792,6 +5844,7 @@ fn render_mcp_tab(
             actions
                 .focus
                 .mark(settings_card(tokens), &[TextKey::McpServersLabel], tokens)
+                .relative()
                 .child(div().w_full().min_w(px(0.)).whitespace_normal().line_height(tokens.ui_text(18.))
                     .text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary).child(model_copy(locale,
                     "Paste a server map or Quench array for review. Imported servers start disabled and never replace saved entries.",
@@ -5815,7 +5868,11 @@ fn render_mcp_tab(
                                 call(&raw_save_actions.save, window, cx)
                             }),
                     ),
-                ),
+                )
+                .with_animation("mcp-raw-json-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_down(p, 6.0)))
+                        .opacity(crate::motion::disclosure_opacity(p))
+                }),
         );
     }
 
@@ -6387,11 +6444,16 @@ fn render_projects_tab(
         .children(memory_feedback.map(|(ok, msg)| {
             Label::new(SharedString::from(msg.clone()))
                 .id("project-memory-fb")
+                .relative()
                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(if *ok {
                     tokens.status_ok
                 } else {
                     tokens.status_error
+                })
+                .with_animation("project-memory-fb-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 })
         }));
     mem_card = mem_card.child(
@@ -6891,11 +6953,16 @@ fn workspace_mode_editor(
         .children(feedback.map(|(ok, msg)| {
             Label::new(SharedString::from(msg.clone()))
                 .id("mode-save-feedback")
+                .relative()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(if *ok {
                     tokens.status_ok
                 } else {
                     tokens.status_error
+                })
+                .with_animation("mode-save-fb-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 })
         }))
 }
@@ -7446,9 +7513,11 @@ pub(crate) fn render_scheduled_page(
                         render_scheduled_tasks(locale, tasks, runs, None, &actions, tokens)
                     }),
                 )
+                .relative()
                 .pt(px(12.))
                 .with_animation("scheduled-page-in", crate::motion::surface_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.top(px(crate::motion::slide_up(p, 6.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 }),
         )
         .children(create_open.then(|| {
@@ -7502,14 +7571,27 @@ pub(crate) fn render_scheduled_page(
                         )
                         .children(error.map(|message| {
                             div()
+                                .relative()
                                 .text_color(tokens.status_error)
                                 .child(message.to_owned())
+                                .with_animation(
+                                    "scheduled-create-err-in",
+                                    crate::motion::pop_in(),
+                                    |el, p| {
+                                        el.top(px(crate::motion::slide_up(p, 3.0)))
+                                            .opacity(crate::motion::settle_opacity(p))
+                                    },
+                                )
                         }))
                         .child(scheduled_task_form(locale, inputs, &actions, tokens))
+                        .relative()
                         .with_animation(
                             "scheduled-create-sheet-in",
                             crate::motion::surface_in(),
-                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                            |el, p| {
+                                el.top(px(crate::motion::slide_up(p, 8.0)))
+                                    .opacity(crate::motion::settle_opacity(p))
+                            },
                         ),
                 )
                 .with_animation(
@@ -7614,8 +7696,13 @@ fn render_lan_webui(
         webui_card = webui_card.child(
             Label::new(SharedString::from(err.to_string()))
                 .id("webui-feedback-error")
+                .relative()
                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(tokens.status_error),
+                .text_color(tokens.status_error)
+                .with_animation("webui-err-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                }),
         );
     }
 
@@ -9857,9 +9944,14 @@ fn render_info(
     if view.error.is_some() && !view.checking {
         card = card.child(
             div()
+                .relative()
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                 .text_color(tokens.status_error)
-                .child(t(locale, TextKey::UpdateCheckFailed)),
+                .child(t(locale, TextKey::UpdateCheckFailed))
+                .with_animation("update-check-err-in", crate::motion::pop_in(), |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                }),
         );
     }
     if let Some(release) = view.release {

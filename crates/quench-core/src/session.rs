@@ -1309,6 +1309,58 @@ pub trait SessionStore: Send + Sync {
         Ok((meta, records[start].clone()))
     }
 
+    /// Fork at a zero-based user-input boundary counting both [`SessionRecord::UserMessage`]
+    /// and mid-turn [`SessionRecord::Supplement`] equally.
+    ///
+    /// With `include_entry`, copies through the end of the response segment before the next
+    /// user message or supplement; otherwise stops strictly before this entry (refusing if
+    /// doing so would separate an unanswered tool call from its result) and returns the entry
+    /// itself so the caller can load it into the composer for editing.
+    fn fork_at_user_entry(
+        &self,
+        id: &SessionId,
+        entry_index: usize,
+        include_entry: bool,
+        title: &str,
+    ) -> Result<(SessionMeta, SessionRecord), CoreError> {
+        let records = self.load_records(id)?;
+        let mut starts = records.iter().enumerate().filter_map(|(i, r)| {
+            matches!(
+                r,
+                SessionRecord::UserMessage { .. } | SessionRecord::Supplement { .. }
+            )
+            .then_some(i)
+        });
+        let start = starts
+            .nth(entry_index)
+            .ok_or_else(|| CoreError::Session("user entry not found".into()))?;
+        let end = if include_entry {
+            starts.next().unwrap_or(records.len())
+        } else {
+            start
+        };
+        // Never fork across an open tool-call batch.
+        let mut pending_calls = std::collections::HashSet::<&str>::new();
+        for record in &records[..end] {
+            match record {
+                SessionRecord::ToolCallRequested { call_id, .. } => {
+                    pending_calls.insert(call_id.as_str());
+                }
+                SessionRecord::ToolCallFinished { call_id, .. } => {
+                    pending_calls.remove(call_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        if !pending_calls.is_empty() {
+            return Err(CoreError::Session(
+                "cannot fork across an incomplete tool call batch".into(),
+            ));
+        }
+        let meta = copy_session_records(self, id, title, &records[..end], !include_entry)?;
+        Ok((meta, records[start].clone()))
+    }
+
     /// Reads a foreign transcript into normalised Quench records.
     ///
     /// This is the safe entry point for [`crate::import::parse_transcript`] output:

@@ -241,6 +241,75 @@ pub struct NewSessionDefaults {
     pub execution_modes: Option<(quench_core::AgentMode, quench_core::PermissionMode)>,
 }
 
+/// One queued or held follow-up prompt persisted per session across restarts.
+///
+/// Transient in-flight `SupplementPending` states are never stored as runnable:
+/// if an app exits mid-steer, it is saved with `held = true` so restarting never
+/// replays it silently as a new turn.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedQueuedPrompt {
+    pub id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub images: Vec<String>,
+    #[serde(default)]
+    pub held: bool,
+}
+
+fn load_queued_prompts(path: &Path) -> HashMap<SessionId, Vec<PersistedQueuedPrompt>> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, Vec<PersistedQueuedPrompt>>>(&bytes)
+    else {
+        return HashMap::new();
+    };
+    raw.into_iter()
+        .filter(|(id, items)| !id.is_empty() && !items.is_empty())
+        .filter_map(|(id, items)| {
+            let sid = SessionId::new(id).ok()?;
+            let clean: Vec<PersistedQueuedPrompt> = items
+                .into_iter()
+                .filter(|item| {
+                    !item.text.trim().is_empty()
+                        || !item.attachments.is_empty()
+                        || !item.images.is_empty()
+                })
+                .collect();
+            (!clean.is_empty()).then_some((sid, clean))
+        })
+        .collect()
+}
+
+fn save_queued_prompts(path: &Path, queues: &HashMap<SessionId, Vec<PersistedQueuedPrompt>>) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        tracing::warn!(%error, "could not create queued prompts directory");
+        return;
+    }
+    let map: std::collections::BTreeMap<&str, &[PersistedQueuedPrompt]> = queues
+        .iter()
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(id, items)| (id.as_str(), items.as_slice()))
+        .collect();
+    let Ok(json) = serde_json::to_vec(&map) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(error) = std::fs::write(&tmp, json) {
+        tracing::warn!(%error, "could not write queued prompts temp file");
+        return;
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        tracing::warn!(%error, "could not persist queued prompts file");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn load_composer_drafts(path: &Path) -> HashMap<SessionId, String> {
     let Ok(bytes) = std::fs::read(path) else {
         return HashMap::new();
@@ -310,6 +379,12 @@ pub enum BridgeCommand {
         turn: usize,
         action: TurnAction,
     },
+    /// Fork at a zero-based user-input index counting both `UserMessage` and `Supplement`.
+    ForkUserEntry {
+        session_id: SessionId,
+        entry: usize,
+        action: TurnAction,
+    },
     /// Rewind an existing session in-place to right before `turn` (0-based user message index),
     /// optionally rolling back file changes from that turn and all later turns.
     RewindTurn {
@@ -372,6 +447,13 @@ pub enum BridgeCommand {
         session_id: SessionId,
         /// Latest draft text; empty string deletes the persisted entry.
         text: String,
+    },
+    /// Persist one session's queued/held follow-up prompts across restarts.
+    SaveQueuedPrompts {
+        /// Target session identifier.
+        session_id: SessionId,
+        /// Waiting/held prompts; empty list deletes the persisted entry.
+        items: Vec<PersistedQueuedPrompt>,
     },
     /// Open (and lazily resume) an existing session.
     OpenSession {
@@ -1797,6 +1879,11 @@ pub enum BridgeEvent {
         /// Mapping from session ID to saved non-empty composer text.
         drafts: HashMap<SessionId, String>,
     },
+    /// Persisted per-session queued/held follow-up prompts restored at startup.
+    QueuedPromptsLoaded {
+        /// Mapping from session ID to saved queued/held prompts.
+        queues: HashMap<SessionId, Vec<PersistedQueuedPrompt>>,
+    },
     /// A web page requested opening `url` in a new tab (`target="_blank"` / `window.open`).
     BrowserNewTabRequested {
         /// Validated URL to open in a fresh tab.
@@ -2236,6 +2323,13 @@ fn run_background_thread(
             .as_deref()
             .map(load_composer_drafts)
             .unwrap_or_default();
+        let queues_path = drafts_path
+            .as_ref()
+            .map(|p| p.with_file_name("queued-prompts.json"));
+        let queued_prompts = queues_path
+            .as_deref()
+            .map(load_queued_prompts)
+            .unwrap_or_default();
         let mut worker = Worker {
             detached_workers,
             base: base_config,
@@ -2249,6 +2343,8 @@ fn run_background_thread(
             settings_store,
             drafts_path,
             composer_drafts,
+            queues_path,
+            queued_prompts,
             editor_command: None,
             events: event_tx.clone(),
             sessions: HashMap::new(),
@@ -2482,6 +2578,8 @@ struct Worker {
     settings_store: Arc<dyn SettingsStore>,
     drafts_path: Option<PathBuf>,
     composer_drafts: HashMap<SessionId, String>,
+    queues_path: Option<PathBuf>,
+    queued_prompts: HashMap<SessionId, Vec<PersistedQueuedPrompt>>,
     editor_command: Option<String>,
     events: UnboundedSender<BridgeEvent>,
     sessions: HashMap<SessionId, RunningSession>,
@@ -3821,6 +3919,56 @@ impl Worker {
                     Err(err) => self.report(Some(session_id), err.to_string()),
                 }
             }
+            BridgeCommand::ForkUserEntry {
+                session_id,
+                entry,
+                action,
+            } => {
+                let id = session_id.clone();
+                let result = store_call(self.store.clone(), move |store| {
+                    if store
+                        .load_meta(&id)?
+                        .is_some_and(|meta| meta.parent_session_id.is_some())
+                    {
+                        return Err(CoreError::Session(
+                            "Worker transcript is read-only; return to its parent conversation."
+                                .into(),
+                        ));
+                    }
+                    let title = store
+                        .load_meta(&id)?
+                        .map(|meta| format!("{} · ↗ {}", meta.title, entry + 1))
+                        .unwrap_or_default();
+                    store.fork_at_user_entry(&id, entry, action == TurnAction::Branch, &title)
+                })
+                .await;
+                match result {
+                    Ok((
+                        meta,
+                        SessionRecord::UserMessage {
+                            content, images, ..
+                        }
+                        | SessionRecord::Supplement {
+                            content, images, ..
+                        },
+                    )) => {
+                        let fork = meta.id.clone();
+                        self.emit(BridgeEvent::SessionUpdated { meta });
+                        self.open_session(fork.clone()).await;
+                        if self.sessions.contains_key(&fork) {
+                            self.emit(BridgeEvent::TurnForked {
+                                source: session_id,
+                                session_id: fork,
+                                action,
+                                prompt: content,
+                                images,
+                            });
+                        }
+                    }
+                    Ok(_) => self.report(Some(session_id), "missing user prompt"),
+                    Err(err) => self.report(Some(session_id), err.to_string()),
+                }
+            }
             BridgeCommand::RewindTurn {
                 session_id,
                 mut retry_ticket,
@@ -4131,6 +4279,19 @@ impl Worker {
                 };
                 if changed {
                     self.persist_composer_drafts();
+                }
+            }
+            BridgeCommand::SaveQueuedPrompts { session_id, items } => {
+                let changed = if items.is_empty() {
+                    self.queued_prompts.remove(&session_id).is_some()
+                } else {
+                    self.queued_prompts.get(&session_id) != Some(&items) && {
+                        self.queued_prompts.insert(session_id, items);
+                        true
+                    }
+                };
+                if changed {
+                    self.persist_queued_prompts();
                 }
             }
             BridgeCommand::OpenSession { session_id } => self.open_session(session_id).await,
@@ -6372,6 +6533,11 @@ impl Worker {
                 drafts: self.composer_drafts.clone(),
             });
         }
+        if !self.queued_prompts.is_empty() {
+            self.emit(BridgeEvent::QueuedPromptsLoaded {
+                queues: self.queued_prompts.clone(),
+            });
+        }
     }
 
     fn persist_composer_drafts(&self) {
@@ -6380,6 +6546,14 @@ impl Worker {
         };
         let snapshot = self.composer_drafts.clone();
         tokio::task::spawn_blocking(move || save_composer_drafts(&path, &snapshot));
+    }
+
+    fn persist_queued_prompts(&self) {
+        let Some(path) = self.queues_path.clone() else {
+            return;
+        };
+        let snapshot = self.queued_prompts.clone();
+        tokio::task::spawn_blocking(move || save_queued_prompts(&path, &snapshot));
     }
 
     async fn probe_git(&mut self, workspace: PathBuf) {
@@ -6794,6 +6968,22 @@ impl Worker {
             reject(self, "This session has no active runtime.".into());
             return false;
         }
+        if let UserCommand::WithdrawSupplement {
+            turn_id,
+            request_id,
+        } = &command
+            && !self.sessions.contains_key(&session_id)
+        {
+            self.emit(BridgeEvent::Agent {
+                session_id,
+                event: AgentEvent::SupplementRejected {
+                    turn_id: *turn_id,
+                    request_id: *request_id,
+                    reason: "withdrawn".into(),
+                },
+            });
+            return false;
+        }
         // Never send a private transcript to a fallback provider without an explicit choice.
         let network_request = matches!(
             &command,
@@ -7078,6 +7268,9 @@ impl Worker {
             Ok(()) => {
                 if self.composer_drafts.remove(&session_id).is_some() {
                     self.persist_composer_drafts();
+                }
+                if self.queued_prompts.remove(&session_id).is_some() {
+                    self.persist_queued_prompts();
                 }
                 self.parked_browsers.retain(|p| {
                     if p.owner == session_id {
@@ -8467,6 +8660,9 @@ impl Worker {
     async fn shutdown_all(&mut self) {
         if let Some(path) = self.drafts_path.as_deref() {
             save_composer_drafts(path, &self.composer_drafts);
+        }
+        if let Some(path) = self.queues_path.as_deref() {
+            save_queued_prompts(path, &self.queued_prompts);
         }
         if let Some(server) = self.webui.take() {
             server.stop();
@@ -11896,6 +12092,23 @@ mod tests {
         let saved = load_composer_drafts(&drafts_path);
         assert_eq!(saved.get(&sid_a).map(String::as_str), Some("unsent for A"));
         assert!(!saved.contains_key(&sid_b));
+
+        // Verify sibling queued-prompts persistence file round-trips atomically.
+        let queues_path = dir.path().join("queued-prompts.json");
+        let mut map = HashMap::new();
+        map.insert(
+            sid_a.clone(),
+            vec![PersistedQueuedPrompt {
+                id: 7,
+                text: "follow up".into(),
+                attachments: vec!["src/lib.rs".into()],
+                images: vec![],
+                held: true,
+            }],
+        );
+        save_queued_prompts(&queues_path, &map);
+        let reloaded = load_queued_prompts(&queues_path);
+        assert_eq!(reloaded, map);
 
         // Restart bridge and verify persisted drafts are emitted on load.
         let (bridge2, mut events2) = TokioAgentBridge::start_with_scheduler(

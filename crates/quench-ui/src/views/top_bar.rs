@@ -418,8 +418,10 @@ pub fn render(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(color),
                 )
+                .relative()
                 .with_animation("topbar-status-in", crate::motion::pop_in(), |el, p| {
-                    el.opacity(crate::motion::settle_opacity(p))
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
                 })
         }))
         .children(worktree_branch.filter(|_| !drawer_maximized).map(|branch| {

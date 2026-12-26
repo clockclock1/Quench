@@ -22,8 +22,9 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    div, px,
 };
 use quench_core::compaction::ContextCompactionPolicy;
 use quench_core::{AgentMode, AppSettings, PermissionMode, ThinkingLevel};
@@ -401,6 +402,40 @@ type AgentModeHandler = Rc<dyn Fn(AgentMode, &mut Window, &mut App)>;
 type PermissionModeHandler = Rc<dyn Fn(PermissionMode, &mut Window, &mut App)>;
 type ThinkingLevelHandler = Rc<dyn Fn(ThinkingLevel, &mut Window, &mut App)>;
 type QueueHandler = Rc<dyn Fn(u64, &mut Window, &mut App)>;
+type QueueReorderHandler = Rc<dyn Fn(u64, u64, &mut Window, &mut App)>;
+type WithdrawSteerHandler =
+    Rc<dyn Fn(quench_core::TurnId, u64, crate::state::WithdrawIntent, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy)]
+struct DraggedQueuedPrompt {
+    id: u64,
+}
+
+struct QueuedDragPreview {
+    label: SharedString,
+    fg: Hsla,
+    bg: Hsla,
+    border: Hsla,
+}
+
+impl gpui_kit::Render for QueuedDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .max_w(px(280.0))
+            .rounded(px(ITEM_RADIUS))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .text_size(px(TEXT_SMALL_PX))
+            .text_color(self.fg)
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(self.label.clone())
+    }
+}
 
 /// Actions emitted by the floating composer capsule.
 #[derive(Clone, Default)]
@@ -461,8 +496,12 @@ pub struct ComposerActions {
     pub clear_queued: Option<Handler>,
     /// Steers the running turn with the current composer draft.
     pub steer_draft: Option<Handler>,
+    /// Requests atomic withdrawal of an unconsumed mid-turn supplement.
+    pub withdraw_steer: Option<WithdrawSteerHandler>,
     /// Moves a queued prompt one position further back.
     pub demote_queued: Option<QueueHandler>,
+    /// Reorders a queued prompt onto another queued prompt's slot via drag-and-drop.
+    pub reorder_queued: Option<QueueReorderHandler>,
     /// Delivers a queued prompt to the current turn's next model step without cancelling it.
     pub send_queued_now: Option<QueueHandler>,
 }
@@ -1104,24 +1143,184 @@ fn render_capsule(
 
     // ── Queued / pending strip above popovers/capsule (Claude Code / Codex style) ──
     let total_pending = pending_supplements.len() + queued_prompts.len();
-    let removable_count = queued_prompts
+    let steering_in_queue = queued_prompts
         .iter()
         .filter(|p| {
-            !matches!(
+            matches!(
                 p.delivery,
                 crate::state::QueuedDelivery::SupplementPending { .. }
             )
         })
         .count();
+    let held_count = queued_prompts
+        .iter()
+        .filter(|p| p.delivery == crate::state::QueuedDelivery::Held)
+        .count();
+    let queued_only_count = queued_prompts
+        .iter()
+        .filter(|p| p.delivery == crate::state::QueuedDelivery::Queued)
+        .count();
+    let steering_total = pending_supplements.len() + steering_in_queue;
+    let removable_count = queued_prompts.len().saturating_sub(steering_in_queue);
+    let tray_hint = if busy && queued_only_count > 0 {
+        Some(match locale {
+            Locale::ZhCn => "完成后自动发送",
+            Locale::ZhTw => "完成後自動傳送",
+            _ => "Auto-sends when done",
+        })
+    } else if !busy && held_count > 0 {
+        Some(match locale {
+            Locale::ZhCn => "已暂停自动发送",
+            Locale::ZhTw => "已暫停自動傳送",
+            _ => "Paused — retry or edit",
+        })
+    } else if !busy && queued_only_count > 0 {
+        Some(match locale {
+            Locale::ZhCn => "待发送",
+            Locale::ZhTw => "待傳送",
+            _ => "Ready to send",
+        })
+    } else {
+        None
+    };
+    let item_tooltip = |item: &QueuedPrompt| -> SharedString {
+        let mut lines = Vec::new();
+        let body = item.text.trim();
+        if !body.is_empty() {
+            let preview = if body.chars().count() > 360 {
+                let head: String = body.chars().take(360).collect();
+                format!("{head}…")
+            } else {
+                body.to_owned()
+            };
+            lines.push(preview);
+        } else {
+            lines.push(t(locale, TextKey::EmptyDraftAttachmentLabel).to_string());
+        }
+        if !item.attachments.is_empty() {
+            let names: Vec<String> = item
+                .attachments
+                .iter()
+                .take(4)
+                .map(|p| {
+                    std::path::Path::new(p.trim_end_matches(['/', '\\']))
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| p.clone())
+                })
+                .collect();
+            let extra = item.attachments.len().saturating_sub(names.len());
+            let mut label = names.join(", ");
+            if extra > 0 {
+                label.push_str(&format!(" +{extra}"));
+            }
+            lines.push(match locale {
+                Locale::ZhCn => format!("附件: {label}"),
+                Locale::ZhTw => format!("附件: {label}"),
+                _ => format!("Files: {label}"),
+            });
+        }
+        if !item.images.is_empty() {
+            lines.push(match locale {
+                Locale::ZhCn => format!("图片: {} 张", item.images.len()),
+                Locale::ZhTw => format!("圖片: {} 張", item.images.len()),
+                _ => format!("Images: {}", item.images.len()),
+            });
+        }
+        SharedString::from(lines.join("\n"))
+    };
+    let att_tooltip = |item: &QueuedPrompt| -> SharedString {
+        let mut parts = Vec::new();
+        if !item.attachments.is_empty() {
+            parts.push(match locale {
+                Locale::ZhCn => format!("{} 个文件", item.attachments.len()),
+                Locale::ZhTw => format!("{} 個檔案", item.attachments.len()),
+                _ => format!("{} files", item.attachments.len()),
+            });
+        }
+        if !item.images.is_empty() {
+            parts.push(match locale {
+                Locale::ZhCn => format!("{} 张图片", item.images.len()),
+                Locale::ZhTw => format!("{} 張圖片", item.images.len()),
+                _ => format!("{} images", item.images.len()),
+            });
+        }
+        SharedString::from(parts.join(" · "))
+    };
+    let steering_dot = |prefix: &'static str, item_id: u64, color: Hsla, reduce: bool| {
+        let dot = div().size(px(5.0)).rounded_full().bg(color);
+        if reduce {
+            dot.into_any_element()
+        } else {
+            dot.with_animation(
+                crate::motion::scoped_id(prefix, item_id),
+                crate::motion::pulse(),
+                |el, p| el.opacity(p),
+            )
+            .into_any_element()
+        }
+    };
+    let drag_grip = |color: Hsla| {
+        let dot = || div().size(px(2.0)).rounded_full().bg(color);
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .pr(px(1.0))
+            .child(div().flex().gap(px(2.0)).child(dot()).child(dot()))
+            .child(div().flex().gap(px(2.0)).child(dot()).child(dot()))
+            .child(div().flex().gap(px(2.0)).child(dot()).child(dot()))
+    };
+    let reduce_motion = cx.reduce_motion();
     let queued_strip = (total_pending > 0).then(|| {
         let clear_ref = actions.clone();
-        let header_label = match locale {
-            Locale::ZhCn => format!("待发送队列 ({total_pending})"),
-            Locale::ZhTw => format!("待傳送佇列 ({total_pending})"),
-            _ => format!(
-                "{} ({total_pending})",
-                t(locale, TextKey::QueuedPromptsLabel)
-            ),
+        let header_label = {
+            let mut parts = Vec::new();
+            match locale {
+                Locale::ZhCn => {
+                    if steering_total > 0 {
+                        parts.push(format!("注入中 {steering_total}"));
+                    }
+                    if queued_only_count > 0 {
+                        parts.push(format!("排队 {queued_only_count}"));
+                    }
+                    if held_count > 0 {
+                        parts.push(format!("未发送 {held_count}"));
+                    }
+                }
+                Locale::ZhTw => {
+                    if steering_total > 0 {
+                        parts.push(format!("注入中 {steering_total}"));
+                    }
+                    if queued_only_count > 0 {
+                        parts.push(format!("排隊 {queued_only_count}"));
+                    }
+                    if held_count > 0 {
+                        parts.push(format!("未傳送 {held_count}"));
+                    }
+                }
+                _ => {
+                    if steering_total > 0 {
+                        parts.push(format!("Steering {steering_total}"));
+                    }
+                    if queued_only_count > 0 {
+                        parts.push(format!("Queued {queued_only_count}"));
+                    }
+                    if held_count > 0 {
+                        parts.push(format!("Not sent {held_count}"));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                format!(
+                    "{} ({total_pending})",
+                    t(locale, TextKey::QueuedPromptsLabel)
+                )
+            } else {
+                parts.join(" · ")
+            }
         };
         let strip = div()
             .id("composer-queued-strip")
@@ -1129,7 +1328,7 @@ fn render_capsule(
             .flex_col()
             .gap(px(5.0))
             .w_full()
-            .p(px(8.0))
+            .p(px(7.0))
             .rounded(px(CARD_RADIUS))
             .bg(tokens.surface_deep)
             .border_1()
@@ -1142,6 +1341,9 @@ fn render_capsule(
                     .justify_between()
                     .gap(px(8.0))
                     .px(px(4.0))
+                    .pb(px(5.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
                     .child(
                         div()
                             .flex()
@@ -1156,43 +1358,73 @@ fn render_capsule(
                                     .text_color(tokens.text_secondary),
                             ),
                     )
-                    .children((removable_count >= 2).then(|| {
-                        let clear_label = match locale {
-                            Locale::ZhCn => "清空队列",
-                            Locale::ZhTw => "清空佇列",
-                            _ => "Clear",
-                        };
-                        super::controls::action_button(keyboard_controls, "queued-clear-all")
-                            .xsmall()
-                            .ghost()
-                            .h(px(18.0))
-                            .px(px(6.0))
-                            .tab_stop(true)
-                            .accessibility_label(clear_label)
-                            .on_click(move |_, window, cx| {
-                                call(&clear_ref.clear_queued, window, cx)
-                            })
-                            .child(
-                                Label::new(clear_label)
-                                    .id("queued-clear-all-label")
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(tray_hint.map(|hint| {
+                                Label::new(hint)
+                                    .id("queued-header-hint")
                                     .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_muted),
-                            )
-                    })),
+                                    .text_color(tokens.text_muted)
+                            }))
+                            .children((removable_count >= 2).then(|| {
+                                let clear_label = match locale {
+                                    Locale::ZhCn => "清空队列",
+                                    Locale::ZhTw => "清空佇列",
+                                    _ => "Clear",
+                                };
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    "queued-clear-all",
+                                )
+                                .xsmall()
+                                .ghost()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .tab_stop(true)
+                                .accessibility_label(clear_label)
+                                .on_click(move |_, window, cx| {
+                                    call(&clear_ref.clear_queued, window, cx)
+                                })
+                                .child(
+                                    Label::new(clear_label)
+                                        .id("queued-clear-all-label")
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted),
+                                )
+                            })),
+                    ),
             );
 
+        let queue_scroll = window
+            .use_keyed_state("composer-queued-scroll", cx, |_, _| {
+                gpui_kit::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
         let mut rows = div()
             .id("composer-queued-rows")
+            .track_scroll(&queue_scroll)
             .flex()
             .flex_col()
             .gap(px(4.0))
             .max_h(px(queue_rows_max_height(viewport_height)))
             .overflow_y_scroll();
 
-        // Direct in-flight `Ctrl+Enter` supplements appear first so users get immediate
-        // persistent confirmation that their steer is waiting for the next safe model step.
+        // Direct in-flight `Ctrl+Enter` supplements appear first with full retract/edit/demote
+        // controls (Claude Code / Codex Desktop parity) so users are never locked out while waiting.
         for item in pending_supplements {
             let item_id = item.id;
+            let (steer_turn, steer_req) = match item.delivery {
+                crate::state::QueuedDelivery::SupplementPending {
+                    turn_id,
+                    request_id,
+                } => (turn_id, request_id),
+                _ => continue,
+            };
             let summary = if item.text.trim().is_empty() {
                 t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
             } else {
@@ -1204,9 +1436,30 @@ fn render_capsule(
                 Locale::ZhTw => "注入中",
                 _ => "Steering",
             };
+            let move_q_tip = match locale {
+                Locale::ZhCn => "撤回并转为排队",
+                Locale::ZhTw => "撤回並轉為排隊",
+                _ => "Move back to queue",
+            };
+            let edit_tip = match locale {
+                Locale::ZhCn => "撤回并编辑",
+                Locale::ZhTw => "撤回並編輯",
+                _ => "Withdraw & edit",
+            };
+            let cancel_tip = match locale {
+                Locale::ZhCn => "撤回取消",
+                Locale::ZhTw => "撤回取消",
+                _ => "Cancel steer",
+            };
+            let demote_ref = actions.clone();
+            let edit_ref = actions.clone();
+            let cancel_ref = actions.clone();
+            let row_tip = item_tooltip(item);
+            let att_tip = att_tooltip(item);
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("pending-steer-{item_id}")))
+                    .relative()
                     .flex_none()
                     .flex()
                     .flex_row()
@@ -1218,6 +1471,17 @@ fn render_capsule(
                     .bg(tokens.surface)
                     .border_1()
                     .border_color(tokens.accent.opacity(0.32))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(row_tip.clone()).build(w, cx)
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(2.5))
+                            .h(px(16.0))
+                            .rounded_full()
+                            .bg(tokens.accent),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -1228,7 +1492,12 @@ fn render_capsule(
                             .py(px(1.5))
                             .rounded(px(PILL_RADIUS))
                             .bg(tokens.accent.opacity(0.14))
-                            .child(div().size(px(5.0)).rounded_full().bg(tokens.accent))
+                            .child(steering_dot(
+                                "steer-dot-pulse",
+                                item_id,
+                                tokens.accent,
+                                reduce_motion,
+                            ))
                             .child(
                                 Label::new(badge_label)
                                     .id(SharedString::from(format!("steer-badge-{item_id}")))
@@ -1249,28 +1518,148 @@ fn render_capsule(
                     )
                     .children((att_count > 0).then(|| {
                         div()
+                            .id(SharedString::from(format!("steer-att-pill-{item_id}")))
                             .flex_none()
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(PILL_RADIUS))
                             .bg(tokens.surface_deep)
+                            .tooltip(move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(att_tip.clone())
+                                    .build(w, cx)
+                            })
                             .child(
                                 Label::new(SharedString::from(format!("+{att_count}")))
                                     .id(SharedString::from(format!("steer-att-{item_id}")))
                                     .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                     .text_color(tokens.text_secondary),
                             )
-                    })),
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("steer-to-queue-{item_id}")),
+                                )
+                                .icon(Icons::arrow_down(11.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(move_q_tip)
+                                .tooltip(move_q_tip)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &demote_ref.withdraw_steer {
+                                        cb(
+                                            steer_turn,
+                                            steer_req,
+                                            crate::state::WithdrawIntent::MoveToQueue,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .child(
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("steer-edit-{item_id}")),
+                                )
+                                .icon(Icons::pencil(11.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(edit_tip)
+                                .tooltip(edit_tip)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &edit_ref.withdraw_steer {
+                                        cb(
+                                            steer_turn,
+                                            steer_req,
+                                            crate::state::WithdrawIntent::Edit,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .child(
+                                super::controls::action_button(
+                                    keyboard_controls,
+                                    SharedString::from(format!("steer-cancel-{item_id}")),
+                                )
+                                .icon(Icons::close(11.0, tokens.text_muted))
+                                .xsmall()
+                                .ghost()
+                                .tab_stop(true)
+                                .accessibility_label(cancel_tip)
+                                .tooltip(cancel_tip)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &cancel_ref.withdraw_steer {
+                                        cb(
+                                            steer_turn,
+                                            steer_req,
+                                            crate::state::WithdrawIntent::Discard,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            ),
+                    )
+                    .with_animation(
+                        crate::motion::scoped_id("steer-row-in", item_id),
+                        crate::motion::pop_in(),
+                        |el, p| {
+                            el.top(px(crate::motion::slide_up(p, 5.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        },
+                    ),
             );
         }
 
-        for (idx, item) in queued_prompts.iter().enumerate() {
-            let item_id = item.id;
-            let pending = matches!(
+        // Group rows cleanly in priority order: Steering -> Queued (#1..#N) -> Not sent (Held).
+        let mut ordered_indices: Vec<usize> = Vec::with_capacity(queued_prompts.len());
+        for (i, item) in queued_prompts.iter().enumerate() {
+            if matches!(
                 item.delivery,
                 crate::state::QueuedDelivery::SupplementPending { .. }
-            );
+            ) {
+                ordered_indices.push(i);
+            }
+        }
+        for (i, item) in queued_prompts.iter().enumerate() {
+            if item.delivery == crate::state::QueuedDelivery::Queued {
+                ordered_indices.push(i);
+            }
+        }
+        for (i, item) in queued_prompts.iter().enumerate() {
+            if item.delivery == crate::state::QueuedDelivery::Held {
+                ordered_indices.push(i);
+            }
+        }
+        let mut fifo_rank = 0usize;
+        for idx in ordered_indices {
+            let item = &queued_prompts[idx];
+            let item_id = item.id;
+            let pending_pair = match item.delivery {
+                crate::state::QueuedDelivery::SupplementPending {
+                    turn_id,
+                    request_id,
+                } => Some((turn_id, request_id)),
+                _ => None,
+            };
+            let pending = pending_pair.is_some();
             let held = item.delivery == crate::state::QueuedDelivery::Held;
+            let is_queued = item.delivery == crate::state::QueuedDelivery::Queued;
+            if is_queued {
+                fifo_rank += 1;
+            }
             let summary = if item.text.trim().is_empty() {
                 t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
             } else {
@@ -1292,209 +1681,387 @@ fn render_capsule(
                 )
             } else {
                 (
-                    format!("#{}", idx + 1),
+                    format!("#{fifo_rank}"),
                     tokens.text_secondary,
                     tokens.surface_deep,
                 )
             };
             let promote_ref = actions.clone();
             let demote_ref = actions.clone();
+            let reorder_ref = actions.clone();
             let send_ref = actions.clone();
             let edit_ref = actions.clone();
             let remove_ref = actions.clone();
+            let drag_preview_text = SharedString::from(summary.clone());
+            let drag_fg = tokens.text_primary;
+            let drag_bg = tokens.surface;
+            let drag_border = tokens.accent.opacity(0.6);
+            let drop_border = tokens.accent;
+            let drop_bg = tokens.accent.opacity(0.06);
+            let row_tip = item_tooltip(item);
+            let att_tip = att_tooltip(item);
+            let reorderable = is_queued && queued_only_count >= 2;
+            let row = div()
+                .id(SharedString::from(format!("queued-row-{item_id}")))
+                .relative()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .h(px(30.0))
+                .px(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(if pending {
+                    tokens.accent.opacity(0.32)
+                } else if held {
+                    tokens.status_approval.opacity(0.36)
+                } else {
+                    tokens.border.opacity(0.55)
+                })
+                .tooltip(move |w, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(row_tip.clone()).build(w, cx)
+                })
+                .when(reorderable, |el| {
+                    el.cursor_grab()
+                        .on_drag(DraggedQueuedPrompt { id: item_id }, move |_, _, _, cx| {
+                            cx.new(|_| QueuedDragPreview {
+                                label: drag_preview_text.clone(),
+                                fg: drag_fg,
+                                bg: drag_bg,
+                                border: drag_border,
+                            })
+                        })
+                        .drag_over::<DraggedQueuedPrompt>(move |style, _, _, _| {
+                            style.border_t_2().border_color(drop_border).bg(drop_bg)
+                        })
+                        .on_drop(move |drag: &DraggedQueuedPrompt, window, cx| {
+                            if drag.id != item_id
+                                && let Some(cb) = &reorder_ref.reorder_queued
+                            {
+                                cb(drag.id, item_id, window, cx);
+                            }
+                        })
+                });
             rows = rows.child(
-                div()
-                    .id(SharedString::from(format!("queued-row-{item_id}")))
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface)
-                    .border_1()
-                    .border_color(if pending {
-                        tokens.accent.opacity(0.32)
-                    } else if held {
-                        tokens.status_approval.opacity(0.36)
-                    } else {
-                        tokens.border.opacity(0.55)
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .px(px(5.0))
-                            .py(px(1.5))
-                            .rounded(px(PILL_RADIUS))
-                            .bg(badge_bg)
-                            .children(
-                                pending
-                                    .then(|| div().size(px(5.0)).rounded_full().bg(tokens.accent)),
+                row.children(pending.then(|| {
+                    div()
+                        .flex_none()
+                        .w(px(2.5))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(tokens.accent)
+                }))
+                .children(held.then(|| {
+                    div()
+                        .flex_none()
+                        .w(px(2.5))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(tokens.status_approval)
+                }))
+                .children(reorderable.then(|| drag_grip(tokens.text_muted.opacity(0.65))))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(PILL_RADIUS))
+                        .bg(badge_bg)
+                        .children(pending.then(|| {
+                            steering_dot(
+                                "queued-steer-dot-pulse",
+                                item_id,
+                                tokens.accent,
+                                reduce_motion,
                             )
-                            .child(
-                                Label::new(SharedString::from(badge_text))
-                                    .id(SharedString::from(format!("queued-badge-{item_id}")))
-                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                    .text_color(badge_fg),
-                            ),
-                    )
-                    .child(
-                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                            Label::new(SharedString::from(summary))
-                                .id(SharedString::from(format!("queued-text-{item_id}")))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                .text_color(tokens.text_primary),
+                        }))
+                        .child(
+                            Label::new(SharedString::from(badge_text))
+                                .id(SharedString::from(format!("queued-badge-{item_id}")))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(badge_fg),
                         ),
-                    )
-                    .children((att_count > 0).then(|| {
-                        div()
-                            .flex_none()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(PILL_RADIUS))
-                            .bg(tokens.surface_deep)
-                            .child(
-                                Label::new(SharedString::from(format!("+{att_count}")))
-                                    .id(SharedString::from(format!("queued-att-{item_id}")))
-                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                    .text_color(tokens.text_secondary),
-                            )
-                    }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .children((idx > 0).then(|| {
-                                super::controls::action_button(
-                                    keyboard_controls,
-                                    SharedString::from(format!("queued-up-{item_id}")),
-                                )
-                                .icon(Icons::arrow_up(11.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(t(locale, TextKey::MoveQueuedUpTip))
-                                .tooltip(t(locale, TextKey::MoveQueuedUpTip))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &promote_ref.promote_queued {
-                                        cb(item_id, window, cx);
-                                    }
-                                })
-                            }))
-                            .children((idx + 1 < queued_prompts.len()).then(|| {
-                                super::controls::action_button(
-                                    keyboard_controls,
-                                    SharedString::from(format!("queued-down-{item_id}")),
-                                )
-                                .icon(Icons::arrow_down(11.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(t(locale, TextKey::MoveQueuedDownTip))
-                                .tooltip(t(locale, TextKey::MoveQueuedDownTip))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &demote_ref.demote_queued {
-                                        cb(item_id, window, cx);
-                                    }
-                                })
-                            }))
-                            .child(
-                                super::controls::action_button(
-                                    keyboard_controls,
-                                    SharedString::from(format!("queued-send-{item_id}")),
-                                )
-                                .debug_selector(move || format!("queued-send-{item_id}"))
-                                .disabled(pending)
-                                .icon(Icons::send(11.0, tokens.accent))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(t(
-                                    locale,
-                                    if busy {
-                                        TextKey::SendSupplementTip
-                                    } else {
-                                        TextKey::SendQueuedNowTip
-                                    },
-                                ))
-                                .tooltip(t(
-                                    locale,
-                                    if busy {
-                                        TextKey::SendSupplementTip
-                                    } else {
-                                        TextKey::SendQueuedNowTip
-                                    },
-                                ))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &send_ref.send_queued_now {
-                                        cb(item_id, window, cx);
-                                    }
-                                }),
-                            )
-                            .child(
-                                super::controls::action_button(
-                                    keyboard_controls,
-                                    SharedString::from(format!("queued-edit-{item_id}")),
-                                )
-                                .icon(Icons::pencil(11.0, tokens.text_secondary))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(!has_payload && !pending)
-                                .disabled(has_payload || pending)
-                                .accessibility_label(t(locale, TextKey::EditQueuedTip))
-                                .tooltip(t(
-                                    locale,
-                                    if has_payload {
-                                        TextKey::EditQueuedDraftNotEmpty
-                                    } else {
-                                        TextKey::EditQueuedTip
-                                    },
-                                ))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &edit_ref.edit_queued {
-                                        cb(item_id, window, cx);
-                                    }
-                                }),
-                            )
-                            .child(
-                                super::controls::action_button(
-                                    keyboard_controls,
-                                    SharedString::from(format!("queued-del-{item_id}")),
-                                )
-                                .disabled(pending)
-                                .icon(Icons::close(11.0, tokens.text_muted))
-                                .xsmall()
-                                .ghost()
-                                .tab_stop(true)
-                                .accessibility_label(t(locale, TextKey::RemoveQueuedTip))
-                                .tooltip(t(locale, TextKey::RemoveQueuedTip))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &remove_ref.remove_queued {
-                                        cb(item_id, window, cx);
-                                    }
-                                }),
-                            ),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        Label::new(SharedString::from(summary))
+                            .id(SharedString::from(format!("queued-text-{item_id}")))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.text_primary),
                     ),
+                )
+                .children((att_count > 0).then(|| {
+                    div()
+                        .id(SharedString::from(format!("queued-att-pill-{item_id}")))
+                        .flex_none()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(PILL_RADIUS))
+                        .bg(tokens.surface_deep)
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(att_tip.clone()).build(w, cx)
+                        })
+                        .child(
+                            Label::new(SharedString::from(format!("+{att_count}")))
+                                .id(SharedString::from(format!("queued-att-{item_id}")))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_secondary),
+                        )
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .children((is_queued && fifo_rank > 1).then(|| {
+                            super::controls::action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("queued-up-{item_id}")),
+                            )
+                            .icon(Icons::arrow_up(11.0, tokens.text_secondary))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(t(locale, TextKey::MoveQueuedUpTip))
+                            .tooltip(t(locale, TextKey::MoveQueuedUpTip))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &promote_ref.promote_queued {
+                                    cb(item_id, window, cx);
+                                }
+                            })
+                        }))
+                        .children((is_queued && fifo_rank < queued_only_count).then(|| {
+                            super::controls::action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("queued-down-{item_id}")),
+                            )
+                            .icon(Icons::arrow_down(11.0, tokens.text_secondary))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(t(locale, TextKey::MoveQueuedDownTip))
+                            .tooltip(t(locale, TextKey::MoveQueuedDownTip))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &demote_ref.demote_queued {
+                                    cb(item_id, window, cx);
+                                }
+                            })
+                        }))
+                        .children(
+                            pending_pair
+                                .into_iter()
+                                .flat_map(|(steer_turn, steer_req)| {
+                                    let demote_q = actions.clone();
+                                    let edit_q = actions.clone();
+                                    let cancel_q = actions.clone();
+                                    let move_q_tip = match locale {
+                                        Locale::ZhCn => "撤回并转为排队",
+                                        Locale::ZhTw => "撤回並轉為排隊",
+                                        _ => "Move back to queue",
+                                    };
+                                    let edit_tip = match locale {
+                                        Locale::ZhCn => "撤回并编辑",
+                                        Locale::ZhTw => "撤回並編輯",
+                                        _ => "Withdraw & edit",
+                                    };
+                                    let cancel_tip = match locale {
+                                        Locale::ZhCn => "撤回取消",
+                                        Locale::ZhTw => "撤回取消",
+                                        _ => "Cancel steer",
+                                    };
+                                    [
+                                        super::controls::action_button(
+                                            keyboard_controls,
+                                            SharedString::from(format!(
+                                                "queued-to-queue-{item_id}"
+                                            )),
+                                        )
+                                        .icon(Icons::arrow_down(11.0, tokens.text_secondary))
+                                        .xsmall()
+                                        .ghost()
+                                        .tab_stop(true)
+                                        .accessibility_label(move_q_tip)
+                                        .tooltip(move_q_tip)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                if let Some(cb) = &demote_q.withdraw_steer {
+                                                    cb(
+                                                        steer_turn,
+                                                        steer_req,
+                                                        crate::state::WithdrawIntent::MoveToQueue,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                        super::controls::action_button(
+                                            keyboard_controls,
+                                            SharedString::from(format!(
+                                                "queued-withdraw-edit-{item_id}"
+                                            )),
+                                        )
+                                        .icon(Icons::pencil(11.0, tokens.text_secondary))
+                                        .xsmall()
+                                        .ghost()
+                                        .tab_stop(true)
+                                        .accessibility_label(edit_tip)
+                                        .tooltip(edit_tip)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                if let Some(cb) = &edit_q.withdraw_steer {
+                                                    cb(
+                                                        steer_turn,
+                                                        steer_req,
+                                                        crate::state::WithdrawIntent::Edit,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                        super::controls::action_button(
+                                            keyboard_controls,
+                                            SharedString::from(format!(
+                                                "queued-withdraw-cancel-{item_id}"
+                                            )),
+                                        )
+                                        .icon(Icons::close(11.0, tokens.text_muted))
+                                        .xsmall()
+                                        .ghost()
+                                        .tab_stop(true)
+                                        .accessibility_label(cancel_tip)
+                                        .tooltip(cancel_tip)
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                if let Some(cb) = &cancel_q.withdraw_steer {
+                                                    cb(
+                                                        steer_turn,
+                                                        steer_req,
+                                                        crate::state::WithdrawIntent::Discard,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    ]
+                                }),
+                        )
+                        .children((!pending).then(|| {
+                            let send_tip: SharedString = if busy {
+                                t(locale, TextKey::SendSupplementTip).into()
+                            } else if held {
+                                match locale {
+                                    Locale::ZhCn => "重新发送".into(),
+                                    Locale::ZhTw => "重新傳送".into(),
+                                    _ => "Retry sending".into(),
+                                }
+                            } else {
+                                t(locale, TextKey::SendQueuedNowTip).into()
+                            };
+                            super::controls::action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("queued-send-{item_id}")),
+                            )
+                            .debug_selector(move || format!("queued-send-{item_id}"))
+                            .icon(Icons::send(11.0, tokens.accent))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(send_tip.clone())
+                            .tooltip(send_tip)
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &send_ref.send_queued_now {
+                                    cb(item_id, window, cx);
+                                }
+                            })
+                        }))
+                        .children((!pending).then(|| {
+                            let swap_tip = match locale {
+                                Locale::ZhCn => "与当前草稿交换并编辑",
+                                Locale::ZhTw => "與目前草稿交換並編輯",
+                                _ => "Swap with draft & edit",
+                            };
+                            let edit_tip = if has_payload {
+                                swap_tip
+                            } else {
+                                t(locale, TextKey::EditQueuedTip)
+                            };
+                            super::controls::action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("queued-edit-{item_id}")),
+                            )
+                            .icon(Icons::pencil(11.0, tokens.text_secondary))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(edit_tip)
+                            .tooltip(edit_tip)
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &edit_ref.edit_queued {
+                                    cb(item_id, window, cx);
+                                }
+                            })
+                        }))
+                        .children((!pending).then(|| {
+                            super::controls::action_button(
+                                keyboard_controls,
+                                SharedString::from(format!("queued-del-{item_id}")),
+                            )
+                            .icon(Icons::close(11.0, tokens.text_muted))
+                            .xsmall()
+                            .ghost()
+                            .tab_stop(true)
+                            .accessibility_label(t(locale, TextKey::RemoveQueuedTip))
+                            .tooltip(t(locale, TextKey::RemoveQueuedTip))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &remove_ref.remove_queued {
+                                    cb(item_id, window, cx);
+                                }
+                            })
+                        })),
+                )
+                .with_animation(
+                    crate::motion::scoped_id("queued-row-in", item_id),
+                    crate::motion::pop_in(),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 5.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
+                ),
             );
         }
 
+        let rows_with_wheel =
+            div()
+                .relative()
+                .w_full()
+                .child(rows)
+                .child(crate::motion::smooth_wheel_overlay(
+                    "composer-queued-wheel",
+                    &queue_scroll,
+                    None,
+                    window,
+                    cx,
+                ));
         if cx.reduce_motion() {
-            strip.child(rows).into_any_element()
+            strip.child(rows_with_wheel).into_any_element()
         } else {
             strip
-                .child(rows)
+                .child(rows_with_wheel)
                 .relative()
                 .with_animation(
                     "composer-queued-strip-in",
@@ -2599,22 +3166,58 @@ fn render_capsule(
             })
             .child(button)
     };
-    let stop = busy.then(|| {
-        let stop_actions = actions.clone();
-        super::controls::action_button(keyboard_controls, "stop")
-            .secondary()
-            .outline()
-            .icon(Icons::stop(11.0, tokens.stop_fg))
-            .rounded(px(ITEM_RADIUS))
-            .w(px(action_height))
-            .h(px(action_height))
-            .tooltip(t(locale, TextKey::StopTip))
-            .tab_stop(true)
-            .accessibility_label(t(locale, TextKey::StopTip))
-            .on_click(move |_, window, cx| call(&stop_actions.stop, window, cx))
-    });
-    let steer = (busy && can_submit && !compact_toolbar).then(|| {
+    let stop = busy
+        .then(|| {
+            let stop_actions = actions.clone();
+            super::controls::action_button(keyboard_controls, "stop")
+                .secondary()
+                .outline()
+                .icon(Icons::stop(11.0, tokens.stop_fg))
+                .rounded(px(ITEM_RADIUS))
+                .w(px(action_height))
+                .h(px(action_height))
+                .tooltip(t(locale, TextKey::StopTip))
+                .tab_stop(true)
+                .accessibility_label(t(locale, TextKey::StopTip))
+                .on_click(move |_, window, cx| call(&stop_actions.stop, window, cx))
+                .into_any_element()
+        })
+        .map(|btn| {
+            if cx.reduce_motion() {
+                btn
+            } else {
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(btn)
+                    .with_animation("composer-stop-in", crate::motion::pop_in(), |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 4.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    })
+                    .into_any_element()
+            }
+        });
+    let steer = (busy && can_submit).then(|| {
         let steer_actions = actions.clone();
+        let steer_fb = window.use_keyed_state("composer-steer-feedback", cx, |_, _| (false, false));
+        let (s_over, s_press) = *steer_fb.read(cx);
+        let s_tween = |id: &'static str, target: bool, w: &mut Window, cx: &mut App| {
+            if cx.reduce_motion() {
+                return 0.0;
+            }
+            gpui_kit::base::motion::transition(
+                id,
+                if target { 1.0_f32 } else { 0.0 },
+                crate::motion::control_feedback(),
+                w,
+                cx,
+            )
+        };
+        let s_over_t = s_tween("composer-steer-hover", s_over, window, cx);
+        let s_press_t = s_tween("composer-steer-press", s_press, window, cx);
+        let s_hovered = steer_fb.clone();
+        let s_down = steer_fb.clone();
+        let s_up = steer_fb.clone();
         let chord = if cfg!(target_os = "macos") {
             "⌘+Enter"
         } else {
@@ -2626,14 +3229,15 @@ fn render_capsule(
             _ => "Steer",
         };
         let steer_tip = format!("{} ({chord})", t(locale, TextKey::SendSupplementTip));
-        super::controls::action_button(keyboard_controls, "steer-draft")
+        let btn = super::controls::action_button(keyboard_controls, "steer-draft")
             .debug_selector(|| "composer-steer-trigger".into())
             .small()
             .ghost()
             .outline()
             .rounded(px(PILL_RADIUS))
             .h(px(action_height))
-            .px(px(10.))
+            .min_w(px(action_height))
+            .px(px(if show_action_label { 10. } else { 7. }))
             .tooltip(steer_tip.clone())
             .tab_stop(true)
             .accessibility_label(steer_tip)
@@ -2643,15 +3247,69 @@ fn render_capsule(
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(Icons::send(12.0, tokens.accent))
                     .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .left(px(1.4 * s_over_t))
+                            .top(px(-1.2 * s_over_t + 1.8 * s_press_t))
+                            .child(Icons::send(12.0 - 0.8 * s_press_t, tokens.accent)),
+                    )
+                    .children(show_action_label.then(|| {
                         Label::new(steer_label)
                             .id("composer-steer-label")
                             .whitespace_nowrap()
                             .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(tokens.accent),
-                    ),
-            )
+                            .text_color(tokens.accent)
+                    })),
+            );
+        let hit = div()
+            .id("composer-steer-feedback")
+            .relative()
+            .flex_none()
+            .on_hover(move |value, _, cx| {
+                s_hovered.update(cx, |s, cx| {
+                    let next = (*value, *value && s.1);
+                    if *s != next {
+                        *s = next;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                s_down.update(cx, |s, cx| {
+                    if !s.1 {
+                        s.1 = true;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                s_up.update(cx, |s, cx| {
+                    if s.1 {
+                        s.1 = false;
+                        cx.notify();
+                    }
+                })
+            })
+            .on_mouse_up_out(gpui_kit::MouseButton::Left, move |_, _, cx| {
+                steer_fb.update(cx, |s, cx| {
+                    if s.1 {
+                        s.1 = false;
+                        cx.notify();
+                    }
+                })
+            })
+            .child(btn);
+        if cx.reduce_motion() {
+            hit.into_any_element()
+        } else {
+            hit.with_animation("composer-steer-in", crate::motion::pop_in(), |el, p| {
+                el.top(px(crate::motion::slide_up(p, 4.0)))
+                    .opacity(crate::motion::settle_opacity(p))
+            })
+            .into_any_element()
+        }
     });
     let right_actions = div()
         .flex_none()
@@ -2703,9 +3361,16 @@ fn render_capsule(
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| path.clone())
             };
+            let path_hash = {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                path.hash(&mut h);
+                h.finish()
+            };
             strip = strip.child(
                 div()
                     .id(SharedString::from(format!("att-pill-{idx}")))
+                    .relative()
                     .tooltip(move |w, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(path_tip.clone()).build(w, cx)
                     })
@@ -2748,6 +3413,14 @@ fn render_capsule(
                                 cb(path_owned.clone(), window, cx);
                             }
                         }),
+                    )
+                    .with_animation(
+                        crate::motion::scoped_id("att-pill-in", path_hash),
+                        crate::motion::pop_in(),
+                        |el, p| {
+                            el.top(px(crate::motion::slide_up(p, 4.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        },
                     ),
             );
         }
@@ -2783,6 +3456,7 @@ fn render_capsule(
             .unwrap_or_else(|| Icons::paperclip(12., tokens.accent).into_any_element());
             strip = strip.child(
                 div()
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2836,6 +3510,14 @@ fn render_capsule(
                                 f(index, w, cx);
                             }
                         }),
+                    )
+                    .with_animation(
+                        crate::motion::scoped_id("img-chip-in", index as u64),
+                        crate::motion::pop_in(),
+                        |el, p| {
+                            el.top(px(crate::motion::slide_up(p, 4.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        },
                     ),
             );
         }
@@ -3220,6 +3902,7 @@ fn render_capsule(
                         .w_full()
                         .child(
                             div()
+                                .relative()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -3251,7 +3934,10 @@ fn render_capsule(
                                 .with_animation(
                                     "composer-retrying-in",
                                     crate::motion::pop_in(),
-                                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                    |el, p| {
+                                        el.top(px(crate::motion::slide_up(p, 4.0)))
+                                            .opacity(crate::motion::settle_opacity(p))
+                                    },
                                 ),
                         )
                 }))
@@ -3299,10 +3985,14 @@ fn render_capsule(
                         .text_ellipsis()
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted)
+                        .relative()
                         .with_animation(
                             "composer-esc-hint-in",
                             crate::motion::pop_in(),
-                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                            |el, p| {
+                                el.top(px(crate::motion::slide_up(p, 3.0)))
+                                    .opacity(crate::motion::settle_opacity(p))
+                            },
                         ),
                 )
         }))

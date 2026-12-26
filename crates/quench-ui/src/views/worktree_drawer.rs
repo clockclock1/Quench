@@ -517,10 +517,14 @@ pub fn render(
             content.into_any_element()
         } else {
             content
+                .relative()
                 .with_animation(
                     ElementId::Name(format!("workspace-pane-in:{}", active_tab.label()).into()),
                     crate::motion::pop_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 5.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
                 )
                 .into_any_element()
         }
@@ -994,10 +998,14 @@ fn dock_overflow_menu(
                 panel.into_any_element()
             } else {
                 panel
+                    .relative()
                     .with_animation(
                         ("workspace-overflow-enter", generation),
                         crate::motion::pop_in(),
-                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        |el, p| {
+                            el.top(px(crate::motion::slide_down(p, 4.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        },
                     )
                     .into_any_element()
             }
@@ -2719,10 +2727,13 @@ fn render_review_tab(
                 tokens,
             )));
         }
-        box_el.with_animation(
+        box_el.relative().with_animation(
             SharedString::from(format!("review-diff-in-{path}")),
             crate::motion::pop_in(),
-            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            |el, p| {
+                el.top(px(crate::motion::slide_up(p, 5.0)))
+                    .opacity(crate::motion::settle_opacity(p))
+            },
         )
     });
 
@@ -3387,10 +3398,14 @@ fn files_management_bar(
             } else {
                 tokens.status_error
             })
+            .relative()
             .with_animation(
                 "file-operation-status-in",
                 crate::motion::enter(crate::motion::FAST_MS),
-                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 4.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                },
             )
     });
 
@@ -4751,10 +4766,14 @@ fn render_preview_pane(
                 .p(px(4.0))
                 .child(body),
         )
+        .relative()
         .with_animation(
             SharedString::from(format!("preview-pane-in-{path}")),
             crate::motion::pop_in(),
-            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            |el, p| {
+                el.top(px(crate::motion::slide_up(p, 5.0)))
+                    .opacity(crate::motion::settle_opacity(p))
+            },
         )
 }
 
@@ -5179,6 +5198,7 @@ fn render_worktree_tab(
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(message_color),
                 )
+                .relative()
                 .with_animation(
                     if view.confirm_pending {
                         "merge-confirm-in"
@@ -5186,7 +5206,10 @@ fn render_worktree_tab(
                         "merge-feedback-in"
                     },
                     crate::motion::enter(crate::motion::FAST_MS),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 4.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
                 )
         }))
 }

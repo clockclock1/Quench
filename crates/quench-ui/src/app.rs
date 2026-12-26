@@ -1685,18 +1685,33 @@ impl QuenchApp {
                 } => {
                     self.workbench
                         .settle_supplement(session_id, *turn_id, *request_id, true);
+                    self.persist_queued_for(&session_id.clone(), cx);
                 }
                 AgentEvent::SupplementRejected {
                     turn_id,
                     request_id,
                     ..
                 } => {
-                    if let Some(draft) =
-                        self.workbench
-                            .settle_supplement(session_id, *turn_id, *request_id, false)
-                    {
-                        self.restore_supplement_draft(session_id, draft);
+                    let (draft, intent) = self.workbench.settle_supplement_with_intent(
+                        session_id,
+                        *turn_id,
+                        *request_id,
+                        false,
+                    );
+                    if let Some(draft) = draft {
+                        self.restore_supplement_draft(session_id, draft, cx);
                     }
+                    if intent == Some(crate::state::WithdrawIntent::MoveToQueue) {
+                        self.show_toast(
+                            match self.workbench.locale {
+                                Locale::ZhCn => "已撤回并移入待发送队列",
+                                Locale::ZhTw => "已撤回並移入待傳送佇列",
+                                _ => "Moved back to queue",
+                            },
+                            cx,
+                        );
+                    }
+                    self.persist_queued_for(&session_id.clone(), cx);
                 }
                 _ => {}
             }
@@ -2998,6 +3013,23 @@ impl QuenchApp {
         );
     }
 
+    fn persist_queued_for(&mut self, session_id: &SessionId, cx: &mut Context<Self>) {
+        let items = self.workbench.persisted_queued_prompts(session_id);
+        self.dispatch(
+            BridgeCommand::SaveQueuedPrompts {
+                session_id: session_id.clone(),
+                items,
+            },
+            cx,
+        );
+    }
+
+    fn persist_active_queued(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.workbench.active_session_id.clone() {
+            self.persist_queued_for(&id, cx);
+        }
+    }
+
     /// The bridge validates the selected directory before creating a session.
     fn create_session(&mut self, workspace: PathBuf, use_worktree: bool, cx: &mut Context<Self>) {
         self.remember_session_scroll(cx);
@@ -3402,6 +3434,7 @@ impl QuenchApp {
                 if let Some(id) = self.workbench.active_session_id.clone() {
                     self.workbench.save_draft_text(&id, String::new());
                     self.persist_composer_draft(&id, "", cx);
+                    self.persist_queued_for(&id, cx);
                 }
                 cx.notify();
                 return true;
@@ -3786,6 +3819,7 @@ impl QuenchApp {
     /// Moves queued prompt `id` one slot closer to the front.
     fn promote_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.workbench.promote_queued_prompt(id) {
+            self.persist_active_queued(cx);
             cx.notify();
         }
     }
@@ -3793,6 +3827,7 @@ impl QuenchApp {
     /// Drops queued prompt `id`.
     fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.workbench.remove_queued_prompt(id) {
+            self.persist_active_queued(cx);
             cx.notify();
         }
     }
@@ -3800,6 +3835,27 @@ impl QuenchApp {
     /// Drops every removable queued/held prompt for the active session.
     fn clear_queued(&mut self, cx: &mut Context<Self>) {
         if self.workbench.clear_queued_prompts() {
+            self.persist_active_queued(cx);
+            cx.notify();
+        }
+    }
+
+    /// Requests atomic withdrawal of an unconsumed mid-turn supplement (`注入中`) so the
+    /// user can cancel it, pull it back into the editor, or demote it into the FIFO queue.
+    fn withdraw_pending_steer(
+        &mut self,
+        turn_id: quench_core::TurnId,
+        request_id: u64,
+        intent: crate::state::WithdrawIntent,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = self
+            .workbench
+            .begin_withdraw_supplement(turn_id, request_id, intent)
+        {
+            if let Some(bridge) = &self.bridge {
+                let _ = bridge.send(command);
+            }
             cx.notify();
         }
     }
@@ -3868,7 +3924,12 @@ impl QuenchApp {
     }
 
     /// Restore the exact rejected payload without overwriting newer edits or starting a new turn.
-    fn restore_supplement_draft(&mut self, owner: &SessionId, draft: crate::state::QueuedPrompt) {
+    fn restore_supplement_draft(
+        &mut self,
+        owner: &SessionId,
+        draft: crate::state::QueuedPrompt,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.workbench.active_session_id.as_ref() == Some(owner);
         let no_images = if active {
             self.pending_images.is_empty()
@@ -3876,14 +3937,15 @@ impl QuenchApp {
             self.image_drafts.get(owner).is_none_or(Vec::is_empty)
         };
         if no_images
-            && self.workbench.draft_text_for(owner).is_empty()
+            && self.workbench.draft_text_for(owner).trim().is_empty()
             && self
                 .workbench
                 .attached_files
                 .get(owner)
                 .is_none_or(Vec::is_empty)
         {
-            self.workbench.save_draft_text(owner, draft.text);
+            self.workbench.save_draft_text(owner, draft.text.clone());
+            self.persist_composer_draft(owner, &draft.text, cx);
             self.workbench
                 .attach_files_for(owner.clone(), draft.attachments);
             if active {
@@ -3898,6 +3960,16 @@ impl QuenchApp {
                 .entry(owner.clone())
                 .or_default()
                 .push(draft);
+            if active {
+                self.show_toast(
+                    match self.workbench.locale {
+                        Locale::ZhCn => "输入框已有草稿，已暂存到待发送队列",
+                        Locale::ZhTw => "輸入框已有草稿，已暫存到待傳送佇列",
+                        _ => "Draft is non-empty; kept in queue",
+                    },
+                    cx,
+                );
+            }
         }
     }
 
@@ -3924,6 +3996,7 @@ impl QuenchApp {
             .is_some_and(|bridge| bridge.send(command).is_ok());
         if !sent {
             self.workbench.settle_supplement(&id, turn, request, false);
+            self.persist_queued_for(&id, cx);
             self.notify_error(TextKey::SupplementUnavailable, cx);
         } else {
             self.show_toast(t(self.workbench.locale, TextKey::SupplementPending), cx);
@@ -3964,6 +4037,7 @@ impl QuenchApp {
             if let Some(command) = self.workbench.begin_queued_supplement(id) {
                 if self.dispatch_supplement(command, cx) {
                     self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
+                    self.persist_active_queued(cx);
                 }
             } else {
                 self.notify_error(TextKey::SupplementUnavailable, cx);
@@ -3974,18 +4048,22 @@ impl QuenchApp {
         cx.notify();
     }
 
-    /// Pops queued prompt `id` back into the composer, restoring its attachments.
+    /// Pops queued prompt `id` back into the composer (restoring its attachments/images).
+    /// When the composer already holds an unsent draft, swaps the two payloads cleanly so
+    /// neither message is lost (Claude Code / Codex Desktop parity).
     fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::views::composer::has_composer_payload(
-            self.textarea.read(cx).value().as_ref(),
+        let draft_text = self.textarea.read(cx).value().to_string();
+        let had_draft = crate::views::composer::has_composer_payload(
+            &draft_text,
             self.workbench.active_attachments(),
             self.pending_images.len(),
-        ) {
-            self.notify_error(TextKey::EditQueuedDraftNotEmpty, cx);
-            return;
-        }
-        if let Some(item) = self.workbench.take_queued_prompt_for_edit(id) {
-            self.pending_images.extend(item.images);
+        );
+        let draft_images = std::mem::take(&mut self.pending_images);
+        if let Some(item) =
+            self.workbench
+                .swap_queued_prompt_with_draft(id, draft_text, draft_images.clone())
+        {
+            self.pending_images = item.images;
             let text = item.text;
             self.workbench.close_all_composer_popovers();
             self.textarea.update(cx, |state, cx| {
@@ -3994,7 +4072,20 @@ impl QuenchApp {
             });
             // `set_value` does not emit `InputEvent::Change`, so resync the draft state here.
             self.on_composer_text_changed(&text, cx);
+            self.persist_active_queued(cx);
+            if had_draft {
+                self.show_toast(
+                    match self.workbench.locale {
+                        Locale::ZhCn => "已与当前草稿交换并进入编辑",
+                        Locale::ZhTw => "已與目前草稿交換並進入編輯",
+                        _ => "Swapped with current draft",
+                    },
+                    cx,
+                );
+            }
             cx.notify();
+        } else {
+            self.pending_images = draft_images;
         }
     }
 
@@ -4026,6 +4117,7 @@ impl QuenchApp {
         }
         if let Some(command) = self.workbench.next_queued_command(&session_id) {
             self.dispatch(command, cx);
+            self.persist_queued_for(&session_id, cx);
             if active {
                 self.sync_scroller(APPENDED, cx);
             }
@@ -4262,6 +4354,19 @@ impl QuenchApp {
                 move |id: u64, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| {
                         if app.workbench.demote_queued_prompt(id) {
+                            app.persist_active_queued(cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            })),
+            reorder_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |dragged_id: u64, target_id: u64, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) && app.workbench.move_queued_prompt(dragged_id, target_id) {
+                            app.persist_active_queued(cx);
                             cx.notify();
                         }
                     });
@@ -4274,6 +4379,17 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| {
                         if owns(app) {
                             app.clear_queued(cx);
+                        }
+                    });
+                }
+            })),
+            withdraw_steer: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |turn_id, request_id, intent, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) {
+                            app.withdraw_pending_steer(turn_id, request_id, intent, cx);
                         }
                     });
                 }
@@ -13617,11 +13733,14 @@ impl QuenchApp {
                     tokens.column_width,
                 ) + crate::theme::CHAT_SCROLL_GUTTER))
                 .pb(px(6.0))
-                .child(
-                    dock.with_animation("task-dock-in", crate::motion::pop_in(), |el, p| {
-                        el.opacity(crate::motion::settle_opacity(p))
-                    }),
-                )
+                .child(dock.relative().with_animation(
+                    "task-dock-in",
+                    crate::motion::pop_in(),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 5.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
+                ))
                 .into_any_element(),
         )
     }
@@ -14780,29 +14899,45 @@ impl Render for QuenchApp {
                         cx.notify();
                     });
                 },
-                move |turn, action, cx| {
+                move |target, action, cx| {
                     let _ = turn_h.update(cx, |app, cx| {
                         if app.workbench.active_worker_parent().is_none()
                             && let Some(session_id) = app.workbench.active_session_id.clone()
                             && app.workbench.active_state().is_some_and(|s| !s.is_busy())
                         {
-                            if action == crate::bridge::TurnAction::Edit {
-                                if let Some(sid) = app.workbench.open_rewind_prompt(turn) {
+                            match target {
+                                crate::views::timeline::TurnActionTarget::Turn(turn) => {
+                                    if action == crate::bridge::TurnAction::Edit {
+                                        if let Some(sid) = app.workbench.open_rewind_prompt(turn) {
+                                            app.dispatch(
+                                                BridgeCommand::LoadTurnSnapshots {
+                                                    session_id: sid,
+                                                },
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        app.dispatch(
+                                            BridgeCommand::ForkTurn {
+                                                session_id,
+                                                turn,
+                                                action,
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }
+                                crate::views::timeline::TurnActionTarget::UserEntry(entry) => {
                                     app.dispatch(
-                                        BridgeCommand::LoadTurnSnapshots { session_id: sid },
+                                        BridgeCommand::ForkUserEntry {
+                                            session_id,
+                                            entry,
+                                            action,
+                                        },
                                         cx,
                                     );
-                                    cx.notify();
                                 }
-                            } else {
-                                app.dispatch(
-                                    BridgeCommand::ForkTurn {
-                                        session_id,
-                                        turn,
-                                        action,
-                                    },
-                                    cx,
-                                );
                             }
                         }
                     });
@@ -15018,8 +15153,10 @@ impl Render for QuenchApp {
                                         });
                                     }),
                             )
+                            .relative()
                             .with_animation("goal-banner-in", crate::motion::pop_in(), |el, p| {
-                                el.opacity(crate::motion::settle_opacity(p))
+                                el.top(px(crate::motion::slide_down(p, 4.0)))
+                                    .opacity(crate::motion::settle_opacity(p))
                             }),
                     )
             });
@@ -15115,10 +15252,14 @@ impl Render for QuenchApp {
                                             }),
                                     ),
                             )
+                            .relative()
                             .with_animation(
                                 "plan-approval-bar-in",
                                 crate::motion::surface_in(),
-                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                |el, p| {
+                                    el.top(px(crate::motion::slide_up(p, 5.0)))
+                                        .opacity(crate::motion::settle_opacity(p))
+                                },
                             ),
                     )
             });
@@ -15888,7 +16029,10 @@ impl Render for QuenchApp {
                     .with_animation(
                         crate::motion::scoped_id("quench-toast-in", *serial),
                         crate::motion::pop_in(),
-                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        |el, p| {
+                            el.bottom(px(18.0 - crate::motion::slide_up(p, 10.0)))
+                                .opacity(crate::motion::settle_opacity(p))
+                        },
                     )
             }))
             .children(self.workbench.lightbox_image.as_ref().map(|url| {
@@ -15935,10 +16079,14 @@ impl Render for QuenchApp {
                             .border_color(tokens.border_subtle)
                             .shadow(tokens.shadow_dialog())
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .relative()
                             .with_animation(
                                 "lightbox-card-in",
                                 crate::motion::surface_in(),
-                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                |el, p| {
+                                    el.top(px(crate::motion::slide_up(p, 8.0)))
+                                        .opacity(crate::motion::settle_opacity(p))
+                                },
                             )
                             .child(
                                 div()

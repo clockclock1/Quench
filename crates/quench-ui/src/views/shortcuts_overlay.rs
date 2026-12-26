@@ -139,6 +139,7 @@ pub fn render(
         );
     }
 
+    let scrim_color = tokens.scrim;
     div()
         .id("shortcuts-overlay")
         .absolute()
@@ -150,7 +151,6 @@ pub fn render(
         .pt(px(40.0))
         .pb(px(16.0))
         .px(px(16.0))
-        .bg(tokens.scrim)
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             if let Some(cb) = &close_scrim {
                 cb(window, cx);
@@ -159,6 +159,7 @@ pub fn render(
         .child(
             div()
                 .id("shortcuts-sheet")
+                .relative()
                 .flex()
                 .flex_col()
                 .gap(px(crate::theme::FORM_ROW_GAP))
@@ -224,7 +225,15 @@ pub fn render(
                 .with_animation(
                     "shortcuts-sheet-in",
                     crate::motion::surface_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 8.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
                 ),
+        )
+        .with_animation(
+            "shortcuts-scrim-in",
+            crate::motion::pop_in(),
+            move |el, p| el.bg(scrim_color.opacity(crate::motion::fade(p))),
         )
 }

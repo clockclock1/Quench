@@ -306,6 +306,13 @@ struct TurnLoopGuard {
     last_failed_cmd_fp: Option<u64>,
     stalled_edit_test_cycles: usize,
     pending_edit_since_test: bool,
+    last_verified_epoch: Option<u64>,
+    verified_commands_at_epoch: usize,
+    seen_passing_cmds: HashSet<u64>,
+    repeated_passing_verify: bool,
+    edited_since_green: bool,
+    just_verified_after_edit: bool,
+    consecutive_cmd_only_calls: usize,
 }
 
 impl TurnLoopGuard {
@@ -349,6 +356,8 @@ impl TurnLoopGuard {
 
         // Clear transient single-step notices before evaluating this call.
         self.repeated_read_tool = None;
+        self.repeated_passing_verify = false;
+        self.just_verified_after_edit = false;
 
         let mut action = "none";
         let mut reason = "normal";
@@ -432,6 +441,15 @@ impl TurnLoopGuard {
                 self.max_stall_count = 0;
                 self.stall_tool = None;
                 self.pending_edit_since_test = true;
+                self.verified_commands_at_epoch = 0;
+                self.seen_passing_cmds.clear();
+                self.consecutive_cmd_only_calls = 0;
+                if self
+                    .last_verified_epoch
+                    .is_some_and(|epoch| epoch < self.write_epoch)
+                {
+                    self.edited_since_green = true;
+                }
                 return LoopObservation {
                     action: "none",
                     reason: "new_file_state",
@@ -454,6 +472,15 @@ impl TurnLoopGuard {
             self.no_op_writes = 0;
             self.oscillation_writes = 0;
             self.pending_edit_since_test = true;
+            self.verified_commands_at_epoch = 0;
+            self.seen_passing_cmds.clear();
+            self.consecutive_cmd_only_calls = 0;
+            if self
+                .last_verified_epoch
+                .is_some_and(|epoch| epoch < self.write_epoch)
+            {
+                self.edited_since_green = true;
+            }
             return LoopObservation {
                 action: "none",
                 reason: "write_reset_no_digest",
@@ -519,6 +546,9 @@ impl TurnLoopGuard {
         let cmd_failed = call.name == "run_command"
             && (output.is_error || exit_code.is_some_and(|code| code != 0));
         if call.name == "run_command" {
+            if self.write_epoch == 0 {
+                self.consecutive_cmd_only_calls = self.consecutive_cmd_only_calls.saturating_add(1);
+            }
             if cmd_failed {
                 if self.pending_edit_since_test && self.last_failed_cmd_fp == Some(norm_fp_u64) {
                     self.stalled_edit_test_cycles = self.stalled_edit_test_cycles.saturating_add(1);
@@ -539,13 +569,37 @@ impl TurnLoopGuard {
                     self.last_failed_cmd_fp = Some(norm_fp_u64);
                 }
                 self.pending_edit_since_test = false;
+                self.edited_since_green = false;
             } else {
                 // Command succeeded: genuine objective progress.
+                let was_pending_edit = self.pending_edit_since_test;
                 self.stalled_edit_test_cycles = 0;
                 self.last_failed_cmd_fp = None;
                 self.pending_edit_since_test = false;
-                if reason == "normal" {
-                    reason = "command_passed";
+                self.edited_since_green = false;
+                if self.last_verified_epoch != Some(self.write_epoch) {
+                    self.last_verified_epoch = Some(self.write_epoch);
+                    self.verified_commands_at_epoch = 0;
+                    self.seen_passing_cmds.clear();
+                }
+                if self.seen_passing_cmds.contains(&op_sig) {
+                    self.repeated_passing_verify = true;
+                    if action == "none" {
+                        action = "hint";
+                    }
+                    reason = "repeated_passing_verify";
+                } else {
+                    if self.seen_passing_cmds.len() >= Self::MAX_TRACKED {
+                        self.seen_passing_cmds.clear();
+                    }
+                    self.seen_passing_cmds.insert(op_sig);
+                    if reason == "normal" {
+                        reason = "command_passed";
+                    }
+                }
+                self.verified_commands_at_epoch = self.verified_commands_at_epoch.saturating_add(1);
+                if was_pending_edit {
+                    self.just_verified_after_edit = true;
                 }
             }
         }
@@ -632,6 +686,33 @@ impl TurnLoopGuard {
             hints.push(format!(
                 "[Reuse hint] Exact same `{tool}` call already ran with no intervening edits. Reuse the prior result instead of re-reading."
             ));
+        }
+        if self.repeated_passing_verify {
+            hints.push(format!(
+                "[Reuse hint] This verification command already passed at write_epoch={} with no intervening file edits. Reuse the prior result and summarize verified facts instead of re-running it.",
+                self.write_epoch
+            ));
+        }
+        if self.last_verified_epoch == Some(self.write_epoch) && self.write_epoch > 0 {
+            if self.verified_commands_at_epoch >= 3 {
+                hints.push(format!(
+                    "[Verification green at current state] {} check(s) already passed at write_epoch={} with no subsequent file edits. Do not run redundant checks or make speculative edits — deliver a concise final summary and finish now.",
+                    self.verified_commands_at_epoch, self.write_epoch
+                ));
+            } else if self.just_verified_after_edit {
+                hints.push(
+                    "[Verification green] Your latest edits passed verification with no new failures. If all requested requirements are covered, deliver a concise final summary and finish; if you make further edits, re-verify affected checks.".into(),
+                );
+            }
+        } else if self.edited_since_green {
+            hints.push(
+                "[Verification invalidated] Files changed after the last passing check. Run the minimal targeted verification for your latest edit before concluding.".into(),
+            );
+        }
+        if self.write_epoch == 0 && self.consecutive_cmd_only_calls >= 4 {
+            hints.push(
+                "[Efficiency hint] Several separate shell commands ran in sequence with no edits yet. Batch independent read-only checks into one shell call to save round-trips and tokens.".into(),
+            );
         }
         if self.total_output_limits >= 2 {
             hints.push(format!(
@@ -3842,6 +3923,34 @@ impl AgentRuntime {
                     });
                 }
             }
+            UserCommand::WithdrawSupplement {
+                turn_id,
+                request_id,
+            } => {
+                let Some(active) = self
+                    .active
+                    .as_ref()
+                    .filter(|active| active.turn_id == turn_id)
+                else {
+                    return;
+                };
+                let mut inbox = active.supplements.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = inbox
+                    .pending
+                    .iter()
+                    .position(|item| item.request_id == request_id)
+                {
+                    inbox.pending.remove(pos);
+                    emit(
+                        &self.events,
+                        AgentEvent::SupplementRejected {
+                            turn_id,
+                            request_id,
+                            reason: "withdrawn".into(),
+                        },
+                    );
+                }
+            }
             UserCommand::RespondApproval { call_id, decision } => match &self.active {
                 Some(active) => {
                     if matches!(&decision, ApprovalDecision::Reject { .. }) {
@@ -4498,5 +4607,88 @@ mod output_recovery_tests {
         assert_eq!(pass.reason, "command_passed");
         assert_eq!(ok_guard.stalled_edit_test_cycles, 0);
         assert!(ok_guard.render_hint().is_none());
+    }
+
+    #[test]
+    fn turn_loop_guard_guides_green_convergence_invalidation_and_batching() {
+        let make_write = |id: &str| ToolCall {
+            id: id.into(),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"src/lib.rs","old":"a","new":"b"}"#.into(),
+        };
+        let make_cmd = |id: &str, cmd: &str| ToolCall {
+            id: id.into(),
+            name: "run_command".into(),
+            arguments: serde_json::json!({ "command": cmd }).to_string(),
+        };
+        let write_out = |sha: &str| ToolOutput {
+            content: "updated".into(),
+            is_error: false,
+            metadata: Some(serde_json::json!({
+                "path": "src/lib.rs",
+                "changed": true,
+                "after_sha256": sha,
+            })),
+        };
+        let pass_out = |text: &str| ToolOutput {
+            content: text.into(),
+            is_error: false,
+            metadata: Some(serde_json::json!({ "exit_code": 0 })),
+        };
+
+        // 1. P1 batching hint after 4 sequential read-only shell commands with no edits yet.
+        let mut explore = TurnLoopGuard::default();
+        for i in 1..=3 {
+            explore.observe_call(
+                &make_cmd(&format!("x{i}"), &format!("ls {i}")),
+                &pass_out("ok"),
+            );
+            assert!(
+                explore
+                    .render_hint()
+                    .is_none_or(|h| !h.contains("[Efficiency hint]"))
+            );
+        }
+        explore.observe_call(&make_cmd("x4", "ls 4"), &pass_out("ok"));
+        assert!(
+            explore
+                .render_hint()
+                .is_some_and(|h| h.contains("[Efficiency hint]"))
+        );
+
+        // 2. P0 edit -> green verification -> redundant repeat -> edit invalidation -> re-green.
+        let mut g = TurnLoopGuard::default();
+        g.observe_call(&make_write("e1"), &write_out("sha_1"));
+        let p1 = g.observe_call(&make_cmd("t1", "cargo test"), &pass_out("ok 4 passed"));
+        assert_eq!(p1.reason, "command_passed");
+        let h1 = g.render_hint().expect("green hint after edit+pass");
+        assert!(h1.contains("[Verification green]"));
+
+        // A second distinct passing check (e.g. clippy + test) stays allowed without strong nag.
+        let p_clippy = g.observe_call(&make_cmd("t1b", "cargo clippy"), &pass_out("ok"));
+        assert_eq!(p_clippy.reason, "command_passed");
+        assert!(
+            g.render_hint()
+                .is_none_or(|h| !h.contains("[Verification green at current state]"))
+        );
+
+        // Repeating the exact same passing command flags reuse + strong convergence (>=3 checks).
+        let p2 = g.observe_call(&make_cmd("t2", "cargo test"), &pass_out("ok 4 passed"));
+        assert_eq!(p2.reason, "repeated_passing_verify");
+        let h2 = g.render_hint().expect("reuse + convergence hint");
+        assert!(h2.contains("[Reuse hint]"));
+        assert!(h2.contains("[Verification green at current state]"));
+
+        // Further edit invalidates green verification until re-verified.
+        g.observe_call(&make_write("e2"), &write_out("sha_2"));
+        let h3 = g.render_hint().expect("invalidation hint after edit");
+        assert!(h3.contains("[Verification invalidated]"));
+
+        // Passing check after the new edit restores green convergence.
+        let p3 = g.observe_call(&make_cmd("t3", "cargo test"), &pass_out("ok 4 passed"));
+        assert_eq!(p3.reason, "command_passed");
+        let h4 = g.render_hint().expect("re-green hint");
+        assert!(h4.contains("[Verification green]"));
+        assert!(!h4.contains("[Verification invalidated]"));
     }
 }

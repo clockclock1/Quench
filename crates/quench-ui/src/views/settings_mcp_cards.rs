@@ -223,10 +223,14 @@ pub(super) fn server_card(
                 .whitespace_normal()
                 .text_color(tokens.status_error)
                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                .relative()
                 .with_animation(
                     ElementId::Name(format!("mcp-fail-in-{idx}").into()),
                     crate::motion::pop_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 3.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
                 ),
         );
     }
@@ -238,10 +242,14 @@ pub(super) fn server_card(
             }))
             .text_color(tokens.status_ok)
             .text_size(tokens.ui_text(TEXT_SMALL_PX))
+            .relative()
             .with_animation(
                 ElementId::Name(format!("mcp-ok-in-{idx}").into()),
                 crate::motion::pop_in(),
-                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                |el, p| {
+                    el.top(px(crate::motion::slide_up(p, 3.0)))
+                        .opacity(crate::motion::settle_opacity(p))
+                },
             ),
         );
     }
@@ -409,17 +417,24 @@ pub(super) fn server_card(
                                 .on_click(move |_, w, c| call(&cancel, w, c)),
                             ),
                     )
+                    .relative()
                     .with_animation(
                         ElementId::Name(format!("mcp-confirm-in-{idx}").into()),
                         crate::motion::pop_in(),
-                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        |el, p| {
+                            el.top(px(crate::motion::slide_down(p, 4.0)))
+                                .opacity(crate::motion::disclosure_opacity(p))
+                        },
                     ),
             );
         }
-        card = card.child(body.with_animation(
+        card = card.child(body.relative().with_animation(
             ElementId::Name(format!("mcp-details-in-{idx}").into()),
             crate::motion::pop_in(),
-            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            |el, p| {
+                el.top(px(crate::motion::slide_down(p, 4.0)))
+                    .opacity(crate::motion::disclosure_opacity(p))
+            },
         ));
     }
     card

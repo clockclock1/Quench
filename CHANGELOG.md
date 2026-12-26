@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.10] - 2026-12-26
+
+### Added
+
+- Add end-to-end `Supplement` parity with `UserMessage`: atomic `UserCommand::WithdrawSupplement` (move back to queue, withdraw & edit, or discard from `注入中` rows), `SessionStore::fork_at_user_entry` supporting Edit/Branch on mid-turn supplements, top-level timeline splitting, and identical user-bubble styling with a subtle `补充` pill.
+- Add session-level queue persistence in sibling `queued-prompts.json` (`PersistedQueuedPrompt`, `BridgeCommand::SaveQueuedPrompts`, `BridgeEvent::QueuedPromptsLoaded`, cleanup on delete, sync flush on shutdown) while downgrading in-flight `SupplementPending` entries to `held = true` on restart.
+- Add draft-swap editing (`swap_queued_prompt_with_draft`), smooth wheel scrolling + drag-to-reorder (`move_queued_prompt`, `2×3` grip handle, drop highlight), contextual tray status hints, live pulsing `注入中` status dots, rounded left accent bars, and full-text/attachment hover tooltips on the queue/steer tray.
+- Add native VSync (`60–240Hz+`, honoring `reduce_motion`) slide/disclosure/scrim transition animations across `composer`, `settings`, `settings_skills`, `settings_management`, `settings_mcp_cards`, `settings_studio`, `terminal_panel`, `worktree_drawer`, `agent_runs`, `sidebar`, `top_bar`, `rewind_modal`, `search_modal`, `shortcuts_overlay`, and `app` overlays/toasts.
+- Add smart multi-image optimization (`MAX_IMAGE_EDGE = 2048`, `750 KiB` soft target for opaque photos, lossless PNG kept for compact UI screenshots and alpha PNGs) and EXIF orientation auto-correction before encoding.
+- Add evidence-driven verification convergence & batching soft hints to `TurnLoopGuard` (`[Verification green]`, `[Verification green at current state]`, `[Reuse hint]`, `[Verification invalidated]`, and `[Efficiency hint]` after 4+ sequential shell commands with no edits yet), motivated by the 2026-12-26 lightweight Codex comparison.
+
+### Changed
+
+- Keep opaque JPEG/WebP re-encodes in JPEG instead of inflating to PNG during resize or EXIF correction.
+- Classify permanent image/payload rejection messages (e.g. `payload too large`, `too many images`, `unsupported image`, Chinese equivalents) as non-retryable so requests fail fast instead of spinning through the retry budget.
+- Surface bounded localized retry reasons in the composer retry pill (`HTTP xxx`, `响应超时（Ns 无数据）`, `网络连接或上传中断`, `响应流提前中断`, `流式数据帧异常`, `模型返回空响应，正在重试`, `服务临时中断`).
+
+### Fixed
+
+- Fix queue `↑`/`↓` arrow visibility to track visual `fifo_rank` instead of raw vector index, and update `promote_queued_prompt`/`demote_queued_prompt` to skip `Held` and `SupplementPending` entries.
+- Fix `swap_queued_prompt_with_draft` preserving the slot's `Held` vs. `Queued` delivery state, persist `dispatch_supplement` send failures and restored steer drafts, and use the deduplicated queue `id` in `BridgeEvent::QueuedPromptsLoaded`.
+
+### 中文摘要
+
+- **排队与「补充」全链路完善（参照 Claude Code / Codex Desktop）**：
+  - 新增 `WithdrawSupplement` 原子撤回（支持「撤回并转为排队 / 撤回并编辑 / 撤回取消」）、`fork_at_user_entry` 让 `补充` 与普通用户消息具备同等的 **复制 / 编辑 / 分支** 能力，并将 `补充` 提升为时间轴顶层独立气泡。
+  - 新增会话级队列持久化 `queued-prompts.json`（重启时将 `注入中` 降级为 `未发送`，避免静默重放新回合）；支持与当前草稿无损交换编辑、平滑滚轮与拖拽重排（`2×3` 点阵把手 + 插入高亮）。
+  - 托盘头部补充状态引导（`完成后自动发送` / `已暂停自动发送` / `待发送`）、圆角左状态竖条、`注入中` 脉动圆点与完整正文/附件 Tooltip；修复 `fifo_rank` 排序箭头错位、`Held` 槽位交换状态继承、发送失败/回填未落盘及启动恢复 ID 去重问题。
+- **全仓高刷 VSync 过渡动画补齐**：
+  - 补齐输入区排队/附件/图片/按钮（`注入本轮`、`停止`）、设置页技能分组/项目卡片/MCP 卡片/模型高级参数/原始 JSON 折叠区、语音/更新/反馈横幅、终端子标签/Shell 选择/后台日志、右侧工作区各面板、后台任务、侧边栏菜单、顶栏状态以及全部弹窗/遮罩/Toast 的原生 VSync 过渡动画（尊重系统 `reduce_motion`）。
+- **多图上传与重试诊断修复**：
+  - 新增 `MAX_IMAGE_EDGE = 2048` 与 `750 KiB` 软目标智能缩放压缩（保留小图与透明 PNG 无损；不透明 JPEG/WebP 重编码不反向膨胀成 PNG），并自动应用 EXIF 旋转纠偏避免手机实拍图横置/倒置。
+  - 补齐永久性图片/请求体错误识别，避免无效重试；重试栏完整展示安全本地化原因（HTTP 状态码、超时秒数、网络上传中断、流中断、空响应等）。
+- **Agent 收敛与效率优化（基于 2026-12-26 轻量对比评测）**：
+  - `TurnLoopGuard` 新增基于 `write_epoch` 的软约束提示：编辑通过验证后提示收敛、重复运行已通过验证提示复用、≥3 次通过验证提示停止冗余检查、再编辑后自动提示验证已失效，以及零改动连续 ≥4 次 Shell 调用时提示合并只读检查。
+
 ## [0.21.9] - 2026-12-26
 
 ### Added

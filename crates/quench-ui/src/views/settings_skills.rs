@@ -993,6 +993,7 @@ fn group_panel(
                 }),
         );
     if !collapsed {
+        let mut group_body = div().relative().flex().flex_col().w_full().min_w_0();
         let mut matched = 0;
         for (idx, s, enabled) in visible
             .iter()
@@ -1000,7 +1001,7 @@ fn group_panel(
             .filter(|(_, s, _)| SkillCatalogGroup::of(s) == group)
         {
             matched += 1;
-            panel = panel.child(
+            group_body = group_body.child(
                 div()
                     .border_t_1()
                     .border_color(tokens.border_subtle)
@@ -1010,7 +1011,7 @@ fn group_panel(
             );
         }
         if matched == 0 {
-            panel = panel.child(
+            group_body = group_body.child(
                 div()
                     .border_t_1()
                     .border_color(tokens.border_subtle)
@@ -1034,6 +1035,14 @@ fn group_panel(
                     }),
             );
         }
+        panel = panel.child(group_body.with_animation(
+            ElementId::Name(format!("skills-group-body-{key}").into()),
+            crate::motion::pop_in(),
+            |el, p| {
+                el.top(px(crate::motion::slide_down(p, 6.0)))
+                    .opacity(crate::motion::disclosure_opacity(p))
+            },
+        ));
     }
     panel.into_any_element()
 }
@@ -1045,6 +1054,7 @@ fn feedback_panel(
     feedback.map(|(ok, msg)| {
         div()
             .id("skill-save-feedback")
+            .relative()
             .w_full()
             .min_w_0()
             .p(px(10.))
@@ -1058,6 +1068,10 @@ fn feedback_panel(
                 tokens.status_error
             })
             .child(msg.clone())
+            .with_animation("skill-save-fb-in", crate::motion::pop_in(), |el, p| {
+                el.top(px(crate::motion::slide_up(p, 4.0)))
+                    .opacity(crate::motion::settle_opacity(p))
+            })
             .into_any_element()
     })
 }
@@ -1284,8 +1298,10 @@ fn render_editor(
         .w_full()
         .child(editor)
         .children(feedback_panel(feedback, tokens))
+        .relative()
         .with_animation("skills-editor-in", crate::motion::pop_in(), |el, p| {
-            el.opacity(crate::motion::settle_opacity(p))
+            el.top(px(crate::motion::slide_up(p, 5.0)))
+                .opacity(crate::motion::settle_opacity(p))
         })
         .into_any_element()
 }
@@ -1398,8 +1414,10 @@ pub(super) fn render_skills_tab(
         .child(catalog_toolbar(locale, inputs, actions, tokens))
         .children(feedback_panel(feedback, tokens))
         .child(catalog)
+        .relative()
         .with_animation("skills-catalog-in", crate::motion::pop_in(), |el, p| {
-            el.opacity(crate::motion::settle_opacity(p))
+            el.top(px(crate::motion::slide_up(p, 5.0)))
+                .opacity(crate::motion::settle_opacity(p))
         })
         .into_any_element()
 }

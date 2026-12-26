@@ -388,3 +388,152 @@ async fn explicit_cancel_rejects_unapplied_supplements_without_replaying() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn withdraw_supplement_cancels_unconsumed_entry_atomically() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let id = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                id.clone(),
+                "withdraw",
+                dir.path(),
+                "mock",
+            ))
+            .unwrap();
+        let provider = Arc::new(Provider {
+            kind: Boundary::Model,
+            release: Notify::new(),
+            requests: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (etx, mut ev) = mpsc::unbounded_channel();
+        let rt = AgentRuntime::new_with_session(
+            AgentConfig::new(dir.path()).with_model("mock"),
+            ToolRegistry::with_builtin(),
+            provider.clone(),
+            rx,
+            etx,
+            quench_core::Conversation::new("sys"),
+            Some(SessionPersistence::new(id.clone(), store.clone())),
+        );
+        let task = tokio::spawn(rt.run());
+        tx.send(UserCommand::SendMessage {
+            content: START.into(),
+            images: vec![],
+        })
+        .unwrap();
+        let owner = loop {
+            if let AgentEvent::TextDelta { turn_id, .. } = ev.recv().await.unwrap() {
+                break turn_id;
+            }
+        };
+        tx.send(UserCommand::Supplement {
+            turn_id: owner,
+            request_id: 41,
+            content: "cancel me".into(),
+            images: vec![],
+        })
+        .unwrap();
+        tx.send(UserCommand::WithdrawSupplement {
+            turn_id: owner,
+            request_id: 41,
+        })
+        .unwrap();
+        let mut withdrawn = false;
+        while !withdrawn {
+            match ev.recv().await.unwrap() {
+                AgentEvent::SupplementRejected {
+                    turn_id,
+                    request_id: 41,
+                    reason,
+                } => {
+                    assert_eq!(turn_id, owner);
+                    assert_eq!(reason, "withdrawn");
+                    withdrawn = true;
+                }
+                AgentEvent::SupplementApplied { request_id: 41, .. } => {
+                    panic!("withdrawn supplement must not apply")
+                }
+                _ => {}
+            }
+        }
+        provider.release.notify_one();
+        while !matches!(ev.recv().await.unwrap(), AgentEvent::TurnCompleted { .. }) {}
+        assert!(
+            !store
+                .load_records(&id)
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, SessionRecord::Supplement { .. }))
+        );
+        tx.send(UserCommand::Shutdown).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn fork_at_user_entry_edits_and_branches_a_mid_turn_supplement() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileSessionStore::open(dir.path()).unwrap();
+    let sid = SessionId::generate();
+    store
+        .save_meta(&SessionMeta::new(sid.clone(), "orig", dir.path(), "mock"))
+        .unwrap();
+    for rec in [
+        SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 1,
+            content: "initial task".into(),
+            images: vec![],
+        },
+        SessionRecord::AssistantMessage {
+            timestamp_ms: 2,
+            turn_id: 1,
+            content: "thinking".into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+        },
+        SessionRecord::Supplement {
+            timestamp_ms: 3,
+            turn_id: 1,
+            content: "actually use rust".into(),
+            images: vec![],
+        },
+        SessionRecord::AssistantMessage {
+            timestamp_ms: 4,
+            turn_id: 1,
+            content: "switched to rust".into(),
+            reasoning_content: None,
+            tool_calls: vec![],
+        },
+        SessionRecord::UserMessage {
+            timestamp_ms: 5,
+            turn_id: 2,
+            content: "next turn".into(),
+            images: vec![],
+        },
+    ] {
+        store.append_record(&sid, &rec).unwrap();
+    }
+
+    // Edit entry 1 (the Supplement): stops strictly before Supplement and returns it verbatim.
+    let (edit_meta, edit_rec) = store.fork_at_user_entry(&sid, 1, false, "edit").unwrap();
+    assert!(matches!(
+        edit_rec,
+        SessionRecord::Supplement { content, .. } if content == "actually use rust"
+    ));
+    assert_eq!(store.load_records(&edit_meta.id).unwrap().len(), 2);
+
+    // Branch entry 1 (the Supplement): copies through its response before turn 2.
+    let (branch_meta, branch_rec) = store.fork_at_user_entry(&sid, 1, true, "branch").unwrap();
+    assert!(matches!(
+        branch_rec,
+        SessionRecord::Supplement { content, .. } if content == "actually use rust"
+    ));
+    assert_eq!(store.load_records(&branch_meta.id).unwrap().len(), 4);
+}

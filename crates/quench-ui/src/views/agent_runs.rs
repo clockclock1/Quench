@@ -1058,10 +1058,14 @@ fn detail(
             ),
         )
         .child(body)
+        .relative()
         .with_animation(
             gpui_kit::ElementId::Name(format!("agent-detail-in:{key}").into()),
             crate::motion::pop_in(),
-            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            |el, p| {
+                el.top(px(crate::motion::slide_up(p, 5.0)))
+                    .opacity(crate::motion::settle_opacity(p))
+            },
         )
         .into_any_element()
 }
@@ -1253,8 +1257,10 @@ pub(crate) fn render_with_legacy(
                 ),
         )
         .child(list.flex_1())
+        .relative()
         .with_animation("agent-list-in", crate::motion::pop_in(), |el, p| {
-            el.opacity(crate::motion::settle_opacity(p))
+            el.top(px(crate::motion::slide_up(p, 5.0)))
+                .opacity(crate::motion::settle_opacity(p))
         })
         .into_any_element()
 }

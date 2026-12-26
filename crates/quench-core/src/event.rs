@@ -310,6 +310,10 @@ pub enum UserCommand {
         content: String,
         images: Vec<String>,
     },
+    /// Atomically withdraw an unconsumed [`UserCommand::Supplement`] before the next
+    /// model step consumes it. Emits `SupplementRejected { reason: "withdrawn" }` on
+    /// success, or does nothing if it was already applied or the turn ended.
+    WithdrawSupplement { turn_id: TurnId, request_id: u64 },
     /// Answer a pending [`ApprovalRequest`]; this is the only approval command.
     RespondApproval {
         /// Tool call id the decision belongs to.

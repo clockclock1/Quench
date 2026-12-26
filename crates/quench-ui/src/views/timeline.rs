@@ -346,7 +346,16 @@ pub fn card_header_text(
     parts.join(" · ")
 }
 
-type TurnFn = std::rc::Rc<dyn Fn(usize, TurnAction, &mut App)>;
+/// Which message boundary a timeline Edit / Regenerate / Branch button targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnActionTarget {
+    /// Zero-based `UserMessage` turn index.
+    Turn(usize),
+    /// Zero-based user-input index counting both `UserMessage` and `Supplement`.
+    UserEntry(usize),
+}
+
+type TurnFn = std::rc::Rc<dyn Fn(TurnActionTarget, TurnAction, &mut App)>;
 type ToggleFn = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 type ToggleGroupFn = std::rc::Rc<dyn Fn(ProcessDisclosure, bool, &mut App)>;
 type CopyFn = std::rc::Rc<dyn Fn(String, &mut App)>;
@@ -1520,7 +1529,7 @@ pub(crate) fn render(
     context_readout: Option<(f32, bool)>,
     live: Option<LiveActivity>,
     on_image: impl Fn(String, &mut App) + 'static,
-    on_turn: impl Fn(usize, TurnAction, &mut App) + 'static,
+    on_turn: impl Fn(TurnActionTarget, TurnAction, &mut App) + 'static,
     on_toggle: impl Fn(usize, &mut Window, &mut App) + 'static,
     on_toggle_group: impl Fn(usize, ProcessDisclosure, bool, &mut App) + 'static,
     on_copy: impl Fn(String, &mut App) + 'static,
@@ -1888,6 +1897,7 @@ fn turn_button(
     action: TurnAction,
 ) -> Option<impl IntoElement + use<>> {
     let turn = ctx.turn?;
+    let target = TurnActionTarget::Turn(turn);
     let cb = ctx.turn_action.clone();
     let color = ctx.tokens.text_secondary;
     let (icon, key) = match action {
@@ -1905,7 +1915,48 @@ fn turn_button(
             .tab_stop(true)
             .accessibility_label(label)
             .tooltip(label)
-            .on_click(move |_, _, cx| cb(turn, action, cx))
+            .on_click(move |_, _, cx| cb(target, action, cx))
+            .keyboard_focus_ring(),
+    )
+}
+
+fn supplement_entry_button(
+    ctx: &TimelineRenderCtx<'_>,
+    index: usize,
+    action: TurnAction,
+) -> Option<impl IntoElement + use<>> {
+    // Only offer Edit/Branch once the turn is idle (matching `turn_button`).
+    let _ = ctx.turn?;
+    let entry_index = ctx
+        .snapshot
+        .iter()
+        .take(index)
+        .filter(|item| {
+            matches!(
+                item,
+                TimelineItem::UserMessage { .. } | TimelineItem::Supplement { .. }
+            )
+        })
+        .count();
+    let target = TurnActionTarget::UserEntry(entry_index);
+    let cb = ctx.turn_action.clone();
+    let color = ctx.tokens.text_secondary;
+    let (icon, key) = match action {
+        TurnAction::Edit => (Icons::pencil(13., color), TextKey::EditTurn),
+        TurnAction::Regenerate => (Icons::rotate_cw(13., color), TextKey::RegenerateTip),
+        TurnAction::Branch => (Icons::branch(13., color), TextKey::ForkChatTip),
+    };
+    let label = i18n::t(ctx.locale, key);
+    Some(
+        Button::new(SharedString::from(format!("turn-{action:?}-{index}")))
+            .debug_selector(move || format!("turn-{action:?}-{index}"))
+            .icon(icon)
+            .xsmall()
+            .ghost()
+            .tab_stop(true)
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(move |_, _, cx| cb(target, action, cx))
             .keyboard_focus_ring(),
     )
 }
@@ -3900,11 +3951,8 @@ fn render_item(
             let toggle = ctx.toggle_group.clone();
             let line_height = px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.prompt);
             let animate_send = !cx.reduce_motion() && ctx.fresh_sent_item_id == Some(id);
-            let base_border = if supplement {
-                tokens.border_subtle
-            } else {
-                tokens.accent.opacity(0.10)
-            };
+            // Treat `Supplement` as a first-class user bubble with identical styling and alignment.
+            let base_border = tokens.accent.opacity(0.10);
             let accent_color = tokens.accent;
             let bubble = div()
                 .debug_selector(move || format!("user-bubble-{index}"))
@@ -3924,19 +3972,7 @@ fn render_item(
                 .rounded_br(px(6.))
                 .border_1()
                 .border_color(base_border)
-                .bg(if supplement {
-                    tokens.inset_control_surface()
-                } else {
-                    tokens.user_bubble
-                })
-                .when(supplement, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(TEXT_MICRO_PX))
-                            .text_color(tokens.text_secondary)
-                            .child(i18n::t(locale, TextKey::TurnSupplement)),
-                    )
-                })
+                .bg(tokens.user_bubble)
                 .when(has_images, |el| {
                     el.child(thumbnails).child(
                         div()
@@ -4062,6 +4098,20 @@ fn render_item(
                 .child(
                     message_actions(index, "user-tools", tokens)
                         .debug_selector(move || format!("user-actions-{index}"))
+                        .when(supplement, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .mr(px(2.0))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(tokens.surface_deep)
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                                    .child(i18n::t(locale, TextKey::TurnSupplement)),
+                            )
+                        })
                         .child({
                             let msg_key = format!("user-msg-{id}");
                             let is_copied = copied_code_key.as_deref() == Some(msg_key.as_str());
@@ -4095,8 +4145,14 @@ fn render_item(
                                 notify_copy(msg_key.clone(), cx);
                             })
                         })
-                        .children(turn_button(ctx, index, TurnAction::Edit))
-                        .children(turn_button(ctx, index, TurnAction::Branch)),
+                        .when(supplement, |el| {
+                            el.children(supplement_entry_button(ctx, index, TurnAction::Edit))
+                                .children(supplement_entry_button(ctx, index, TurnAction::Branch))
+                        })
+                        .when(!supplement, |el| {
+                            el.children(turn_button(ctx, index, TurnAction::Edit))
+                                .children(turn_button(ctx, index, TurnAction::Branch))
+                        }),
                 );
 
             let block: gpui_kit::AnyElement = if animate_send {

@@ -260,10 +260,14 @@ pub fn render(
                 .flex()
                 .flex_col()
                 .child(body)
+                .relative()
                 .with_animation(
                     ("terminal-subtab-in", state.sub_tab as usize),
                     crate::motion::pop_in(),
-                    |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                    |el, p| {
+                        el.top(px(crate::motion::slide_up(p, 5.0)))
+                            .opacity(crate::motion::settle_opacity(p))
+                    },
                 ),
         )
 }
@@ -673,9 +677,11 @@ fn render_console_view(
                 );
             }
         }
-        row.with_animation("shell-picker-in", crate::motion::pop_in(), |el, p| {
-            el.opacity(crate::motion::settle_opacity(p))
-        })
+        row.relative()
+            .with_animation("shell-picker-in", crate::motion::pop_in(), |el, p| {
+                el.top(px(crate::motion::slide_down(p, 5.0)))
+                    .opacity(crate::motion::disclosure_opacity(p))
+            })
     });
 
     // Unified full-height recessed terminal frame:
@@ -1374,8 +1380,10 @@ fn render_background_view(
                     } else {
                         SharedString::from(task.logs.clone())
                     })
+                    .relative()
                     .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
-                        el.opacity(crate::motion::settle_opacity(p))
+                        el.top(px(crate::motion::slide_down(p, 5.0)))
+                            .opacity(crate::motion::disclosure_opacity(p))
                     }),
             );
         }

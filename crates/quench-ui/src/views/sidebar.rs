@@ -1123,10 +1123,14 @@ fn project_menu(
                 ))
                 .on_click(move |_, _, cx| remove(remove_id.clone(), cx)),
         )
+        .relative()
         .with_animation(
             SharedString::from(format!("project-menu-in-{}", p.id)),
             crate::motion::pop_in(),
-            |el, progress| el.opacity(crate::motion::settle_opacity(progress)),
+            |el, progress| {
+                el.top(px(crate::motion::slide_down(progress, 4.0)))
+                    .opacity(crate::motion::settle_opacity(progress))
+            },
         )
 }
 
@@ -2525,13 +2529,17 @@ fn session_row(
                                         scale,
                                         move |window, cx| delete(delete_id.clone(), window, cx),
                                     ))
+                                    .relative()
                                     .with_animation(
                                         SharedString::from(format!(
                                             "session-menu-in-{}",
                                             meta.id.as_str()
                                         )),
                                         crate::motion::pop_in(),
-                                        |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                                        |el, p| {
+                                            el.top(px(crate::motion::slide_down(p, 4.0)))
+                                                .opacity(crate::motion::settle_opacity(p))
+                                        },
                                     ),
                             ),
                     )
@@ -2606,10 +2614,14 @@ fn session_row(
                                 }),
                         ),
                 )
+                .relative()
                 .with_animation(
                     SharedString::from(format!("dirty-prompt-in-{}", meta.id.as_str())),
                     crate::motion::pop_in(),
-                    |el, progress| el.opacity(crate::motion::settle_opacity(progress)),
+                    |el, progress| {
+                        el.top(px(crate::motion::slide_down(progress, 4.0)))
+                            .opacity(crate::motion::settle_opacity(progress))
+                    },
                 ),
         );
     }

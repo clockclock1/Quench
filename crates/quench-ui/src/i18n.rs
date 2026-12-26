@@ -8897,6 +8897,60 @@ pub fn fmt_retry_notice(
             Locale::ZhTw => "驗證已顯示內容的一致性",
             _ => "Checking consistency with the visible response",
         })
+    } else if reason.starts_with("HTTP ") {
+        Some(reason)
+    } else if let Some(secs) = reason
+        .strip_prefix("Provider idle for ")
+        .and_then(|s| s.strip_suffix('s'))
+    {
+        return {
+            let detail = match locale {
+                Locale::ZhCn => format!("响应超时（{secs}s 无数据）"),
+                Locale::ZhTw => format!("回應逾時（{secs}s 無資料）"),
+                _ => format!("Timed out ({secs}s idle)"),
+            };
+            label.push_str(" · ");
+            label.push_str(&detail);
+            label
+        };
+    } else if reason == "unexpected EOF" || reason == "Stream ended prematurely" {
+        Some(match locale {
+            Locale::ZhCn => "响应流提前中断",
+            Locale::ZhTw => "回應串流提前中斷",
+            _ => "Stream interrupted early",
+        })
+    } else if reason == "Malformed SSE stream frame" {
+        Some(match locale {
+            Locale::ZhCn => "流式数据帧异常",
+            Locale::ZhTw => "串流資料訊框異常",
+            _ => "Malformed stream frame",
+        })
+    } else if reason == "Temporary transport error" {
+        Some(match locale {
+            Locale::ZhCn => "网络连接或上传中断",
+            Locale::ZhTw => "網路連線或上傳中斷",
+            _ => "Temporary transport error",
+        })
+    } else if reason.contains("Empty assistant response") {
+        Some(match locale {
+            Locale::ZhCn => "模型返回空响应，正在重试",
+            Locale::ZhTw => "模型傳回空回應，正在重試",
+            _ => "Empty response; retrying",
+        })
+    } else if reason == "Temporary provider interruption" {
+        Some(match locale {
+            Locale::ZhCn => "服务临时中断",
+            Locale::ZhTw => "服務暫時中斷",
+            _ => "Temporary interruption",
+        })
+    } else if reason == "受控账号服务器响应中断" {
+        Some(reason)
+    } else if reason == "Provider request failed" {
+        Some(match locale {
+            Locale::ZhCn => "请求失败",
+            Locale::ZhTw => "請求失敗",
+            _ => "Request failed",
+        })
     } else {
         None
     };

@@ -19,21 +19,38 @@ pub(crate) const MAX_IMAGE_IMPORT_BYTES: usize = 129 * 1024 * 1024;
 const MAX_IMAGE_IMPORT_PIXELS: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_IMPORT_AXIS: u32 = 16_384;
 const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+/// Maximum longest edge for normalized vision photos so 4–6 camera photos stay compact
+/// (~200–400 KiB each instead of 4–6 MiB raw) and upload quickly without tripping gateway limits.
+const MAX_IMAGE_EDGE: u32 = 2048;
+/// Soft target for a single encoded image payload (750 KiB raw ≈ 1.0 MiB base64).
+/// Transparent PNGs that cannot be lossy-encoded still fall back up to [`MAX_IMAGE_BYTES`].
+const SINGLE_IMAGE_TARGET_BYTES: usize = 750 * 1024;
 
 /// File extensions the composer offers in the attach dialog.
 pub(crate) const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 /// A bounded writer avoids allocating a huge intermediate PNG before checking
 /// its size. Once an encoder exceeds the final provider limit, abandon it.
-#[derive(Default)]
-struct ImagePayload(Vec<u8>);
+struct ImagePayload {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl ImagePayload {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
 
 impl std::io::Write for ImagePayload {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.len() > MAX_IMAGE_BYTES.saturating_sub(self.0.len()) {
+        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err(std::io::Error::other("image exceeds payload limit"));
         }
-        self.0.extend_from_slice(buf);
+        self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -46,9 +63,9 @@ fn data_url(mime: &str, data: &[u8]) -> String {
     format!("data:{mime};base64,{}", BASE64.encode(data))
 }
 
-fn bounded_png(image: &image::DynamicImage) -> Option<String> {
+fn bounded_png_limit(image: &image::DynamicImage, limit: usize) -> Option<String> {
     use image::{ImageEncoder as _, codecs::png::PngEncoder};
-    let mut payload = ImagePayload::default();
+    let mut payload = ImagePayload::new(limit);
     PngEncoder::new(&mut payload)
         .write_image(
             image.as_bytes(),
@@ -57,12 +74,12 @@ fn bounded_png(image: &image::DynamicImage) -> Option<String> {
             image.color().into(),
         )
         .ok()?;
-    Some(data_url("image/png", &payload.0))
+    Some(data_url("image/png", &payload.bytes))
 }
 
-fn bounded_jpeg(image: &image::DynamicImage, quality: u8) -> Option<String> {
+fn bounded_jpeg_limit(image: &image::DynamicImage, quality: u8, limit: usize) -> Option<String> {
     use image::{ImageEncoder as _, codecs::jpeg::JpegEncoder};
-    let mut payload = ImagePayload::default();
+    let mut payload = ImagePayload::new(limit);
     JpegEncoder::new_with_quality(&mut payload, quality)
         .write_image(
             image.as_bytes(),
@@ -71,7 +88,15 @@ fn bounded_jpeg(image: &image::DynamicImage, quality: u8) -> Option<String> {
             image.color().into(),
         )
         .ok()?;
-    Some(data_url("image/jpeg", &payload.0))
+    Some(data_url("image/jpeg", &payload.bytes))
+}
+
+fn bounded_png(image: &image::DynamicImage) -> Option<String> {
+    bounded_png_limit(image, MAX_IMAGE_BYTES)
+}
+
+fn bounded_jpeg(image: &image::DynamicImage, quality: u8) -> Option<String> {
+    bounded_jpeg_limit(image, quality, MAX_IMAGE_BYTES)
 }
 
 /// Validate on a worker, never trusting clipboard labels or filenames. Keep
@@ -109,6 +134,17 @@ pub(crate) fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
     limits.max_image_width = Some(MAX_IMAGE_IMPORT_AXIS);
     limits.max_image_height = Some(MAX_IMAGE_IMPORT_AXIS);
     limits.max_alloc = Some(256 * 1024 * 1024);
+    let orientation = {
+        use image::ImageDecoder as _;
+        reader()
+            .into_decoder()
+            .ok()
+            .and_then(|mut decoder| {
+                let _ = decoder.set_limits(limits.clone());
+                decoder.orientation().ok()
+            })
+            .unwrap_or(image::metadata::Orientation::NoTransforms)
+    };
     let mut source = reader();
     source.limits(limits.clone());
     let decoded = source.decode().ok()?;
@@ -120,11 +156,22 @@ pub(crate) fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
             return None;
         }
     }
+    let needs_orient = orientation != image::metadata::Orientation::NoTransforms;
     if let Some(mime) = native_mime
-        && bytes.len() <= MAX_IMAGE_BYTES
+        && !needs_orient
+        && bytes.len() <= SINGLE_IMAGE_TARGET_BYTES
+        && w <= MAX_IMAGE_EDGE
+        && h <= MAX_IMAGE_EDGE
         && pixels <= MAX_IMAGE_PIXELS
     {
         return Some(data_url(mime, bytes));
+    }
+
+    // Apply EXIF orientation before stripping metadata so phone photos stay upright
+    // when viewed by vision models.
+    let mut decoded = decoded;
+    if needs_orient {
+        decoded.apply_orientation(orientation);
     }
 
     // Avoid taking transparent screenshots through JPEG. Fully opaque RGBA
@@ -141,13 +188,49 @@ pub(crate) fn encode_image_data_url(bytes: &[u8]) -> Option<String> {
     };
     let opaque = !image.color().has_alpha();
 
-    if pixels > MAX_IMAGE_PIXELS {
-        let scale = (MAX_IMAGE_PIXELS as f64 / pixels as f64).sqrt();
-        let (w, h) = (
-            (f64::from(w) * scale).floor().max(1.0) as u32,
-            (f64::from(h) * scale).floor().max(1.0) as u32,
+    // Scale oversized photos down to `MAX_IMAGE_EDGE` longest side (keeping exact aspect ratio)
+    // so multi-photo prompts stay well within gateway/proxy payload caps.
+    let max_dim = image.width().max(image.height());
+    if max_dim > MAX_IMAGE_EDGE {
+        let scale = f64::from(MAX_IMAGE_EDGE) / f64::from(max_dim);
+        let (nw, nh) = (
+            (f64::from(image.width()) * scale).round().max(1.0) as u32,
+            (f64::from(image.height()) * scale).round().max(1.0) as u32,
         );
-        image = image.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+        image = image.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
+    } else if pixels > MAX_IMAGE_PIXELS {
+        let scale = (MAX_IMAGE_PIXELS as f64 / pixels as f64).sqrt();
+        let (nw, nh) = (
+            (f64::from(image.width()) * scale).floor().max(1.0) as u32,
+            (f64::from(image.height()) * scale).floor().max(1.0) as u32,
+        );
+        image = image.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3);
+    }
+
+    // Prefer lossless PNG for UI screenshots/BMP/transparent sources when it fits the compact
+    // target. For opaque JPEG/WebP photos, stay in JPEG so re-encoding never inflates file size.
+    if (!opaque || !matches!(format, F::Jpeg | F::WebP))
+        && let Some(url) = bounded_png_limit(&image, SINGLE_IMAGE_TARGET_BYTES)
+    {
+        return Some(url);
+    }
+    if opaque {
+        for _ in 0..6 {
+            for quality in [85, 78, 70] {
+                if let Some(url) = bounded_jpeg_limit(&image, quality, SINGLE_IMAGE_TARGET_BYTES) {
+                    return Some(url);
+                }
+            }
+            let (cw, ch) = (image.width(), image.height());
+            if cw <= 512 && ch <= 512 {
+                break;
+            }
+            image = image.resize_exact(
+                (cw * 3 / 4).max(1),
+                (ch * 3 / 4).max(1),
+                image::imageops::FilterType::Lanczos3,
+            );
+        }
     }
 
     for _ in 0..8 {
@@ -488,6 +571,29 @@ mod tests {
             (f64::from(decoded.width()) / f64::from(decoded.height()) - 5000. / 3400.).abs()
                 < 0.002
         );
+    }
+
+    #[test]
+    fn high_resolution_phone_photo_is_downscaled_for_multi_image_requests() {
+        // 4000x3000 noisy RGB image compressed as JPEG simulates a real phone photo (~2–4 MiB).
+        let mut seed = 0x9e37_79b9u32;
+        let mut raw = vec![0u8; 3200 * 2400 * 3];
+        for byte in &mut raw {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        let image = image::RgbImage::from_raw(3200, 2400, raw).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+            .encode_image(&image::DynamicImage::ImageRgb8(image))
+            .unwrap();
+        let (prefix, bytes, decoded) =
+            decoded_payload(&encode_image_data_url(out.get_ref()).unwrap());
+        assert_eq!(prefix, "data:image/jpeg;base64");
+        assert!(decoded.width() <= MAX_IMAGE_EDGE && decoded.height() <= MAX_IMAGE_EDGE);
+        assert!(bytes.len() <= SINGLE_IMAGE_TARGET_BYTES);
     }
 
     #[test]
