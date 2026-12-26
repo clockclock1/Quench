@@ -852,3 +852,73 @@ fn sidebar_spinner_native_frames_without_state_changes() {
         "unexpected native badge pixels across presentation frames"
     );
 }
+
+#[gpui_kit::test]
+fn rail_version_badge_highlights_verified_update_and_opens_updates(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let make_release = |verified_metadata: bool, has_update: bool| quench_core::ReleaseInfo {
+        tag_name: "v99.0.0".into(),
+        name: "Quench v99.0.0".into(),
+        body: "notes".into(),
+        html_url: "https://example.com/releases/v99.0.0".into(),
+        published_at: String::new(),
+        assets: Vec::new(),
+        has_update,
+        verified_metadata,
+    };
+
+    let clicked = Rc::new(std::cell::Cell::new(false));
+    let clicked_cb = clicked.clone();
+    let probe_slot: Rc<std::cell::RefCell<Option<Entity<RailProbe>>>> = Default::default();
+    let probe_out = probe_slot.clone();
+    let (_, v) = cx.add_window_view(move |w, cx| {
+        let view = cx.new(|cx| {
+            let mut actions = noop_actions(cx.new(|cx| InputState::new(w, cx)));
+            let flag = clicked_cb.clone();
+            actions.updates = Rc::new(move |_, _| flag.set(true));
+            RailProbe {
+                wb: fixture_workbench(),
+                actions,
+                width: 220.,
+                mode: UiThemeMode::PiDark,
+                rename: cx.new(|cx| InputState::new(w, cx)),
+                filter: cx.new(|cx| InputState::new(w, cx)),
+            }
+        });
+        *probe_out.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, w, cx)
+    });
+    let probe = probe_slot.borrow().clone().unwrap();
+
+    // No update -> plain version badge without update dot.
+    v.update(|w, cx| w.draw(cx).clear(cx));
+    assert!(v.debug_bounds("rail-version-label").is_some());
+    assert!(v.debug_bounds("rail-update-dot").is_none());
+
+    // Unverified mirror hint -> still no update dot.
+    v.update(|w, cx| {
+        probe.update(cx, |p, cx| {
+            p.wb.latest_release = Some(make_release(false, true));
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    });
+    assert!(v.debug_bounds("rail-update-dot").is_none());
+
+    // Verified available update -> pulsing dot appears inside the 220px rail footer
+    // and clicking the badge invokes `actions.updates`.
+    v.update(|w, cx| {
+        probe.update(cx, |p, cx| {
+            p.wb.latest_release = Some(make_release(true, true));
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    });
+    let label = v.debug_bounds("rail-version-label").unwrap();
+    let dot = v.debug_bounds("rail-update-dot").unwrap();
+    assert!(label.right() <= px(220.));
+    assert!(dot.left() >= label.left() && dot.right() <= label.right());
+    assert!(dot.top() >= label.top() && dot.bottom() <= label.bottom());
+    v.simulate_click(label.center(), Default::default());
+    assert!(clicked.get());
+}

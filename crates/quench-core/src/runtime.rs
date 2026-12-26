@@ -353,14 +353,337 @@ fn has_file_redirection(lower: &str) -> bool {
     false
 }
 
+fn split_shell_segments(lower: &str) -> Vec<(&str, Option<&'static str>)> {
+    let bytes = lower.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let op: Option<(&'static str, usize)> = match b {
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => Some(("&&", 2)),
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => Some(("||", 2)),
+            b'|' => Some(("|", 1)),
+            b';' => Some((";", 1)),
+            b'\r' if i + 1 < bytes.len() && bytes[i + 1] == b'\n' => Some(("\n", 2)),
+            b'\n' | b'\r' => Some(("\n", 1)),
+            b'&' => {
+                // Keep fd redirections such as `2>&1`, `>&2`, and `&>` intact.
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                if prev == Some(b'>') || next == Some(b'>') {
+                    None
+                } else {
+                    Some(("&", 1))
+                }
+            }
+            _ => None,
+        };
+        if let Some((sym, len)) = op {
+            let seg = lower[start..i].trim();
+            segments.push((seg, Some(sym)));
+            i += len;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    let tail = lower[start..].trim();
+    if !tail.is_empty() || !segments.is_empty() {
+        segments.push((tail, None));
+    }
+    segments
+}
+
+fn pipefail_toggle(seg: &str) -> Option<bool> {
+    let tokens: Vec<&str> = seg.split_whitespace().collect();
+    if tokens.first() != Some(&"set") {
+        return None;
+    }
+    let mut result = None;
+    for w in tokens.windows(2) {
+        if w[1] != "pipefail" {
+            continue;
+        }
+        if w[0].starts_with('-') && !w[0].starts_with("--") && w[0].ends_with('o') {
+            result = Some(true);
+        } else if w[0].starts_with('+') && !w[0].starts_with("++") && w[0].ends_with('o') {
+            result = Some(false);
+        }
+    }
+    result
+}
+
+fn is_verify_segment(seg: &str) -> bool {
+    let first = seg.split_whitespace().next().unwrap_or_default();
+    (first == "cargo"
+        && seg
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|sub| matches!(sub, "test" | "check" | "clippy" | "build" | "nextest")))
+        || matches!(
+            first,
+            "pytest" | "jest" | "vitest" | "mocha" | "tsc" | "eslint" | "ruff" | "mypy" | "ctest"
+        )
+        || (matches!(first, "python" | "python3")
+            && (seg.contains("pytest") || seg.contains("unittest") || seg.contains("py_compile")))
+        || (matches!(first, "npm" | "pnpm" | "yarn")
+            && seg.split_whitespace().any(|w| {
+                matches!(
+                    w,
+                    "test" | "build" | "lint" | "typecheck" | "check" | "verify"
+                )
+            }))
+        || (first == "go"
+            && seg
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|sub| matches!(sub, "test" | "vet" | "build")))
+        || (first == "node"
+            && (seg.contains("--test")
+                || seg.contains(" -c ")
+                || seg.contains("test")
+                || seg.contains("assert")))
+        || (first == "make"
+            && seg
+                .split_whitespace()
+                .any(|w| matches!(w, "test" | "check" | "build" | "lint")))
+        || (first == "dotnet" && seg.split_whitespace().nth(1) == Some("test"))
+        || (first == "mvn" && seg.contains("test"))
+        || (first == "gradle" && seg.contains("test"))
+}
+
+fn is_find_mutating_flag(seg: &str) -> bool {
+    let mut tokens = seg.split_whitespace();
+    if tokens.next() != Some("find") {
+        return false;
+    }
+    tokens.any(|tok| {
+        matches!(
+            tok,
+            "-delete" | "-fprint" | "-fprint0" | "-fprintf" | "-fls"
+        )
+    })
+}
+
+fn is_find_exec_flag(seg: &str) -> bool {
+    let mut tokens = seg.split_whitespace();
+    if tokens.next() != Some("find") {
+        return false;
+    }
+    tokens.any(|tok| matches!(tok, "-exec" | "-execdir" | "-ok" | "-okdir"))
+}
+
+fn is_git_readonly_mutation(seg: &str) -> bool {
+    let mut tokens = seg.split_whitespace();
+    if tokens.next() != Some("git") {
+        return false;
+    }
+    match tokens.next() {
+        Some("branch") => tokens.any(|tok| {
+            matches!(
+                tok,
+                "-d" | "-m"
+                    | "-c"
+                    | "-f"
+                    | "--delete"
+                    | "--move"
+                    | "--copy"
+                    | "--force"
+                    | "--set-upstream-to"
+                    | "--unset-upstream"
+                    | "--edit-description"
+            ) || tok.starts_with("--set-upstream-to=")
+        }),
+        Some("diff" | "show" | "log") => {
+            tokens.any(|tok| tok == "--output" || tok.starts_with("--output="))
+        }
+        _ => false,
+    }
+}
+
+fn is_readonly_segment(seg: &str) -> bool {
+    let mut tokens = seg.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    if first == "find" {
+        return !is_find_mutating_flag(seg) && !is_find_exec_flag(seg);
+    }
+    if matches!(first, "rg" | "grep") {
+        return !tokens.any(|tok| tok == "--pre" || tok.starts_with("--pre="));
+    }
+    if first == "git" {
+        let sub = tokens.next();
+        return sub.is_some_and(|s| {
+            matches!(
+                s,
+                "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
+            )
+        }) && !is_git_readonly_mutation(seg);
+    }
+    matches!(
+        first,
+        "ls" | "dir"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "which"
+            | "where"
+            | "pwd"
+            | "echo"
+            | "printf"
+            | "type"
+            | "get-childitem"
+            | "get-content"
+            | "get-location"
+            | "select-string"
+            | "test-path"
+            | "measure-object"
+            | "write-output"
+    )
+}
+
+fn hash_file_sample(path: &std::path::Path, len: u64, total_hashed: &mut u64) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_FULL_HASH_BYTES: u64 = 64 * 1024;
+    const MAX_TOTAL_HASH_BYTES: u64 = 16 * 1024 * 1024;
+    const EDGE_BYTES: usize = 4 * 1024;
+
+    if *total_hashed >= MAX_TOTAL_HASH_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    len.hash(&mut h);
+    if len <= MAX_FULL_HASH_BYTES {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        buf.hash(&mut h);
+        *total_hashed = total_hashed.saturating_add(buf.len() as u64);
+    } else {
+        let mut head = [0u8; EDGE_BYTES];
+        let n_head = file.read(&mut head).ok()?;
+        head[..n_head].hash(&mut h);
+        let tail_start = len.saturating_sub(EDGE_BYTES as u64);
+        file.seek(SeekFrom::Start(tail_start)).ok()?;
+        let mut tail = [0u8; EDGE_BYTES];
+        let n_tail = file.read(&mut tail).ok()?;
+        tail[..n_tail].hash(&mut h);
+        *total_hashed = total_hashed.saturating_add((n_head + n_tail) as u64);
+    }
+    Some(h.finish())
+}
+
+/// Fast, bounded metadata + content fingerprint of workspace files (skipping common build/cache
+/// dirs and never following symlinks) used to detect mutations performed by unclassified shell
+/// commands, including same-size rewrites with restored mtimes.
+fn workspace_state_fingerprint(workspace: &std::path::Path) -> Option<u64> {
+    const MAX_ENTRIES: usize = 2_000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".venv",
+        "venv",
+        ".quench",
+        "dist",
+        "build",
+        ".next",
+        ".cache",
+        ".tox",
+    ];
+    let mut entries: Vec<(String, u8, u64, u128, Option<u64>)> = Vec::new();
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut total_hashed = 0u64;
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).ok()?;
+        for item in rd {
+            let item = item.ok()?;
+            let path = item.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            let ft = meta.file_type();
+            if ft.is_dir() && !ft.is_symlink() {
+                let name = item.file_name();
+                let name = name.to_string_lossy();
+                if SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if entries.len() >= MAX_ENTRIES {
+                return None;
+            }
+            let rel = path
+                .strip_prefix(workspace)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let kind = if ft.is_symlink() {
+                2
+            } else if ft.is_file() {
+                1
+            } else {
+                0
+            };
+            let len = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let content_hash = if ft.is_file() {
+                hash_file_sample(&path, len, &mut total_hashed)
+            } else {
+                None
+            };
+            entries.push((rel, kind, len, mtime, content_hash));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (rel, kind, len, mtime, content_hash) in entries {
+        rel.hash(&mut h);
+        kind.hash(&mut h);
+        len.hash(&mut h);
+        mtime.hash(&mut h);
+        content_hash.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
 fn classify_shell_command(call: &ToolCall) -> ShellCommandKind {
     let raw = extract_shell_command(call);
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return ShellCommandKind::Other;
     }
-    // 1. Check mutation indicators first so `echo hi > a.txt` or `python -c "open(...,'w')"`
-    // conservatively invalidates prior green verification.
+    // 1. Check mutation indicators first so `echo hi > a.txt`, `python -c "open(...,'w')"`,
+    // or `Path('dummy').unlink()` conservatively invalidates prior green verification.
     let mutating_tokens = [
         "set-content",
         "add-content",
@@ -382,114 +705,163 @@ fn classify_shell_command(call: &ToolCall) -> ShellCommandKind {
         "git revert",
         "git cherry-pick",
         "git merge",
+        "git mv ",
+        "git rm ",
+        "git am ",
+        "git rebase",
+        "git commit",
+        "git pull",
+        "git switch",
         "writefilesync",
+        "appendfilesync",
+        "unlinksync",
+        "rmsync",
+        "renamesync",
+        "mkdirsync",
+        "rmdirsync",
+        "copyfilesync",
         "writefile(",
         ".write_text(",
         ".write_bytes(",
+        ".unlink(",
+        ".rmdir(",
+        ".touch(",
+        ".mkdir(",
+        ".symlink_to(",
+        ".hardlink_to(",
+        "os.remove(",
+        "os.unlink(",
+        "os.rename(",
+        "os.replace(",
+        "os.mkdir(",
+        "os.makedirs(",
+        "os.rmdir(",
+        "os.symlink(",
+        "os.chmod(",
+        "os.truncate(",
         "open(",
         "shutil.",
         "fs.write",
         "fs.unlink",
         "fs.rm",
+        "fs.rename",
+        "fs.copy",
+        "fs.mkdir",
+        "fs.rmdir",
+        "fs.truncate",
+        "fs.append",
+        "fs.chmod",
+        "fs.symlink",
     ];
-    let head = lower
-        .split([';', '\n', '|', '&'])
-        .map(str::trim)
-        .filter(|seg| !seg.is_empty());
+    let segments = split_shell_segments(&lower);
+    let mut stmt_start = 0;
     let mut has_mutating_verb = false;
     let mut has_verify_verb = false;
+    let mut verify_masked = false;
+    let mut pipefail_enabled = false;
     let mut all_readonly = true;
-    for seg in head {
-        let first = seg.split_whitespace().next().unwrap_or_default();
-        if matches!(
-            first,
-            "cp" | "mv" | "rm" | "touch" | "truncate" | "tee" | "mkdir" | "rmdir" | "dd" | "patch"
-        ) {
-            has_mutating_verb = true;
-        }
-        if (first == "cargo"
-            && seg.split_whitespace().nth(1).is_some_and(|sub| {
-                matches!(sub, "test" | "check" | "clippy" | "build" | "nextest")
-            }))
-            || matches!(
-                first,
-                "pytest"
-                    | "jest"
-                    | "vitest"
-                    | "mocha"
-                    | "tsc"
-                    | "eslint"
-                    | "ruff"
-                    | "mypy"
-                    | "ctest"
-            )
-            || (matches!(first, "python" | "python3")
-                && (seg.contains("pytest")
-                    || seg.contains("unittest")
-                    || seg.contains("py_compile")))
-            || (matches!(first, "npm" | "pnpm" | "yarn")
-                && seg.split_whitespace().any(|w| {
-                    matches!(
-                        w,
-                        "test" | "build" | "lint" | "typecheck" | "check" | "verify"
-                    )
-                }))
-            || (first == "go"
-                && seg
-                    .split_whitespace()
-                    .nth(1)
-                    .is_some_and(|sub| matches!(sub, "test" | "vet" | "build")))
-            || (first == "node"
-                && (seg.contains("--test")
-                    || seg.contains(" -c ")
-                    || seg.contains("test")
-                    || seg.contains("assert")))
-            || (first == "make"
-                && seg
-                    .split_whitespace()
-                    .any(|w| matches!(w, "test" | "check" | "build" | "lint")))
-            || (first == "dotnet" && seg.split_whitespace().nth(1) == Some("test"))
-            || (first == "mvn" && seg.contains("test"))
-            || (first == "gradle" && seg.contains("test"))
+
+    // Evaluate each `;`/`\n`-delimited AND/OR list using POSIX left-associative precedence:
+    // if a list contains a verify command alongside any `||`, `&`, unprotected `|`, or a
+    // subsequent non-empty statement, the final exit code can mask a test failure.
+    while stmt_start < segments.len() {
+        let mut stmt_end = stmt_start;
+        while stmt_end < segments.len()
+            && !matches!(segments[stmt_end].1, Some(";") | Some("\n") | None)
         {
-            has_verify_verb = true;
-            all_readonly = false;
-        } else if matches!(
-            first,
-            "ls" | "dir"
-                | "cat"
-                | "head"
-                | "tail"
-                | "wc"
-                | "grep"
-                | "rg"
-                | "find"
-                | "which"
-                | "where"
-                | "pwd"
-                | "echo"
-                | "printf"
-                | "type"
-                | "get-childitem"
-                | "get-content"
-                | "get-location"
-                | "select-string"
-                | "test-path"
-                | "measure-object"
-                | "write-output"
-        ) || (first == "git"
-            && seg.split_whitespace().nth(1).is_some_and(|sub| {
-                matches!(
-                    sub,
-                    "status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files"
-                )
-            }))
-        {
-            // remains read-only
-        } else {
-            all_readonly = false;
+            stmt_end += 1;
         }
+        let end_idx = stmt_end.min(segments.len() - 1);
+        let stmt = &segments[stmt_start..=end_idx];
+        let has_non_empty_after = segments[end_idx + 1..].iter().any(|(s, _)| !s.is_empty());
+
+        let mut stmt_has_verify = false;
+        let mut stmt_has_or = false;
+        let mut stmt_has_bg = false;
+        let mut stmt_pipe_unprotected = false;
+        let mut in_verify_pipeline = false;
+        let mut prev_op: Option<&'static str> = None;
+
+        for &(seg, op) in stmt {
+            if !seg.is_empty() {
+                if let Some(enabled) = pipefail_toggle(seg) {
+                    if !enabled {
+                        // Conservatively disable pipefail regardless of surrounding operators.
+                        pipefail_enabled = false;
+                    } else if prev_op.is_none() && !matches!(op, Some("|") | Some("&") | Some("||"))
+                    {
+                        // Enable pipefail only when `set -o pipefail` runs unconditionally in the
+                        // current shell (not skipped via `||`/`&&`, not inside a pipeline subshell,
+                        // and not error-masked by `||`).
+                        pipefail_enabled = true;
+                    }
+                }
+                let first = seg.split_whitespace().next().unwrap_or_default();
+                if matches!(
+                    first,
+                    "cp" | "mv"
+                        | "rm"
+                        | "touch"
+                        | "truncate"
+                        | "tee"
+                        | "mkdir"
+                        | "rmdir"
+                        | "dd"
+                        | "patch"
+                ) || is_find_mutating_flag(seg)
+                    || is_git_readonly_mutation(seg)
+                {
+                    has_mutating_verb = true;
+                }
+                if is_verify_segment(seg) {
+                    stmt_has_verify = true;
+                    has_verify_verb = true;
+                    all_readonly = false;
+                    if op == Some("|") {
+                        if pipefail_enabled {
+                            in_verify_pipeline = true;
+                        } else {
+                            stmt_pipe_unprotected = true;
+                            in_verify_pipeline = false;
+                        }
+                    } else {
+                        in_verify_pipeline = false;
+                    }
+                } else {
+                    if in_verify_pipeline {
+                        match op {
+                            Some("|") if pipefail_enabled => {}
+                            Some("|") => {
+                                stmt_pipe_unprotected = true;
+                                in_verify_pipeline = false;
+                            }
+                            _ => {
+                                in_verify_pipeline = false;
+                            }
+                        }
+                    }
+                    if !is_readonly_segment(seg) {
+                        all_readonly = false;
+                    }
+                }
+            }
+            if op == Some("||") {
+                stmt_has_or = true;
+            } else if op == Some("&") {
+                stmt_has_bg = true;
+            }
+            prev_op = op;
+        }
+
+        if stmt_has_verify
+            && (stmt_has_or || stmt_has_bg || stmt_pipe_unprotected || has_non_empty_after)
+        {
+            verify_masked = true;
+        }
+
+        stmt_start = end_idx + 1;
     }
+
     if has_mutating_verb
         || has_file_redirection(&lower)
         || mutating_tokens.iter().any(|t| lower.contains(t))
@@ -497,6 +869,9 @@ fn classify_shell_command(call: &ToolCall) -> ShellCommandKind {
         return ShellCommandKind::Mutating;
     }
     if has_verify_verb {
+        if verify_masked {
+            return ShellCommandKind::Other;
+        }
         return ShellCommandKind::Verify;
     }
     if all_readonly {
@@ -534,6 +909,7 @@ struct TurnLoopGuard {
     seen_passing_cmds: HashSet<u64>,
     repeated_passing_verify: bool,
     edited_since_green: bool,
+    verification_unknown: bool,
     just_verified_after_edit: bool,
     consecutive_cmd_only_calls: usize,
 }
@@ -567,6 +943,7 @@ impl TurnLoopGuard {
         self.max_stall_count = 0;
         self.stall_tool = None;
         self.pending_edit_since_test = true;
+        self.verification_unknown = false;
         self.verified_commands_at_epoch = 0;
         self.seen_passing_cmds.clear();
         self.consecutive_cmd_only_calls = 0;
@@ -576,6 +953,24 @@ impl TurnLoopGuard {
         {
             self.edited_since_green = true;
         }
+    }
+
+    fn invalidate_verification_only(&mut self) {
+        if self.last_verified_epoch.is_some() {
+            self.edited_since_green = true;
+        }
+        self.last_verified_epoch = None;
+        self.verification_unknown = false;
+        self.verified_commands_at_epoch = 0;
+        self.seen_passing_cmds.clear();
+        self.pending_edit_since_test = true;
+    }
+
+    fn mark_verification_unknown(&mut self) {
+        self.last_verified_epoch = None;
+        self.verification_unknown = true;
+        self.verified_commands_at_epoch = 0;
+        self.seen_passing_cmds.clear();
     }
 
     fn observe_call(&mut self, call: &ToolCall, output: &ToolOutput) -> LoopObservation {
@@ -768,6 +1163,14 @@ impl TurnLoopGuard {
                         reason = "shell_write_invalidated";
                     }
                 }
+                ShellCommandKind::Mutating => {
+                    // A failing mutating command may still have partially modified the workspace:
+                    // clear green verification without resetting stall/failure counters.
+                    self.invalidate_verification_only();
+                    if reason == "normal" {
+                        reason = "shell_write_invalidated";
+                    }
+                }
                 ShellCommandKind::Verify if cmd_failed => {
                     self.last_verified_epoch = None;
                     if self.pending_edit_since_test && self.last_failed_cmd_fp == Some(norm_fp_u64)
@@ -792,6 +1195,7 @@ impl TurnLoopGuard {
                     }
                     self.pending_edit_since_test = false;
                     self.edited_since_green = false;
+                    self.verification_unknown = false;
                 }
                 ShellCommandKind::Verify => {
                     // Real verification command passed: genuine objective progress.
@@ -800,6 +1204,7 @@ impl TurnLoopGuard {
                     self.last_failed_cmd_fp = None;
                     self.pending_edit_since_test = false;
                     self.edited_since_green = false;
+                    self.verification_unknown = false;
                     if self.last_verified_epoch != Some(self.write_epoch) {
                         self.last_verified_epoch = Some(self.write_epoch);
                         self.verified_commands_at_epoch = 0;
@@ -827,9 +1232,7 @@ impl TurnLoopGuard {
                         self.just_verified_after_edit = true;
                     }
                 }
-                ShellCommandKind::ReadOnly
-                | ShellCommandKind::Other
-                | ShellCommandKind::Mutating => {
+                ShellCommandKind::ReadOnly | ShellCommandKind::Other => {
                     // Read-only or unclassified exit-0 commands NEVER verify correctness or clear
                     // an active failure/edit-test cycle.
                 }
@@ -939,6 +1342,10 @@ impl TurnLoopGuard {
         } else if self.edited_since_green {
             hints.push(
                 "[Verification invalidated] Files changed after the last passing check. Run the minimal targeted verification for your latest edit before concluding.".into(),
+            );
+        } else if self.verification_unknown {
+            hints.push(
+                "[Verification status unknown] An unclassified shell command ran while workspace verification could not be fully fingerprinted. Run the minimal targeted verification before claiming green.".into(),
             );
         }
         if self.write_epoch == 0 && self.consecutive_cmd_only_calls >= 4 {
@@ -2868,7 +3275,71 @@ impl TurnRunner {
                     })
                 } else {
                     lazy_tools.mark_active(&call.name);
-                    self.invoke_tool(&call, &workspace).await
+                    let check_ws_fp = call.name == "run_command"
+                        && loop_guard.last_verified_epoch.is_some()
+                        && classify_shell_command(&call) == ShellCommandKind::Other;
+                    let before_fp = if check_ws_fp {
+                        let ws = self.config.workspace.clone();
+                        tokio::task::spawn_blocking(move || workspace_state_fingerprint(&ws))
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let tool_outcome = self.invoke_tool(&call, &workspace).await;
+                    if check_ws_fp && let ToolOutcome::Output(ref output) = tool_outcome {
+                        let cmd_failed = output.is_error
+                            || output
+                                .metadata
+                                .as_ref()
+                                .and_then(|m| m.get("exit_code"))
+                                .and_then(|v| v.as_i64())
+                                .is_some_and(|code| code != 0);
+                        match before_fp {
+                            Some(before) => {
+                                let ws = self.config.workspace.clone();
+                                let after = tokio::task::spawn_blocking(move || {
+                                    workspace_state_fingerprint(&ws)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                match after {
+                                    Some(after_fp) if after_fp == before => {}
+                                    Some(_) => {
+                                        if !cmd_failed {
+                                            loop_guard.record_write_progress();
+                                        } else {
+                                            loop_guard.invalidate_verification_only();
+                                        }
+                                        tracing::debug!(
+                                            turn_id = self.turn_id,
+                                            step,
+                                            "unclassified run_command mutated workspace; invalidated prior green verification"
+                                        );
+                                    }
+                                    None => {
+                                        loop_guard.mark_verification_unknown();
+                                        tracing::debug!(
+                                            turn_id = self.turn_id,
+                                            step,
+                                            "unclassified run_command exceeded workspace fingerprint cap; marked verification unknown"
+                                        );
+                                    }
+                                }
+                            }
+                            None => {
+                                loop_guard.mark_verification_unknown();
+                                tracing::debug!(
+                                    turn_id = self.turn_id,
+                                    step,
+                                    "workspace fingerprint unavailable for unclassified run_command; marked verification unknown"
+                                );
+                            }
+                        }
+                    }
+                    tool_outcome
                 };
                 if internal {
                     self.metrics.tool(elapsed_us(internal_start));
@@ -4969,18 +5440,277 @@ mod output_recovery_tests {
                 .is_none_or(|h| !h.contains("[Verification green"))
         );
 
-        // Quote-aware redirection must not treat `>` inside quotes as a file write.
+        // Quote-aware redirection must not treat `>` inside quotes as a file write,
+        // and exit-code-masking compositions (`|`, `||`, `; next`, `&`) must stay `Other`
+        // unless guarded by an active `pipefail` option.
         assert_eq!(
             classify_shell_command(&make_cmd("q1", "node -e \"assert(5 > 2)\"")),
             ShellCommandKind::Verify
         );
         assert_eq!(
             classify_shell_command(&make_cmd("q2", "cargo test 2>&1 | tail -n 20")),
-            ShellCommandKind::Verify
+            ShellCommandKind::Other
         );
         assert_eq!(
             classify_shell_command(&make_cmd("q3", "echo patch > src/lib.rs")),
             ShellCommandKind::Mutating
         );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q4", "cargo test || true")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q5", "cargo test; echo done")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q6", "node -e \"assert(false)\" | tail -n 10")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q7", "cargo test &")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q8", "true || cargo test")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "q9",
+                "set -o pipefail; cargo test 2>&1 | tail -n 20"
+            )),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "q10",
+                "set -o pipefail; cargo test 2>&1 | tail -n 20; echo done"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "q11",
+                "cargo test 2>&1 | tail -n 20; set -o pipefail"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "q12",
+                "set -o pipefail; set +o pipefail; cargo test | tail -n 20"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q13", "cargo fmt --all -- --check && cargo test")),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q14", "cargo test 2>&1")),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("q15", "cargo test && node -e \"assert(a || b)\"")),
+            ShellCommandKind::Verify
+        );
+
+        // Counterexample D: masked verification exiting 0 must NOT turn a failing guard green.
+        fail_g.observe_call(
+            &make_cmd("fm1", "cargo test 2>&1 | tail -n 20"),
+            &pass_out("test result: ok"),
+        );
+        assert_eq!(fail_g.last_verified_epoch, None);
+        assert!(fail_g.last_failed_cmd_fp.is_some());
+        fail_g.observe_call(&make_cmd("fm2", "cargo test || true"), &pass_out("done"));
+        assert_eq!(fail_g.last_verified_epoch, None);
+        assert!(fail_g.last_failed_cmd_fp.is_some());
+
+        // Counterexample E: failing mutating command invalidates prior green verification
+        // without resetting failure tracking.
+        let mut partial_g = TurnLoopGuard::default();
+        partial_g.observe_call(&make_write("pe1"), &write_out("psha_1"));
+        partial_g.observe_call(&make_cmd("pt1", "cargo test"), &pass_out("ok"));
+        assert!(partial_g.last_verified_epoch.is_some());
+        partial_g.observe_call(&make_cmd("pm1", "cp a b && false"), &fail_out);
+        assert_eq!(partial_g.last_verified_epoch, None);
+        assert!(partial_g.pending_edit_since_test);
+        assert_eq!(partial_g.consecutive_failures, 1);
+
+        // Regression tests for the v0.21.11-local-0def5520 classifier probe counterexamples.
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp1",
+                "node -e 'require(\"node:assert/strict\")(false)' && echo done || true"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp2",
+                "cargo test && cargo clippy && echo ok || :"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp3",
+                "true || set -o pipefail; node -e 'require(\"node:assert/strict\")(false)' 2>&1 | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp4",
+                "false && set -o pipefail; cargo test | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp5",
+                "echo hi | set -o pipefail; cargo test | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp6",
+                "set -o pipefail | cat; cargo test | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp7",
+                "set -o pipefail || true; cargo test | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("cp8", "set -o pipefail && cargo test | tail -n1")),
+            ShellCommandKind::Verify
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp9",
+                "set -o pipefail && set +o pipefail && cargo test | tail -n1"
+            )),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp10",
+                "python3 -c \"from pathlib import Path; Path('dummy').unlink()\""
+            )),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp11",
+                "python3 -c \"import os; os.remove('tmp')\""
+            )),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("cp12", "node -e \"require('fs').rmSync('tmp')\"")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd(
+                "cp13",
+                "node -e \"require('fs').unlinkSync('tmp')\""
+            )),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("cp14", "cargo test unlink")),
+            ShellCommandKind::Verify
+        );
+
+        // Regression tests for the v0.21.11-local-52cde087 probe findings:
+        // mutating flags on otherwise-readonly command verbs must not stay `ReadOnly`.
+        assert_eq!(
+            classify_shell_command(&make_cmd("f1", "find . -maxdepth 1 -name marker -delete")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f2", "find . -name '*.tmp' -fprint out.txt")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f3", "find . -name '*.rs' -exec grep foo {} +")),
+            ShellCommandKind::Other
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f4", "find . -maxdepth 2 -name '*.rs'")),
+            ShellCommandKind::ReadOnly
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f5", "git branch -D old-branch")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f6", "git branch --list")),
+            ShellCommandKind::ReadOnly
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f7", "git diff --output=patch.diff")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f8", "git diff --stat")),
+            ShellCommandKind::ReadOnly
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f9", "rg --pre=sh foo .")),
+            ShellCommandKind::Other
+        );
+
+        // Workspace fingerprint detects add/modify/unlink AND same-size restored-mtime rewrites
+        // while ignoring `target/`.
+        let tmp = tempfile::tempdir().unwrap();
+        let src_file = tmp.path().join("app.py");
+        let target_dir = tmp.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(&src_file, "print(1)\n").unwrap();
+        let orig_mtime = std::fs::metadata(&src_file).unwrap().modified().unwrap();
+        let fp0 = workspace_state_fingerprint(tmp.path());
+        assert!(fp0.is_some());
+        std::fs::write(target_dir.join("build.log"), "noisy build output").unwrap();
+        assert_eq!(workspace_state_fingerprint(tmp.path()), fp0);
+        let dummy = tmp.path().join("dummy");
+        std::fs::write(&dummy, "x").unwrap();
+        let fp1 = workspace_state_fingerprint(tmp.path());
+        assert_ne!(fp1, fp0);
+        std::fs::remove_file(&dummy).unwrap();
+        assert_eq!(workspace_state_fingerprint(tmp.path()), fp0);
+        // Same byte length (9 bytes) and explicitly restored mtime: content hash must catch it.
+        std::fs::write(&src_file, "print(2)\n").unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(&src_file)
+            .unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+        assert_ne!(workspace_state_fingerprint(tmp.path()), fp0);
+
+        // Unknown verification state clears green without falsely claiming files changed.
+        let mut unk_g = TurnLoopGuard::default();
+        unk_g.observe_call(&make_write("ue1"), &write_out("usha_1"));
+        unk_g.observe_call(&make_cmd("ut1", "cargo test"), &pass_out("ok"));
+        assert!(unk_g.last_verified_epoch.is_some());
+        unk_g.mark_verification_unknown();
+        assert_eq!(unk_g.last_verified_epoch, None);
+        assert!(!unk_g.edited_since_green);
+        assert!(
+            unk_g
+                .render_hint()
+                .is_some_and(|h| h.contains("[Verification status unknown]"))
+        );
+        unk_g.observe_call(&make_cmd("ut2", "cargo test"), &pass_out("ok"));
+        assert!(unk_g.last_verified_epoch.is_some());
+        assert!(!unk_g.verification_unknown);
     }
 }

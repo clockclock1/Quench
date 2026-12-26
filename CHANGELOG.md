@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.12] - 2026-12-27
+
+### Added
+
+- Highlight verified available updates directly on the bottom-left sidebar version badge (`● v<version> ↑`) with a VSync breathing dot (`reduce_motion`-aware), `status_ok` styling once staged and ready to install, 9-language tooltips showing exact target version and download progress, and click-through to **Settings → About & Updates**.
+- Add bounded metadata + content fingerprinting (`workspace_state_fingerprint`) for unclassified `Other` shell commands so silent filesystem mutations — including same-size rewrites with restored `mtime` — invalidate prior green verification, while oversized/unreadable workspaces conservatively transition to `[Verification status unknown]`.
+
+### Fixed
+
+- Close shell exit-code masking gaps in `classify_shell_command` using quote-aware AND/OR statement splitting (`split_shell_segments`) and unconditional `pipefail` tracking (`pipefail_toggle`): un-`pipefail`ed pipes (`cargo test 2>&1 | tail -n 20`), `||` fallbacks/skips (`cargo test || true`, `true || cargo test`, `failing && echo done || true`), trailing commands (`cargo test; echo done`), background `&`, and conditional/subshell `set -o pipefail` (`true || set -o pipefail; ...`, `false && ...`, `echo | ...`, `... | cat`, `... || true`) are conservatively classified as `Other`.
+- Invalidate prior green verification on failing `Mutating` commands (without resetting stall/failure counters) and expand mutation detection to cover `python3`/`pathlib`/`os` (`.unlink(`, `os.remove(`, etc.), Node `fs` (`rmSync`, `unlinkSync`, etc.), `git` mutating subcommands, and mutating flags on otherwise-readonly verbs (`find -delete/-fprint/-exec`, `git branch -D`, `git diff --output=...`, `rg/grep --pre=...`).
+
+### 中文摘要
+
+- **左下角版本号更新提示**：
+  - 自动检查发现**已校验**的新版本时，侧边栏左下角版本号会升级为紧凑高亮胶囊 `● v<当前版本> ↑`（遵循 `reduce_motion` 的原生 VSync 呼吸动画；安装包校验就绪时切换为绿色），适配 `220px` 窄侧栏且不挤压「设置」按钮。
+  - 悬停 Tooltip 与无障碍标签覆盖 9 种语言，显示具体目标版本号与下载进度；点击直接跳转 **设置 → 关于与更新**。未校验镜像提示不会误亮点。
+- **P0 验证分类器与工作区指纹加固（连续复测达到 14/14 代码正确、14/14 限时正确、0 超时）**：
+  - 修复引号感知的 POSIX AND/OR 语句切分与无条件 `pipefail` 跟踪：未受 `pipefail` 保护的管道、`||` 回退/短路（含 `&& echo done || true`）、后续分号/换行命令、后台 `&`，以及被 `||`/`&&`/管道子壳/错误掩盖的 `set -o pipefail` 均保守降级为 `Other`，不再误置绿灯。
+  - 失败的 `Mutating` 命令同样清除旧绿灯（且不重置失败/停滞计数）；补齐 `pathlib`/`os`（`.unlink(`、`os.remove(` 等）、Node `fs`、`git` 变更子命令，以及 `find -delete/-fprint/-exec`、`git branch -D`、`git diff --output=...`、`rg/grep --pre=...` 等伪只读命令写副作用识别。
+  - 对未知 `Other` 命令执行前后计算有界元数据+内容指纹（`≤64 KiB` 全量哈希，超大文件首尾采样），捕获等长且恢复 `mtime` 的改写；扫描超限（>2000 项）或失败时保守标记 `[Verification status unknown]`，不再静默保留绿灯。
+
 ## [0.21.11] - 2026-12-26
 
 ### Added

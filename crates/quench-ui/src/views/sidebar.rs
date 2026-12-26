@@ -1850,30 +1850,194 @@ pub fn render(
                         .items_center()
                         .gap(px(2.0))
                         .when(visible(SidebarModule::Version), |bar| {
-                            bar.child({
-                                let updates = actions.updates.clone();
-                                Button::new("sidebar-version-badge")
-                                    .accessibility_label(concat!("v", env!("CARGO_PKG_VERSION")))
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "rail-version-label".into())
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                            .text_color(tokens.text_muted.opacity(0.82))
-                                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
-                                    )
-                                    .xsmall()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .tooltip(t(locale, TextKey::SettingsInfo))
-                                    .on_click(move |_, window, cx| updates(window, cx))
-                                    .keyboard_focus_ring()
-                            })
+                            bar.child(render_version_badge(
+                                locale, workbench, &actions, tokens, cx,
+                            ))
                         }),
                 ),
         )
+}
+
+struct SidebarUpdateNotice {
+    version: String,
+    ready: bool,
+    downloading: bool,
+    percent: Option<u8>,
+}
+
+fn sidebar_update_notice(workbench: &WorkbenchState) -> Option<SidebarUpdateNotice> {
+    let release = workbench
+        .latest_release
+        .as_ref()
+        .filter(|rel| rel.verified_metadata && rel.has_update)?;
+    let ready = workbench
+        .staged_update
+        .as_ref()
+        .is_some_and(|(asset, _)| workbench.is_current_update(asset));
+    let downloading = workbench.downloading_update;
+    let percent = if downloading {
+        workbench
+            .update_download_bytes
+            .and_then(|(done, total)| (total > 0).then(|| ((done * 100) / total).min(100) as u8))
+    } else {
+        None
+    };
+    let raw = release.tag_name.trim();
+    let version = if raw.starts_with('v') || raw.starts_with('V') {
+        raw.to_owned()
+    } else {
+        format!("v{raw}")
+    };
+    Some(SidebarUpdateNotice {
+        version,
+        ready,
+        downloading,
+        percent,
+    })
+}
+
+fn format_sidebar_update_tooltip(locale: Locale, notice: &SidebarUpdateNotice) -> String {
+    let version = &notice.version;
+    if notice.ready {
+        match locale {
+            Locale::ZhCn => format!("新版本 {version} 已就绪，点击安装"),
+            Locale::ZhTw => format!("新版本 {version} 已就緒，點擊安裝"),
+            Locale::Ja => format!("新バージョン {version} の準備完了。クリックしてインストール"),
+            Locale::Ko => format!("새 버전 {version} 준비 완료 — 클릭하여 설치"),
+            Locale::De => format!("Update {version} bereit — zum Installieren klicken"),
+            Locale::Es => format!("Actualización {version} lista — haz clic para instalar"),
+            Locale::Fr => format!("Mise à jour {version} prête — cliquez pour installer"),
+            Locale::PtBr => format!("Atualização {version} pronta — clique para instalar"),
+            Locale::En => format!("Update {version} ready — click to install"),
+        }
+    } else if notice.downloading {
+        let pct = notice
+            .percent
+            .map(|p| format!(" · {p}%"))
+            .unwrap_or_default();
+        match locale {
+            Locale::ZhCn => format!("正在下载新版本 {version}{pct}，点击查看"),
+            Locale::ZhTw => format!("正在下載新版本 {version}{pct}，點擊查看"),
+            Locale::Ja => format!("新バージョン {version} をダウンロード中{pct}"),
+            Locale::Ko => format!("새 버전 {version} 다운로드 중{pct}"),
+            Locale::De => format!("Update {version} wird heruntergeladen{pct}"),
+            Locale::Es => format!("Descargando actualización {version}{pct}"),
+            Locale::Fr => format!("Téléchargement de {version}{pct}"),
+            Locale::PtBr => format!("Baixando atualização {version}{pct}"),
+            Locale::En => format!("Downloading update {version}{pct}"),
+        }
+    } else {
+        match locale {
+            Locale::ZhCn => format!("发现新版本 {version}，点击查看并更新"),
+            Locale::ZhTw => format!("發現新版本 {version}，點擊查看並更新"),
+            Locale::Ja => format!("新しいバージョン {version} が利用可能です。クリックして更新"),
+            Locale::Ko => format!("새 버전 {version} 사용 가능 — 클릭하여 업데이트"),
+            Locale::De => format!("Neue Version {version} verfügbar — zum Aktualisieren klicken"),
+            Locale::Es => format!("Nueva versión {version} disponible — haz clic para actualizar"),
+            Locale::Fr => {
+                format!("Nouvelle version {version} disponible — cliquez pour mettre à jour")
+            }
+            Locale::PtBr => format!("Nova versão {version} disponível — clique para atualizar"),
+            Locale::En => format!("New version {version} available — click to update"),
+        }
+    }
+}
+
+fn render_version_badge(
+    locale: Locale,
+    workbench: &WorkbenchState,
+    actions: &SidebarActions,
+    tokens: &ThemeTokens,
+    cx: &App,
+) -> impl IntoElement {
+    let updates = actions.updates.clone();
+    let notice = sidebar_update_notice(workbench);
+    let (label, tooltip, content) = if let Some(notice) = notice {
+        let tone = if notice.ready {
+            tokens.status_ok
+        } else {
+            tokens.accent
+        };
+        let tooltip = format_sidebar_update_tooltip(locale, &notice);
+        let dot = {
+            let base = div()
+                .debug_selector(|| "rail-update-dot".into())
+                .size(px(6.))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(tone);
+            if cx.reduce_motion() {
+                base.into_any_element()
+            } else {
+                base.with_animation(
+                    "sidebar-update-dot-pulse",
+                    gpui_kit::Animation::new(std::time::Duration::from_millis(1600)).repeat(),
+                    |el, p| {
+                        let wave = 0.5 - 0.5 * (p * std::f32::consts::TAU).cos();
+                        el.opacity(0.45 + 0.55 * wave)
+                    },
+                )
+                .into_any_element()
+            }
+        };
+        let pill = div()
+            .debug_selector(|| "rail-version-label".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .bg(tone.opacity(0.14))
+            .border_1()
+            .border_color(tone.opacity(0.34))
+            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+            .text_color(tone)
+            .child(dot)
+            .child(concat!("v", env!("CARGO_PKG_VERSION")))
+            .child(
+                div()
+                    .text_color(tone)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("↑"),
+            );
+        let element = if cx.reduce_motion() {
+            pill.into_any_element()
+        } else {
+            pill.with_animation(
+                SharedString::from(format!("sidebar-update-pill-{}", notice.version)),
+                crate::motion::pop_in(),
+                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+            )
+            .into_any_element()
+        };
+        (tooltip.clone(), tooltip, element)
+    } else {
+        (
+            concat!("v", env!("CARGO_PKG_VERSION")).to_owned(),
+            t(locale, TextKey::SettingsInfo).to_owned(),
+            div()
+                .debug_selector(|| "rail-version-label".into())
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(5.))
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted.opacity(0.82))
+                .child(concat!("v", env!("CARGO_PKG_VERSION")))
+                .into_any_element(),
+        )
+    };
+
+    Button::new("sidebar-version-badge")
+        .accessibility_label(label)
+        .child(content)
+        .xsmall()
+        .ghost()
+        .tab_stop(true)
+        .tooltip(tooltip)
+        .on_click(move |_, window, cx| updates(window, cx))
+        .keyboard_focus_ring()
 }
 
 struct RowView {
