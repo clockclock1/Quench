@@ -130,6 +130,7 @@ pub struct ExtendedSettingsView<'a> {
     pub update_silent_supported: bool,
     pub downloading_update: bool,
     pub update_download_bytes: Option<(u64, u64)>,
+    pub update_download_speed: Option<u64>,
 }
 
 /// Tracks a native picker without extending its lifetime past its trigger.
@@ -2326,6 +2327,7 @@ pub fn render(
                     checking: extended.checking_updates,
                     downloading: extended.downloading_update,
                     bytes: extended.update_download_bytes,
+                    speed_bps: extended.update_download_speed,
                     feedback: extended.update_download_feedback,
                     staged_asset: extended.staged_update_asset,
                     install_failed: extended.update_install_failed,
@@ -9670,6 +9672,7 @@ struct UpdateView<'a> {
     checking: bool,
     downloading: bool,
     bytes: Option<(u64, u64)>,
+    speed_bps: Option<u64>,
     feedback: Option<&'a (bool, String)>,
 }
 
@@ -9908,6 +9911,7 @@ fn render_info(
         view.checking,
         view.downloading,
         view.bytes,
+        view.speed_bps,
         actions,
         tokens,
     ));

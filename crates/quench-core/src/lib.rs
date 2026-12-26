@@ -11,6 +11,7 @@ pub mod config;
 pub mod config_sync;
 pub mod conversation;
 pub mod delegation;
+pub mod diagnostics;
 pub mod error;
 pub mod event;
 pub mod filesearch;
@@ -61,9 +62,15 @@ pub use browser_cdp::{
     pick_page_target, send_cdp_command,
 };
 pub use compaction::{
-    CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_TURNS, MAX_ROLLING_SUMMARY_CHARS,
-    carry_summary_forward, compact_conversation, estimate_context_budget, estimate_message_tokens,
-    find_safe_compaction_split, find_turn_boundary_split, split_at_turn_boundary,
+    CompactionOutcome, ContextBudget, DEFAULT_KEEP_RECENT_STEPS, DEFAULT_KEEP_RECENT_TURNS,
+    DEFAULT_OUTPUT_RESERVE_TOKENS, IMAGE_ESTIMATE_TOKENS, MAX_ROLLING_SUMMARY_CHARS,
+    OverrunAttribution, PREFLIGHT_COMPACT_TRIGGER_RATIO, REQUEST_OVERHEAD_FIXED_TOKENS,
+    REQUEST_OVERHEAD_MARGIN_PCT, RequestBudgetAssessment, TOOL_OUTPUT_TRIM_MARKER,
+    UsageBudgetCheck, carry_summary_forward, check_usage_budget, compact_conversation,
+    estimate_context_budget, estimate_message_tokens, estimate_message_tokens_cjk,
+    estimate_request_budget, estimate_tool_schemas_tokens, find_safe_compaction_split,
+    find_step_boundary_split, find_turn_boundary_split, hard_trim_within_turn,
+    split_at_turn_boundary, trim_oversized_tool_results_view,
 };
 pub use config::{
     AgentConfig, AgentMode, DEFAULT_API_BASE, DEFAULT_AUTO_COMPACT_RATIO,
@@ -79,6 +86,10 @@ pub use config_sync::{
     relocate_data_directory, s3_sync_pull, s3_sync_push, sign_s3_request,
 };
 pub use conversation::{Conversation, Message, Role, ToolCall};
+pub use diagnostics::{
+    BudgetTraceEvent, ToolTraceEvent, extract_path_hash, normalize_output_for_fingerprint,
+    short_sha256,
+};
 pub use error::{CoreError, LlmError};
 pub use event::{
     AgentEvent, AgentState, ApprovalDecision, ApprovalKind, ApprovalRequest,

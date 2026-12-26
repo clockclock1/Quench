@@ -76,6 +76,16 @@ pub(crate) fn is_supplement_chord(key: &gpui_kit::Keystroke) -> bool {
         && ((m.control && !m.platform) || (cfg!(target_os = "macos") && m.platform && !m.control))
 }
 
+/// Queue chord (`Ctrl+Shift+Enter` / `⌘+Shift+Enter`), giving users a keyboard shortcut to
+/// queue a follow-up while busy even when `enter_to_send` is disabled.
+pub(crate) fn is_queue_chord(key: &gpui_kit::Keystroke) -> bool {
+    let m = &key.modifiers;
+    key.key == "enter"
+        && !m.alt
+        && m.shift
+        && ((m.control && !m.platform) || (cfg!(target_os = "macos") && m.platform && !m.control))
+}
+
 fn enter_sends(enter_to_send: bool, modified_enter: bool, shift: bool) -> bool {
     !shift
         && (if enter_to_send {
@@ -167,9 +177,18 @@ fn composer_submit_hint(locale: Locale, busy: bool, enter_to_send: bool) -> Shar
     } else {
         "Ctrl+Enter"
     };
+    let queue_key = if cfg!(target_os = "macos") {
+        "⌘+Shift+Enter"
+    } else {
+        "Ctrl+Shift+Enter"
+    };
     let (title, _) = tip.rsplit_once(" (").unwrap_or((tip, ""));
     if busy {
-        let queue = if enter_to_send { tip } else { title };
+        let queue = if enter_to_send {
+            tip.to_owned()
+        } else {
+            format!("{title} ({queue_key})")
+        };
         return format!(
             "{queue} · {} ({key})",
             t(locale, TextKey::SendSupplementTip)
@@ -438,6 +457,10 @@ pub struct ComposerActions {
     pub edit_queued: Option<QueueHandler>,
     /// Discards a queued prompt.
     pub remove_queued: Option<QueueHandler>,
+    /// Clears all removable queued/held prompts.
+    pub clear_queued: Option<Handler>,
+    /// Steers the running turn with the current composer draft.
+    pub steer_draft: Option<Handler>,
     /// Moves a queued prompt one position further back.
     pub demote_queued: Option<QueueHandler>,
     /// Delivers a queued prompt to the current turn's next model step without cancelling it.
@@ -495,6 +518,9 @@ pub struct ComposerProps<'a> {
     /// Number of inline vision images staged for the next message.
     pub image_count: usize,
     pub queued_prompts: &'a [QueuedPrompt],
+    /// Direct mid-turn supplements (`Ctrl+Enter`) awaiting runtime acknowledgment.
+    /// Displayed in the pending strip above the composer, strictly outside the FIFO queue.
+    pub pending_supplements: &'a [QueuedPrompt],
     pub mention_query: Option<&'a str>,
     pub mention_candidates: &'a [crate::state::MentionCandidate],
     /// Highlighted row in the `@` mention popover.
@@ -983,6 +1009,7 @@ fn render_capsule(
         image_bytes,
         image_preview_url,
         queued_prompts,
+        pending_supplements,
         mention_query,
         mention_candidates,
         mention_selected,
@@ -1075,13 +1102,32 @@ fn render_capsule(
         permission_mode
     };
 
-    // ── Queued prompts strip above popovers/capsule ──────────────────────
-    let queued_strip = (!queued_prompts.is_empty()).then(|| {
+    // ── Queued / pending strip above popovers/capsule (Claude Code / Codex style) ──
+    let total_pending = pending_supplements.len() + queued_prompts.len();
+    let removable_count = queued_prompts
+        .iter()
+        .filter(|p| {
+            !matches!(
+                p.delivery,
+                crate::state::QueuedDelivery::SupplementPending { .. }
+            )
+        })
+        .count();
+    let queued_strip = (total_pending > 0).then(|| {
+        let clear_ref = actions.clone();
+        let header_label = match locale {
+            Locale::ZhCn => format!("待发送队列 ({total_pending})"),
+            Locale::ZhTw => format!("待傳送佇列 ({total_pending})"),
+            _ => format!(
+                "{} ({total_pending})",
+                t(locale, TextKey::QueuedPromptsLabel)
+            ),
+        };
         let strip = div()
             .id("composer-queued-strip")
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(5.0))
             .w_full()
             .p(px(8.0))
             .rounded(px(CARD_RADIUS))
@@ -1093,19 +1139,46 @@ fn render_capsule(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .justify_between()
+                    .gap(px(8.0))
                     .px(px(4.0))
-                    .child(Icons::layers(12.0, tokens.accent))
                     .child(
-                        Label::new(SharedString::from(format!(
-                            "{} ({})",
-                            t(locale, TextKey::QueuedPromptsLabel),
-                            queued_prompts.len()
-                        )))
-                        .id("queued-header-label")
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .text_color(tokens.text_secondary),
-                    ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(Icons::layers(12.0, tokens.accent))
+                            .child(
+                                Label::new(SharedString::from(header_label))
+                                    .id("queued-header-label")
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary),
+                            ),
+                    )
+                    .children((removable_count >= 2).then(|| {
+                        let clear_label = match locale {
+                            Locale::ZhCn => "清空队列",
+                            Locale::ZhTw => "清空佇列",
+                            _ => "Clear",
+                        };
+                        super::controls::action_button(keyboard_controls, "queued-clear-all")
+                            .xsmall()
+                            .ghost()
+                            .h(px(18.0))
+                            .px(px(6.0))
+                            .tab_stop(true)
+                            .accessibility_label(clear_label)
+                            .on_click(move |_, window, cx| {
+                                call(&clear_ref.clear_queued, window, cx)
+                            })
+                            .child(
+                                Label::new(clear_label)
+                                    .id("queued-clear-all-label")
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted),
+                            )
+                    })),
             );
 
         let mut rows = div()
@@ -1116,29 +1189,114 @@ fn render_capsule(
             .max_h(px(queue_rows_max_height(viewport_height)))
             .overflow_y_scroll();
 
+        // Direct in-flight `Ctrl+Enter` supplements appear first so users get immediate
+        // persistent confirmation that their steer is waiting for the next safe model step.
+        for item in pending_supplements {
+            let item_id = item.id;
+            let summary = if item.text.trim().is_empty() {
+                t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
+            } else {
+                item.text.replace('\n', " ")
+            };
+            let att_count = item.attachments.len() + item.images.len();
+            let badge_label = match locale {
+                Locale::ZhCn => "注入中",
+                Locale::ZhTw => "注入中",
+                _ => "Steering",
+            };
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("pending-steer-{item_id}")))
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .h(px(30.0))
+                    .px(px(8.0))
+                    .rounded(px(ITEM_RADIUS))
+                    .bg(tokens.surface)
+                    .border_1()
+                    .border_color(tokens.accent.opacity(0.32))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.accent.opacity(0.14))
+                            .child(div().size(px(5.0)).rounded_full().bg(tokens.accent))
+                            .child(
+                                Label::new(badge_label)
+                                    .id(SharedString::from(format!("steer-badge-{item_id}")))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.accent),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                            Label::new(SharedString::from(summary))
+                                .id(SharedString::from(format!("steer-text-{item_id}")))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_primary),
+                        ),
+                    )
+                    .children((att_count > 0).then(|| {
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.surface_deep)
+                            .child(
+                                Label::new(SharedString::from(format!("+{att_count}")))
+                                    .id(SharedString::from(format!("steer-att-{item_id}")))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary),
+                            )
+                    })),
+            );
+        }
+
         for (idx, item) in queued_prompts.iter().enumerate() {
             let item_id = item.id;
             let pending = matches!(
                 item.delivery,
                 crate::state::QueuedDelivery::SupplementPending { .. }
             );
-            let mut summary = if item.text.trim().is_empty() {
+            let held = item.delivery == crate::state::QueuedDelivery::Held;
+            let summary = if item.text.trim().is_empty() {
                 t(locale, TextKey::EmptyDraftAttachmentLabel).to_string()
             } else {
                 item.text.replace('\n', " ")
             };
-            let count = item.attachments.len() + item.images.len();
-            if count > 0 {
-                summary.push_str(&format!("  [+{count}]"));
-            }
-            if item.delivery != crate::state::QueuedDelivery::Queued {
-                let status = if pending {
-                    TextKey::SupplementPending
-                } else {
-                    TextKey::SupplementHeld
+            let att_count = item.attachments.len() + item.images.len();
+            let (badge_text, badge_fg, badge_bg) = if pending {
+                let label = match locale {
+                    Locale::ZhCn => "注入中".to_owned(),
+                    Locale::ZhTw => "注入中".to_owned(),
+                    _ => "Steering".to_owned(),
                 };
-                summary = format!("{} · {summary}", t(locale, status));
-            }
+                (label, tokens.accent, tokens.accent.opacity(0.14))
+            } else if held {
+                (
+                    t(locale, TextKey::SupplementHeld).to_owned(),
+                    tokens.status_approval,
+                    tokens.status_approval.opacity(0.16),
+                )
+            } else {
+                (
+                    format!("#{}", idx + 1),
+                    tokens.text_secondary,
+                    tokens.surface_deep,
+                )
+            };
             let promote_ref = actions.clone();
             let demote_ref = actions.clone();
             let send_ref = actions.clone();
@@ -1153,10 +1311,39 @@ fn render_capsule(
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
-                    .h(px(28.0))
+                    .h(px(30.0))
                     .px(px(8.0))
                     .rounded(px(ITEM_RADIUS))
                     .bg(tokens.surface)
+                    .border_1()
+                    .border_color(if pending {
+                        tokens.accent.opacity(0.32)
+                    } else if held {
+                        tokens.status_approval.opacity(0.36)
+                    } else {
+                        tokens.border.opacity(0.55)
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(badge_bg)
+                            .children(
+                                pending
+                                    .then(|| div().size(px(5.0)).rounded_full().bg(tokens.accent)),
+                            )
+                            .child(
+                                Label::new(SharedString::from(badge_text))
+                                    .id(SharedString::from(format!("queued-badge-{item_id}")))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(badge_fg),
+                            ),
+                    )
                     .child(
                         div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                             Label::new(SharedString::from(summary))
@@ -1168,6 +1355,20 @@ fn render_capsule(
                                 .text_color(tokens.text_primary),
                         ),
                     )
+                    .children((att_count > 0).then(|| {
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.surface_deep)
+                            .child(
+                                Label::new(SharedString::from(format!("+{att_count}")))
+                                    .id(SharedString::from(format!("queued-att-{item_id}")))
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_secondary),
+                            )
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -2412,11 +2613,52 @@ fn render_capsule(
             .accessibility_label(t(locale, TextKey::StopTip))
             .on_click(move |_, window, cx| call(&stop_actions.stop, window, cx))
     });
+    let steer = (busy && can_submit && !compact_toolbar).then(|| {
+        let steer_actions = actions.clone();
+        let chord = if cfg!(target_os = "macos") {
+            "⌘+Enter"
+        } else {
+            "Ctrl+Enter"
+        };
+        let steer_label = match locale {
+            Locale::ZhCn => "注入本轮",
+            Locale::ZhTw => "注入本輪",
+            _ => "Steer",
+        };
+        let steer_tip = format!("{} ({chord})", t(locale, TextKey::SendSupplementTip));
+        super::controls::action_button(keyboard_controls, "steer-draft")
+            .debug_selector(|| "composer-steer-trigger".into())
+            .small()
+            .ghost()
+            .outline()
+            .rounded(px(PILL_RADIUS))
+            .h(px(action_height))
+            .px(px(10.))
+            .tooltip(steer_tip.clone())
+            .tab_stop(true)
+            .accessibility_label(steer_tip)
+            .on_click(move |_, window, cx| call(&steer_actions.steer_draft, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(Icons::send(12.0, tokens.accent))
+                    .child(
+                        Label::new(steer_label)
+                            .id("composer-steer-label")
+                            .whitespace_nowrap()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tokens.accent),
+                    ),
+            )
+    });
     let right_actions = div()
         .flex_none()
         .flex()
         .items_center()
         .gap(px(5.))
+        .children(steer)
         .child(submit)
         .children(stop);
 
@@ -3370,7 +3612,29 @@ mod tests {
         } else {
             "Ctrl+Enter"
         }));
+        assert!(hint.contains(if cfg!(target_os = "macos") {
+            "⌘+Shift+Enter"
+        } else {
+            "Ctrl+Shift+Enter"
+        }));
         assert_eq!(composer_submit_label(Locale::ZhCn, true), "排队");
         assert_eq!(composer_submit_label(Locale::En, false), "Send");
+    }
+
+    #[test]
+    fn queue_and_supplement_chords_are_disjoint() {
+        let mk = |ctrl: bool, shift: bool| gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: ctrl,
+                shift,
+                ..Default::default()
+            },
+            key: "enter".into(),
+            key_char: None,
+        };
+        assert!(is_supplement_chord(&mk(true, false)));
+        assert!(!is_queue_chord(&mk(true, false)));
+        assert!(is_queue_chord(&mk(true, true)));
+        assert!(!is_supplement_chord(&mk(true, true)));
     }
 }

@@ -1152,6 +1152,7 @@ pub(super) fn render_update_installer(
     checking: bool,
     downloading: bool,
     bytes: Option<(u64, u64)>,
+    speed_bps: Option<u64>,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
@@ -1372,16 +1373,28 @@ pub(super) fn render_update_installer(
         {
             t(locale, TextKey::UpdateVerifying).to_owned()
         } else if let Some((done, total)) = bytes {
+            let speed_suffix = if downloading {
+                speed_bps
+                    .filter(|&bps| bps > 0)
+                    .map(|bps| format!(" · {}/s", transfer_size(bps)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             if total != 0 {
                 format!(
-                    "{} · {}% · {} / {}",
+                    "{} · {}% · {} / {}{speed_suffix}",
                     t(locale, caption),
                     u128::from(done.min(total)) * 100 / u128::from(total),
                     transfer_size(done),
                     transfer_size(total)
                 )
             } else {
-                format!("{} · {}", t(locale, caption), transfer_size(done))
+                format!(
+                    "{} · {}{speed_suffix}",
+                    t(locale, caption),
+                    transfer_size(done)
+                )
             }
         } else {
             format!("{}…", t(locale, TextKey::UpdateDownloading))

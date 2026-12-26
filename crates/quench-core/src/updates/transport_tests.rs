@@ -384,3 +384,197 @@ fn extracts_bilingual_release_notes_from_official_github_html_and_ignores_plain_
     assert!(md.contains("- 修复 SSE 重试并支持 x-request-id。"), "{md}");
     assert!(!md.contains("Should not leak"), "{md}");
 }
+
+async fn range_server(
+    payload: Arc<Vec<u8>>,
+    delay_ms: u64,
+    ignore_range: bool,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = payload.clone();
+            let hits = hits_clone.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = s.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 || req.len() > 8192 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if ignore_range {
+                    let _ = s.write_all(&ok(&payload)).await;
+                    return;
+                }
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                let range_line = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("range: bytes="))
+                    .map(str::trim);
+                if let Some(spec) = range_line
+                    && let Some((a, b)) = spec.split_once('-')
+                    && let Ok(start) = a.parse::<usize>()
+                {
+                    let total = payload.len();
+                    let end = if b.is_empty() {
+                        total - 1
+                    } else {
+                        b.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                    };
+                    if start <= end && end < total {
+                        let slice = &payload[start..=end];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(slice).await;
+                        return;
+                    }
+                }
+                let _ = s.write_all(&ok(&payload)).await;
+            });
+        }
+    });
+    (url, hits)
+}
+
+#[tokio::test]
+async fn parallel_range_download_combines_multiple_routes_and_preserves_order() {
+    let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i * 31 % 251) as u8).collect();
+    let total = payload.len() as u64;
+    let payload = Arc::new(payload);
+    let (a, hits_a) = range_server(payload.clone(), 40, false).await;
+    let (b, hits_b) = range_server(payload.clone(), 5, false).await;
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().join("parallel.part");
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap();
+    let validator = cache.path().join("parallel.etag");
+    let mut offset = 0u64;
+    let reported = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let rep_c = reported.clone();
+    let (done, err) = transfer::download_parallel(
+        &client(),
+        &[a, b],
+        &validator,
+        &mut file,
+        &mut offset,
+        total,
+        &CancellationToken::new(),
+        &move |n, _| rep_c.lock().unwrap().push(n),
+        64 * 1024,
+    )
+    .await
+    .unwrap();
+    assert!(done, "expected parallel transfer to finish: {err:?}");
+    assert_eq!(offset, total);
+    assert!(hits_a.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(hits_b.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    let got = std::fs::read(&path).unwrap();
+    assert_eq!(got, *payload);
+    let seq = reported.lock().unwrap().clone();
+    assert!(
+        seq.windows(2).all(|w| w[1] >= w[0]),
+        "progress must remain monotonic: {seq:?}"
+    );
+}
+
+#[tokio::test]
+async fn parallel_range_download_disables_route_ignoring_range() {
+    let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i * 17 % 251) as u8).collect();
+    let total = payload.len() as u64;
+    let payload = Arc::new(payload);
+    let (bad, _) = range_server(payload.clone(), 0, true).await;
+    let (good, hits_good) = range_server(payload.clone(), 0, false).await;
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().join("fallback.part");
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap();
+    let validator = cache.path().join("fallback.etag");
+    let mut offset = 0u64;
+    let (done, _) = transfer::download_parallel(
+        &client(),
+        &[bad, good],
+        &validator,
+        &mut file,
+        &mut offset,
+        total,
+        &CancellationToken::new(),
+        &|_, _| {},
+        64 * 1024,
+    )
+    .await
+    .unwrap();
+    assert!(done);
+    assert_eq!(offset, total);
+    assert!(hits_good.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert_eq!(std::fs::read(&path).unwrap(), *payload);
+}
+
+#[tokio::test]
+async fn ranked_prefers_higher_throughput_route_over_fast_first_byte_stall() {
+    let payload: Arc<Vec<u8>> = Arc::new(vec![b'x'; 256 * 1024]);
+    let total = payload.len() as u64;
+    // Fast TTFB server sends 1 byte immediately then stalls past the probe window.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}", listener.local_addr().unwrap());
+    let p_clone = payload.clone();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-131071/{total}\r\nContent-Length: 131072\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&p_clone[..1]).await;
+            tokio::time::sleep(Duration::from_millis(2_800)).await;
+        }
+    });
+    // Slightly delayed server delivers the entire 128 KiB probe immediately.
+    let (fast_url, _) = range_server(payload, 80, false).await;
+    let probe_client: Client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .into();
+    let ordered = routes::ranked(&probe_client, vec![slow_url, fast_url.clone()], total).await;
+    assert_eq!(ordered[0], fast_url);
+}

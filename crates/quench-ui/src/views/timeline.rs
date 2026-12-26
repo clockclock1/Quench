@@ -4050,8 +4050,7 @@ fn render_item(
                 .relative()
                 .flex()
                 .flex_col()
-                .items_start()
-                .when(!supplement, |el| el.items_end())
+                .items_end()
                 .gap(px(4.0))
                 .max_w_full()
                 .when(preview.is_some(), |el| {
@@ -4096,10 +4095,8 @@ fn render_item(
                                 notify_copy(msg_key.clone(), cx);
                             })
                         })
-                        .when(!supplement, |el| {
-                            el.children(turn_button(ctx, index, TurnAction::Edit))
-                                .children(turn_button(ctx, index, TurnAction::Branch))
-                        }),
+                        .children(turn_button(ctx, index, TurnAction::Edit))
+                        .children(turn_button(ctx, index, TurnAction::Branch)),
                 );
 
             let block: gpui_kit::AnyElement = if animate_send {
@@ -4124,14 +4121,19 @@ fn render_item(
                 block.into_any_element()
             };
 
-            centered_row(
-                tokens,
-                index,
-                px(MESSAGE_GAP / 2.0),
-                px(MESSAGE_GAP / 2.0),
-                div().w_full().flex().flex_col().items_end().child(block),
-            )
-            .into_any_element()
+            let row = div().w_full().flex().flex_col().items_end().child(block);
+            if ctx.embedded_assistant {
+                row.py(px(MESSAGE_GAP / 2.0)).into_any_element()
+            } else {
+                centered_row(
+                    tokens,
+                    index,
+                    px(MESSAGE_GAP / 2.0),
+                    px(MESSAGE_GAP / 2.0),
+                    row,
+                )
+                .into_any_element()
+            }
         }
         TimelineItem::AssistantMessage {
             id,
@@ -9961,5 +9963,60 @@ pub(crate) mod process_window_test {
             distinct_close >= 8,
             "auto-collapse must animate across many frames (got {distinct_close}): {close_gaps:?}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn supplement_aligns_right_with_same_three_actions_as_user_message(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, v) = cx.add_window_view(|w, cx| {
+            let h = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.submit_user_message("initial question").unwrap();
+                state.apply_event(AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                });
+                state.apply_event(AgentEvent::SupplementApplied {
+                    turn_id: 1,
+                    request_id: 99,
+                    content: "follow-up link https://example.com".into(),
+                    images: vec![],
+                });
+                state.apply_event(AgentEvent::TextDelta {
+                    turn_id: 1,
+                    delta: "done".into(),
+                });
+                state.apply_event(AgentEvent::TurnCompleted {
+                    turn_id: 1,
+                    final_text: "done".into(),
+                });
+                let count = state.items.blocks().len();
+                TimelineHarness {
+                    scene: Some((720., 640., UiThemeMode::PiDark)),
+                    display: quench_core::settings::DialogueDisplay::default(),
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        v.update(|w, cx| w.draw(cx).clear(cx));
+
+        let user_bubble = v.debug_bounds("user-bubble-0").expect("user bubble");
+        let sup_bubble = v.debug_bounds("user-bubble-1").expect("supplement bubble");
+        let sup_actions = v
+            .debug_bounds("user-actions-1")
+            .expect("supplement actions");
+        let copy = v.debug_bounds("copy-user-1").expect("copy");
+        let edit = v.debug_bounds("turn-Edit-1").expect("edit");
+        let branch = v.debug_bounds("turn-Branch-1").expect("branch");
+        assert!(
+            (sup_bubble.right() - user_bubble.right()).abs() < px(1.),
+            "supplement bubble must align to the same right edge as user message: sup={sup_bubble:?} user={user_bubble:?}"
+        );
+        assert!(
+            (sup_actions.right() - sup_bubble.right()).abs() < px(1.),
+            "supplement action buttons must align to its right edge: actions={sup_actions:?} bubble={sup_bubble:?}"
+        );
+        assert!(copy.left() < edit.left() && edit.left() < branch.left());
     }
 }

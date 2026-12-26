@@ -3797,6 +3797,76 @@ impl QuenchApp {
         }
     }
 
+    /// Drops every removable queued/held prompt for the active session.
+    fn clear_queued(&mut self, cx: &mut Context<Self>) {
+        if self.workbench.clear_queued_prompts() {
+            cx.notify();
+        }
+    }
+
+    /// Steers the running turn with the current composer draft (or gracefully queues when the
+    /// turn is transitioning and cannot accept a supplement right now).
+    fn steer_composer_draft(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.attachments_loading()
+            || self.workbench.settings_onboarding
+            || self.workbench.execution_save_pending()
+            || self.workbench.settings_open
+            || self.workbench.model_menu_open
+            || self.workbench.mode_menu_open
+            || self.workbench.permission_menu_open
+        {
+            return false;
+        }
+        if !crate::views::composer::has_composer_payload(
+            draft,
+            self.workbench.active_attachments(),
+            self.pending_images.len(),
+        ) {
+            return false;
+        }
+        if let Some(command) = self
+            .workbench
+            .begin_draft_supplement(draft, &self.pending_images)
+        {
+            if self.dispatch_supplement(command, cx) {
+                self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
+                self.workbench.record_history(draft);
+                self.pending_images.clear();
+                self.workbench.clear_active_attachments();
+                self.textarea
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.on_composer_text_changed("", cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        // Gracefully fall back to queuing when the turn is momentarily between safe boundaries
+        // (e.g. starting/cancelling) instead of leaving the user's message stranded.
+        if self.submit_or_queue(draft.to_string(), cx) {
+            self.textarea
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            self.on_composer_text_changed("", cx);
+            self.show_toast(
+                match self.workbench.locale {
+                    Locale::ZhCn => "当前步骤暂不可注入，已加入队列",
+                    Locale::ZhTw => "目前步驟暫不可注入，已加入佇列",
+                    _ => "Turn is transitioning; added to queue",
+                },
+                cx,
+            );
+            cx.notify();
+            return true;
+        }
+        self.notify_error(TextKey::SupplementUnavailable, cx);
+        false
+    }
+
     /// Restore the exact rejected payload without overwriting newer edits or starting a new turn.
     fn restore_supplement_draft(&mut self, owner: &SessionId, draft: crate::state::QueuedPrompt) {
         let active = self.workbench.active_session_id.as_ref() == Some(owner);
@@ -3892,7 +3962,9 @@ impl QuenchApp {
         }
         if self.workbench.active_state().is_some_and(|s| s.is_busy()) {
             if let Some(command) = self.workbench.begin_queued_supplement(id) {
-                self.dispatch_supplement(command, cx);
+                if self.dispatch_supplement(command, cx) {
+                    self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
+                }
             } else {
                 self.notify_error(TextKey::SupplementUnavailable, cx);
             }
@@ -4191,6 +4263,29 @@ impl QuenchApp {
                     let _ = weak.update(cx, |app, cx| {
                         if app.workbench.demote_queued_prompt(id) {
                             cx.notify();
+                        }
+                    });
+                }
+            })),
+            clear_queued: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |_window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) {
+                            app.clear_queued(cx);
+                        }
+                    });
+                }
+            })),
+            steer_draft: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                let owns = owns.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        if owns(app) && app.workbench.active_state().is_some_and(|s| s.is_busy()) {
+                            let draft = app.textarea.read(cx).value().to_string();
+                            app.steer_composer_draft(&draft, window, cx);
                         }
                     });
                 }
@@ -5056,13 +5151,20 @@ impl QuenchApp {
         let draft = self.textarea.read(cx).value().to_string();
         let completion = self.workbench.composer_completion(locale, &draft, busy);
 
-        // Native input modifiers can insert a newline rather than emit PressEnter. Intercept
-        // this chord ahead of the keymap, only in a focused running composer's own input.
-        if busy && crate::views::composer::is_supplement_chord(keystroke) {
-            if self.attachments_loading()
-                || completion.is_open()
-                || self.workbench.settings_onboarding
-                || self.workbench.execution_save_pending()
+        // `Ctrl+Enter` / `⌘+Enter` works universally in the focused composer:
+        // - Idle: always sends immediately (even when `enter_to_send` is enabled).
+        // - Busy: steers the running turn (gracefully falling back to FIFO queue when
+        //   the turn is transitioning and cannot accept a supplement).
+        if crate::views::composer::is_supplement_chord(keystroke) {
+            if completion.is_open() {
+                return false;
+            }
+            if busy {
+                self.steer_composer_draft(&draft, window, cx);
+                return true;
+            }
+            if !self.composer_submission_ready()
+                || self.attachments_loading()
                 || self.workbench.settings_open
                 || self.workbench.model_menu_open
                 || self.workbench.mode_menu_open
@@ -5077,21 +5179,37 @@ impl QuenchApp {
             ) {
                 return true;
             }
-            // The active turn, not the next-turn picker, validates supplement images.
-            if let Some(command) = self
-                .workbench
-                .begin_draft_supplement(&draft, &self.pending_images)
+            if self.submit_or_queue(draft, cx) {
+                self.textarea
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.on_composer_text_changed("", cx);
+            }
+            return true;
+        }
+        // `Ctrl+Shift+Enter` / `⌘+Shift+Enter` queues a follow-up while busy — essential
+        // when `enter_to_send` is off so keyboard users can still queue without switching modes.
+        if busy && crate::views::composer::is_queue_chord(keystroke) {
+            if completion.is_open()
+                || !self.composer_submission_ready()
+                || self.attachments_loading()
+                || self.workbench.settings_open
+                || self.workbench.model_menu_open
+                || self.workbench.mode_menu_open
+                || self.workbench.permission_menu_open
             {
-                if self.dispatch_supplement(command, cx) {
-                    self.workbench.record_history(&draft);
-                    self.pending_images.clear();
-                    self.workbench.clear_active_attachments();
-                    self.textarea
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                    self.on_composer_text_changed("", cx);
-                }
-            } else {
-                self.notify_error(TextKey::SupplementUnavailable, cx);
+                return true;
+            }
+            if !crate::views::composer::has_composer_payload(
+                &draft,
+                self.workbench.active_attachments(),
+                self.pending_images.len(),
+            ) {
+                return true;
+            }
+            if self.submit_or_queue(draft, cx) {
+                self.textarea
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.on_composer_text_changed("", cx);
             }
             return true;
         }
@@ -12974,6 +13092,7 @@ impl QuenchApp {
                     checking_updates: self.workbench.checking_updates,
                     downloading_update: self.workbench.downloading_update,
                     update_download_bytes: self.workbench.update_download_bytes,
+                    update_download_speed: self.workbench.update_download_speed,
                     settings_search: &self.workbench.settings_search,
                     provider_editor_open: self.workbench.provider_editor_open,
                     projects: &self.workbench.projects,
@@ -13930,6 +14049,7 @@ impl Render for QuenchApp {
             crate::views::agent_runs::worker_transcript_notice(locale, open_parent, &tokens)
         } else {
             let actions = self.composer_actions(weak.clone());
+            let pending_supplements = self.workbench.active_pending_supplements();
             crate::views::composer::render(
                 ComposerProps {
                     locale,
@@ -13990,6 +14110,7 @@ impl Render for QuenchApp {
                     attachments: self.workbench.active_attachments(),
                     image_count: self.pending_image_count(),
                     queued_prompts: self.workbench.active_queued_prompts(),
+                    pending_supplements: &pending_supplements,
                     mention_query: self.workbench.mention_query.as_deref(),
                     mention_candidates: &self.workbench.mention_candidates,
                     mention_selected: self.workbench.mention_selected,

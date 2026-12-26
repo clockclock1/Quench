@@ -2180,7 +2180,7 @@ async fn unlimited_steps_runs_past_default_cap_and_completes() {
             LlmStreamEvent::ToolCall(ToolCall::new(
                 format!("call_{step}"),
                 "read_file",
-                r#"{"path":"note.txt"}"#,
+                format!(r#"{{"path":"note_{step}.txt"}}"#),
             )),
             LlmStreamEvent::Done,
         ]);
@@ -2188,7 +2188,13 @@ async fn unlimited_steps_runs_past_default_cap_and_completes() {
     responses.push(text_response("finished after 25 tool steps"));
     let provider = Arc::new(ScriptedProvider::new(responses));
     let mut harness = Harness::start_with(provider.clone(), |workspace| {
-        std::fs::write(workspace.join("note.txt"), "ok").unwrap();
+        for step in 0..25 {
+            std::fs::write(
+                workspace.join(format!("note_{step}.txt")),
+                format!("ok {step}"),
+            )
+            .unwrap();
+        }
         AgentConfig::new(workspace)
             .with_api_key("sk-test")
             .with_model("mock-model")
@@ -2418,5 +2424,144 @@ async fn cancelled_native_web_approval_never_contacts_search_endpoint() {
         rx.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn preflight_budget_guard_intercepts_irreducible_request_before_provider() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        LlmStreamEvent::TextDelta("should not be reached".into()),
+        LlmStreamEvent::Done,
+    ]]));
+    let mut h = Harness::start_with(provider.clone(), |dir| {
+        AgentConfig::new(dir).with_context_window_tokens(2_048)
+    });
+    // Single oversized user message (~3K+ tokens > 2048 window) cannot be compacted away.
+    h.send(UserCommand::SendMessage {
+        content: "中文提示词".repeat(1_000),
+        images: Vec::new(),
+    });
+    let events = h.wait_for_state(AgentState::Idle).await;
+    assert_eq!(
+        provider.requests().len(),
+        0,
+        "guaranteed-overflow request must be intercepted before contacting the provider"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { message, .. } if message.contains("预算保护已暂停")
+    )));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_usage_above_budget_preserves_usage_and_completes_cleanly() {
+    let provider = Arc::new(ScriptedProvider::new(vec![vec![
+        LlmStreamEvent::TextDelta("done".into()),
+        LlmStreamEvent::Usage {
+            prompt_tokens: 9_999,
+            completion_tokens: 12,
+        },
+        LlmStreamEvent::Done,
+    ]]));
+    let mut h = Harness::start_with(provider, |dir| {
+        AgentConfig::new(dir).with_context_window_tokens(4_096)
+    });
+    h.send(UserCommand::SendMessage {
+        content: "short prompt".into(),
+        images: Vec::new(),
+    });
+    let events = h.wait_for_state(AgentState::Idle).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::UsageUpdated {
+            prompt_tokens: 9_999,
+            completion_tokens: 12,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnCompleted { final_text, .. } if final_text == "done"
+    )));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn objective_loop_guard_stops_repeated_identical_calls_before_max_steps() {
+    let workspace_setup = |dir: &std::path::Path| {
+        std::fs::write(dir.join("note.txt"), "unchanged content").expect("write fixture");
+        AgentConfig::new(dir).with_max_steps(20)
+    };
+    let mut responses = Vec::new();
+    for i in 0..20 {
+        responses.push(tool_call_response(ToolCall::new(
+            format!("r{i}"),
+            "read_file",
+            r#"{"path":"note.txt"}"#,
+        )));
+    }
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let mut h = Harness::start_with(provider.clone(), workspace_setup);
+    h.send(UserCommand::SendMessage {
+        content: "inspect note".into(),
+        images: Vec::new(),
+    });
+    let events = h.wait_for_state(AgentState::Idle).await;
+    let reqs = provider.requests().len();
+    assert!(
+        reqs < 20,
+        "loop guard must stop repeated identical no-progress calls before max_steps=20 (got {reqs})"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { message, .. } if message.contains("无进展循环保护已暂停")
+    )));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn single_turn_long_run_compacts_mid_turn_without_breaking_completion() {
+    let workspace_setup = |dir: &std::path::Path| {
+        let mut lines = String::new();
+        for n in 0..400 {
+            lines.push_str(&format!("line {n:04}: {}\n", "alpha ".repeat(40)));
+        }
+        std::fs::write(dir.join("big.txt"), lines).expect("write big fixture");
+        AgentConfig::new(dir)
+            .with_context_window_tokens(16_384)
+            .with_max_steps(15)
+    };
+    let mut responses = Vec::new();
+    for i in 0..8 {
+        let start = i * 45 + 1;
+        let end = start + 44;
+        responses.push(tool_call_response(ToolCall::new(
+            format!("read_{i}"),
+            "read_file",
+            format!(r#"{{"path":"big.txt","start_line":{start},"end_line":{end}}}"#),
+        )));
+    }
+    responses.push(vec![
+        LlmStreamEvent::TextDelta("finished".into()),
+        LlmStreamEvent::Done,
+    ]);
+    let provider = Arc::new(ScriptedProvider::new(responses));
+    let mut h = Harness::start_with(provider, workspace_setup);
+    h.send(UserCommand::SendMessage {
+        content: "inspect big.txt in chunks".into(),
+        images: Vec::new(),
+    });
+    let events = h.wait_for_state(AgentState::Idle).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextCompacted { .. })),
+        "expected mid-turn compaction to fire inside a single long turn: {events:#?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnCompleted { final_text, .. } if final_text == "finished"
+    )));
     h.shutdown().await;
 }

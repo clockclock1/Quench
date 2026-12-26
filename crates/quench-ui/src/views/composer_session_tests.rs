@@ -243,6 +243,7 @@ impl Render for Fixture {
             attachments: self.wb.active_attachments(),
             image_count: 0,
             queued_prompts: self.wb.active_queued_prompts(),
+            pending_supplements: &[],
             mention_query: self.wb.mention_query.as_deref(),
             mention_candidates: &self.wb.mention_candidates,
             mention_selected: self.wb.mention_selected,

@@ -162,6 +162,9 @@ impl Tool for EditFileTool {
             "edit_file wrote file"
         );
 
+        let after_sha256 = sha256_hex(staged.new_content.as_bytes());
+        let changed = staged.base_sha256.as_deref() != Some(after_sha256.as_str());
+
         Ok(ToolOutput {
             content: format!(
                 "Updated {} (+{} -{}).",
@@ -172,6 +175,8 @@ impl Tool for EditFileTool {
                 "path": ctx.workspace.display_path(&staged.target_path),
                 "additions": preview.additions,
                 "deletions": preview.deletions,
+                "after_sha256": after_sha256,
+                "changed": changed,
             })),
         })
     }

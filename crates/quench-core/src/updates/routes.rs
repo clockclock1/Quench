@@ -392,47 +392,88 @@ fn decode_html_entity(entity: &str) -> Option<String> {
     }
 }
 
-/// Rank the configured routes by time to first usable byte. No probe needs to
-/// download the whole package; a direct-only or loopback origin needs no probe.
+/// Maximum probe slice size used to rank routes by real download throughput.
+const PROBE_MAX_BYTES: u64 = 128 * 1024;
+/// Maximum time spent probing each route before falling back to partial/unranked order.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Rank the configured routes by measured streaming throughput (falling back to TTFB when a
+/// server only supplies a tiny slice). No probe downloads the whole package; a single-origin
+/// source needs no probe.
 pub(super) async fn ranked(client: &Client, urls: Vec<String>, total: u64) -> Vec<String> {
-    if urls.len() <= 1 {
+    if urls.len() <= 1 || total == 0 {
         return urls;
     }
+    let probe_end = total
+        .saturating_sub(1)
+        .min(PROBE_MAX_BYTES.saturating_sub(1));
+    let range_header = format!("bytes=0-{probe_end}");
+    let expected_full = format!("bytes 0-{probe_end}/{total}");
+    let expected_single = format!("bytes 0-0/{total}");
     let mut probes = FuturesUnordered::new();
     for (idx, url) in urls.iter().enumerate() {
+        let range_header = range_header.clone();
+        let expected_full = expected_full.clone();
+        let expected_single = expected_single.clone();
         probes.push(async move {
-            let r = client
-                .fetch(url, Some("bytes=0-0"), false, Duration::from_secs(3))
+            let started = std::time::Instant::now();
+            let resp = client
+                .fetch(url, Some(&range_header), false, PROBE_TIMEOUT)
                 .await
                 .ok()?;
-            let ok = match r.status() {
+            let status = resp.status();
+            let ok = match status {
                 StatusCode::PARTIAL_CONTENT => {
-                    r.headers()
+                    let cr = resp
+                        .headers()
                         .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                        == Some(&format!("bytes 0-0/{total}"))
+                        .and_then(|v| v.to_str().ok());
+                    cr == Some(expected_full.as_str()) || cr == Some(expected_single.as_str())
                 }
-                StatusCode::OK => r.content_length().is_none_or(|n| n == total),
+                StatusCode::OK => resp.content_length().is_none_or(|n| n == total),
                 _ => false,
             };
             if !ok {
                 return None;
             }
-            let mut r = r;
-            r.chunk()
-                .await
-                .ok()
-                .flatten()
-                .filter(|bytes| !bytes.is_empty())
-                .map(|_| idx)
+            let supports_range = status == StatusCode::PARTIAL_CONTENT;
+            let mut resp = resp;
+            let mut got: u64 = 0;
+            let target = (probe_end + 1).min(PROBE_MAX_BYTES);
+            let read_result = tokio::time::timeout(Duration::from_millis(2_200), async {
+                while got < target {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) if !chunk.is_empty() => {
+                            got = got.saturating_add(chunk.len() as u64);
+                            if !supports_range {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            })
+            .await;
+            if got == 0 {
+                return None;
+            }
+            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+            // Bytes per second (prefer Range-capable routes when throughput is comparable).
+            let mut bps = got.saturating_mul(1_000) / elapsed_ms;
+            if read_result.is_err() {
+                bps /= 2;
+            }
+            Some((idx, supports_range, bps))
         });
     }
-    let mut order = Vec::new();
-    while let Some(idx) = probes.next().await {
-        if let Some(i) = idx {
-            order.push(i);
+    let mut ranked_hits = Vec::new();
+    while let Some(hit) = probes.next().await {
+        if let Some(entry) = hit {
+            ranked_hits.push(entry);
         }
     }
+    ranked_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+    let mut order: Vec<usize> = ranked_hits.into_iter().map(|(i, _, _)| i).collect();
     for i in 0..urls.len() {
         if !order.contains(&i) {
             order.push(i);

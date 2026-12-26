@@ -46,6 +46,7 @@ impl Render for Panel {
             false,
             false,
             c.paused.then_some((4, 10)),
+            None,
             &a,
             &ThemeTokens::for_mode(UiThemeMode::PiDark),
         ))

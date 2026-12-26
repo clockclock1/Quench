@@ -5701,6 +5701,10 @@ pub struct WorkbenchState {
     pub(crate) staged_update: Option<(quench_core::ReleaseAsset, quench_core::DownloadedUpdate)>,
     /// Received and total bytes in the current download, including resumed bytes.
     pub update_download_bytes: Option<(u64, u64)>,
+    /// Smoothed transfer speed (bytes/sec) for the active download.
+    pub update_download_speed: Option<u64>,
+    /// Last `(timestamp, received_bytes)` sample used to compute download speed.
+    update_download_sample: Option<(Instant, u64)>,
     /// Monotonic deadline for the next background check, based on the last result.
     next_update_check: Option<Instant>,
     /// Persisted workspace projects from `ProjectStore`.
@@ -5922,6 +5926,8 @@ impl WorkbenchState {
             update_silent_supported: false,
             update_cache_generation: 0,
             update_download_bytes: None,
+            update_download_speed: None,
+            update_download_sample: None,
             next_update_check: None,
             projects: Vec::new(),
             project_feedback: None,
@@ -6767,6 +6773,45 @@ impl WorkbenchState {
             .as_ref()
             .and_then(|id| self.queued_prompts.get(id))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Direct mid-turn supplements (`Ctrl+Enter`) awaiting runtime acknowledgment for the
+    /// active session. Kept strictly outside the FIFO queue so they can never start a new turn.
+    pub fn active_pending_supplements(&self) -> Vec<QueuedPrompt> {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return Vec::new();
+        };
+        let mut items: Vec<(u64, QueuedPrompt)> = self
+            .pending_supplement_drafts
+            .iter()
+            .filter_map(|((owner, turn_id, request_id), draft)| {
+                if owner != session_id {
+                    return None;
+                }
+                let mut visible = draft.clone();
+                visible.delivery = QueuedDelivery::SupplementPending {
+                    turn_id: *turn_id,
+                    request_id: *request_id,
+                };
+                Some((*request_id, visible))
+            })
+            .collect();
+        items.sort_by_key(|(req_id, _)| *req_id);
+        items.into_iter().map(|(_, item)| item).collect()
+    }
+
+    /// Clears all removable queued/held items for the active session, preserving any
+    /// in-flight `SupplementPending` item awaiting its runtime acknowledgment.
+    pub fn clear_queued_prompts(&mut self) -> bool {
+        let Some(session_id) = self.active_session_id.as_ref() else {
+            return false;
+        };
+        let Some(queue) = self.queued_prompts.get_mut(session_id) else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|item| matches!(item.delivery, QueuedDelivery::SupplementPending { .. }));
+        queue.len() != before
     }
 
     /// Todo list of the active session, empty when no session is open.
@@ -10074,6 +10119,8 @@ impl WorkbenchState {
                     self.staged_update = None;
                     self.update_install_failed = false;
                     self.update_download_bytes = None;
+                    self.update_download_speed = None;
+                    self.update_download_sample = None;
                     self.update_download_feedback = None;
                     self.update_cache_generation = self.update_cache_generation.wrapping_add(1);
                 }
@@ -10113,6 +10160,8 @@ impl WorkbenchState {
                     return WorkbenchEffect::NONE;
                 }
                 self.update_download_bytes = None;
+                self.update_download_speed = None;
+                self.update_download_sample = None;
                 self.update_install_failed = false;
                 self.staged_update = None;
                 match cached {
@@ -10137,6 +10186,29 @@ impl WorkbenchState {
             }
             BridgeEvent::UpdateDownloadProgress { received, total } => {
                 if self.downloading_update {
+                    let now = Instant::now();
+                    if let Some((prev_at, prev_bytes)) = self.update_download_sample {
+                        if received < prev_bytes {
+                            self.update_download_sample = Some((now, received));
+                            self.update_download_speed = None;
+                        } else {
+                            let elapsed = now.saturating_duration_since(prev_at);
+                            if elapsed >= Duration::from_millis(150) {
+                                let delta = received.saturating_sub(prev_bytes);
+                                let inst = (delta as f64 / elapsed.as_secs_f64()) as u64;
+                                self.update_download_speed =
+                                    Some(match self.update_download_speed {
+                                        Some(prev) => {
+                                            ((prev as f64 * 0.65) + (inst as f64 * 0.35)) as u64
+                                        }
+                                        None => inst,
+                                    });
+                                self.update_download_sample = Some((now, received));
+                            }
+                        }
+                    } else {
+                        self.update_download_sample = Some((now, received));
+                    }
                     self.update_download_bytes = Some((received, total));
                 }
                 WorkbenchEffect::REPAINT
@@ -10157,6 +10229,8 @@ impl WorkbenchState {
             BridgeEvent::UpdateDownloadFinished { ok, message } => {
                 self.downloading_update = false;
                 self.update_download_bytes = None;
+                self.update_download_speed = None;
+                self.update_download_sample = None;
                 self.update_download_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
@@ -14587,6 +14661,41 @@ mod workbench_tests {
         assert_eq!(backup.attachments, vec!["src/main.rs"]);
         assert_eq!(backup.images, images);
         assert!(wb.active_queued_prompts().is_empty());
+    }
+
+    #[test]
+    fn active_pending_supplements_stay_outside_fifo_and_clear_keeps_pending_items() {
+        let mut wb = WorkbenchState::new("project", "m");
+        let session = meta("queue-ux", "Queue UX");
+        wb.apply_bridge_event(BridgeEvent::SessionCreated {
+            meta: session.clone(),
+        });
+        wb.apply_bridge_event(BridgeEvent::SessionOpened {
+            meta: session.clone(),
+            records: vec![],
+        });
+        let state = wb.active_state_mut().unwrap();
+        state.apply_event(AgentEvent::TurnMetrics {
+            turn_id: 5,
+            metrics: Default::default(),
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        let q1 = wb.enqueue_prompt("first".into(), vec![]).unwrap();
+        let q2 = wb.enqueue_prompt("second".into(), vec![]).unwrap();
+        assert!(wb.begin_queued_supplement(q1).is_some());
+        assert!(wb.begin_draft_supplement("direct steer", &[]).is_some());
+        // Direct supplement appears in active_pending_supplements, never in active_queued_prompts.
+        assert_eq!(wb.active_pending_supplements().len(), 1);
+        assert_eq!(wb.active_pending_supplements()[0].text, "direct steer");
+        assert_eq!(wb.active_queued_prompts().len(), 2);
+        // Clear removes `q2` (Queued) while keeping `q1` (SupplementPending).
+        assert!(wb.clear_queued_prompts());
+        assert_eq!(wb.active_queued_prompts().len(), 1);
+        assert_eq!(wb.active_queued_prompts()[0].id, q1);
+        assert!(!wb.clear_queued_prompts());
+        assert_ne!(q1, q2);
     }
 
     #[test]

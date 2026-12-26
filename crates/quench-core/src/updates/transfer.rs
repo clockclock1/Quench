@@ -1,9 +1,26 @@
 //! Persistent, content-addressed partial downloads. Each writer owns a fresh
 //! temporary file. Older parts are only read, never appended to or truncated.
 use super::*;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::{StatusCode, header::CONTENT_RANGE};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::SeekFrom;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Minimum remaining transfer size to fan out parallel Range segments.
+pub(super) const PARALLEL_MIN_BYTES: u64 = 1024 * 1024;
+/// Fixed segment size for parallel Range work-stealing across routes.
+pub(super) const SEGMENT_BYTES: u64 = 1024 * 1024;
+/// Maximum concurrent HTTP Range requests active during parallel download.
+const MAX_PARALLEL_WORKERS: usize = 4;
+/// Grace period before checking sustained speed for slow-route failover.
+const SLOW_STALL_GRACE: Duration = Duration::from_secs(5);
+/// Minimum sustained throughput (bytes/sec) required to stay on a slow route when alternatives exist.
+const SLOW_STALL_MIN_BPS: u64 = 16 * 1024;
+/// Per-chunk inactivity timeout while streaming a segment or sequential transfer.
+const SEGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug)]
 enum Failure {
@@ -73,6 +90,7 @@ fn save_tag(path: &Path, v: Option<&Validator>) -> Result<(), Failure> {
     t.persist(path).map_err(|e| disk(e.error))?;
     Ok(())
 }
+#[allow(clippy::too_many_arguments)]
 async fn transfer(
     client: &Client,
     url: &str,
@@ -80,6 +98,7 @@ async fn transfer(
     file: &mut tokio::fs::File,
     offset: &mut u64,
     total: u64,
+    allow_slow_abort: bool,
     progress: &(impl Fn(u64, u64) + Send + Sync),
 ) -> Result<(), Failure> {
     let range = (*offset > 0).then(|| format!("bytes={offset}-"));
@@ -159,18 +178,367 @@ async fn transfer(
         save_tag(validator_path, current.as_ref())?;
     }
     file.seek(SeekFrom::Start(*offset)).await.map_err(disk)?;
-    while let Some(chunk) = resp.chunk().await.map_err(net)? {
+    let started = std::time::Instant::now();
+    let mut session_bytes: u64 = 0;
+    loop {
+        let next = if allow_slow_abort {
+            tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, resp.chunk())
+                .await
+                .map_err(|_| Failure::Network(update_error("update route stalled")))?
+                .map_err(net)?
+        } else {
+            resp.chunk().await.map_err(net)?
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         if chunk.len() as u64 > total - *offset {
             return Err(bad("update download exceeds declared asset size"));
         }
         file.write_all(&chunk).await.map_err(disk)?;
         *offset += chunk.len() as u64;
+        session_bytes = session_bytes.saturating_add(chunk.len() as u64);
         progress(*offset, total);
+        if allow_slow_abort {
+            let elapsed = started.elapsed();
+            if elapsed >= SLOW_STALL_GRACE {
+                let bps = session_bytes.saturating_mul(1_000) / elapsed.as_millis().max(1) as u64;
+                if bps < SLOW_STALL_MIN_BPS {
+                    return Err(Failure::Network(update_error(
+                        "update route too slow; switching source",
+                    )));
+                }
+            }
+        }
     }
     if *offset != total {
         return Err(Failure::Network(update_error("incomplete update download")));
     }
     Ok(())
+}
+
+enum SegError {
+    RetryRoute(CoreError),
+    DisableRoute(CoreError),
+    RangeRejected,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    route_idx: usize,
+    validator: Option<(String, String)>,
+    allow_slow_abort: bool,
+    progress_counter: Arc<AtomicU64>,
+    max_reported: Arc<AtomicU64>,
+    progress: &(impl Fn(u64, u64) + Send + Sync),
+) -> Result<Vec<u8>, SegError> {
+    let expected_len = end - start + 1;
+    let range = format!("bytes={start}-{end}");
+    let route_hash = hex::encode(Sha256::digest(url.as_bytes()));
+    let if_range = validator
+        .as_ref()
+        .filter(|(origin, _)| !origin.is_empty())
+        .map(|(origin, tag)| (origin.as_str(), tag.as_str()));
+    let _ = route_hash;
+    let mut resp = client
+        .fetch_range(url, Some(&range), if_range, Duration::from_secs(90))
+        .await
+        .map_err(SegError::RetryRoute)?;
+    let _ = route_idx;
+    match resp.status() {
+        StatusCode::PARTIAL_CONTENT => {
+            if let Some((origin, tag)) = &validator
+                && *origin == resp.url().origin().ascii_serialization()
+                && resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .is_some_and(|h| h.as_bytes() != tag.as_bytes())
+            {
+                return Err(SegError::RangeRejected);
+            }
+            let wanted = format!("bytes {start}-{end}/{total}");
+            if resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok())
+                != Some(wanted.as_str())
+                || resp.content_length().is_some_and(|n| n != expected_len)
+            {
+                return Err(SegError::DisableRoute(update_error(
+                    "update server returned an inconsistent Content-Range",
+                )));
+            }
+        }
+        StatusCode::OK => {
+            return Err(SegError::DisableRoute(update_error(
+                "update server ignored Range request",
+            )));
+        }
+        StatusCode::RANGE_NOT_SATISFIABLE => return Err(SegError::RangeRejected),
+        status
+            if status.is_server_error()
+                || matches!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                ) =>
+        {
+            return Err(SegError::RetryRoute(update_error(format!(
+                "update source unavailable: HTTP {status}"
+            ))));
+        }
+        status => {
+            return Err(SegError::DisableRoute(update_error(format!(
+                "update download returned HTTP {status}"
+            ))));
+        }
+    }
+
+    let mut buf = Vec::with_capacity(expected_len as usize);
+    let started = std::time::Instant::now();
+    let rollback_progress = |counter: &AtomicU64, len: usize| {
+        if len > 0 {
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(len as u64))
+            });
+        }
+    };
+    loop {
+        let next = match tokio::time::timeout(SEGMENT_IDLE_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(chunk)) => chunk,
+            Ok(Err(err)) => {
+                rollback_progress(&progress_counter, buf.len());
+                return Err(SegError::RetryRoute(update_error(format!(
+                    "update segment interrupted: {}",
+                    err.without_url()
+                ))));
+            }
+            Err(_) => {
+                rollback_progress(&progress_counter, buf.len());
+                return Err(SegError::RetryRoute(update_error("update segment stalled")));
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
+        if buf.len() as u64 + chunk.len() as u64 > expected_len {
+            rollback_progress(&progress_counter, buf.len());
+            return Err(SegError::DisableRoute(update_error(
+                "update segment exceeded declared range",
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+        let current = progress_counter
+            .fetch_add(chunk.len() as u64, Ordering::Relaxed)
+            .saturating_add(chunk.len() as u64)
+            .min(total);
+        let prev_max = max_reported.fetch_max(current, Ordering::Relaxed);
+        if current > prev_max {
+            progress(current, total);
+        }
+        if allow_slow_abort {
+            let elapsed = started.elapsed();
+            if elapsed >= SLOW_STALL_GRACE {
+                let bps =
+                    (buf.len() as u64).saturating_mul(1_000) / elapsed.as_millis().max(1) as u64;
+                if bps < SLOW_STALL_MIN_BPS {
+                    rollback_progress(&progress_counter, buf.len());
+                    return Err(SegError::RetryRoute(update_error(
+                        "update segment too slow; switching route",
+                    )));
+                }
+            }
+        }
+    }
+    if buf.len() as u64 != expected_len {
+        rollback_progress(&progress_counter, buf.len());
+        return Err(SegError::RetryRoute(update_error(
+            "incomplete update segment",
+        )));
+    }
+    Ok(buf)
+}
+
+/// Attempts parallel multi-route Range download over `[offset..total]`, writing only a strictly
+/// contiguous prefix to `file` so cancellation/crash leaves a safe resumable `.saved` file.
+/// Returns `Ok(true)` when all bytes through `total` have been written, `Ok(false)` to fall back
+/// to sequential transfer.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn download_parallel(
+    client: &Client,
+    routes: &[String],
+    validator_path: &Path,
+    file: &mut tokio::fs::File,
+    offset: &mut u64,
+    total: u64,
+    cancel: &CancellationToken,
+    progress: &(impl Fn(u64, u64) + Send + Sync),
+    segment_size: u64,
+) -> Result<(bool, Option<CoreError>), CoreError> {
+    if routes.is_empty() || *offset >= total {
+        return Ok((*offset >= total, None));
+    }
+    let seg_len = segment_size.max(64 * 1024);
+    let mut pending: VecDeque<(u64, u64)> = VecDeque::new();
+    let mut cursor = *offset;
+    while cursor < total {
+        let end = (cursor + seg_len - 1).min(total - 1);
+        pending.push_back((cursor, end));
+        cursor = end + 1;
+    }
+    if pending.len() < 2 {
+        return Ok((false, None));
+    }
+
+    let route_validators: Vec<Option<(String, String)>> = routes
+        .iter()
+        .map(|url| {
+            let hash = hex::encode(Sha256::digest(url.as_bytes()));
+            stored(validator_path)
+                .filter(|v| v.route == hash)
+                .map(|v| (v.origin, v.tag))
+        })
+        .collect();
+
+    let mut healthy = vec![true; routes.len()];
+    let mut failures = vec![0u32; routes.len()];
+    let mut completed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut seg_retries: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_route = 0usize;
+    let mut last_err: Option<CoreError> = None;
+    let mut rejected_range = false;
+    let mut active_routes_count = routes.len();
+
+    let progress_counter = Arc::new(AtomicU64::new(*offset));
+    let max_reported = Arc::new(AtomicU64::new(*offset));
+    file.seek(SeekFrom::Start(*offset))
+        .await
+        .map_err(|e| update_error(format!("update cache I/O failed: {e}")))?;
+
+    let pick_route = |healthy: &[bool], start_idx: &mut usize| -> Option<usize> {
+        for shift in 0..healthy.len() {
+            let idx = (*start_idx + shift) % healthy.len();
+            if healthy[idx] {
+                *start_idx = (idx + 1) % healthy.len();
+                return Some(idx);
+            }
+        }
+        None
+    };
+
+    let worker_cap = MAX_PARALLEL_WORKERS.min(pending.len());
+    let buffer_cap = MAX_PARALLEL_WORKERS * 2;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Ok((false, Some(update_error("update download cancelled"))));
+        }
+        while in_flight.len() < worker_cap && completed.len() < buffer_cap {
+            let Some((seg_start, seg_end)) = pending.front().copied() else {
+                break;
+            };
+            let Some(route_idx) = pick_route(&healthy, &mut next_route) else {
+                break;
+            };
+            pending.pop_front();
+            let url = routes[route_idx].clone();
+            let validator = route_validators[route_idx].clone();
+            let pc = progress_counter.clone();
+            let mr = max_reported.clone();
+            let allow_slow = active_routes_count > 1;
+            in_flight.push(async move {
+                let res = fetch_segment(
+                    client, &url, seg_start, seg_end, total, route_idx, validator, allow_slow, pc,
+                    mr, progress,
+                )
+                .await;
+                (seg_start, seg_end, route_idx, res)
+            });
+        }
+
+        if in_flight.is_empty() {
+            break;
+        }
+
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok((false, Some(update_error("update download cancelled")))),
+            item = in_flight.next() => item,
+        };
+        let Some((seg_start, seg_end, route_idx, result)) = next else {
+            break;
+        };
+
+        match result {
+            Ok(data) => {
+                failures[route_idx] = 0;
+                completed.insert(seg_start, data);
+                while let Some(chunk) = completed.remove(offset) {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| update_error(format!("update cache I/O failed: {e}")))?;
+                    *offset += chunk.len() as u64;
+                }
+                let reported = (*offset)
+                    .max(max_reported.load(Ordering::Relaxed))
+                    .min(total);
+                max_reported.store(reported, Ordering::Relaxed);
+                progress(reported, total);
+            }
+            Err(SegError::RangeRejected) => {
+                rejected_range = true;
+                last_err = Some(update_error(
+                    "update source rejected the saved resume position",
+                ));
+                if healthy[route_idx] {
+                    healthy[route_idx] = false;
+                    active_routes_count = active_routes_count.saturating_sub(1);
+                }
+                pending.push_front((seg_start, seg_end));
+            }
+            Err(SegError::DisableRoute(err)) => {
+                last_err = Some(err);
+                if healthy[route_idx] {
+                    healthy[route_idx] = false;
+                    active_routes_count = active_routes_count.saturating_sub(1);
+                }
+                pending.push_front((seg_start, seg_end));
+            }
+            Err(SegError::RetryRoute(err)) => {
+                last_err = Some(err);
+                failures[route_idx] = failures[route_idx].saturating_add(1);
+                if failures[route_idx] >= 3 && healthy[route_idx] {
+                    healthy[route_idx] = false;
+                    active_routes_count = active_routes_count.saturating_sub(1);
+                }
+                let tries = seg_retries.entry(seg_start).or_insert(0);
+                *tries = tries.saturating_add(1);
+                if *tries <= routes.len().saturating_mul(2) as u32 + 2 {
+                    pending.push_front((seg_start, seg_end));
+                } else {
+                    break;
+                }
+            }
+        }
+        if active_routes_count == 0 {
+            break;
+        }
+    }
+
+    // Flush any remaining contiguous segments that landed right before breaking.
+    while let Some(chunk) = completed.remove(offset) {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| update_error(format!("update cache I/O failed: {e}")))?;
+        *offset += chunk.len() as u64;
+    }
+    let _ = rejected_range;
+    Ok((*offset == total, last_err))
 }
 
 pub(super) async fn best_part(
@@ -330,7 +698,39 @@ pub(super) async fn download(
     let mut save = true;
     if !ready {
         let ranked = tokio::select! { _=cancel.cancelled()=>Vec::new(), v=routes::ranked(client,urls,total)=>v};
-        let attempts = ranked.len() * 2;
+        if !cancel.is_cancelled()
+            && ranked.len() >= 2
+            && total.saturating_sub(offset) >= PARALLEL_MIN_BYTES
+            && let Ok((done, maybe_err)) = download_parallel(
+                client,
+                &ranked,
+                &validator,
+                &mut file,
+                &mut offset,
+                total,
+                cancel,
+                progress,
+                SEGMENT_BYTES,
+            )
+            .await
+        {
+            if let Some(err) = maybe_err {
+                last = err;
+            }
+            if done && !cancel.is_cancelled() {
+                if verified(&mut file, expected, total).await? {
+                    ready = true;
+                } else {
+                    last = update_error("update checksum mismatch; installer not staged");
+                    file.set_len(0)
+                        .await
+                        .map_err(|e| update_error(e.to_string()))?;
+                    offset = 0;
+                    progress(0, total);
+                }
+            }
+        }
+        let attempts = if ready { 0 } else { ranked.len() * 2 };
         let mut rejected_range = false;
         for i in 0..attempts {
             if cancel.is_cancelled() {
@@ -348,8 +748,9 @@ pub(super) async fn download(
             }
             let prior_offset = offset;
             let used_partial = offset > 0;
+            let allow_slow_abort = i + 1 < attempts && ranked.len() > 1;
             let r = tokio::select! {biased;_=cancel.cancelled()=>break,
-            r=transfer(client,&ranked[i%ranked.len()],&validator,&mut file,&mut offset,total,progress)=>r};
+            r=transfer(client,&ranked[i%ranked.len()],&validator,&mut file,&mut offset,total,allow_slow_abort,progress)=>r};
             match r {
                 Ok(()) => {
                     if verified(&mut file, expected, total).await? {

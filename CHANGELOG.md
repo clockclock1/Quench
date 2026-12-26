@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.9] - 2026-12-26
+
+### Added
+
+- Add privacy-safe structured agent diagnostics (`crates/quench-core/src/diagnostics.rs`, `tracing` target `quench::trace`) emitting truncated SHA-256 hashes, tool/loop-guard actions, and pre-flight vs. provider-reported token budget attribution without storing raw prompts, paths, outputs, or secrets.
+- Add post-write `after_sha256` and `changed` digest metadata to `edit_file` and `write_file` outputs so the runtime can verify objective file-state progress even without a snapshot store.
+- Add per-step pre-flight serialized request budget checking (`estimate_request_budget`, CJK-aware message tokens + tool JSON schema bytes + framing overhead + output reserve), single-turn pair-safe step compaction (`find_step_boundary_split` / `hard_trim_within_turn`), outbound oversized tool-output clipping (`trim_oversized_tool_results_view`), and usage overrun attribution (`check_usage_budget` / `OverrunAttribution`).
+- Add multi-route parallel Range segment download (`1 MiB` segments, up to 4 concurrent work-stealing workers) to the updater with strictly contiguous resumable prefix writes, automatic route disabling when `Range` is ignored, low-speed failover watchdog, and full SHA-256 verification before install staging.
+- Show smoothed live transfer speed (`KiB/s` / `MiB/s`) inside the Settings update download progress row.
+- Add Claude Code / Codex Desktop style queue & steer UX: visible in-flight `Ctrl+Enter` supplements (`active_pending_supplements()` kept strictly outside the FIFO queue), dual **Steer** / **Queue** toolbar buttons when busy, `Ctrl+Shift+Enter` (`⌘+Shift+Enter`) queue chord, distinct `#N` / `Steering` / `Not sent` status pills, separated `+N` attachment badges, and a **Clear** button (`clear_queued_prompts`) preserving in-flight items.
+
+### Changed
+
+- Upgrade `TurnLoopGuard` to require objective progress: no-op writes (`changed == false`) and A→B→A write oscillations no longer clear stall counters; command output fingerprinting normalizes timestamps, elapsed durations, and hex addresses; stalled edit→test cycles clear only when a command passes or its normalized failure output changes; unmistakable stuck loops terminate cleanly with `[无进展循环保护已暂停]` instead of spinning to the step cap.
+- Fix ACP mid-turn token tracking so `reported_tokens` advances from the last provider usage plus deltas of appended messages instead of dropping to `None`.
+- Upgrade updater route ranking (`routes::ranked`) from a 1-byte `bytes=0-0` TTFB probe to a bounded throughput probe (up to `128 KiB`), and tighten HTTP `read_timeout` from `20s` to `12s` with an `8s` segment idle timeout.
+- Make `Ctrl+Enter` (`⌘+Enter`) universally send when idle (regardless of `enter_to_send`) and steer when busy (gracefully falling back to the FIFO queue during turn transitions).
+
+### Fixed
+
+- Align timeline `Supplement` rows flush right with `UserMessage` by honoring `ctx.embedded_assistant` to avoid double `centered_row` `24px` right-edge padding, and restore the same three action buttons (**Copy**, **Edit**, **Branch**) right-aligned under the bubble.
+
+### 中文摘要
+
+- **Agent 核心加固（基于 2026-12-26 Terminal-Bench-2.1 中期测评）**：
+  - 每步请求发送前执行完整预检预算评估（CJK 感知消息 + 工具 JSON schema + 框架开销 + 输出预留），新增单轮长任务配对安全压缩（`find_step_boundary_split` / `hard_trim_within_turn`）、出站超大工具输出头尾裁剪与发送前超限拦截（`[预算保护已暂停]`）。
+  - 修复 ACP 单轮中途消息增长后丢弃 provider 真实用量的缺陷，新增 `check_usage_budget` 超限归因与隐私安全 `quench::trace` 结构化诊断轨迹（不含原始提示词、路径、输出与密钥）。
+  - `edit_file` / `write_file` 输出补充 `after_sha256` 与 `changed` 摘要；升级 `TurnLoopGuard` 基于客观进展判定，识别无变化写入、A→B→A 往复回退、去噪后的重复失败修改→测试循环，并在明确死循环时优雅暂停（`[无进展循环保护已暂停]`）。
+- **更新下载提速**：
+  - `routes::ranked()` 升级为最多 `128 KiB` 的吞吐测速优选；新增多源并发 `1 MiB` Range 分片下载（最多 4 路工作窃取、严格连续前缀断点续传、低速看门狗自动切源、自动禁用忽略 `Range` 的源、落盘前完整 SHA-256 校验）。
+  - HTTP `read_timeout` 收紧至 `12s`，设置页更新进度条补充平滑实时下载速度（`KiB/s` / `MiB/s`）。
+- **排队与 `Ctrl+Enter` 交互完善（参照 Claude Code / Codex Desktop）**：
+  - `Ctrl+Enter`（`⌘+Enter`）空闲时统一立即发送，运行中触发「注入本轮」（轮次切换时平滑降级加入队列）；新增 `Ctrl+Shift+Enter` 键盘排队快捷键与宽工具栏「注入本轮」快捷按钮。
+  - 直接注入请求立即显示在待发送条中（`注入中` 强调徽章，严格独立于 FIFO 队列），重构 `#N` / `注入中` / `未发送` 状态胶囊、独立 `+N` 附件徽章与「清空队列」按钮。
+- **时间线「补充」气泡对齐与三按钮**：
+  - 修复 `Supplement` 在 `render_assistant_turn` 内被 `centered_row` 重复包裹导致的 `24px` 右侧缩进，现在与普通用户消息像素级右对齐，并统一展示 **复制、编辑、分支** 三个按钮。
+
 ## [0.21.8] - 2026-12-26
 
 ### Added

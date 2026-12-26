@@ -130,6 +130,7 @@ impl Render for Host {
             attachments: &[],
             image_count: 0,
             queued_prompts: &[],
+            pending_supplements: &[],
             mention_query: None,
             mention_candidates: &[],
             mention_selected: 0,

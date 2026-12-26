@@ -19,11 +19,32 @@ use crate::llm::{LlmProvider, LlmRequest, LlmStreamEvent};
 /// Number of most recent user turns kept verbatim by default.
 pub const DEFAULT_KEEP_RECENT_TURNS: usize = 2;
 
+/// Number of most recent assistant/tool steps kept verbatim when compacting inside a single turn.
+pub const DEFAULT_KEEP_RECENT_STEPS: usize = 6;
+
+/// Conservative ratio of available input budget at which pre-flight compaction runs mid-turn.
+pub const PREFLIGHT_COMPACT_TRIGGER_RATIO: f32 = 0.88;
+
+/// Multiplicative safety margin added for provider message framing and tokenization skew.
+pub const REQUEST_OVERHEAD_MARGIN_PCT: f64 = 0.08;
+
+/// Fixed per-request framing overhead added to the pre-flight estimate.
+pub const REQUEST_OVERHEAD_FIXED_TOKENS: u64 = 256;
+
+/// Conservative token allowance per inline image attachment.
+pub const IMAGE_ESTIMATE_TOKENS: u64 = 1_024;
+
+/// Fallback output token reservation when no explicit `max_output_tokens` cap is configured.
+pub const DEFAULT_OUTPUT_RESERVE_TOKENS: u64 = 4_096;
+
 /// Per-message overhead (role markers, separators) added to the character estimate.
-const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
+const MESSAGE_OVERHEAD_TOKENS: u64 = 6;
 
 /// Per-tool-call overhead added to the character estimate.
-const TOOL_CALL_OVERHEAD_TOKENS: u64 = 8;
+const TOOL_CALL_OVERHEAD_TOKENS: u64 = 10;
+
+/// Marker injected when an oversized tool output is clipped to fit the pre-flight context budget.
+pub const TOOL_OUTPUT_TRIM_MARKER: &str = "[trimmed for context budget";
 
 /// Number of characters of the summary exposed in [`CompactionOutcome::summary_preview`].
 const PREVIEW_CHARS: usize = 160;
@@ -145,6 +166,447 @@ pub fn estimate_message_tokens(message: &Message) -> u64 {
             + TOOL_CALL_OVERHEAD_TOKENS;
     }
     total
+}
+
+/// Conservative CJK-aware token estimate for one message, counting prose, reasoning,
+/// tool-call arguments, message framing overhead, and inline images.
+pub fn estimate_message_tokens_cjk(message: &Message) -> u64 {
+    use crate::acp::tokenize::default_count_tokens;
+    let mut total = (default_count_tokens(&message.content) as u64) + MESSAGE_OVERHEAD_TOKENS;
+    if let Some(reasoning) = &message.reasoning_content {
+        total = total.saturating_add(default_count_tokens(reasoning) as u64);
+    }
+    if let Some(name) = &message.name {
+        total = total.saturating_add(default_count_tokens(name) as u64);
+    }
+    if let Some(id) = &message.tool_call_id {
+        total = total.saturating_add((id.len() as u64).div_ceil(4));
+    }
+    for call in &message.tool_calls {
+        total = total
+            .saturating_add(default_count_tokens(&call.name) as u64)
+            .saturating_add(default_count_tokens(&call.arguments) as u64)
+            .saturating_add(TOOL_CALL_OVERHEAD_TOKENS);
+    }
+    total =
+        total.saturating_add((message.images.len() as u64).saturating_mul(IMAGE_ESTIMATE_TOKENS));
+    total
+}
+
+/// Conservative token estimate for serialized tool JSON schemas without retaining a copy.
+pub fn estimate_tool_schemas_tokens(tools: &[quench_tools::ToolSpec]) -> u64 {
+    #[derive(Default)]
+    struct ByteCounter(u64);
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len() as u64);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter::default();
+    for tool in tools {
+        let _ = serde_json::to_writer(&mut counter, tool);
+    }
+    // JSON keys/punctuation tokenize denser than English prose (~3 bytes/token).
+    counter.0.div_ceil(3)
+}
+
+/// Complete pre-flight budget assessment for one outbound [`LlmRequest`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RequestBudgetAssessment {
+    /// Estimated tokens in `request.messages` (CJK-aware, incl. reasoning, tool calls, images).
+    pub estimated_messages_tokens: u64,
+    /// Estimated tokens in serialized `request.tools` JSON schemas.
+    pub estimated_tool_schemas_tokens: u64,
+    /// Safety margin for provider message framing and tokenization skew.
+    pub estimated_overhead_tokens: u64,
+    /// Projected total input tokens (`max(anchored_provider_prompt + delta, local_estimate) + overhead`).
+    pub estimated_input_tokens: u64,
+    /// Output tokens reserved so generation cannot push the request over the window.
+    pub reserved_output_tokens: u64,
+    /// Configured model context window.
+    pub context_window_tokens: u32,
+    /// Input capacity remaining after output reservation.
+    pub available_input_tokens: u64,
+    /// Total projected tokens (`estimated_input_tokens + reserved_output_tokens`).
+    pub projected_total_tokens: u64,
+    /// Fraction of `available_input_tokens` projected to be used.
+    pub input_ratio: f32,
+    /// Whether the projected request + output reserve strictly exceeds `context_window_tokens`.
+    pub exceeds_window: bool,
+    /// Whether conservative compaction should run before dispatching this request.
+    pub should_compact: bool,
+}
+
+/// Evaluates the full serialized budget of `request` (messages + tool schemas + images +
+/// overhead margin + output token reserve) before calling the provider.
+pub fn estimate_request_budget(
+    request: &LlmRequest,
+    last_prompt_tokens: Option<(u32, usize)>,
+    context_window_tokens: u32,
+    max_output_tokens: Option<u32>,
+    trigger_ratio: f32,
+) -> RequestBudgetAssessment {
+    let local_messages: u64 = request
+        .messages
+        .iter()
+        .map(estimate_message_tokens_cjk)
+        .fold(0u64, u64::saturating_add);
+    let schema_tokens = estimate_tool_schemas_tokens(&request.tools);
+    let local_total = local_messages.saturating_add(schema_tokens);
+
+    let anchored_input = match last_prompt_tokens {
+        Some((tokens, reported_len)) if reported_len <= request.messages.len() => {
+            let delta: u64 = request.messages[reported_len..]
+                .iter()
+                .map(estimate_message_tokens_cjk)
+                .fold(0u64, u64::saturating_add);
+            u64::from(tokens).saturating_add(delta)
+        }
+        _ => 0,
+    };
+    let raw_input = local_total.max(anchored_input);
+    let overhead = REQUEST_OVERHEAD_FIXED_TOKENS
+        .saturating_add((raw_input as f64 * REQUEST_OVERHEAD_MARGIN_PCT).ceil() as u64);
+    let estimated_input_tokens = raw_input.saturating_add(overhead);
+
+    let window = u64::from(context_window_tokens.max(1));
+    let requested_reserve = max_output_tokens
+        .map(u64::from)
+        .unwrap_or(DEFAULT_OUTPUT_RESERVE_TOKENS);
+    // Keep at least half the window available for input on very small synthetic windows.
+    let reserved_output_tokens = requested_reserve.min(window / 2);
+    let available_input_tokens = window.saturating_sub(reserved_output_tokens).max(1);
+    let projected_total_tokens = estimated_input_tokens.saturating_add(reserved_output_tokens);
+    let input_ratio = (estimated_input_tokens as f64 / available_input_tokens as f64) as f32;
+    let exceeds_window = projected_total_tokens > window;
+    let should_compact = input_ratio >= trigger_ratio || exceeds_window;
+
+    RequestBudgetAssessment {
+        estimated_messages_tokens: local_messages,
+        estimated_tool_schemas_tokens: schema_tokens,
+        estimated_overhead_tokens: overhead,
+        estimated_input_tokens,
+        reserved_output_tokens,
+        context_window_tokens,
+        available_input_tokens,
+        projected_total_tokens,
+        input_ratio,
+        exceeds_window,
+        should_compact,
+    }
+}
+
+/// Root-cause category when provider-reported prompt usage exceeds budget or diverges sharply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrunAttribution {
+    /// Usage stayed within budget and within expected estimation tolerance.
+    WithinBudget,
+    /// Local estimator materially undercounted tokens compared to the provider.
+    LocalUnderestimate,
+    /// Estimator was close, but provider counting/framing pushed the request over budget.
+    ProviderCountingMismatch,
+    /// Compaction ran before this call, yet the provider still reported an over-budget prompt.
+    CompactionInsufficient,
+}
+
+impl OverrunAttribution {
+    /// Stable lowercase identifier for structured diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WithinBudget => "within_budget",
+            Self::LocalUnderestimate => "local_underestimate",
+            Self::ProviderCountingMismatch => "provider_counting_mismatch",
+            Self::CompactionInsufficient => "compaction_insufficient",
+        }
+    }
+}
+
+/// Post-response comparison of pre-flight estimate against actual provider-reported `prompt_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageBudgetCheck {
+    /// Pre-flight estimated input tokens (including overhead margin).
+    pub estimated_input_tokens: u64,
+    /// Reserved output tokens at request time.
+    pub reserved_output_tokens: u64,
+    /// Configured model context window.
+    pub context_window_tokens: u32,
+    /// Actual `prompt_tokens` reported by the provider.
+    pub actual_prompt_tokens: u64,
+    /// Signed difference (`actual - estimated`).
+    pub delta: i64,
+    /// Whether `actual_prompt_tokens + reserved_output_tokens > context_window_tokens`.
+    pub over_budget: bool,
+    /// Whether actual exceeded estimate by a material margin (`> max(2000, 25%)`).
+    pub significant_underestimate: bool,
+    /// Diagnostic attribution category.
+    pub attribution: OverrunAttribution,
+}
+
+/// Validates provider-reported `prompt_tokens` against the pre-flight budget assessment.
+pub fn check_usage_budget(
+    estimated_input_tokens: u64,
+    reserved_output_tokens: u64,
+    context_window_tokens: u32,
+    actual_prompt_tokens: u32,
+    compaction_ran: bool,
+) -> UsageBudgetCheck {
+    let actual = u64::from(actual_prompt_tokens);
+    let window = u64::from(context_window_tokens.max(1));
+    let delta = actual.saturating_sub(estimated_input_tokens) as i64
+        - estimated_input_tokens.saturating_sub(actual) as i64;
+    let over_budget = actual.saturating_add(reserved_output_tokens) > window;
+    let tolerance = (estimated_input_tokens / 4).max(2_000);
+    let significant_underestimate = actual > estimated_input_tokens.saturating_add(tolerance);
+    let attribution = if compaction_ran && over_budget {
+        OverrunAttribution::CompactionInsufficient
+    } else if over_budget || significant_underestimate {
+        if (actual as f64) > (estimated_input_tokens as f64 * 1.15) {
+            OverrunAttribution::LocalUnderestimate
+        } else {
+            OverrunAttribution::ProviderCountingMismatch
+        }
+    } else {
+        OverrunAttribution::WithinBudget
+    };
+    UsageBudgetCheck {
+        estimated_input_tokens,
+        reserved_output_tokens,
+        context_window_tokens,
+        actual_prompt_tokens: actual,
+        delta,
+        over_budget,
+        significant_underestimate,
+        attribution,
+    }
+}
+
+/// Finds a safe split index inside a **single long turn** (for example one user prompt followed
+/// by dozens of tool-calling steps) so older complete `assistant(tool_calls)` + `tool` batches
+/// can be deterministically compacted without separating any tool call from its results.
+///
+/// Always keeps `messages[0]` (system prompt), the initial user task anchor, and at least
+/// `keep_recent_steps` complete assistant steps verbatim.
+pub fn find_step_boundary_split(messages: &[Message], keep_recent_steps: usize) -> Option<usize> {
+    if messages.len() < 4 || messages[0].role != Role::System {
+        return None;
+    }
+    let keep = keep_recent_steps.max(1);
+    let step_starts: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .skip(2)
+        .filter(|(idx, message)| {
+            matches!(message.role, Role::Assistant | Role::User)
+                && !(*idx == 2
+                    && messages[1].role == Role::User
+                    && messages[1].content.starts_with(SUMMARY_PREFIX)
+                    && message.role == Role::Assistant
+                    && message.content == SUMMARY_ACK)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let position = step_starts.len().checked_sub(keep)?;
+    if position == 0 {
+        return None;
+    }
+    step_starts[..=position]
+        .iter()
+        .rev()
+        .copied()
+        .find(|index| {
+            *index > 2
+                && *index < messages.len()
+                && matches!(
+                    messages[*index - 1].role,
+                    Role::Assistant | Role::Tool | Role::User
+                )
+                && !splits_tool_pairs(messages, *index)
+        })
+}
+
+/// Deterministically compacts older complete steps within a single long turn while preserving
+/// every `assistant(tool_calls)` <-> `tool` pairing boundary and the original user request.
+///
+/// Keeps strict role alternation (`System -> User(summary+task) -> kept...`) so OpenAI,
+/// Anthropic, and Gemini chat endpoints accept the compacted transcript cleanly.
+pub fn hard_trim_within_turn(
+    messages: &[Message],
+    keep_recent_steps: usize,
+) -> Option<CompactionOutcome> {
+    let split = find_step_boundary_split(messages, keep_recent_steps)?;
+    let (head, kept) = messages.split_at_checked(split)?;
+    let raw_dropped = head.get(1..)?;
+    if raw_dropped.is_empty() {
+        return None;
+    }
+    let (previous, fresh_history) = split_previous_summary(raw_dropped);
+    if fresh_history.is_empty() {
+        return None;
+    }
+
+    let mut requests = Vec::new();
+    let mut actions = Vec::new();
+    let mut failures = Vec::new();
+    for message in fresh_history {
+        match message.role {
+            Role::User => {
+                let text = crate::acp::strip_echoed_acp_tags(&message.content);
+                if !text.trim().is_empty() {
+                    // Preserve the opening user request generously so the task goal is never lost.
+                    requests.push(clamp_text(&text, 1_000));
+                }
+            }
+            Role::Assistant => {
+                for call in &message.tool_calls {
+                    actions.push(clamp_line(&format!("{} {}", call.name, call.arguments)));
+                }
+            }
+            Role::Tool => {
+                let lower = message.content.to_lowercase();
+                if lower.contains("error")
+                    || lower.contains("failed")
+                    || lower.contains("exit_code")
+                {
+                    failures.push(clamp_line(&message.content));
+                }
+            }
+            Role::System => {}
+        }
+    }
+
+    let mut body = String::from(HARD_TRIM_PREFIX);
+    body.push_str(&format!(
+        "\n{} older in-turn messages were compacted to stay inside the context budget.\n",
+        fresh_history.len()
+    ));
+    if !requests.is_empty() {
+        body.push_str("\n### Active task\n");
+        for req in &requests {
+            body.push_str(&format!("- {req}\n"));
+        }
+    }
+    if !actions.is_empty() {
+        body.push_str("\n### Completed tool calls\n");
+        let start = actions.len().saturating_sub(24);
+        if start > 0 {
+            body.push_str(&format!("- (... {start} earlier tool calls omitted)\n"));
+        }
+        for action in &actions[start..] {
+            body.push_str(&format!("- {action}\n"));
+        }
+    }
+    if !failures.is_empty() {
+        body.push_str("\n### Recent tool diagnostics\n");
+        let start = failures.len().saturating_sub(10);
+        for failure in &failures[start..] {
+            body.push_str(&format!("- {failure}\n"));
+        }
+    }
+
+    let summary = roll_body(previous.as_deref().unwrap_or_default(), &body);
+    let kept_vec = kept.to_vec();
+    let mut compacted = Conversation::new(messages[0].content.clone());
+    compacted.push(Message::user(format!("{SUMMARY_PREFIX}\n{summary}")));
+    if kept_vec.first().map(|m| m.role) == Some(Role::User) {
+        compacted.push(Message::assistant(SUMMARY_ACK, Vec::new()));
+    }
+    for message in &kept_vec {
+        compacted.push(message.clone());
+    }
+    let after_messages = compacted.len();
+    let summary_preview: String = summary.chars().take(PREVIEW_CHARS).collect();
+    Some(CompactionOutcome {
+        summary,
+        summary_preview,
+        kept_messages: kept_vec,
+        before_messages: messages.len(),
+        after_messages,
+        compacted_conversation: compacted,
+    })
+}
+
+/// Clips oversized `Role::Tool` outputs on an **outbound request view** (never mutating the
+/// durable transcript or breaking `tool_call_id` pairing) until estimated tokens fit within
+/// `target_input_tokens` or no clippable tool outputs remain.
+pub fn trim_oversized_tool_results_view(
+    messages: &mut [Message],
+    target_input_tokens: u64,
+    protect_recent_messages: usize,
+) -> usize {
+    use crate::acp::tokenize::default_count_tokens;
+    const MIN_CLIP_TOKENS: usize = 600;
+    const KEEP_HEAD_CHARS: usize = 900;
+    const KEEP_TAIL_CHARS: usize = 900;
+
+    let mut current: u64 = messages
+        .iter()
+        .map(estimate_message_tokens_cjk)
+        .fold(0u64, u64::saturating_add);
+    if current <= target_input_tokens {
+        return 0;
+    }
+
+    let protected_start = messages.len().saturating_sub(protect_recent_messages);
+    let mut candidates: Vec<(usize, usize, bool)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, message)| {
+            if message.role != Role::Tool || message.content.contains(TOOL_OUTPUT_TRIM_MARKER) {
+                return None;
+            }
+            let tokens = default_count_tokens(&message.content);
+            if tokens < MIN_CLIP_TOKENS {
+                return None;
+            }
+            Some((idx, tokens, idx >= protected_start))
+        })
+        .collect();
+    // Clip older tool results first, largest first; touch recent protected ones only if needed.
+    candidates.sort_by_key(|&(_, tokens, is_recent)| (is_recent, std::cmp::Reverse(tokens)));
+
+    let mut trimmed = 0usize;
+    for (idx, tokens, _) in candidates {
+        if current <= target_input_tokens {
+            break;
+        }
+        let orig = &messages[idx].content;
+        let orig_chars = orig.chars().count();
+        if orig_chars <= KEEP_HEAD_CHARS + KEEP_TAIL_CHARS + 128 {
+            continue;
+        }
+        let head: String = orig.chars().take(KEEP_HEAD_CHARS).collect();
+        let tail: String = orig
+            .chars()
+            .skip(orig_chars.saturating_sub(KEEP_TAIL_CHARS))
+            .collect();
+        let replacement = format!(
+            "{head}\n\n{TOOL_OUTPUT_TRIM_MARKER}; original ~{tokens} tokens / {orig_chars} chars]\n\n{tail}"
+        );
+        let new_tokens = default_count_tokens(&replacement);
+        if new_tokens >= tokens {
+            continue;
+        }
+        current = current.saturating_sub((tokens - new_tokens) as u64);
+        messages[idx].content = replacement;
+        trimmed += 1;
+    }
+    trimmed
+}
+
+/// Clamps `text` preserving line breaks up to `max_chars` characters on a UTF-8 boundary.
+fn clamp_text(text: &str, max_chars: usize) -> String {
+    let cleaned = crate::acp::strip_echoed_acp_tags(text);
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let cut: String = trimmed.chars().take(max_chars).collect();
+    format!("{cut}…")
 }
 
 /// Sum of [`estimate_message_tokens`] over `messages`.
@@ -1403,5 +1865,155 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the model is never called");
         assert_eq!(hard_trim(&messages, 1), None);
+    }
+
+    #[test]
+    fn preflight_budget_counts_cjk_tool_schemas_overhead_and_output_reserve() {
+        let short_req = LlmRequest::new(
+            "test-model",
+            vec![Message::system("sys"), Message::user("hello")],
+            Vec::new(),
+        );
+        let short = estimate_request_budget(
+            &short_req,
+            None,
+            32_000,
+            Some(4_000),
+            PREFLIGHT_COMPACT_TRIGGER_RATIO,
+        );
+        assert!(!short.should_compact);
+        assert!(!short.exceeds_window);
+        assert_eq!(short.reserved_output_tokens, 4_000);
+        assert_eq!(short.available_input_tokens, 28_000);
+
+        let cjk_text = "中文".repeat(2_000);
+        let schema_spec = quench_tools::ToolSpec {
+            name: "complex_tool".into(),
+            description: "x".repeat(3_000),
+            parameters_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "a": { "type": "string", "description": "d".repeat(2_000) } }
+            }),
+        };
+        let heavy_req = LlmRequest::new(
+            "test-model",
+            vec![Message::system("sys"), Message::user(cjk_text)],
+            vec![schema_spec],
+        );
+        let heavy = estimate_request_budget(
+            &heavy_req,
+            None,
+            10_000,
+            Some(4_000),
+            PREFLIGHT_COMPACT_TRIGGER_RATIO,
+        );
+        assert!(
+            heavy.estimated_messages_tokens > 3_500,
+            "CJK text must not be underestimated by chars/4: {}",
+            heavy.estimated_messages_tokens
+        );
+        assert!(
+            heavy.estimated_tool_schemas_tokens > 1_500,
+            "tool JSON schemas must be included: {}",
+            heavy.estimated_tool_schemas_tokens
+        );
+        assert!(heavy.should_compact);
+        assert!(heavy.exceeds_window);
+    }
+
+    #[test]
+    fn usage_budget_check_attributes_overruns_cleanly() {
+        let ok = check_usage_budget(5_000, 2_000, 16_000, 5_100, false);
+        assert!(!ok.over_budget);
+        assert_eq!(ok.attribution, OverrunAttribution::WithinBudget);
+
+        let under = check_usage_budget(8_000, 4_000, 16_000, 13_500, false);
+        assert!(under.over_budget);
+        assert_eq!(under.attribution, OverrunAttribution::LocalUnderestimate);
+
+        let mismatch = check_usage_budget(12_000, 4_000, 16_000, 12_500, false);
+        assert!(mismatch.over_budget);
+        assert_eq!(
+            mismatch.attribution,
+            OverrunAttribution::ProviderCountingMismatch
+        );
+
+        let insufficient = check_usage_budget(10_000, 4_000, 16_000, 13_000, true);
+        assert!(insufficient.over_budget);
+        assert_eq!(
+            insufficient.attribution,
+            OverrunAttribution::CompactionInsufficient
+        );
+    }
+
+    #[test]
+    fn single_turn_step_compaction_preserves_tool_pairs_and_task_goal() {
+        // Single user prompt followed by 10 tool-calling steps (exact shape of Terminal-Bench).
+        let mut messages = vec![
+            Message::system("system prompt"),
+            Message::user("Migrate COBOL payroll script to Python and pass all tests."),
+        ];
+        for i in 0..10 {
+            let call = ToolCall::new(
+                format!("call_{i}"),
+                "run_command",
+                format!(r#"{{"command":"step {i}"}}"#),
+            );
+            messages.push(Message::assistant(format!("step {i}"), vec![call.clone()]));
+            messages.push(Message::tool(
+                &call,
+                format!("output {i} {}", "x".repeat(400)),
+            ));
+        }
+
+        assert!(
+            find_turn_boundary_split(&messages, 2).is_none(),
+            "turn-boundary compaction cannot split a single-turn session"
+        );
+        let outcome = hard_trim_within_turn(&messages, 3).expect("step compaction succeeds");
+        assert!(outcome.after_messages < outcome.before_messages);
+        let compacted = outcome.compacted_conversation.messages();
+        assert_eq!(compacted[0].role, Role::System);
+        assert_eq!(compacted[1].role, Role::User);
+        assert!(
+            compacted[1]
+                .content
+                .contains("Migrate COBOL payroll script")
+        );
+
+        // Every Tool message in compacted output must match an Assistant tool_call that precedes it.
+        let mut seen_calls = std::collections::HashSet::new();
+        for msg in compacted {
+            if msg.role == Role::Assistant {
+                for call in &msg.tool_calls {
+                    seen_calls.insert(call.id.as_str());
+                }
+            } else if msg.role == Role::Tool {
+                let cid = msg.tool_call_id.as_deref().expect("tool_call_id");
+                assert!(
+                    seen_calls.contains(cid),
+                    "orphaned tool result {cid} after single-turn compaction"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn outbound_tool_result_trimmer_clips_oldest_oversized_outputs_without_breaking_pairs() {
+        let c1 = ToolCall::new("c1", "run_command", r#"{"command":"cat big1"}"#);
+        let c2 = ToolCall::new("c2", "run_command", r#"{"command":"cat big2"}"#);
+        let mut messages = vec![
+            Message::system("sys"),
+            Message::user("inspect logs"),
+            Message::assistant("", vec![c1.clone()]),
+            Message::tool(&c1, "A".repeat(16_000)),
+            Message::assistant("", vec![c2.clone()]),
+            Message::tool(&c2, "B".repeat(16_000)),
+        ];
+        let trimmed = trim_oversized_tool_results_view(&mut messages, 4_000, 2);
+        assert!(trimmed >= 1);
+        assert!(messages[3].content.contains(TOOL_OUTPUT_TRIM_MARKER));
+        assert_eq!(messages[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(messages[5].tool_call_id.as_deref(), Some("c2"));
     }
 }

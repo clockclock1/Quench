@@ -26,7 +26,7 @@ fn build(proxy: Option<&NetworkProxyConfig>, timeout: Duration) -> Result<HttpCl
     build_http_client_builder(proxy, Some(timeout))
         .map_err(|e| update_error(e.to_string()))?
         .connect_timeout(Duration::from_secs(6))
-        .read_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(12))
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()

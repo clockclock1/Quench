@@ -145,6 +145,9 @@ impl Tool for WriteFileTool {
             "write_file wrote file"
         );
 
+        let after_sha256 = sha256_hex(staged.new_content.as_bytes());
+        let changed = staged.base_sha256.as_deref() != Some(after_sha256.as_str());
+
         Ok(ToolOutput {
             content: format!(
                 "Wrote {} (+{} -{}).",
@@ -156,6 +159,8 @@ impl Tool for WriteFileTool {
                 "additions": preview.additions,
                 "deletions": preview.deletions,
                 "created": staged.create_parents,
+                "after_sha256": after_sha256,
+                "changed": changed,
             })),
         })
     }

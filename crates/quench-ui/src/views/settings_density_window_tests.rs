@@ -571,6 +571,7 @@ impl Render for AllSettingsFixture {
             update_silent_supported: false,
             downloading_update: false,
             update_download_bytes: None,
+            update_download_speed: None,
         };
         let this = cx.weak_entity();
         let picker = this.clone();
