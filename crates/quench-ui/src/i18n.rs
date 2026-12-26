@@ -7736,19 +7736,19 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             }
         },
         TextKey::DialogueFollowLiveItems => match locale {
-            Locale::ZhCn => "实时自动展开当前思考和工具",
-            Locale::ZhTw => "即時自動展開目前思考與工具",
-            _ => "Auto-expand active thinking and tools",
+            Locale::ZhCn => "实时自动展开当前思考",
+            Locale::ZhTw => "即時自動展開目前思考",
+            _ => "Auto-expand active thinking",
         },
         TextKey::DialogueFollowLiveItemsHelp => match locale {
             Locale::ZhCn => {
-                "开启后，正在思考的内容与运行中的工具会自动展开实时查看；完成后自动折叠为单行摘要。手动切换始终优先。"
+                "开启后，正在思考的内容会自动展开实时查看；完成后自动折叠为单行摘要。工具调用保持折叠，手动切换始终优先。"
             }
             Locale::ZhTw => {
-                "開啟後，正在思考的內容與執行中的工具會自動展開即時檢視；完成後自動收合為單行摘要。手動切換始終優先。"
+                "開啟後，正在思考的內容會自動展開即時檢視；完成後自動收合為單行摘要。工具呼叫保持收合，手動切換始終優先。"
             }
             _ => {
-                "Automatically expand the active streaming thought and running tools, then collapse each smoothly once finished. Manual choices always take priority."
+                "Automatically expand the active streaming thought, then collapse it smoothly once finished. Tool calls stay collapsed by default. Manual choices always take priority."
             }
         },
         TextKey::DialogueToolDurations => match locale {

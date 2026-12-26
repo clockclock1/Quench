@@ -502,9 +502,9 @@ impl PaneMotion {
 }
 
 /// Duration of smooth measured-height disclosure expand transitions.
-pub const DISCLOSURE_OPEN_MS: u64 = 280;
+pub const DISCLOSURE_OPEN_MS: u64 = 240;
 /// Duration of smooth measured-height disclosure collapse transitions.
-pub const DISCLOSURE_CLOSE_MS: u64 = 220;
+pub const DISCLOSURE_CLOSE_MS: u64 = 190;
 /// Legacy default disclosure duration alias (matches open duration).
 pub const DISCLOSURE_MS: u64 = DISCLOSURE_OPEN_MS;
 /// Duration of the flying user-message entrance after clicking Send.
@@ -807,7 +807,7 @@ impl DisclosureMotion {
     }
 
     /// Same as [`Self::sample`], optionally unfurling from `0 -> natural_height` on the very
-    /// first mount when `open == true` (e.g. a freshly arrived live thinking/tool row in
+    /// first mount when `open == true` (e.g. a freshly arrived live thinking row in
     /// `follow_live_items` mode).
     pub fn sample_with_initial_open(
         id: ElementId,
@@ -848,17 +848,20 @@ impl DisclosureMotion {
         };
 
         let (duration, easing_fn): (u64, fn(f32) -> f32) = if open {
-            // Quartic ease-out closely approximates cubic-bezier(0.22, 1, 0.36, 1):
-            // snappy launch with a long, velvety landing.
+            // Crisp cubic ease-out: snappy launch without spending the final 30% of
+            // the window spinning sub-pixel frames.
             (duration_ms.max(DISCLOSURE_OPEN_MS), |t: f32| {
                 let t = t.clamp(0.0, 1.0);
                 let inv = 1.0 - t;
-                1.0 - inv * inv * inv * inv
+                1.0 - inv * inv * inv
             })
         } else {
+            // Cubic ease-out on collapse moves noticeably from frame 1 instead of
+            // freezing for several frames at the top of a quintic S-curve.
             (DISCLOSURE_CLOSE_MS, |t: f32| {
                 let t = t.clamp(0.0, 1.0);
-                t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+                let inv = 1.0 - t;
+                1.0 - inv * inv * inv
             })
         };
         let sampled = gpui_kit::base::motion::transition_with_status(
@@ -888,8 +891,17 @@ impl DisclosureMotion {
 
     /// Returns `true` when the row's height is changing (or just settled) and any virtualized
     /// list hosting it should re-measure on the next VSync frame.
+    #[allow(dead_code)]
     pub fn needs_remeasure(&self) -> bool {
         self.moving || self.needs_measure_frame || self.just_finished
+    }
+
+    /// Returns `true` when a virtualized list needs an explicit `remeasure_items` pass
+    /// (cold measurement or final settle). Mid-flight frames already re-layout every visible
+    /// item via `window.request_animation_frame()`, so skipping redundant `remeasure_items`
+    /// calls avoids double callbacks and per-frame `SumTree` rebuilds.
+    pub fn needs_boundary_remeasure(&self) -> bool {
+        self.needs_measure_frame || self.just_finished
     }
 
     /// Wraps `content` (when open) or emits a non-interactive collapsing guide/spacer (when closed
@@ -900,6 +912,20 @@ impl DisclosureMotion {
         leading: f32,
         guide_color: Option<Hsla>,
         guide_ml: f32,
+    ) -> Option<AnyElement> {
+        self.body_with_rows(content, leading, guide_color, guide_ml, 0)
+    }
+
+    /// Same as [`Self::body`], optionally rendering lightweight non-interactive horizontal
+    /// preview bands (no hitboxes, no text layout, no `debug_selector`s) while collapsing so
+    /// turn/thinking/tool collapses read as smooth physical motion at full refresh rate.
+    pub fn body_with_rows(
+        self,
+        content: Option<AnyElement>,
+        leading: f32,
+        guide_color: Option<Hsla>,
+        guide_ml: f32,
+        preview_rows: usize,
     ) -> Option<AnyElement> {
         let measured = self.natural_height.get();
         let height = px(measured * self.fraction);
@@ -960,15 +986,54 @@ impl DisclosureMotion {
         }
         (self.moving && f32::from(height) > 0.5).then(|| {
             let fade = disclosure_opacity(self.fraction);
-            let mut spacer = div().flex_none().h(height).w_full().rounded(px(4.0));
+            let h_px = f32::from(height);
+            let mut shell = div()
+                .flex_none()
+                .h(height)
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .rounded(px(5.0))
+                .when(leading > 0.0, |el| el.pt(px(leading.min(h_px))));
             if let Some(color) = guide_color {
-                spacer = spacer
+                shell = shell
                     .ml(px(guide_ml))
+                    .pl(px(10.0))
                     .border_l_1()
-                    .border_color(color.opacity(fade))
-                    .bg(color.opacity(0.06 * fade));
+                    .border_color(color.opacity(0.85 * fade))
+                    .bg(color.opacity(0.11 * fade));
             }
-            spacer.into_any_element()
+            let auto_rows = ((measured - leading).max(0.0) / 26.0).ceil() as usize;
+            let bar_count = preview_rows.max(auto_rows).clamp(1, 24);
+            let mut bars = div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .pr(px(12.0));
+            for i in 0..bar_count {
+                let width_pct = match (bar_count, i % 4) {
+                    (1, _) => 0.72,
+                    (_, 0) => 0.86,
+                    (_, 1) => 0.64,
+                    (_, 2) => 0.78,
+                    _ => 0.56,
+                };
+                if let Some(color) = guide_color {
+                    bars = bars.child(
+                        div()
+                            .flex_none()
+                            .h(px(12.0))
+                            .w(relative(width_pct))
+                            .rounded(px(4.0))
+                            .bg(color.opacity(0.28 * fade)),
+                    );
+                }
+            }
+            shell.child(bars).into_any_element()
         })
     }
 }

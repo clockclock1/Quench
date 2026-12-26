@@ -748,12 +748,13 @@ struct RichCache {
 
 // Use the native Markdown glyph tracker (it fades rendered leaves, not source bytes)
 // and request frames at the display cadence, independent of its backup 33ms timer.
-// Tuned to match the reference 280ms/10ms wave so both English word chunks and CJK
-// phrases reveal with a continuous velvety gradient instead of flashing whole chunks.
-const GLYPH_FADE: std::time::Duration = std::time::Duration::from_millis(280);
-const GLYPH_STAGGER: std::time::Duration = std::time::Duration::from_millis(10);
+// Tuned to a 360ms/8ms wave (46-unit stagger budget, up from 29) so even when
+// `gpui-base`'s background Markdown parser coalesces several VSync pushes, English
+// words and CJK characters still cascade smoothly left to right instead of flashing.
+const GLYPH_FADE: std::time::Duration = std::time::Duration::from_millis(360);
+const GLYPH_STAGGER: std::time::Duration = std::time::Duration::from_millis(8);
 // Exceeds `GLYPH_FADE * 2` so the tail word of the widest staggered burst always finishes.
-const GLYPH_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(620);
+const GLYPH_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_millis(780);
 
 fn reply_text_motion(active: bool, reduced: bool) -> gpui_kit::component::text::TextViewMotion {
     let motion = gpui_kit::component::text::TextViewMotion::default();
@@ -807,12 +808,17 @@ struct StreamRevealPacer {
     shown_len: usize,
     carry: f32,
     last_tick: Option<std::time::Instant>,
+    line_pause_until: Option<std::time::Instant>,
     seen_active: bool,
 }
 
 impl StreamRevealPacer {
-    const INITIAL_SLICE_CHARS: usize = 8;
-    const MAX_STEP_CHARS: usize = 14;
+    const INITIAL_SLICE_CHARS: usize = 3;
+    // Keep every pushed slice tiny so even multiple coalesced background Markdown parses
+    // remain strictly inside `gpui-base`'s 46-unit stagger budget (360ms / 8ms).
+    const MAX_STEP_CHARS: usize = 4;
+    // Brief breath after finishing a line before revealing the next line from the left edge.
+    const LINE_BREAK_PAUSE: std::time::Duration = std::time::Duration::from_millis(45);
 
     fn advance<'a>(
         &mut self,
@@ -825,6 +831,7 @@ impl StreamRevealPacer {
             self.shown_len = full_text.len();
             self.carry = 0.0;
             self.last_tick = Some(now);
+            self.line_pause_until = None;
             self.seen_active = active;
             return (full_text, false);
         }
@@ -837,6 +844,7 @@ impl StreamRevealPacer {
                 self.shown_len = full_text.len();
                 self.carry = 0.0;
                 self.last_tick = Some(now);
+                self.line_pause_until = None;
                 return (full_text, false);
             }
         }
@@ -852,10 +860,25 @@ impl StreamRevealPacer {
         if self.shown_len >= full_text.len() {
             self.carry = 0.0;
             self.last_tick = Some(now);
+            self.line_pause_until = None;
             return (full_text, false);
         }
 
         let remaining = &full_text[self.shown_len..];
+        let backlog_chars = remaining.chars().count();
+
+        // Hold briefly after a completed line break so lines read strictly top-to-bottom,
+        // left-to-right (bypassed on extreme backlog so streaming never falls far behind).
+        if backlog_chars <= 600
+            && let Some(pause_until) = self.line_pause_until
+        {
+            if now < pause_until {
+                self.last_tick = Some(now);
+                return (&full_text[..self.shown_len], true);
+            }
+            self.line_pause_until = None;
+        }
+
         let step_chars = if self.shown_len == 0 {
             self.carry = 0.0;
             Self::INITIAL_SLICE_CHARS
@@ -869,12 +892,11 @@ impl StreamRevealPacer {
                 let slice = &full_text[..self.shown_len];
                 return (slice, self.shown_len < full_text.len());
             }
-            let backlog_chars = remaining.chars().count();
-            // Gentle reading pace for small deltas (~110 chars/s), smoothly accelerating
-            // for larger bursts while staying strictly inside `stream_fade`'s stagger limit.
-            // Accumulate fractional chars so 60Hz, 120Hz, 144Hz, and 240Hz all advance at
-            // the exact same wall-clock speed while repainting on every native VSync frame.
-            let rate_per_sec = 110.0 + (backlog_chars as f32 * 2.4).min(760.0);
+            // Crisp reading pace (~90 chars/s for live tokens, smoothly accelerating up to
+            // ~240 chars/s for larger bursts) so text reveals cleanly row by row instead of
+            // dumping a whole paragraph at once. Accumulate fractional chars so 60/120/144/240Hz
+            // all advance at identical wall-clock speed while repainting every native VSync frame.
+            let rate_per_sec = 90.0 + (backlog_chars as f32 * 0.9).min(150.0);
             self.carry += rate_per_sec * dt.min(0.05);
             let whole = (self.carry.floor() as usize).min(Self::MAX_STEP_CHARS);
             self.carry -= whole as f32;
@@ -882,19 +904,119 @@ impl StreamRevealPacer {
         };
 
         if step_chars > 0 {
-            let next_end = remaining
+            let mut next_end = remaining
                 .char_indices()
                 .nth(step_chars)
                 .map_or(full_text.len(), |(idx, _)| self.shown_len + idx);
+            // Finish the current line cleanly at `\n` before starting the next line.
+            let slice = &full_text[self.shown_len..next_end];
+            if let Some(nl_rel) = slice.find('\n') {
+                next_end = self.shown_len + nl_rel + 1;
+                // Only pause once after finishing a non-empty line (skip blank-line runs).
+                let ended_blank = nl_rel == 0 && self.shown_len > 0;
+                if !ended_blank && backlog_chars <= 600 && next_end < full_text.len() {
+                    self.line_pause_until = Some(now + Self::LINE_BREAK_PAUSE);
+                }
+            }
             self.shown_len = next_end;
         }
         self.last_tick = Some(now);
         let catching_up = self.shown_len < full_text.len();
         if !catching_up {
             self.carry = 0.0;
+            self.line_pause_until = None;
         }
         (&full_text[..self.shown_len], catching_up)
     }
+}
+
+/// Smooth, refresh-rate-independent vertical height glide for live streaming replies so new
+/// lines, word wraps, bullet items, and code blocks expand fluidly instead of snapping by a
+/// full line height (24–120px) in a single frame.
+#[derive(Default)]
+struct StreamHeightGlideCell {
+    displayed_h: Cell<f32>,
+    target_h: Cell<f32>,
+    last_tick: Cell<Option<std::time::Instant>>,
+}
+
+fn wrap_stream_height_glide(
+    scope: u64,
+    id: crate::state::ItemId,
+    active: bool,
+    content: gpui_kit::AnyElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    let reduce = cx.reduce_motion();
+    if !active || reduce {
+        return content;
+    }
+    let cell = window
+        .use_keyed_state(
+            SharedString::from(format!("stream-height-glide-{scope}-{id}")),
+            cx,
+            |_, _| Rc::new(StreamHeightGlideCell::default()),
+        )
+        .read(cx)
+        .clone();
+    let now = cx.background_executor().now();
+    let target = cell.target_h.get();
+    let mut displayed = cell.displayed_h.get();
+    let mut gliding = false;
+    if target > 0.5 {
+        if displayed <= 0.5 || target < displayed {
+            displayed = target;
+        } else if target - displayed > 0.5 {
+            let dt = cell
+                .last_tick
+                .get()
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or(0.016)
+                .clamp(0.001, 0.05);
+            // Exponential ease-out (55ms time constant): identical smoothness across 60–360Hz+.
+            let alpha = 1.0 - (-dt / 0.055).exp();
+            displayed = (displayed + (target - displayed) * alpha).min(target);
+            if target - displayed <= 0.5 {
+                displayed = target;
+            } else {
+                gliding = true;
+            }
+        }
+    }
+    cell.displayed_h.set(displayed);
+    cell.last_tick.set(Some(now));
+    if gliding {
+        window.request_animation_frame();
+    }
+    let target_cell = cell.target_h.clone();
+    let displayed_cell = cell.displayed_h.clone();
+    let clip_h = (gliding && displayed > 0.5).then_some(px(displayed));
+    div()
+        .relative()
+        .w_full()
+        .flex()
+        .flex_col()
+        .when_some(clip_h, |el, h| el.max_h(h).overflow_hidden())
+        .child(
+            div().relative().w_full().flex_none().child(content).child(
+                gpui_kit::canvas(
+                    move |bounds, _, _| {
+                        let h = f32::from(bounds.size.height);
+                        if h > 0.0 {
+                            target_cell.set(h);
+                            if displayed_cell.get() <= 0.5 {
+                                displayed_cell.set(h);
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            ),
+        )
+        .into_any_element()
 }
 
 /// Bounded, per-document frame requests. Only new live text renews the lease.
@@ -969,6 +1091,7 @@ struct CachedDocument {
     id: crate::state::ItemId,
     artifact_hash: u64,
     shown_len: usize,
+    active: bool,
     source_cost: usize,
     state: Entity<TextViewState>,
 }
@@ -1004,18 +1127,6 @@ impl RichCache {
             .iter()
             .position(|e| e.id == id)
             .and_then(|pos| self.entries.remove(pos));
-        if let Some(ref entry) = previous
-            && entry.row.as_ptr() == Arc::as_ptr(row)
-            && entry.artifact_hash == artifacts.fingerprint
-            && entry.shown_len == text.len()
-        {
-            let state = entry.state.clone();
-            self.entries
-                .push_back(previous.expect("entry just matched"));
-            return state;
-        }
-
-        let prepared = linkify_artifact_markdown(text, artifacts);
         let active = matches!(
             row.as_ref(),
             TimelineItem::AssistantMessage {
@@ -1023,6 +1134,26 @@ impl RichCache {
                 ..
             }
         );
+        if let Some(ref entry) = previous
+            && entry.row.as_ptr() == Arc::as_ptr(row)
+            && entry.artifact_hash == artifacts.fingerprint
+            && entry.shown_len == text.len()
+            && entry.active == active
+        {
+            let state = entry.state.clone();
+            self.entries
+                .push_back(previous.expect("entry just matched"));
+            return state;
+        }
+
+        // Skip retroactive artifact linkification while actively streaming: rewriting an
+        // earlier filename mid-sentence breaks `strip_prefix()` inside `gpui-base`, which
+        // calls `note_replace()` and flashes the entire reply opaque all at once.
+        let prepared = if active {
+            std::borrow::Cow::Borrowed(text)
+        } else {
+            linkify_artifact_markdown(text, artifacts)
+        };
         let motion = reply_text_motion(active, cx.reduce_motion());
         let state = if let Some(entry) = previous {
             self.cost -= entry.budget_cost();
@@ -1078,6 +1209,7 @@ impl RichCache {
             id,
             artifact_hash: artifacts.fingerprint,
             shown_len: text.len(),
+            active,
             source_cost,
             state: state.clone(),
         });
@@ -1184,7 +1316,7 @@ impl TimelineRenderCtx<'_> {
             window,
             cx,
         );
-        if motion.needs_remeasure() {
+        if motion.needs_boundary_remeasure() {
             self.request_row_remeasure(window);
         }
         motion
@@ -1903,6 +2035,7 @@ fn render_assistant_turn(
             thinking_now.then_some(tail),
             ctx.disclosures,
         );
+        let preview_rows = parts.len().max(1);
         let body = open.then(|| {
             let mut body = process_indented(ctx.tokens);
             for part in &parts {
@@ -1922,7 +2055,13 @@ fn render_assistant_turn(
             }
             body.into_any_element()
         });
-        process = process.children(motion.body(body, 6., Some(ctx.tokens.border_subtle), 8.));
+        process = process.children(motion.body_with_rows(
+            body,
+            6.,
+            Some(ctx.tokens.border_subtle),
+            8.,
+            preview_rows,
+        ));
         stack = stack.child(process);
         // Folding is for intermediate thinking/tools, not assistant narration or
         // user-supplied supplements/attachments. Preserve those messages in order.
@@ -4059,6 +4198,17 @@ fn render_item(
 
             view = view.motion(reply_text_motion(streaming, cx.reduce_motion()));
 
+            let view_el = (!text.is_empty() || !streaming).then(|| {
+                wrap_stream_height_glide(
+                    ctx.motion_scope,
+                    id,
+                    streaming,
+                    view.into_any_element(),
+                    window,
+                    cx,
+                )
+            });
+
             let mut body = div()
                 .id(("assistant-message", index))
                 .debug_selector(move || format!("reply-text-body-{index}"))
@@ -4073,7 +4223,7 @@ fn render_item(
                 .text_size(px(TEXT_BODY_PX * ctx.typography.reply))
                 .line_height(px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.reply))
                 .text_color(text_tone)
-                .children((!text.is_empty() || !streaming).then_some(view));
+                .children(view_el);
 
             if streaming {
                 let reduced = cx.reduce_motion();
@@ -4497,13 +4647,6 @@ fn render_tool_step(
     let stale = !ctx.process_running && status.is_pending();
     let exit = command_exit_code(tool_name, output);
     let shown = display_tool_status(status, tool_name, output);
-    let detail_key = ProcessDisclosure::Detail(*id);
-    let live_tool = ctx.display.follow_live_items && !stale && shown == ToolCardStatus::Running;
-    let expanded = if ctx.display.follow_live_items {
-        ctx.reveal == Some(index) || ctx.disclosure_open(detail_key, live_tool || expanded)
-    } else {
-        expanded
-    };
     let report = web_report::parse(tool_name, output);
     let web_status = report
         .as_ref()
@@ -4541,13 +4684,7 @@ fn render_tool_step(
     let open_target = file_path.clone().map(|path| (path, line));
     let card_id = call_id.clone();
     let is_fresh = ctx.is_fresh_item(*id);
-    let tool_motion = ctx.sample_disclosure_entering(
-        &format!("tool-{id}"),
-        expanded,
-        is_fresh && live_tool,
-        window,
-        cx,
-    );
+    let tool_motion = ctx.sample_disclosure(&format!("tool-{id}"), expanded, window, cx);
     let hover_bg = tokens.tile_hover;
 
     let is_subagent = tool_name == "task";
@@ -4767,10 +4904,70 @@ fn render_tool_step(
     let details_body = expanded.then(|| {
         let details_owner = ctx.scroller.clone();
         let console_owner = ctx.scroller.clone();
-        let command = (tool_name == "run_command")
-            .then(|| original_command(arguments_pretty))
-            .flatten();
-        let source = command.as_deref().unwrap_or(arguments_pretty);
+        let row_ptr = ctx
+            .snapshot
+            .row_handle(index)
+            .map(Arc::as_ptr)
+            .unwrap_or(std::ptr::null()) as usize;
+        let cache_key = (
+            row_ptr,
+            locale,
+            arguments_pretty.len(),
+            command_output.len(),
+            output.len(),
+        );
+        #[derive(Clone)]
+        struct CachedToolDetail {
+            key: (usize, Locale, usize, usize, usize),
+            args_md: SharedString,
+            console_str: SharedString,
+            output_md: SharedString,
+        }
+        let detail_cache = window.use_keyed_state(
+            SharedString::from(format!("tool-detail-cache-{}-{id}", ctx.motion_scope)),
+            cx,
+            |_, _| CachedToolDetail {
+                key: (0, Locale::En, 0, 0, 0),
+                args_md: SharedString::default(),
+                console_str: SharedString::default(),
+                output_md: SharedString::default(),
+            },
+        );
+        let (args_md, streamed, output_md) = {
+            let cur = detail_cache.read(cx);
+            if cur.key == cache_key {
+                (
+                    cur.args_md.clone(),
+                    cur.console_str.clone(),
+                    cur.output_md.clone(),
+                )
+            } else {
+                let command = (tool_name == "run_command")
+                    .then(|| original_command(arguments_pretty))
+                    .flatten();
+                let source = command.as_deref().unwrap_or(arguments_pretty);
+                let args_md = SharedString::from(literal_arguments(source, command.is_some()));
+                let console_str = SharedString::from(clamp_for_display(
+                    console_text(command_output, output),
+                    locale,
+                ));
+                let output_md = if !command_output.is_empty() && !output.trim().is_empty() {
+                    SharedString::from(format!(
+                        "```text\n{}\n```",
+                        clamp_for_display(output, locale)
+                    ))
+                } else {
+                    SharedString::default()
+                };
+                detail_cache.update(cx, |entry, _| {
+                    entry.key = cache_key;
+                    entry.args_md = args_md.clone();
+                    entry.console_str = console_str.clone();
+                    entry.output_md = output_md.clone();
+                });
+                (args_md, console_str, output_md)
+            }
+        };
         let drawer_border = if status == ToolCardStatus::Failed {
             tokens.status_error.opacity(0.65)
         } else {
@@ -4818,7 +5015,7 @@ fn render_tool_step(
                     .child(
                         TextView::markdown(
                             ElementId::Name(format!("args-{call_id}").into()),
-                            literal_arguments(source, command.is_some()),
+                            args_md,
                         )
                         .style(rich_style.clone())
                         .selectable(true),
@@ -4829,7 +5026,6 @@ fn render_tool_step(
             details = details.child(web_report::render(report, locale, call_id, tokens));
         }
 
-        let streamed = clamp_for_display(console_text(command_output, output), locale);
         if !streamed.trim().is_empty() {
             let console_scroll = window
                 .use_keyed_state(
@@ -4866,7 +5062,7 @@ fn render_tool_step(
                 .whitespace_normal()
                 .child(gpui_kit::base::SelectableText::new(
                     SharedString::from(format!("console-text-{id}")),
-                    SharedString::from(streamed),
+                    streamed,
                 ));
             details = details.child(
                 div()
@@ -4931,7 +5127,7 @@ fn render_tool_step(
             );
         }
 
-        if !command_output.is_empty() && !output.trim().is_empty() {
+        if !output_md.is_empty() {
             details = details.child(
                 div()
                     .flex()
@@ -4946,7 +5142,7 @@ fn render_tool_step(
                     .child(
                         TextView::markdown(
                             ElementId::Name(format!("result-{id}").into()),
-                            format!("```text\n{}\n```", clamp_for_display(output, locale)),
+                            output_md,
                         )
                         .style(rich_style)
                         .selectable(true),
@@ -7575,11 +7771,11 @@ pub(crate) mod process_window_test {
             let active_motion = reply_text_motion(true, false);
             assert_eq!(
                 active_motion.stream_fade(),
-                std::time::Duration::from_millis(280)
+                std::time::Duration::from_millis(360)
             );
             assert_eq!(
                 active_motion.stream_fade_stagger(),
-                std::time::Duration::from_millis(10)
+                std::time::Duration::from_millis(8)
             );
             assert!(matches!(
                 active_motion.stream_fade_easing(),
@@ -8723,7 +8919,7 @@ pub(crate) mod process_window_test {
     }
 
     #[gpui_kit::test]
-    fn follow_live_items_auto_expands_active_thinking_and_tools_then_collapses_on_finish(
+    fn follow_live_items_auto_expands_active_thinking_and_keeps_tools_collapsed(
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
@@ -8784,8 +8980,8 @@ pub(crate) mod process_window_test {
             "completed thinking auto-collapses once tool execution starts"
         );
         assert!(
-            v.debug_bounds("timeline-detail-live-cmd").is_some(),
-            "running tool auto-expands in follow-live mode"
+            v.debug_bounds("timeline-detail-live-cmd").is_none(),
+            "running tool stays collapsed even in follow-live mode"
         );
 
         view.update(v, |h, cx| {
@@ -8801,7 +8997,7 @@ pub(crate) mod process_window_test {
         paint(v);
         assert!(
             v.debug_bounds("timeline-detail-live-cmd").is_none(),
-            "finished tool auto-collapses smoothly"
+            "finished tool remains collapsed"
         );
 
         // Manual override still wins over follow-live auto-collapse.
@@ -9036,5 +9232,550 @@ pub(crate) mod process_window_test {
         let (calm, more_calm) = reduced.advance(burst, true, true, t0);
         assert_eq!(calm, burst);
         assert!(!more_calm);
+    }
+
+    #[test]
+    fn stream_reveal_pacer_stops_at_newlines_for_line_by_line_reveal() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let multi = "第一行内容\n第二行内容\n第三行内容";
+        let mut pacer = StreamRevealPacer::default();
+
+        // Advance frame by frame at 60Hz and ensure no single frame ever jumps past a newline
+        // to mix line 1 and line 2 together.
+        let mut now = t0;
+        let mut saw_line1_end = false;
+        let mut paused_after_line1 = false;
+        let mut prev_shown = String::new();
+        for _ in 0..80 {
+            let (shown, catching_up) = pacer.advance(multi, true, false, now);
+            let added = &shown[prev_shown.len()..];
+            if let Some(nl) = added.find('\n') {
+                assert_eq!(
+                    nl + 1,
+                    added.len(),
+                    "pacer must stop right after newline before starting the next line: added={added:?}"
+                );
+            }
+            if shown == "第一行内容\n" {
+                if saw_line1_end {
+                    paused_after_line1 = true;
+                }
+                saw_line1_end = true;
+            }
+            prev_shown = shown.to_owned();
+            if !catching_up {
+                break;
+            }
+            now += Duration::from_micros(16_667);
+        }
+        assert!(saw_line1_end, "must land cleanly at end of line 1");
+        assert!(
+            paused_after_line1,
+            "must pause briefly after finishing a line before starting line 2"
+        );
+        assert_eq!(prev_shown, multi);
+    }
+
+    #[gpui_kit::test]
+    fn disclosure_turn_thinking_tool_animate_smoothly_at_full_refresh_rate(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        struct DisclosureHarness {
+            state: AppState,
+            scroller: Entity<MessageScrollerState>,
+        }
+        impl Render for DisclosureHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme().clone();
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+                let owner = cx.entity().downgrade();
+                let owner2 = cx.entity().downgrade();
+                div()
+                    .size_full()
+                    .w(px(720.))
+                    .h(px(700.))
+                    .child(super::render(
+                        Locale::ZhCn,
+                        "fixture".into(),
+                        FontScale::Default,
+                        AppearanceTypography {
+                            interface: 1.,
+                            reply: 1.,
+                            prompt: 1.,
+                        },
+                        None,
+                        None,
+                        true,
+                        self.state.items.clone(),
+                        None,
+                        self.scroller.clone(),
+                        None,
+                        self.state.process_disclosures.clone(),
+                        None,
+                        true,
+                        false,
+                        quench_core::settings::DialogueDisplay::default(),
+                        false,
+                        |_, _, _| {},
+                        std::path::PathBuf::from("C:/fixture"),
+                        Vec::new(),
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        self.state.turn_presentation.clone(),
+                        None,
+                        None,
+                        720.,
+                        self.state.agent_state,
+                        FailureControls {
+                            target: None,
+                            availability: FailureAvailability::Waiting,
+                        },
+                        |_, _, _, _| {},
+                        None,
+                        None,
+                        |_, _| {},
+                        |_, _, _| {},
+                        move |index, _window, cx| {
+                            let _ = owner2.update(cx, |h, cx| {
+                                if let Some(TimelineItem::ToolCallCard { id, .. }) =
+                                    h.state.items.get(index)
+                                {
+                                    let key = ProcessDisclosure::Detail(*id);
+                                    let cur = h
+                                        .state
+                                        .process_disclosures
+                                        .get(&key)
+                                        .copied()
+                                        .unwrap_or(false);
+                                    h.state.set_process_disclosure(key, !cur);
+                                }
+                                cx.notify();
+                            });
+                        },
+                        move |block, key, open, cx| {
+                            let _ = owner.update(cx, |h, cx| {
+                                h.state.set_process_disclosure(key, open);
+                                h.scroller.update(cx, |s, cx| {
+                                    s.remeasure_anchored_range(block..block + 1, cx);
+                                });
+                                cx.notify();
+                            });
+                        },
+                        |_, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        23,
+                        None,
+                        None,
+                        Vec::new(),
+                        &tokens,
+                        &theme,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        for &(hz, step_us) in &[(60u32, 16_667u64), (120, 8_333), (144, 6_944), (240, 4_167)] {
+            let captured = Rc::new(RefCell::new(None));
+            let slot = captured.clone();
+            let (_, v) = cx.add_window_view(move |window, cx| {
+                let view = cx.new(|cx| {
+                    let mut state = AppState::new("C:/fixture", "fixture");
+                    state.apply_event(AgentEvent::StateChanged {
+                        state: AgentState::Thinking,
+                    });
+                    state.apply_event(AgentEvent::ReasoningDelta {
+                        turn_id: 7,
+                        delta: "Line 1 of reasoning\nLine 2\nLine 3\nLine 4\nLine 5".into(),
+                    });
+                    state.apply_event(AgentEvent::ToolCallRequested {
+                        turn_id: 7,
+                        call_id: "probe-tool".into(),
+                        tool_name: "run_command".into(),
+                        arguments: serde_json::json!({"command": "echo hello\necho world"}),
+                    });
+                    state.apply_event(AgentEvent::ToolCallFinished {
+                        turn_id: 7,
+                        call_id: "probe-tool".into(),
+                        tool_name: "run_command".into(),
+                        output: "out1\nout2\nout3\nout4\nout5".into(),
+                        is_error: false,
+                    });
+                    state.apply_event(AgentEvent::TextDelta {
+                        turn_id: 7,
+                        delta: "Final answer text.".into(),
+                    });
+                    state.apply_event(AgentEvent::TurnCompleted {
+                        turn_id: 7,
+                        final_text: "Final answer text.".into(),
+                    });
+                    state.apply_event(AgentEvent::StateChanged {
+                        state: AgentState::Idle,
+                    });
+                    let count = state.items.blocks().len();
+                    DisclosureHarness {
+                        state,
+                        scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                    }
+                });
+                slot.replace(Some(view.clone()));
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            let view = captured.borrow().clone().unwrap();
+            let draw_once = |v: &mut gpui_kit::VisualTestContext| {
+                v.update(|w, cx| {
+                    let n = w.simulate_next_frame(cx);
+                    let arena = w.draw(cx);
+                    arena.clear(cx);
+                    n
+                })
+            };
+            let gap = |v: &mut gpui_kit::VisualTestContext| {
+                let hdr = v.debug_bounds("turn-process-7-Completed").unwrap();
+                let ans = v
+                    .debug_bounds("reply-text-body-4")
+                    .or_else(|| v.debug_bounds("reply-text-body-3"))
+                    .or_else(|| v.debug_bounds("reply-text-body-2"))
+                    .unwrap();
+                f32::from(ans.top() - hdr.bottom())
+            };
+            let step = std::time::Duration::from_micros(step_us);
+            let total_open_frames = (crate::motion::DISCLOSURE_OPEN_MS as u64 * 1000 / step_us) + 4;
+            let total_close_frames =
+                (crate::motion::DISCLOSURE_CLOSE_MS as u64 * 1000 / step_us) + 4;
+
+            draw_once(v);
+            draw_once(v);
+            let closed_gap = gap(v);
+
+            // 1) Open Turn: monotonic height growth with single callback on mid-flight frames.
+            view.update(v, |h, cx| {
+                h.state
+                    .set_process_disclosure(ProcessDisclosure::Turn(7), true);
+                h.scroller
+                    .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+                cx.notify();
+            });
+            let mut open_gaps = Vec::new();
+            let mut steady_cbs = Vec::new();
+            for f in 0..total_open_frames {
+                let n = draw_once(v);
+                open_gaps.push(gap(v));
+                if f >= 3 && f + 5 < total_open_frames {
+                    steady_cbs.push(n);
+                }
+                v.executor().advance_clock(step);
+            }
+            let open_gap = *open_gaps.last().unwrap();
+            assert!(open_gap > closed_gap + 40.0);
+            for w in open_gaps.windows(2) {
+                assert!(
+                    w[1] + 0.01 >= w[0],
+                    "{hz}Hz turn open must be monotonic: {open_gaps:?}"
+                );
+            }
+            assert!(
+                steady_cbs.iter().all(|&c| c <= 1),
+                "{hz}Hz turn open must not double-schedule callbacks mid-flight: {steady_cbs:?}"
+            );
+            let distinct_open = open_gaps
+                .windows(2)
+                .filter(|w| (w[1] - w[0]).abs() > 0.25)
+                .count();
+            assert!(
+                distinct_open >= 8,
+                "{hz}Hz turn open must animate across many frames (got {distinct_open}): {open_gaps:?}"
+            );
+
+            // 2) Close Turn: immediate unmount of interactive children + immediate frame-1 shrinkage.
+            view.update(v, |h, cx| {
+                h.state
+                    .set_process_disclosure(ProcessDisclosure::Turn(7), false);
+                h.scroller
+                    .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+                cx.notify();
+            });
+            let mut close_gaps = Vec::new();
+            for _ in 0..total_close_frames {
+                draw_once(v);
+                if close_gaps.is_empty() {
+                    assert!(
+                        v.debug_bounds("timeline-step-probe-tool").is_none(),
+                        "{hz}Hz interactive children must unmount immediately on collapse"
+                    );
+                }
+                close_gaps.push(gap(v));
+                v.executor().advance_clock(step);
+            }
+            assert!(
+                close_gaps[1] < open_gap - 1.0,
+                "{hz}Hz turn close must begin moving on frame 1 (no dead freeze): {close_gaps:?}"
+            );
+            for w in close_gaps.windows(2) {
+                assert!(
+                    w[1] <= w[0] + 0.01,
+                    "{hz}Hz turn close must be monotonic: {close_gaps:?}"
+                );
+            }
+            assert!((*close_gaps.last().unwrap() - closed_gap).abs() < 0.5);
+
+            // 3) Re-open turn, then test Thinking open & Tool open at full refresh rate.
+            view.update(v, |h, cx| {
+                h.state
+                    .set_process_disclosure(ProcessDisclosure::Turn(7), true);
+                h.scroller
+                    .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+                cx.notify();
+            });
+            for _ in 0..total_open_frames {
+                draw_once(v);
+                v.executor().advance_clock(step);
+            }
+            let base_open = gap(v);
+
+            view.update(v, |h, cx| {
+                h.state
+                    .set_process_disclosure(ProcessDisclosure::Thinking(1), true);
+                h.scroller
+                    .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+                cx.notify();
+            });
+            let mut think_gaps = Vec::new();
+            for _ in 0..total_open_frames {
+                draw_once(v);
+                think_gaps.push(gap(v));
+                v.executor().advance_clock(step);
+            }
+            let think_open = *think_gaps.last().unwrap();
+            assert!(think_open > base_open + 20.0);
+            let distinct_think = think_gaps
+                .windows(2)
+                .filter(|w| (w[1] - w[0]).abs() > 0.25)
+                .count();
+            assert!(
+                distinct_think >= 8,
+                "{hz}Hz thinking open must animate smoothly (got {distinct_think})"
+            );
+
+            view.update(v, |h, cx| {
+                h.state
+                    .set_process_disclosure(ProcessDisclosure::Detail(2), true);
+                h.scroller
+                    .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+                cx.notify();
+            });
+            let mut tool_gaps = Vec::new();
+            for _ in 0..total_open_frames {
+                draw_once(v);
+                tool_gaps.push(gap(v));
+                v.executor().advance_clock(step);
+            }
+            let tool_open = *tool_gaps.last().unwrap();
+            assert!(tool_open > think_open + 60.0);
+            let distinct_tool = tool_gaps
+                .windows(2)
+                .filter(|w| (w[1] - w[0]).abs() > 0.25)
+                .count();
+            assert!(
+                distinct_tool >= 10,
+                "{hz}Hz tool open must animate smoothly (got {distinct_tool})"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_turn_auto_collapses_and_manually_reopens_with_smooth_height_progression(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        struct AutoTurnHarness {
+            state: AppState,
+            scroller: Entity<MessageScrollerState>,
+        }
+        impl Render for AutoTurnHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme().clone();
+                let tokens = ThemeTokens::for_mode(UiThemeMode::PiDark);
+                div()
+                    .size_full()
+                    .w(px(720.))
+                    .h(px(700.))
+                    .child(super::render(
+                        Locale::ZhCn,
+                        "fixture".into(),
+                        FontScale::Default,
+                        AppearanceTypography {
+                            interface: 1.,
+                            reply: 1.,
+                            prompt: 1.,
+                        },
+                        None,
+                        None,
+                        true,
+                        self.state.items.clone(),
+                        None,
+                        self.scroller.clone(),
+                        None,
+                        self.state.process_disclosures.clone(),
+                        None,
+                        true,
+                        false,
+                        quench_core::settings::DialogueDisplay {
+                            expand_running: true,
+                            follow_live_items: true,
+                            ..Default::default()
+                        },
+                        false,
+                        |_, _, _| {},
+                        std::path::PathBuf::from("C:/fixture"),
+                        Vec::new(),
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        self.state.turn_presentation.clone(),
+                        None,
+                        None,
+                        720.,
+                        self.state.agent_state,
+                        FailureControls {
+                            target: None,
+                            availability: FailureAvailability::Waiting,
+                        },
+                        |_, _, _, _| {},
+                        None,
+                        None,
+                        |_, _| {},
+                        |_, _, _| {},
+                        |_, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        |_, _| {},
+                        |_, _, _, _| {},
+                        29,
+                        None,
+                        None,
+                        Vec::new(),
+                        &tokens,
+                        &theme,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let captured = Rc::new(RefCell::new(None));
+        let slot = captured.clone();
+        let (_, v) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.apply_event(AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                });
+                state.apply_event(AgentEvent::ReasoningDelta {
+                    turn_id: 11,
+                    delta: "Line 1\nLine 2\nLine 3\nLine 4".into(),
+                });
+                state.apply_event(AgentEvent::ToolCallRequested {
+                    turn_id: 11,
+                    call_id: "auto-tool".into(),
+                    tool_name: "run_command".into(),
+                    arguments: serde_json::json!({"command": "echo auto"}),
+                });
+                let count = state.items.blocks().len();
+                AutoTurnHarness {
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                }
+            });
+            slot.replace(Some(view.clone()));
+            gpui_kit::base::Root::new(view, window, cx)
+        });
+        let view = captured.borrow().clone().unwrap();
+        let draw_once = |v: &mut gpui_kit::VisualTestContext| {
+            v.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                let arena = w.draw(cx);
+                arena.clear(cx);
+            });
+        };
+        let row_bottom = |v: &mut gpui_kit::VisualTestContext| {
+            v.debug_bounds("turn-process-11-Running")
+                .or_else(|| v.debug_bounds("turn-process-11-Completed"))
+                .unwrap()
+                .bottom()
+        };
+        let step = std::time::Duration::from_micros(8_333);
+
+        // Live turn starts open immediately so inner live rows keep full hitboxes and their
+        // own entrance motion without conflicting outer clip/slide offsets.
+        let mut open_heights = Vec::new();
+        for _ in 0..4 {
+            draw_once(v);
+            let h = f32::from(
+                v.debug_bounds("timeline-step-auto-tool")
+                    .map(|b| b.bottom() - row_bottom(v))
+                    .unwrap_or(px(0.)),
+            );
+            open_heights.push(h);
+            v.executor().advance_clock(step);
+        }
+        assert!(
+            *open_heights.last().unwrap() > 20.0,
+            "live turn should be visibly open immediately: {open_heights:?}"
+        );
+
+        // Complete the turn: auto-collapse must smoothly shrink across frames from frame 1.
+        view.update(v, |h, cx| {
+            h.state.apply_event(AgentEvent::TextDelta {
+                turn_id: 11,
+                delta: "Done.".into(),
+            });
+            h.state.apply_event(AgentEvent::TurnCompleted {
+                turn_id: 11,
+                final_text: "Done.".into(),
+            });
+            h.state.apply_event(AgentEvent::StateChanged {
+                state: AgentState::Idle,
+            });
+            h.scroller
+                .update(cx, |s, cx| s.remeasure_anchored_range(0..1, cx));
+            cx.notify();
+        });
+        let mut close_gaps = Vec::new();
+        for _ in 0..30 {
+            draw_once(v);
+            let hdr = v.debug_bounds("turn-process-11-Completed").unwrap();
+            let ans = v
+                .debug_bounds("reply-text-body-3")
+                .or_else(|| v.debug_bounds("reply-text-body-2"))
+                .or_else(|| v.debug_bounds("reply-text-body-4"))
+                .unwrap();
+            close_gaps.push(f32::from(ans.top() - hdr.bottom()));
+            v.executor().advance_clock(step);
+        }
+        assert!(
+            close_gaps[0] > close_gaps[1] + 1.0,
+            "auto-collapse must start shrinking on frame 1: {close_gaps:?}"
+        );
+        for w in close_gaps.windows(2) {
+            assert!(
+                w[1] <= w[0] + 0.01,
+                "auto-collapse must shrink monotonically: {close_gaps:?}"
+            );
+        }
+        let distinct_close = close_gaps
+            .windows(2)
+            .filter(|w| (w[0] - w[1]).abs() > 0.25)
+            .count();
+        assert!(
+            distinct_close >= 8,
+            "auto-collapse must animate across many frames (got {distinct_close}): {close_gaps:?}"
+        );
     }
 }

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.7] - 2026-12-26
+
+### Changed
+
+- Refine **Auto-expand active thinking** (`DialogueDisplay::follow_live_items`): remove automatic expansion for tool calls so tool rows always stay collapsed by default (manual expand/collapse still works normally), and update ZhCn/ZhTw/En labels and help text accordingly.
+- Tune `DisclosureMotion` curves to snappy `240ms` open / `190ms` close cubic `ease-out` so collapse begins moving visibly on frame 1 without a dead freeze and open no longer wastes tail frames on sub-pixel movement.
+- Upgrade `DisclosureMotion::body_with_rows` collapse preview from a faint 6%-opacity box (capped at 6 bars) to a lightweight, GPU-cheap, non-interactive shrinking rail with up to 24 proportional horizontal bands (zero text layout, zero hitboxes, zero `debug_selector`s), so manual and auto-collapses of both short and tall turns read clearly at full native refresh rate.
+- Tighten `StreamRevealPacer` (`INITIAL_SLICE_CHARS = 3`, `MAX_STEP_CHARS = 4`, `90..240 chars/s`) with strict `\n` line-break stops and a brief `45ms` pause between lines, and widen `gpui-base` wave budget (`GLYPH_FADE = 360ms`, `GLYPH_STAGGER = 8ms`, 46-unit budget) so coalesced background Markdown parses still cascade smoothly left to right line by line.
+- Add `wrap_stream_height_glide`, a refresh-rate-independent exponential height glide (`tau = 55ms`) around live streaming replies so line breaks, wraps, lists, and code blocks expand smoothly instead of snapping vertically in a single frame.
+
+### Fixed
+
+- Eliminate redundant per-frame `scroller.remeasure_items` callbacks during disclosure animations (`needs_boundary_remeasure()` only fires on cold measurement and final settle), cutting callback churn in half (`cb=2 -> cb=1`) and eliminating per-frame `SumTree` rebuilds and duplicate scroll notifications.
+- Cache prepared `args_md`, `console_str`, and `output_md` `SharedString` values per tool row in `render_tool_step`, eliminating per-frame JSON re-parsing, string clamping, and allocations during tool/turn expand animations while hitting `TextViewState::set_element_text`'s O(1) pointer fast path.
+- Skip retroactive `linkify_artifact_markdown` rewrites while actively streaming (`CachedDocument::active`) so newly completed filenames no longer break `strip_prefix()` inside `gpui-base` and flash the entire reply opaque via `note_replace()`. Artifact links are still generated cleanly as soon as the message seals.
+
+### 中文摘要
+
+- 将 **「实时自动展开当前思考和工具」** 调整为 **「实时自动展开当前思考」**：工具调用始终保持折叠（仍可手动点击展开），同步更新简中 / 繁中 / 英文设置文案与说明。
+- 优化思考 / 工具 / 轮展开折叠动画与帧率：
+  - 消除动画中段逐帧重复调用 `scroller.remeasure_items` 导致的双回调（`cb=2 → cb=1`）、`SumTree` 重建与多余通知，仅在冷测量与落位帧同步一次高度。
+  - 将展开/折叠调整为 `240ms / 190ms` 利落三次 `ease-out`，消除折叠前几帧静止与展开尾段空转；折叠时渲染零交互、零文字排版的轻量收缩条带预览（最多 24 条自适应填充长轮），保证手动与自动收起都清晰流畅。
+  - 在 `render_tool_step` 中缓存 `args_md` / `console_str` / `output_md` 的 `SharedString`，消除动画期间逐帧 JSON 解析与字符串拷贝，命中 `TextViewState` O(1) 指针快速路径。
+- 彻底优化流式输出动画：
+  - 收紧 `StreamRevealPacer`（首帧 `3` 字、每帧最多 `4` 字、`90..240 chars/s`），遇 `\n` 严格停在行尾并短暂停顿 `45ms`，配合拉宽至 `360ms / 8ms`（46 单位错峰预算）的渐显波浪，防止后台 Markdown 解析合并后整块闪出。
+  - 流式期间跳过回溯式 `linkify_artifact_markdown` 改写，避免破坏 `strip_prefix()` 触发 `note_replace()` 闪白重置动画；封口完成后再生成可点击文件链接。
+  - 新增 `wrap_stream_height_glide`（帧率无关 `55ms` 指数缓动），消除换行、折行与代码块展开时的单帧硬跳。
+
 ## [0.21.6] - 2026-12-25
 
 ### Added

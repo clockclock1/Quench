@@ -504,8 +504,8 @@ pub struct SessionDrawerLayout {
 #[serde(default)]
 pub struct DialogueDisplay {
     pub expand_running: bool,
-    /// When enabled, active streaming thinking blocks and running tools auto-expand
-    /// while live, then auto-collapse smoothly as soon as each finishes.
+    /// When enabled, active streaming thinking blocks auto-expand while live,
+    /// then auto-collapse smoothly as soon as each finishes. Tool calls stay collapsed.
     pub follow_live_items: bool,
     pub tool_durations: bool,
     pub changed_files: bool,
