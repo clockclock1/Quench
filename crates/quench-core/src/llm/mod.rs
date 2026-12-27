@@ -10,6 +10,7 @@ use crate::conversation::{Message, ToolCall};
 use crate::error::LlmError;
 
 pub mod anthropic;
+pub mod dsml;
 pub mod gemini;
 pub mod openai;
 pub mod openai_responses;

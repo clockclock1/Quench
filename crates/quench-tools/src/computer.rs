@@ -38,7 +38,7 @@ use tokio::process::{Child, Command};
 
 use crate::builtin::{optional_str, optional_u64, required_str};
 use crate::computer_backend::{
-    ComputerBackendKind, DesktopBackend, NativeMouseButton, NativeUiNode,
+    ComputerBackendKind, DesktopBackend, NativeMouseButton, NativeTargetBinding, NativeUiNode,
 };
 use crate::computer_cua::CuaRustBackend;
 use crate::computer_freefall::FreefallBackend;
@@ -714,6 +714,21 @@ fn find_window(windows: &[DesktopWindow], window_id: u64) -> Option<&DesktopWind
     windows.iter().find(|window| window.window_id == window_id)
 }
 
+/// Guards against HWND reuse / PID change between `list_windows` and `bind_window`.
+fn ensure_bound_pid(
+    binding: &NativeTargetBinding,
+    expected_pid: u64,
+    window_id: u64,
+) -> Result<(), ToolError> {
+    if u64::from(binding.pid) != expected_pid {
+        return Err(ToolError::Execution(format!(
+            "window {window_id} changed owning PID (expected {expected_pid}, got {}); refresh list_windows",
+            binding.pid
+        )));
+    }
+    Ok(())
+}
+
 /// Keeps at most `limit` bytes of `text` without splitting a character.
 fn truncate_bytes(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -1273,7 +1288,7 @@ struct ApprovedElement {
 
 fn element_index(input: &Value) -> Result<Option<u64>, ToolError> {
     let index = optional_u64(input, "element_index")?;
-    if index.is_some_and(|value| value >= u64::from(MAX_UI_TREE_NODES)) {
+    if index.is_some_and(|value| value > u64::from(MAX_UI_TREE_NODES)) {
         return Err(ToolError::InvalidInput(
             "element_index is outside the bounded accessibility tree".into(),
         ));
@@ -1316,7 +1331,7 @@ fn bound_element(
     let role = row.get("role").and_then(Value::as_str).unwrap_or("");
     if password == Some(true)
         || (action == "set_value"
-            && (password != Some(false) || !role.eq_ignore_ascii_case("edit")))
+            && (password != Some(false) || !crate::computer_backend::is_text_control_class(role)))
     {
         return Err(ToolError::InvalidInput(
             "background text entry requires a verified non-password Edit control".into(),
@@ -1488,16 +1503,47 @@ async fn dispatch_background_input(
     }
     validate_point(window, point)?;
     if tool == "scroll" {
-        // Never ask a driver to scroll if its reported dispatch lane can be
-        // foreground/desktop after the fact. Only the verified native Windows
-        // scrollbar transport below is reachable for this mutation.
+        // Use classic WM_VSCROLL/WM_HSCROLL when the target exposes a standard
+        // scrollbar; otherwise post WM_MOUSEWHEEL/WM_MOUSEHWHEEL strictly to the
+        // verified background child HWND via the built-in Rust backend (never
+        // moving the foreground mouse cursor or stealing focus).
         #[cfg(windows)]
         {
             let (direction, ticks, by) = parse_scroll(input)?;
-            native_window_scroll::post(target, direction, ticks, by, ctx)?;
-            return Ok(
-                json!({"effect":"unverifiable","route":"native_window_message","posted":ticks}),
-            );
+            if native_window_scroll::verify(target, direction).is_ok() {
+                native_window_scroll::post(target, direction, ticks, by, ctx)?;
+                return Ok(
+                    json!({"effect":"unverifiable","route":"native_window_message","posted":ticks}),
+                );
+            }
+            let backend_kind = active_computer_backend();
+            let backend = builtin_backend(backend_kind);
+            let binding = backend.bind_window(window.window_id)?;
+            ensure_bound_pid(&binding, window.pid, window.window_id)?;
+            let step = if by == "page" {
+                i32::from(ticks).saturating_mul(3)
+            } else {
+                i32::from(ticks)
+            };
+            let (dx, dy) = match direction {
+                ScrollDirection::Up => (0, step),
+                ScrollDirection::Down => (0, -step),
+                ScrollDirection::Left => (-step, 0),
+                ScrollDirection::Right => (step, 0),
+            };
+            let cx = (window.width / 2).max(0) as i32;
+            let cy = (window.height / 2).max(0) as i32;
+            tokio::task::spawn_blocking(move || backend.scroll(&binding, cx, cy, dx, dy))
+                .await
+                .map_err(|e| {
+                    ToolError::Execution(format!("background scroll task failed: {e}"))
+                })??;
+            return Ok(json!({
+                "effect": "unverifiable",
+                "route": format!("builtin_{}_wheel", backend_kind.as_str()),
+                "backend": backend_kind.as_str(),
+                "posted": ticks,
+            }));
         }
         #[cfg(not(windows))]
         {
@@ -1525,6 +1571,7 @@ async fn dispatch_background_input(
         let backend_kind = active_computer_backend();
         let backend = builtin_backend(backend_kind);
         let binding = backend.bind_window(window.window_id)?;
+        ensure_bound_pid(&binding, window.pid, window.window_id)?;
         let elem_center = match (element_index(input)?, element_action(tool)) {
             (None, _) => None,
             (Some(index), Some(action)) => {
@@ -1541,7 +1588,12 @@ async fn dispatch_background_input(
                     .next()
                     .and_then(|s| s.parse::<u32>().ok())
                     .ok_or_else(|| ToolError::Execution("invalid built-in element token".into()))?;
-                let tree = backend.ui_tree(&binding, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH)?;
+                let b_tree = backend.clone();
+                let tree = tokio::task::spawn_blocking(move || {
+                    b_tree.ui_tree(&binding, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH)
+                })
+                .await
+                .map_err(|e| ToolError::Execution(format!("ui_tree task failed: {e}")))??;
                 let node = tree
                     .nodes
                     .into_iter()
@@ -1785,6 +1837,7 @@ fn native_tree_to_driver_json(
     tree: crate::computer_backend::NativeUiTreeResult,
     session: Option<&str>,
 ) -> Value {
+    let snapshot_id = format!("s{:08x}", target.window_id as u32);
     let elements: Vec<Value> = tree
         .nodes
         .iter()
@@ -1796,19 +1849,27 @@ fn native_tree_to_driver_json(
                     actions.push("set_value");
                 }
             }
+            let frame = json!({
+                "x": node.x,
+                "y": node.y,
+                "width": node.width,
+                "height": node.height,
+            });
             json!({
-                "index": node.id,
+                "element_index": node.id,
+                "element_token": format!("{snapshot_id}:{}", node.id),
                 "role": node.role,
                 "label": if node.is_password { "[password redacted]" } else { node.label.as_str() },
                 "enabled": node.enabled,
                 "is_password": node.is_password,
                 "actions": actions,
-                "bounds": { "x": node.x, "y": node.y, "width": node.width, "height": node.height },
-                "element_token": format!("native:{}:{}", target.window_id, node.id),
+                "screenshot_frame": frame,
+                "bounds": frame,
             })
         })
         .collect();
     json!({
+        "snapshot_id": snapshot_id,
         "tree_markdown": tree.markdown,
         "elements": elements,
         "total_element_count": tree.nodes.len(),
@@ -1823,9 +1884,11 @@ async fn read_exact_window_state(
     args: &Value,
     ctx: &ToolContext,
 ) -> Result<Value, ToolError> {
+    ComputerUsePolicy::default().check_target(&target.app_name, &target.title)?;
     if cfg!(windows) {
         let backend = builtin_backend(active_computer_backend());
         let win_id = target.window_id;
+        let expected_pid = target.pid;
         let max_nodes = args
             .get("max_elements")
             .and_then(Value::as_u64)
@@ -1841,6 +1904,7 @@ async fn read_exact_window_state(
             .map(str::to_owned);
         let tree = tokio::task::spawn_blocking(move || {
             let binding = backend.bind_window(win_id)?;
+            ensure_bound_pid(&binding, expected_pid, win_id)?;
             backend.ui_tree(&binding, max_nodes, max_depth)
         })
         .await
@@ -1884,10 +1948,7 @@ impl Tool for ScreenshotTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SCREENSHOT_TOOL_NAME.to_string(),
-            description: "Capture the real desktop screen (the primary display, or one window \
-                          by `window_id`) to a PNG under .quench/screenshots in the workspace \
-                          and report its size. Coordinates are screen pixels with the origin \
-                          at the top-left. Backed by the cua desktop driver."
+            description: "Capture one target window by `window_id` (off-screen, background-only; never captures the full desktop on Windows or moves the foreground mouse) to a PNG under .quench/screenshots in the workspace and report its size. Call `list_windows` first to discover `window_id`."
                 .to_string(),
             parameters_schema: json!({
                 "type": "object",
@@ -1948,9 +2009,18 @@ impl Tool for ScreenshotTool {
                 .await?
             }
             ScreenshotRegion::Window(id) if cfg!(windows) => {
+                let windows = list_windows(ctx).await?;
+                let window = find_window(&windows, id).ok_or_else(|| {
+                    ToolError::Execution(format!(
+                        "no window with id {id}; call `list_windows` to discover the current window ids"
+                    ))
+                })?;
+                ComputerUsePolicy::default().check_target(&window.app_name, &window.title)?;
+                let expected_pid = window.pid;
                 let backend = builtin_backend(active_computer_backend());
                 let capture = tokio::task::spawn_blocking(move || {
                     let binding = backend.bind_window(id)?;
+                    ensure_bound_pid(&binding, expected_pid, id)?;
                     backend.capture_window(&binding)
                 })
                 .await
@@ -1977,6 +2047,7 @@ impl Tool for ScreenshotTool {
                          to discover the current window ids"
                     ))
                 })?;
+                ComputerUsePolicy::default().check_target(&window.app_name, &window.title)?;
                 run_cua(
                     "get_window_state",
                     &json!({
@@ -2514,7 +2585,7 @@ impl Tool for ScrollTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SCROLL_TOOL_NAME.to_string(),
-            description: "Scroll an exact Windows top-level window using its standard scrollbar in background. No desktop pointer, nested/custom child-scroller, or foreground fallback.".into(),
+            description: "Scroll an exact Windows window in background (uses standard scrollbar messages when available, otherwise posts WM_MOUSEWHEEL/WM_MOUSEHWHEEL to the verified child window at center). Never moves the foreground mouse or steals focus.".into(),
             parameters_schema: scoped_input_schema(json!({
                 "direction":{"type":"string","enum":["up","down","left","right"]},
                 "amount":{"type":"integer","minimum":1,"maximum":MAX_SCROLL_TICKS},
@@ -2531,7 +2602,6 @@ impl Tool for ScrollTool {
         #[cfg(windows)]
         {
             let (direction, ticks, by) = parse_scroll(input)?;
-            native_window_scroll::verify(InputTarget::parse(input)?, direction)?;
             prepare_background_input(
                 input,
                 ctx,
@@ -2662,6 +2732,7 @@ impl Tool for UiTreeTool {
                 ToolError::Execution("no on-screen window to describe".to_string())
             })?,
         };
+        ComputerUsePolicy::default().check_target(&target.app_name, &target.title)?;
 
         let reply = read_window_tree(&target, nodes, depth, ctx).await?;
         let tree = reply
@@ -3047,6 +3118,69 @@ mod tests {
         assert_eq!(current.token, "s12345678:1");
         assert_eq!(current.revision, Some(7));
         assert!(bound_element(&clean, 7, "set_value", "test".into()).is_err());
+
+        // Built-in pure-Rust Freefall/Cua snapshot must round-trip cleanly through `bound_element`.
+        let win = DesktopWindow {
+            window_id: 0x0004_1234,
+            pid: 4242,
+            title: "Demo".into(),
+            app_name: "demo.exe".into(),
+            z_index: Some(1),
+            width: 800,
+            height: 600,
+            is_on_screen: true,
+            minimized: false,
+        };
+        let tree = crate::computer_backend::NativeUiTreeResult {
+            width: 800,
+            height: 600,
+            markdown: String::new(),
+            nodes: vec![
+                NativeUiNode {
+                    id: 1,
+                    role: "Button".into(),
+                    label: "Send".into(),
+                    x: 10,
+                    y: 20,
+                    width: 80,
+                    height: 30,
+                    depth: 1,
+                    enabled: true,
+                    is_password: false,
+                },
+                NativeUiNode {
+                    id: 2,
+                    role: "RichEdit50W".into(),
+                    label: "Message".into(),
+                    x: 10,
+                    y: 60,
+                    width: 200,
+                    height: 40,
+                    depth: 1,
+                    enabled: true,
+                    is_password: false,
+                },
+                NativeUiNode {
+                    id: 3,
+                    role: "Edit".into(),
+                    label: "secret".into(),
+                    x: 10,
+                    y: 110,
+                    width: 200,
+                    height: 30,
+                    depth: 1,
+                    enabled: true,
+                    is_password: true,
+                },
+            ],
+        };
+        let native_json = native_tree_to_driver_json(&win, tree, Some("sess-1"));
+        let btn = bound_element(&native_json, 1, "invoke", "sess-1".into()).unwrap();
+        assert_eq!(btn.token, "s00041234:1");
+        let rich = bound_element(&native_json, 2, "set_value", "sess-1".into()).unwrap();
+        assert_eq!(rich.token, "s00041234:2");
+        assert!(bound_element(&native_json, 3, "set_value", "sess-1".into()).is_err());
+        assert!(bound_element(&native_json, 3, "invoke", "sess-1".into()).is_err());
         assert!(bound_element(&clean, 1, "invoke", "test".into()).is_err());
         for (property, value) in [
             ("element_token", json!("s87654321:1")),
@@ -3578,9 +3712,33 @@ mod tests {
             dpi_scale: 1.5,
             ..ComputerUsePolicy::default()
         };
-        assert!(policy.check_target("1Password", "Vault").is_err());
+        for (app, title) in [
+            ("1Password", "Vault"),
+            ("Bitwarden", "Login"),
+            ("KeePassXC", "Passwords"),
+            ("chrome.exe", "Keychain Export"),
+        ] {
+            assert!(
+                policy.check_target(app, title).is_err(),
+                "expected policy to block ({app}, {title})"
+            );
+        }
         assert!(policy.check_target("Code", "Quench - VS Code").is_ok());
         assert_eq!(policy.logical_to_physical(100.0, 200.0), (150, 300));
         assert_eq!(policy.physical_to_logical(150.0, 300.0), (100.0, 200.0));
+    }
+
+    #[test]
+    fn ensure_bound_pid_rejects_pid_reuse() {
+        let binding = NativeTargetBinding {
+            hwnd: 42,
+            pid: 200,
+            start_time: 1234,
+        };
+        assert!(ensure_bound_pid(&binding, 200, 42).is_ok());
+        assert!(matches!(
+            ensure_bound_pid(&binding, 100, 42),
+            Err(ToolError::Execution(msg)) if msg.contains("expected 100, got 200")
+        ));
     }
 }

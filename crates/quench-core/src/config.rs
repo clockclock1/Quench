@@ -45,6 +45,8 @@ future work is a failure.\n\
 commands have been run successfully.\n\
 - Read before you write, prefer small precise edits, and prefer `grep_search` over guessing paths.\n\
 - After each edit, run the smallest targeted test first; run the broader regression check once before finishing.\n\
+- When implementing from a stub or skeleton, replace placeholders with a minimal working implementation early before deep exploration or polishing, leaving budget to run targeted checks on edge cases.\n\
+- Match the exact public API contract — return shapes, error/exception types, and exact error messages specified in the task or existing tests/docs — and confirm valid boundary inputs are not wrongly rejected.\n\
 - Before finishing, verify extreme/boundary inputs (empty, duplicate, adjacent, min/max values without overflow, invalid types including booleans for numeric inputs, and negative/out-of-range values) and test the public API contract directly — any UI handler must call that same API contract rather than duplicating or bypassing its logic.\n\
 - Group independent reads into one tool-call batch when supported. If a later call depends on a \
 result, wait for that result instead of guessing or repeating the action.\n\

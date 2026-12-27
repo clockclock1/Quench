@@ -258,15 +258,19 @@ impl LazyToolSelector {
     /// and returning a human-readable summary for the model.
     pub fn handle_activate_call(&mut self, input: &Value, all_specs: &[ToolSpec]) -> String {
         let mut matched: Vec<String> = Vec::new();
+        let mut already_active: Vec<String> = Vec::new();
         let all_names: HashSet<&str> = all_specs.iter().map(|s| s.name.as_str()).collect();
 
         if let Some(names) = input.get("names").and_then(Value::as_array) {
             for item in names {
                 if let Some(name) = item.as_str().map(str::trim)
                     && all_names.contains(name)
-                    && self.activated.insert(name.to_string())
                 {
-                    matched.push(name.to_string());
+                    if self.is_initially_active(name) || self.activated.contains(name) {
+                        already_active.push(name.to_string());
+                    } else if self.activated.insert(name.to_string()) {
+                        matched.push(name.to_string());
+                    }
                 }
             }
         }
@@ -277,10 +281,14 @@ impl LazyToolSelector {
                 for spec in all_specs {
                     let hay_name = spec.name.to_ascii_lowercase();
                     let hay_desc = spec.description.to_ascii_lowercase();
-                    if (hay_name.contains(&needle) || hay_desc.contains(&needle))
-                        && self.activated.insert(spec.name.clone())
-                    {
-                        matched.push(spec.name.clone());
+                    if hay_name.contains(&needle) || hay_desc.contains(&needle) {
+                        if self.is_initially_active(&spec.name)
+                            || self.activated.contains(&spec.name)
+                        {
+                            already_active.push(spec.name.clone());
+                        } else if self.activated.insert(spec.name.clone()) {
+                            matched.push(spec.name.clone());
+                        }
                     }
                 }
             }
@@ -288,7 +296,15 @@ impl LazyToolSelector {
 
         matched.sort();
         matched.dedup();
-        if matched.is_empty() {
+        already_active.sort();
+        already_active.dedup();
+        already_active.retain(|name| !matched.contains(name));
+        if matched.is_empty() && !already_active.is_empty() {
+            format!(
+                "Already active (ready to call now): {}. You can call them directly.",
+                already_active.join(", ")
+            )
+        } else if matched.is_empty() {
             let remaining: Vec<&str> = self
                 .deferred_specs(all_specs)
                 .into_iter()
@@ -302,11 +318,18 @@ impl LazyToolSelector {
                     remaining.join(", ")
                 )
             }
-        } else {
+        } else if already_active.is_empty() {
             format!(
                 "Activated {} tool(s) for this turn: {}. You can call them now.",
                 matched.len(),
                 matched.join(", ")
+            )
+        } else {
+            format!(
+                "Activated {} tool(s) for this turn: {}. Already active: {}. You can call them now.",
+                matched.len(),
+                matched.join(", "),
+                already_active.join(", ")
             )
         }
     }
@@ -473,5 +496,30 @@ mod tests {
         let active = selector.active_specs(&specs);
         assert_eq!(active.len(), 2);
         assert!(!active.iter().any(|s| s.name == ACTIVATE_TOOLS_NAME));
+    }
+
+    #[test]
+    fn reports_already_active_tools_even_when_other_tools_are_deferred() {
+        let specs = vec![
+            fake_spec("list_windows", "windows"),
+            fake_spec("click", "click"),
+            fake_spec("mcp__demo__ping", "ping"),
+            fake_spec("mcp__demo__pong", "pong"),
+        ];
+        let mut selector = LazyToolSelector::new(ToolBudgetPolicy {
+            enabled: true,
+            max_direct_tools: 1,
+            pinned_tools: BTreeSet::new(),
+        });
+        let reply =
+            selector.handle_activate_call(&json!({"names": ["list_windows", "click"]}), &specs);
+        assert!(reply.contains("Already active (ready to call now): click, list_windows"));
+
+        let mixed = selector.handle_activate_call(
+            &json!({"names": ["list_windows", "mcp__demo__ping"]}),
+            &specs,
+        );
+        assert!(mixed.contains("Activated 1 tool(s) for this turn: mcp__demo__ping"));
+        assert!(mixed.contains("Already active: list_windows"));
     }
 }

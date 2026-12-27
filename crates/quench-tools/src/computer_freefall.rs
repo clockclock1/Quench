@@ -233,7 +233,6 @@ pub(crate) mod win32 {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
         DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, ScreenToClient,
@@ -376,19 +375,11 @@ pub(crate) mod win32 {
             right: 0,
             bottom: 0,
         };
-        // SAFETY: valid out pointer; falls back to GetWindowRect when DWM attribute fails.
-        let hr = unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
-                (&mut rect as *mut RECT).cast::<c_void>(),
-                size_of::<RECT>() as u32,
-            )
-        };
-        if hr != 0 {
-            unsafe {
-                GetWindowRect(hwnd, &mut rect);
-            }
+        // SAFETY: valid out pointer. Using `GetWindowRect` consistently across
+        // `list_windows`, `capture_window`, `ui_tree`, and `resolve_child_at`
+        // keeps `PrintWindow` pixels and window-local click coordinates aligned 1:1.
+        unsafe {
+            GetWindowRect(hwnd, &mut rect);
         }
         rect
     }
@@ -562,10 +553,16 @@ pub(crate) mod win32 {
         let rect = window_bounds(hwnd);
         let width = (rect.right - rect.left).max(0) as u32;
         let height = (rect.bottom - rect.top).max(0) as u32;
+        const MAX_CAPTURE_DIM: u32 = 8192;
         if width == 0 || height == 0 {
             return Err(ToolError::Execution(
                 "target window has zero visible dimensions".into(),
             ));
+        }
+        if width > MAX_CAPTURE_DIM || height > MAX_CAPTURE_DIM {
+            return Err(ToolError::Execution(format!(
+                "target window dimensions ({width}x{height}) exceed safe capture limit ({MAX_CAPTURE_DIM}px)"
+            )));
         }
 
         // SAFETY: PrintWindow renders strictly the target HWND into our off-screen memory DC.
@@ -763,8 +760,8 @@ pub(crate) mod win32 {
     ) -> Result<(HWND, POINT, POINT), ToolError> {
         let root_rect = window_bounds(root);
         let screen_pt = POINT {
-            x: root_rect.left + win_x,
-            y: root_rect.top + win_y,
+            x: root_rect.left.saturating_add(win_x),
+            y: root_rect.top.saturating_add(win_y),
         };
         let mut current = root;
         for _ in 0..32 {
@@ -853,7 +850,10 @@ pub(crate) mod win32 {
             NativeMouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
             NativeMouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
         };
-        let lparam = pack_lparam(client_pt.x as i16, client_pt.y as i16);
+        let lparam = pack_lparam(
+            client_pt.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            client_pt.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
         for i in 0..clicks.max(1) {
             ensure_owned(target, binding)?;
             // SAFETY: async message posted solely to verified child HWND; cursor never moves.
@@ -933,7 +933,7 @@ pub(crate) mod win32 {
         let root = binding.hwnd as usize as HWND;
         ensure_owned(root, binding)?;
         let target = resolve_key_target(root, binding, preferred_child)?;
-        if is_password_control(target) && key.len() == 1 {
+        if is_password_control(target) && (key.len() == 1 || key.eq_ignore_ascii_case("space")) {
             return Err(ToolError::InvalidInput(
                 "refusing to post character key into a password field in background mode".into(),
             ));
@@ -962,7 +962,10 @@ pub(crate) mod win32 {
         ensure_owned(root, binding)?;
         let (target, _, screen_pt) = resolve_child_at(root, binding, x, y)?;
         // Windows WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry screen coordinates in lParam.
-        let lparam = pack_lparam(screen_pt.x as i16, screen_pt.y as i16);
+        let lparam = pack_lparam(
+            screen_pt.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            screen_pt.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
         let v_delta = dy_ticks
             .saturating_mul(WHEEL_DELTA)
             .clamp(i16::MIN as i32, i16::MAX as i32);

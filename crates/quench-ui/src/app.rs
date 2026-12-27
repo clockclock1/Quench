@@ -3417,13 +3417,13 @@ impl QuenchApp {
                         NoticeLevel::Warning,
                         match locale {
                             Locale::ZhCn => {
-                                "请先在「设置 → 执行」中开启计算机操控（内置纯 Rust 后台模式，不影响前台鼠标）。"
+                                "请先在「设置 → 行为」中开启计算机使用（内置纯 Rust 后台模式，不影响前台鼠标）。"
                             }
                             Locale::ZhTw => {
-                                "請先在「設定 → 執行」中開啟電腦操控（內建純 Rust 背景模式，不影響前景滑鼠）。"
+                                "請先在「設定 → 行為」中開啟電腦使用（內建純 Rust 背景模式，不影響前景滑鼠）。"
                             }
                             _ => {
-                                "Enable Computer Use in Settings → Execution first (built-in pure-Rust background mode; never affects foreground mouse)."
+                                "Enable Computer Use in Settings → Behavior first (built-in pure-Rust background mode; never affects foreground mouse)."
                             }
                         },
                     );

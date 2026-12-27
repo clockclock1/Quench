@@ -11,10 +11,22 @@ const TOOL_NAMESPACE_PREFIXES: &[&str] = &["functions.", "default_api:", "tools.
 /// Never invents aliases, never guesses among multiple candidates, never touches hidden/denied
 /// tools outside `request.tools`, and never coerces truncated or broken JSON arguments.
 pub(super) fn normalize_calls(request: &LlmRequest, calls: &mut [ToolCall]) {
+    let has_activate = request
+        .tools
+        .iter()
+        .any(|t| t.name == crate::tool_budget::ACTIVATE_TOOLS_NAME);
     for call in calls {
         let trimmed_id = call.id.trim();
         if trimmed_id != call.id {
             call.id = trimmed_id.to_owned();
+        }
+        if has_activate && is_tool_search_alias(request, &call.name) {
+            if let Some(mapped) = map_tool_search_args(&call.arguments) {
+                tracing::debug!(raw = %call.name, "normalized ToolSearch alias to activate_tools");
+                call.name = crate::tool_budget::ACTIVATE_TOOLS_NAME.to_owned();
+                call.arguments = mapped;
+                continue;
+            }
         }
         if let Some(canonical) = resolve_advertised_name(&request.tools, &call.name)
             && canonical != call.name
@@ -28,6 +40,54 @@ pub(super) fn normalize_calls(request: &LlmRequest, calls: &mut [ToolCall]) {
             call.arguments = normalized_args;
         }
     }
+}
+
+/// Returns `true` when `raw` is a `ToolSearch` / `tool_search` hallucination that does not
+/// match any actually advertised tool in `request.tools`.
+pub(super) fn is_tool_search_alias(request: &LlmRequest, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if request.tools.iter().any(|t| t.name == trimmed) {
+        return false;
+    }
+    trimmed.eq_ignore_ascii_case("ToolSearch") || trimmed.eq_ignore_ascii_case("tool_search")
+}
+
+fn map_tool_search_args(raw_args: &str) -> Option<String> {
+    let Value::Object(map) = serde_json::from_str::<Value>(raw_args).ok()? else {
+        return None;
+    };
+    let mut out = serde_json::Map::new();
+    let names_val = map.get("names").or_else(|| map.get("tool_names"));
+    if let Some(val) = names_val {
+        match val {
+            Value::Array(items) => {
+                let strings: Vec<Value> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| Value::String(s.to_owned()))
+                    .collect();
+                if !strings.is_empty() {
+                    out.insert("names".into(), Value::Array(strings));
+                }
+            }
+            Value::String(single) if !single.trim().is_empty() => {
+                out.insert(
+                    "names".into(),
+                    Value::Array(vec![Value::String(single.trim().to_owned())]),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(query) = map.get("query").and_then(Value::as_str)
+        && !query.trim().is_empty()
+    {
+        out.insert("query".into(), Value::String(query.trim().to_owned()));
+    }
+    if out.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&Value::Object(out)).ok()
 }
 
 fn resolve_advertised_name<'a>(
@@ -364,5 +424,51 @@ mod tests {
         normalize_calls(&ambiguous_request, &mut amb);
         assert_eq!(amb[0].name, "FOO_BAR");
         assert_eq!(amb[0].arguments, "{}");
+    }
+
+    #[test]
+    fn normalizes_tool_search_alias_only_when_activate_tools_advertised() {
+        let req = LlmRequest::new(
+            "fixture",
+            vec![],
+            vec![quench_tools::ToolSpec {
+                name: crate::tool_budget::ACTIVATE_TOOLS_NAME.into(),
+                description: "activate".into(),
+                parameters_schema: json!({"type":"object"}),
+            }],
+        );
+        let mut calls = vec![ToolCall::new(
+            "dsml_1",
+            "ToolSearch",
+            r#"{"tool_names":["list_windows","click"]}"#,
+        )];
+        normalize_calls(&req, &mut calls);
+        assert_eq!(calls[0].name, crate::tool_budget::ACTIVATE_TOOLS_NAME);
+        assert_eq!(
+            calls[0].arguments_value(),
+            json!({"names": ["list_windows", "click"]})
+        );
+
+        // When a real ToolSearch tool is advertised, never rewrite it.
+        let real = LlmRequest::new(
+            "fixture",
+            vec![],
+            vec![
+                quench_tools::ToolSpec {
+                    name: crate::tool_budget::ACTIVATE_TOOLS_NAME.into(),
+                    description: "activate".into(),
+                    parameters_schema: json!({"type":"object"}),
+                },
+                quench_tools::ToolSpec {
+                    name: "ToolSearch".into(),
+                    description: "real mcp tool".into(),
+                    parameters_schema: json!({"type":"object"}),
+                },
+            ],
+        );
+        let mut keep = vec![ToolCall::new("c1", "ToolSearch", r#"{"tool_names":["x"]}"#)];
+        normalize_calls(&real, &mut keep);
+        assert_eq!(keep[0].name, "ToolSearch");
+        assert_eq!(keep[0].arguments_value(), json!({"tool_names": ["x"]}));
     }
 }

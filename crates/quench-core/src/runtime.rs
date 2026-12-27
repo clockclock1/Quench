@@ -2462,6 +2462,7 @@ impl TurnRunner {
             let mut fresh_correction = false;
             let mut text_only_correction = false;
             let mut text_only_transient_retries: u32 = 0;
+            let mut dsml_tool_search_retries: u32 = 0;
             const MAX_TEXT_ONLY_TRANSIENT_RETRIES: u32 = 4;
             let mut replay: Option<crate::llm::ReplayPrefix> = None;
 
@@ -2470,6 +2471,7 @@ impl TurnRunner {
                 let mut reasoning = String::new();
                 let mut continuation = None;
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
+                let mut dsml_tool_calls: Vec<ToolCall> = Vec::new();
                 let mut opaque_continuation = false;
                 let mut candidate_budget = crate::llm::MAX_REPLAY_BYTES;
                 let mut too_large = false;
@@ -2483,6 +2485,8 @@ impl TurnRunner {
                     .acp
                     .enabled
                     .then(crate::acp::AcpTagStreamFilter::new);
+                let mut dsml_text_filter = (!text_only_correction && replay.is_none())
+                    .then(crate::llm::dsml::DsmlStreamFilter::new);
 
                 self.metrics.begin_request(measured_context);
                 self.checkpoint_metrics();
@@ -2548,9 +2552,16 @@ impl TurnRunner {
                             None => break,
                             Some(_) if too_large => break,
                             Some(LlmStreamEvent::TextDelta(delta) | LlmStreamEvent::BufferedText(delta)) => {
-                                let clean = match acp_text_filter.as_mut() {
+                                let after_acp = match acp_text_filter.as_mut() {
                                     Some(filter) => filter.push(&delta),
                                     None => delta,
+                                };
+                                let clean = if let Some(dsml) = dsml_text_filter.as_mut() {
+                                    let chunk = dsml.push(&after_acp);
+                                    dsml_tool_calls.extend(chunk.calls);
+                                    chunk.visible
+                                } else {
+                                    after_acp
                                 };
                                 if !clean.is_empty() {
                                     text.push_str(&clean);
@@ -2608,6 +2619,28 @@ impl TurnRunner {
                 }
                 if let Some(filter) = acp_text_filter.as_mut() {
                     let tail = filter.finish();
+                    let clean_tail = if let Some(dsml) = dsml_text_filter.as_mut() {
+                        let chunk = dsml.push(&tail);
+                        dsml_tool_calls.extend(chunk.calls);
+                        chunk.visible
+                    } else {
+                        tail
+                    };
+                    if !clean_tail.is_empty() {
+                        text.push_str(&clean_tail);
+                        if replay.is_none() {
+                            emit(
+                                &self.events,
+                                AgentEvent::TextDelta {
+                                    turn_id: self.turn_id,
+                                    delta: clean_tail,
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(dsml) = dsml_text_filter.as_mut() {
+                    let tail = dsml.finish();
                     if !tail.is_empty() {
                         text.push_str(&tail);
                         if replay.is_none() {
@@ -2678,6 +2711,72 @@ impl TurnRunner {
                 }
                 match llm_result {
                     Ok(()) => {
+                        if !text_only_correction
+                            && tool_calls.is_empty()
+                            && !dsml_tool_calls.is_empty()
+                        {
+                            let has_activate = request
+                                .tools
+                                .iter()
+                                .any(|t| t.name == crate::tool_budget::ACTIVATE_TOOLS_NAME);
+                            let only_tool_search = dsml_tool_calls
+                                .iter()
+                                .all(|c| tool_shape::is_tool_search_alias(&request, &c.name));
+                            if only_tool_search && !has_activate && dsml_tool_search_retries < 1 {
+                                dsml_tool_search_retries =
+                                    dsml_tool_search_retries.saturating_add(1);
+                                let mut already = Vec::new();
+                                for call in &dsml_tool_calls {
+                                    let args = call.arguments_value();
+                                    if let Some(items) = args
+                                        .get("tool_names")
+                                        .or_else(|| args.get("names"))
+                                        .and_then(serde_json::Value::as_array)
+                                    {
+                                        for name in
+                                            items.iter().filter_map(serde_json::Value::as_str)
+                                        {
+                                            if request.tools.iter().any(|t| t.name == name)
+                                                && !already.contains(&name.to_owned())
+                                            {
+                                                already.push(name.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                                let active_note = if already.is_empty() {
+                                    "All tools listed in this step's tool catalog are already active."
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "These tools are already active in this step's catalog: {}.",
+                                        already.join(", ")
+                                    )
+                                };
+                                tracing::warn!(
+                                    retry = dsml_tool_search_retries,
+                                    "recovered leaked DSML ToolSearch with no deferred tools; retrying directly"
+                                );
+                                let nudge = format!(
+                                    "\nDo not emit raw DSML tags in text and do not call `ToolSearch` (it does not exist in Quench). {active_note} Invoke the needed tools directly via native structured `tool_calls`."
+                                );
+                                if let Some(system) = request
+                                    .messages
+                                    .first_mut()
+                                    .filter(|m| m.role == Role::System)
+                                {
+                                    system.content.push_str(&nudge);
+                                } else {
+                                    request.messages.insert(0, Message::system(nudge));
+                                }
+                                continue;
+                            }
+                            tracing::warn!(
+                                count = dsml_tool_calls.len(),
+                                "recovered leaked DSML tool calls from assistant text"
+                            );
+                            tool_calls = dsml_tool_calls;
+                        }
                         if !text_only_correction {
                             tool_shape::normalize_calls(&request, &mut tool_calls);
                         }

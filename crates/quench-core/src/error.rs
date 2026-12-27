@@ -245,6 +245,8 @@ fn permanent(lower: &str) -> bool {
             "unauthorized",
             "forbidden",
             "permission",
+            "access denied",
+            "access_denied",
             "insufficient_quota",
             "billing",
             "model_not_found",
@@ -291,6 +293,8 @@ fn permanent(lower: &str) -> bool {
             "authentication",
             "额度不足",
             "无权限",
+            "无权访问",
+            "禁止访问",
             "鉴权失败",
             "上下文长度",
             "payload too large",
@@ -395,6 +399,9 @@ mod retry_tests {
     fn transient_allowlist_does_not_reinterpret_permanent_errors_or_leak_proxy_details() {
         for text in [
             "HTTP 401 from host: 受控账号服务器响应中断",
+            "HTTP 403 from host: 当前请求无权访问模型服务",
+            "当前请求无权访问模型服务",
+            "access denied: upstream gateway error 200114",
             "authentication_error: upstream timeout",
             "invalid_request_error: timeout",
             "context_length_exceeded: stream interrupted",

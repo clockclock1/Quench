@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.15] - 2026-12-27
+
+### Added
+
+- Add a streaming DeepSeek DSML tool-call interceptor and parser (`crates/quench-core/src/llm/dsml.rs`) wired into the agent runtime loop (`crates/quench-core/src/runtime.rs`), supporting spaced (`< | | DSML | | calls>`), fullwidth (`<｜DSML｜calls>` / `<｜DSML｜function_calls>`), and compact (`<|DSML|calls>`) variants while ignoring Markdown code fences/inline backticks and leaving normal streaming text unbuffered.
+- Add `ensure_bound_pid` TOCTOU protection verifying `binding.pid == expected_pid` across all `bind_window` call sites in `crates/quench-tools/src/computer.rs`.
+
+### Changed
+
+- Refine `DEFAULT_SYSTEM_PROMPT` to encourage early minimal working implementations from stubs and strict fidelity to public API return/error contracts and valid edge inputs.
+- Clarify in **Settings → Behavior** that toggling computer use applies to new sessions, and fix the notice tab reference (`设置 → 执行` → `设置 → 行为`).
+- Update `ScreenshotTool`'s description to reflect background window-only capture on Windows.
+
+### Fixed
+
+- Intercept leaked DSML tool-call markup from model text instead of displaying raw tags, recover valid calls seamlessly with unique `dsml_<n>` IDs, normalize `ToolSearch` / `tool_search` (`tool_names` → `names`) to `activate_tools` only when `activate_tools` is advertised and no real `ToolSearch` exists, and trigger a bounded single system nudge when `ToolSearch` is leaked while all tools are already active.
+- Distinguish already-active tools from newly activated tools inside `LazyToolSelector::handle_activate_call()` so requests like `activate_tools(["list_windows", "click"])` report `Already active (ready to call now)` even when unrelated MCP tools remain deferred.
+- Enforce `ComputerUsePolicy::default().check_target(&window.app_name, &window.title)` before `ScreenshotTool::execute` (Windows & non-Windows), `UiTreeTool::execute`, and `read_exact_window_state`, closing a gap where password managers (`1Password`, `Bitwarden`, `KeePass`, `Keychain`) were blocked for input but still readable via screenshot or UI tree.
+- Fix `native_tree_to_driver_json()` / `bound_element()` contract mismatches (`snapshot_id`, `element_index`, `element_token`, `screenshot_frame`), broaden `set_value` control matching to `is_text_control_class(role)` while keeping password rejection, fix the 1-based `element_index()` off-by-one, move the second `ui_tree` call in `dispatch_background_input()` into `spawn_blocking`, and fall back to built-in background `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` scrolling when `native_window_scroll::verify()` fails (fixes Electron/Chromium/Win11 apps).
+- Unify `computer_freefall::win32::window_bounds()` to `GetWindowRect` for exact 1:1 pixel alignment with `PrintWindow`, guard `MAX_CAPTURE_DIM = 8192`, clamp/saturate pointer coordinates before `pack_lparam`, and block `"space"` key presses inside password fields.
+- Classify gateway permission denial strings (`access denied`, `access_denied`, `无权访问`, `禁止访问`) as permanent errors in `crates/quench-core/src/error.rs` to fail fast without pointless retries.
+
+### 中文摘要
+
+- **拦截并修复模型泄漏 DSML 标记（如 `deepseek-flash` 输出 `< | | DSML | | calls>`）**：
+  - 新增流式 DSML 解析器 `crates/quench-core/src/llm/dsml.rs` 并接入 `runtime.rs`：流式阶段即屏蔽原始标记，自动跳过 Markdown 代码块/行内反引号，正常完成且无结构化 `tool_calls` 时恢复为标准工具调用（全局唯一 `dsml_<n>` ID）。
+  - 兼容 `ToolSearch` / `tool_search`（`tool_names` → `names`）归一化为 `activate_tools`；当所有工具已激活（无 `activate_tools`）时注入单次纠正提示让模型直接调用原工具。
+  - `LazyToolSelector::handle_activate_call()` 区分“新激活”与“已处于激活状态”，避免误报 `No deferred tools matched`。
+- **桌面控制安全加固与体验修复**：
+  - 为 `ScreenshotTool::execute`（Windows/非 Windows）、`UiTreeTool::execute`、`read_exact_window_state` 补齐 `ComputerUsePolicy::check_target` 密码管理器拦截策略（`1Password`/`Bitwarden`/`KeePass`/`Keychain`）。
+  - 在全部 4 处 `bind_window` 调用后增加 `ensure_bound_pid` 校验，防止窗口句柄 PID 复用（TOCTOU）。
+  - 修复 `native_tree_to_driver_json()` 与 `bound_element()` 契约不一致、1-based `element_index` 越界、统一 `GetWindowRect` 坐标对齐、新增 `MAX_CAPTURE_DIM = 8192` 上限、阻止密码框 `space` 按键、为现代自绘窗口补充后台滚轮回退。
+- **网关错误与提示细节**：
+  - 识别 `access denied` / `access_denied` / `无权访问` / `禁止访问` 为永久错误快速失败；修正提示标签名 `设置 → 执行` → `设置 → 行为` 并说明开关对新会话生效。
+
 ## [0.21.14] - 2026-12-27
 
 ### Changed

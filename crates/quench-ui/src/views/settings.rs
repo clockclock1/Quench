@@ -9352,13 +9352,13 @@ fn render_execution(
                 if cfg!(windows) {
                     match locale {
                         Locale::ZhCn => format!(
-                            "内置纯 Rust 引擎就绪（当前：{active} · 仅后台窗口消息，不影响前台鼠标）· 可直接对话调用，或输入 /freefall、/cua、/computer 手动调用"
+                            "内置纯 Rust 引擎就绪（当前：{active} · 仅后台窗口消息，不影响前台鼠标）· 可直接对话调用，或输入 /freefall、/cua、/computer 手动调用（开关变更对新会话生效）"
                         ),
                         Locale::ZhTw => format!(
-                            "內建純 Rust 引擎就緒（目前：{active} · 僅背景視窗訊息，不影響前景滑鼠）· 可直接對話呼叫，或輸入 /freefall、/cua、/computer 手動呼叫"
+                            "內建純 Rust 引擎就緒（目前：{active} · 僅背景視窗訊息，不影響前景滑鼠）· 可直接對話呼叫，或輸入 /freefall、/cua、/computer 手動呼叫（開關變更對新對話生效）"
                         ),
                         _ => format!(
-                            "Built-in pure-Rust backend ready (active: {active} · background-only, never affects foreground mouse) · Invoke via chat or /freefall, /cua, /computer"
+                            "Built-in pure-Rust backend ready (active: {active} · background-only, never affects foreground mouse) · Invoke via chat or /freefall, /cua, /computer (toggle applies to new sessions)"
                         ),
                     }
                 } else {
