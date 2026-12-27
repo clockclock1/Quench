@@ -16,6 +16,7 @@
 //! - **Clean fallback**: returns `Ok(None)` when a control lacks a semantic UIA pattern
 //!   so the caller falls back smoothly to `PostMessageW`.
 
+#[cfg(windows)]
 use crate::computer_backend::{ComputerBackendKind, NativeMouseButton};
 
 /// Bounding rectangle in physical virtual-screen coordinates.
