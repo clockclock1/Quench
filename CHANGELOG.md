@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.16] - 2026-12-27
+
+### Added
+
+- Add a pure-Rust, click-through, non-activating Win32 virtual agent cursor overlay (`crates/quench-tools/src/computer_cursor.rs`) using `UpdateLayeredWindow` + `CreateDIBSection` premultiplied BGRA rendering (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, `HTTRANSPARENT`). Distinct visuals distinguish **Freefall** (cyan pointer + `F` badge) and **Cua** (violet pointer + `C` badge) with smooth ease-out glide, click press/ripple (left/right/middle colors), typing halo pulse, scroll chevron tick, auto fade-out after 3.2s idle, and 0% CPU when hidden.
+- Filter `Quench.AgentCursorOverlay` out of `list_windows()` and `is_driver_overlay()` so the virtual cursor window can never be targeted.
+
+### Changed
+
+- Distinguish `CuaRustBackend` (`crates/quench-tools/src/computer_cua.rs`) from `FreefallBackend` via `new_with_cursor(ComputerBackendKind::Cua)` and add window dimensions and element count metadata to Cua's `ui_tree` Markdown header.
+- Post a leading `WM_MOUSEMOVE` before `WM_*BUTTONDOWN` in `computer_freefall::win32::click()` to refresh hover/hit-test state for WinForms, Qt, and Electron controls.
+- Clarify in `ACP TAGS & STRICT VISIBILITY RULES` (`crates/quench-core/src/acp/rules.rs`) that bracketed markers such as `[acp-retain m00050]` are invisible internal bookkeeping and must never be emitted.
+
+### Fixed
+
+- Strip echoed bracketed ACP metadata tags (e.g. `[acp-retain m00050]`, `[acp-retain m00061]`, `[acp m00012]`, `[acp-keep b3]`) in both `strip_echoed_acp_tags()` and streaming `AcpTagStreamFilter` (`crates/quench-core/src/acp/refs.rs`) while strictly preserving legitimate CCR offload placeholders (`📦 [acp-stored #mNNNNN ...]`), Markdown links, and non-ref text. Add streaming and batch regression tests in `crates/quench-core/tests/acp.rs`.
+
+### 中文摘要
+
+- **新增纯 Rust 穿透式虚拟代理鼠标（`Freefall` & `Cua` 双引擎均支持）**：
+  - 新增 `crates/quench-tools/src/computer_cursor.rs`（零新增依赖），基于 Win32 `UpdateLayeredWindow` + 预乘 BGRA 抗锯齿渲染，完全穿透鼠标事件、不抢焦点、不移动真实前台鼠标、空闲时 0% CPU。
+  - **Freefall** 为青色箭头 + `F` 徽章，**Cua** 为紫色箭头 + `C` 徽章；支持平滑移动、点击波纹（左/右/中键分色）、输入光晕脉冲、滚动方向提示与 3.2s 后自动淡出。
+  - 点击前先投递 `WM_MOUSEMOVE` 刷新 hover / hit-test 状态，提升 WinForms / Qt / Electron 后台点击命中率；`list_windows` 与 `is_driver_overlay` 自动跳过 `Quench.AgentCursorOverlay`。
+- **拦截模型泄漏的方括号 ACP 标签（如 `[acp-retain m00050]`）**：
+  - 扩展 `strip_echoed_acp_tags()` 与流式 `AcpTagStreamFilter`，剥离 `[acp-retain m00050]`、`[acp-keep b3]` 等模型臆造的内部记账标记并消除多余前导空格/换行；严格保留合法的 `📦 [acp-stored #mNNNNN ...]` 占位符与普通文本。
+  - 同步更新 ACP 系统提示禁令并补充流式回归测试。
+
 ## [0.21.15] - 2026-12-27
 
 ### Added

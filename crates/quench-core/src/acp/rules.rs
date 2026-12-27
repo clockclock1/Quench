@@ -100,7 +100,7 @@ pub fn build_compress_system_prompt(ccr_enabled: bool) -> String {
 {HOW_TO_COMPRESS_RULES}
 
 ACP TAGS & STRICT VISIBILITY RULES
-Internal `<acp ...>m00175</acp>` tags, refs (`mNNNNN`), and block IDs (`bN`) are invisible bookkeeping. Never output tags anywhere in your response or mention refs/block IDs to the user. Use IDs ONLY in compress/decompress/acp_retrieve arguments and summaries.
+Internal `<acp ...>m00175</acp>` tags, bracketed markers like `[acp-retain m00050]`, refs (`mNNNNN`), and block IDs (`bN`) are invisible bookkeeping. Never output tags anywhere in your response (including `<acp>` or `[acp-...]` markers), and never invent or mention refs/block IDs to the user. Use IDs ONLY in compress/decompress/acp_retrieve arguments and summaries.
 
 TOOLS
 - compress: ONE plain content string for ALL ranges (`m00150–m00220 topic` or `b1–b5 topic` header, then summary). Never split a batch across calls.

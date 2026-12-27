@@ -8,6 +8,7 @@ pub mod builtin;
 pub mod computer;
 pub mod computer_backend;
 pub mod computer_cua;
+pub mod computer_cursor;
 pub mod computer_freefall;
 pub mod computer_png;
 pub mod error;

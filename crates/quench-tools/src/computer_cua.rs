@@ -17,9 +17,17 @@ use crate::computer_freefall::FreefallBackend;
 use crate::error::ToolError;
 
 /// Built-in pure-Rust `cua-driver` desktop backend (strictly background-only).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CuaRustBackend {
     inner: FreefallBackend,
+}
+
+impl Default for CuaRustBackend {
+    fn default() -> Self {
+        Self {
+            inner: FreefallBackend::new_with_cursor(ComputerBackendKind::Cua),
+        }
+    }
 }
 
 impl CuaRustBackend {
@@ -57,8 +65,11 @@ impl DesktopBackend for CuaRustBackend {
     ) -> Result<NativeUiTreeResult, ToolError> {
         let mut tree = self.inner.ui_tree(binding, max_nodes, max_depth)?;
         tree.markdown = format!(
-            "# Cua window state (background-only, {}x{})\n{}",
-            tree.width, tree.height, tree.markdown
+            "# Cua window state (background-only, {}x{}, {} elements)\n{}",
+            tree.width,
+            tree.height,
+            tree.nodes.len(),
+            tree.markdown
         );
         Ok(tree)
     }

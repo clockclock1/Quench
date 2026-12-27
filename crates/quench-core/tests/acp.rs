@@ -110,6 +110,23 @@ fn acp_tag_stream_filter_strips_chunked_tags_and_preserves_normal_lt_text() {
 }
 
 #[test]
+fn strips_echoed_bracket_acp_tags_while_preserving_stored_placeholders() {
+    let raw = "[acp-retain m00050] Let me first locate the search box.\n[acp-retain m00061] Let me test.\n[acp m00012] ok [acp-keep b3] done 📦 [acp-stored #m00042 4.2K tok] [docs](x) [acp-retain not-a-ref]";
+    let expected = "Let me first locate the search box.\nLet me test.\nok done 📦 [acp-stored #m00042 4.2K tok] [docs](x) [acp-retain not-a-ref]";
+    assert_eq!(strip_echoed_acp_tags(raw), expected);
+
+    // Stream 1 char at a time to catch partial `[acp-` prefix boundaries.
+    let mut filter = AcpTagStreamFilter::new();
+    let mut streamed = String::new();
+    for ch in raw.chars() {
+        let mut buf = [0u8; 4];
+        streamed.push_str(&filter.push(ch.encode_utf8(&mut buf)));
+    }
+    streamed.push_str(&filter.finish());
+    assert_eq!(streamed, expected);
+}
+
+#[test]
 fn three_tier_compression_decompress_bm25_search_and_refold_roundtrip() {
     let mut cfg = AcpConfig::default_for_window(100_000);
     cfg.preserve_recent_messages = 1;

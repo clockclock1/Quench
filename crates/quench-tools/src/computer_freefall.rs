@@ -34,18 +34,35 @@ use crate::computer_backend::{
 use crate::error::ToolError;
 
 /// Default built-in Freefall background desktop backend.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct FreefallBackend {
+    /// Cursor badge / accent color emitted to the virtual agent cursor overlay.
+    cursor_kind: ComputerBackendKind,
     /// Remembers the last child window clicked inside a bound instance so subsequent
     /// `type_text` / `press_key` can target it without focusing the window.
     #[cfg(windows)]
     last_clicked: Arc<Mutex<Option<(NativeTargetBinding, isize)>>>,
 }
 
+impl Default for FreefallBackend {
+    fn default() -> Self {
+        Self::new_with_cursor(ComputerBackendKind::Freefall)
+    }
+}
+
 impl FreefallBackend {
     /// Creates a new built-in Freefall backend.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a Freefall engine instance presenting the given backend cursor identity.
+    pub(crate) fn new_with_cursor(cursor_kind: ComputerBackendKind) -> Self {
+        Self {
+            cursor_kind,
+            #[cfg(windows)]
+            last_clicked: Arc::new(Mutex::new(None)),
+        }
     }
 
     #[cfg(windows)]
@@ -146,7 +163,7 @@ impl DesktopBackend for FreefallBackend {
     ) -> Result<(), ToolError> {
         #[cfg(windows)]
         {
-            let child = win32::click(binding, x, y, button, clicks)?;
+            let child = win32::click(binding, x, y, button, clicks, self.cursor_kind)?;
             self.remember_clicked(*binding, child);
             Ok(())
         }
@@ -169,7 +186,7 @@ impl DesktopBackend for FreefallBackend {
         #[cfg(windows)]
         {
             let preferred = self.recall_clicked(binding);
-            win32::type_text(binding, preferred, text, cancel)
+            win32::type_text(binding, preferred, text, cancel, self.cursor_kind)
         }
         #[cfg(not(windows))]
         {
@@ -190,7 +207,7 @@ impl DesktopBackend for FreefallBackend {
         #[cfg(windows)]
         {
             let preferred = self.recall_clicked(binding);
-            win32::press_key(binding, preferred, key, modifiers)
+            win32::press_key(binding, preferred, key, modifiers, self.cursor_kind)
         }
         #[cfg(not(windows))]
         {
@@ -212,7 +229,7 @@ impl DesktopBackend for FreefallBackend {
     ) -> Result<(), ToolError> {
         #[cfg(windows)]
         {
-            win32::scroll(binding, x, y, dx_ticks, dy_ticks)
+            win32::scroll(binding, x, y, dx_ticks, dy_ticks, self.cursor_kind)
         }
         #[cfg(not(windows))]
         {
@@ -252,8 +269,8 @@ pub(crate) mod win32 {
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, PostMessageW, RealGetWindowClassW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
         WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WS_EX_TOOLWINDOW,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::BOOL;
 
@@ -479,7 +496,7 @@ pub(crate) mod win32 {
                 return 1;
             }
             let title = window_title(hwnd);
-            if title.trim().is_empty() {
+            if title.trim().is_empty() || title == crate::computer_cursor::CURSOR_OVERLAY_TITLE {
                 return 1;
             }
             let rect = window_bounds(hwnd);
@@ -841,10 +858,11 @@ pub(crate) mod win32 {
         y: i32,
         button: NativeMouseButton,
         clicks: u8,
+        cursor_kind: ComputerBackendKind,
     ) -> Result<isize, ToolError> {
         let root = binding.hwnd as usize as HWND;
         ensure_owned(root, binding)?;
-        let (target, client_pt, _) = resolve_child_at(root, binding, x, y)?;
+        let (target, client_pt, screen_pt) = resolve_child_at(root, binding, x, y)?;
         let (down_msg, up_msg, mk_flag) = match button {
             NativeMouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
             NativeMouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
@@ -854,9 +872,12 @@ pub(crate) mod win32 {
             client_pt.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
             client_pt.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
         );
+        crate::computer_cursor::notify_click(cursor_kind, screen_pt.x, screen_pt.y, button);
         for i in 0..clicks.max(1) {
             ensure_owned(target, binding)?;
             // SAFETY: async message posted solely to verified child HWND; cursor never moves.
+            // Leading WM_MOUSEMOVE refreshes hover/hit-test state for WinForms/Qt/Electron apps.
+            let _ = unsafe { PostMessageW(target, WM_MOUSEMOVE, 0, lparam) };
             let ok_down = unsafe { PostMessageW(target, down_msg, mk_flag, lparam) != 0 };
             let ok_up = unsafe { PostMessageW(target, up_msg, 0, lparam) != 0 };
             if !ok_down || !ok_up {
@@ -876,6 +897,7 @@ pub(crate) mod win32 {
         preferred_child: Option<isize>,
         text: &str,
         cancel: &AtomicBool,
+        cursor_kind: ComputerBackendKind,
     ) -> Result<usize, ToolError> {
         let root = binding.hwnd as usize as HWND;
         ensure_owned(root, binding)?;
@@ -885,6 +907,12 @@ pub(crate) mod win32 {
                 "refusing to type into a password field in background mode".into(),
             ));
         }
+        let rect = window_bounds(target);
+        crate::computer_cursor::notify_type(
+            cursor_kind,
+            rect.left.saturating_add((rect.right - rect.left) / 2),
+            rect.top.saturating_add((rect.bottom - rect.top) / 2),
+        );
         let mut sent = 0usize;
         for ch in text.chars() {
             if cancel.load(Ordering::Relaxed) {
@@ -921,6 +949,7 @@ pub(crate) mod win32 {
         preferred_child: Option<isize>,
         key: &str,
         modifiers: &[String],
+        cursor_kind: ComputerBackendKind,
     ) -> Result<(), ToolError> {
         if !modifiers.is_empty() || is_modifier_name(key) {
             return Err(ToolError::InvalidInput(
@@ -938,6 +967,12 @@ pub(crate) mod win32 {
                 "refusing to post character key into a password field in background mode".into(),
             ));
         }
+        let rect = window_bounds(target);
+        crate::computer_cursor::notify_type(
+            cursor_kind,
+            rect.left.saturating_add((rect.right - rect.left) / 2),
+            rect.top.saturating_add((rect.bottom - rect.top) / 2),
+        );
         let ok_down = unsafe {
             PostMessageW(target, WM_KEYDOWN, usize::from(vk), key_lparam(vk, false)) != 0
         };
@@ -957,10 +992,18 @@ pub(crate) mod win32 {
         y: i32,
         dx_ticks: i32,
         dy_ticks: i32,
+        cursor_kind: ComputerBackendKind,
     ) -> Result<(), ToolError> {
         let root = binding.hwnd as usize as HWND;
         ensure_owned(root, binding)?;
         let (target, _, screen_pt) = resolve_child_at(root, binding, x, y)?;
+        crate::computer_cursor::notify_scroll(
+            cursor_kind,
+            screen_pt.x,
+            screen_pt.y,
+            dx_ticks,
+            dy_ticks,
+        );
         // Windows WM_MOUSEWHEEL / WM_MOUSEHWHEEL carry screen coordinates in lParam.
         let lparam = pack_lparam(
             screen_pt.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,

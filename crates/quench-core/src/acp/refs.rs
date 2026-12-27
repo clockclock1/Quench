@@ -234,41 +234,120 @@ fn match_leading_acp_tag(s: &str) -> Option<usize> {
     }
 }
 
-/// Strips any `<acp ...>mNNNNN</acp>` (or `<acp>mNNNNN</acp>`, block ID, or range) metadata
-/// tags that a model accidentally echoed in prose.
+/// If `s` starts with an echoed bracketed ACP metadata tag such as `[acp-retain m00050]`,
+/// `[acp-keep m00012]`, or `[acp m00050]`, returns the byte length ending right after `]`.
+///
+/// Legitimate CCR offload placeholders (`[acp-stored #mNNNNN ...]`) are explicitly excluded.
+fn match_leading_bracket_acp_tag(s: &str) -> Option<usize> {
+    let after_open = s.strip_prefix("[acp")?;
+    let close_rel = after_open.find(']')?;
+    let inside = &after_open[..close_rel];
+    if inside.is_empty() || inside.contains('\n') {
+        return None;
+    }
+
+    let rest = if let Some(after_dash) = inside.strip_prefix('-') {
+        let label_end = after_dash
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(after_dash.len());
+        let label = &after_dash[..label_end];
+        if label.is_empty()
+            || label.len() > 24
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        // Never strip real CCR storage placeholders.
+        if label.eq_ignore_ascii_case("stored") {
+            return None;
+        }
+        &after_dash[label_end..]
+    } else if inside.starts_with(|c: char| c.is_ascii_whitespace()) {
+        inside
+    } else {
+        return None;
+    };
+
+    let token = rest.trim().strip_prefix('#').unwrap_or(rest.trim());
+    if is_acp_tag_inner(token) {
+        Some("[acp".len() + close_rel + 1)
+    } else {
+        None
+    }
+}
+
+/// Strips any `<acp ...>mNNNNN</acp>` (or `<acp>mNNNNN</acp>`, block ID, range) or echoed
+/// bracketed `[acp-... mNNNNN]` (e.g. `[acp-retain m00050]`) metadata tags that a model
+/// accidentally emitted in prose. Preserves legitimate `[acp-stored #mNNNNN ...]` placeholders.
 pub fn strip_echoed_acp_tags(text: &str) -> String {
-    if !text.contains("<acp") {
+    if !text.contains("<acp") && !text.contains("[acp") {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut cursor = text;
-    while let Some(start) = cursor.find("<acp") {
-        out.push_str(&cursor[..start]);
-        let tail = &cursor[start..];
-        if let Some(tag_len) = match_leading_acp_tag(tail) {
-            let after = &tail[tag_len..];
-            cursor = after
-                .strip_prefix("\r\n")
-                .or_else(|| after.strip_prefix('\n'))
-                .unwrap_or(after);
-            continue;
+    while !cursor.is_empty() {
+        let next_xml = cursor.find("<acp");
+        let next_brk = cursor.find("[acp");
+        let (pos, is_bracket) = match (next_xml, next_brk) {
+            (None, None) => {
+                out.push_str(cursor);
+                break;
+            }
+            (Some(x), None) => (x, false),
+            (None, Some(b)) => (b, true),
+            (Some(x), Some(b)) => {
+                if x <= b {
+                    (x, false)
+                } else {
+                    (b, true)
+                }
+            }
+        };
+        if !is_bracket {
+            out.push_str(&cursor[..pos]);
+            let tail = &cursor[pos..];
+            if let Some(tag_len) = match_leading_acp_tag(tail) {
+                let after = &tail[tag_len..];
+                cursor = after
+                    .strip_prefix("\r\n")
+                    .or_else(|| after.strip_prefix('\n'))
+                    .unwrap_or(after);
+                continue;
+            }
+            out.push_str("<acp");
+            cursor = &tail["<acp".len()..];
+        } else {
+            out.push_str(&cursor[..pos]);
+            let tail = &cursor[pos..];
+            if let Some(tag_len) = match_leading_bracket_acp_tag(tail) {
+                let after = &tail[tag_len..];
+                cursor = after
+                    .strip_prefix("\r\n")
+                    .or_else(|| after.strip_prefix('\n'))
+                    .or_else(|| after.strip_prefix(' '))
+                    .unwrap_or(after);
+                continue;
+            }
+            out.push_str("[acp");
+            cursor = &tail["[acp".len()..];
         }
-        // Not a valid ACP metadata tag; preserve `<acp` verbatim and keep scanning.
-        out.push_str("<acp");
-        cursor = &tail["<acp".len()..];
     }
-    out.push_str(cursor);
     out
 }
 
-/// Incremental streaming filter that strips echoed `<acp ...>...</acp>` metadata tags from
-/// chunked LLM text deltas without adding latency to ordinary prose.
+/// Incremental streaming filter that strips echoed `<acp ...>...</acp>` and bracketed
+/// `[acp-... mNNNNN]` metadata tags from chunked LLM text deltas without adding latency
+/// to ordinary prose.
 #[derive(Debug, Default, Clone)]
 pub struct AcpTagStreamFilter {
-    /// Buffered bytes starting with `<` while a potential `<acp` tag is still incomplete.
+    /// Buffered bytes starting with `<` or `[` while a potential ACP tag is still incomplete.
     pending: String,
     /// When `true`, swallow one immediately following `\r\n` or `\n` right after a stripped tag.
     swallow_newline: bool,
+    /// When `true`, also swallow one immediately following ASCII space after a bracketed tag.
+    swallow_space: bool,
 }
 
 impl AcpTagStreamFilter {
@@ -282,7 +361,12 @@ impl AcpTagStreamFilter {
         if delta.is_empty() {
             return String::new();
         }
-        if self.pending.is_empty() && !self.swallow_newline && !delta.contains('<') {
+        if self.pending.is_empty()
+            && !self.swallow_newline
+            && !self.swallow_space
+            && !delta.contains('<')
+            && !delta.contains('[')
+        {
             return delta.to_string();
         }
 
@@ -292,7 +376,7 @@ impl AcpTagStreamFilter {
         let mut rest = buf.as_str();
 
         loop {
-            if self.swallow_newline {
+            if self.swallow_newline || self.swallow_space {
                 if rest.is_empty() {
                     break;
                 }
@@ -302,66 +386,141 @@ impl AcpTagStreamFilter {
                 }
                 if let Some(after) = rest.strip_prefix("\r\n") {
                     self.swallow_newline = false;
+                    self.swallow_space = false;
                     rest = after;
                 } else if let Some(after) = rest.strip_prefix('\n') {
                     self.swallow_newline = false;
+                    self.swallow_space = false;
+                    rest = after;
+                } else if self.swallow_space
+                    && let Some(after) = rest.strip_prefix(' ')
+                {
+                    self.swallow_newline = false;
+                    self.swallow_space = false;
                     rest = after;
                 } else {
                     self.swallow_newline = false;
+                    self.swallow_space = false;
                 }
             }
 
-            let Some(lt) = rest.find('<') else {
-                out.push_str(rest);
-                break;
+            let next_lt = rest.find('<');
+            let next_brk = rest.find('[');
+            let (start, is_bracket) = match (next_lt, next_brk) {
+                (None, None) => {
+                    out.push_str(rest);
+                    break;
+                }
+                (Some(l), None) => (l, false),
+                (None, Some(b)) => (b, true),
+                (Some(l), Some(b)) => {
+                    if l <= b {
+                        (l, false)
+                    } else {
+                        (b, true)
+                    }
+                }
             };
-            out.push_str(&rest[..lt]);
-            let tail = &rest[lt..];
+            out.push_str(&rest[..start]);
+            let tail = &rest[start..];
 
-            if tail.len() < 4 {
-                if "<acp".starts_with(tail) {
+            if !is_bracket {
+                if tail.len() < 4 {
+                    if "<acp".starts_with(tail) {
+                        self.pending.push_str(tail);
+                        break;
+                    }
+                    out.push('<');
+                    rest = &tail[1..];
+                    continue;
+                }
+
+                if !tail.starts_with("<acp") {
+                    out.push('<');
+                    rest = &tail[1..];
+                    continue;
+                }
+
+                if tail.len() == 4 {
+                    // Wait for the next character to distinguish `<acp>`/`<acp ` from `<acp-retrieved>`.
                     self.pending.push_str(tail);
                     break;
                 }
-                out.push('<');
+
+                let fifth = tail.as_bytes()[4];
+                if fifth != b'>' && !fifth.is_ascii_whitespace() {
+                    out.push_str("<acp");
+                    rest = &tail[4..];
+                    continue;
+                }
+
+                if let Some(close_pos) = tail.find("</acp>") {
+                    let end = close_pos + "</acp>".len();
+                    if match_leading_acp_tag(&tail[..end]).is_some() {
+                        rest = &tail[end..];
+                        self.swallow_newline = true;
+                        continue;
+                    }
+                    out.push_str("<acp");
+                    rest = &tail[4..];
+                    continue;
+                }
+
+                if tail.len() > MAX_STREAM_ACP_TAG_BYTES || tail.contains('\n') {
+                    // Genuine `<acp>` tags are compact and single-line; never stall streaming.
+                    out.push_str("<acp");
+                    rest = &tail[4..];
+                    continue;
+                }
+
+                self.pending.push_str(tail);
+                break;
+            }
+
+            // Bracketed echoed metadata tag (`[acp-retain m00050]`, `[acp m00050]`, ...).
+            if tail.len() < 4 {
+                if "[acp".starts_with(tail) {
+                    self.pending.push_str(tail);
+                    break;
+                }
+                out.push('[');
                 rest = &tail[1..];
                 continue;
             }
 
-            if !tail.starts_with("<acp") {
-                out.push('<');
+            if !tail.starts_with("[acp") {
+                out.push('[');
                 rest = &tail[1..];
                 continue;
             }
 
             if tail.len() == 4 {
-                // Wait for the next character to distinguish `<acp>`/`<acp ` from `<acp-retrieved>`.
                 self.pending.push_str(tail);
                 break;
             }
 
             let fifth = tail.as_bytes()[4];
-            if fifth != b'>' && !fifth.is_ascii_whitespace() {
-                out.push_str("<acp");
+            if fifth != b'-' && !fifth.is_ascii_whitespace() {
+                out.push_str("[acp");
                 rest = &tail[4..];
                 continue;
             }
 
-            if let Some(close_pos) = tail.find("</acp>") {
-                let end = close_pos + "</acp>".len();
-                if match_leading_acp_tag(&tail[..end]).is_some() {
+            if let Some(close_pos) = tail.find(']') {
+                let end = close_pos + 1;
+                if match_leading_bracket_acp_tag(&tail[..end]).is_some() {
                     rest = &tail[end..];
                     self.swallow_newline = true;
+                    self.swallow_space = true;
                     continue;
                 }
-                out.push_str("<acp");
+                out.push_str("[acp");
                 rest = &tail[4..];
                 continue;
             }
 
             if tail.len() > MAX_STREAM_ACP_TAG_BYTES || tail.contains('\n') {
-                // Genuine `<acp>` tags are compact and single-line; never stall streaming.
-                out.push_str("<acp");
+                out.push_str("[acp");
                 rest = &tail[4..];
                 continue;
             }
@@ -376,6 +535,7 @@ impl AcpTagStreamFilter {
     /// Flushes any trailing buffered non-ACP text when the stream finishes.
     pub fn finish(&mut self) -> String {
         self.swallow_newline = false;
+        self.swallow_space = false;
         std::mem::take(&mut self.pending)
     }
 }

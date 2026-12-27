@@ -706,7 +706,10 @@ fn target_window(windows: &[DesktopWindow]) -> Option<&DesktopWindow> {
 /// would otherwise win every "frontmost window" query.
 fn is_driver_overlay(window: &DesktopWindow) -> bool {
     let app = window.app_name.to_ascii_lowercase();
-    app.contains("agentcursoroverlay") || app.contains("cua-driver")
+    let title = window.title.to_ascii_lowercase();
+    app.contains("agentcursoroverlay")
+        || app.contains("cua-driver")
+        || title.contains("quench.agentcursoroverlay")
 }
 
 /// Looks up one window by its native id.
@@ -3740,5 +3743,21 @@ mod tests {
             ensure_bound_pid(&binding, 100, 42),
             Err(ToolError::Execution(msg)) if msg.contains("expected 100, got 200")
         ));
+    }
+
+    #[test]
+    fn skips_quench_virtual_cursor_overlay() {
+        let overlay = DesktopWindow {
+            window_id: 99,
+            pid: 55,
+            title: crate::computer_cursor::CURSOR_OVERLAY_TITLE.into(),
+            app_name: "quench-ui.exe".into(),
+            z_index: Some(999),
+            width: 96,
+            height: 96,
+            is_on_screen: true,
+            minimized: false,
+        };
+        assert!(is_driver_overlay(&overlay));
     }
 }
