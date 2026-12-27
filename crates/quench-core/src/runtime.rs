@@ -575,10 +575,7 @@ fn is_git_readonly_mutation(seg: &str) -> bool {
             });
             // Without an explicit listing/query flag, any positional argument creates a branch
             // (e.g. `git branch example-local` or `git branch feature main`).
-            if !has_listing_flag && args.iter().any(|tok| !is_git_branch_listing_flag(tok)) {
-                return true;
-            }
-            false
+            !has_listing_flag && args.iter().any(|tok| !is_git_branch_listing_flag(tok))
         }
         Some("diff" | "show" | "log") => {
             tokens.any(|tok| tok == "--output" || tok.starts_with("--output="))
