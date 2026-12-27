@@ -3960,42 +3960,6 @@ fn render_capsule(
                 }))
                 .child(capsule),
         )
-        // A keyboard hint belongs in the existing footer gutter. Mounting it in
-        // flow would raise the input every time generation starts.
-        .children(busy.then(|| {
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(2.))
-                .h(px(footer_height))
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(crate::theme::conversation_content_gutter(
-                    tokens.column_width,
-                ) + crate::theme::CHAT_SCROLL_GUTTER))
-                .overflow_hidden()
-                .child(
-                    Label::new(t(locale, TextKey::EscToStop))
-                        .id("composer-esc-hint")
-                        .max_w_full()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .text_color(tokens.text_muted)
-                        .relative()
-                        .with_animation(
-                            "composer-esc-hint-in",
-                            crate::motion::pop_in(),
-                            |el, p| {
-                                el.top(px(crate::motion::slide_up(p, 3.0)))
-                                    .opacity(crate::motion::settle_opacity(p))
-                            },
-                        ),
-                )
-        }))
 }
 
 fn popover_height(height: f32) -> f32 {

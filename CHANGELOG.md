@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.14] - 2026-12-27
+
+### Changed
+
+- Enable `computer_use` by default across `AppSettings::default()`, legacy settings deserialization (`default_true`), and `AgentConfig::new()` (using the built-in background-only pure-Rust **Freefall** engine, with zero foreground mouse or focus interference).
+- Remove the floating `"Press Esc to stop"` (`按 Esc 停止`) hint below the composer box while keeping the Esc stop shortcut and stable footer spacing intact.
+
+### Fixed
+
+- Propagate `settings.computer_use` inside `AppSettings::to_agent_config()` (which previously copied `computer_backend` while dropping `computer_use`, causing sessions created or resumed with an active model selection to report `controls_enabled = false / usable = false` even when enabled in Settings), and add a regression test covering default `true`, explicit `false`, and legacy JSON deserialization.
+
+### 中文摘要
+
+- **修复计算机使用已开启却不可用**：
+  - 修复 `AppSettings::to_agent_config()` 漏传 `config.computer_use = self.computer_use;` 的问题（此前按会话模型创建/恢复时会退回默认值 `false`，导致 `computer_driver_status` 一直返回 `controls_enabled=false / usable=false`）；补充对应回归单测。
+- **计算机使用默认开启**：
+  - `AppSettings::default()`、旧配置缺省反序列化（`default_true`）以及 `AgentConfig::new()` 均默认开启 `computer_use`（默认走内置纯 Rust **Freefall** 后台引擎，不影响前台鼠标与焦点；用户显式关闭为 `false` 仍会被保留）。
+- **界面精简**：
+  - 移除输入框下方的「按 Esc 停止」提示文案（Esc 停止快捷键功能保持不变，底部边距保持稳定不抖动）。
+
 ## [0.21.13] - 2026-12-27
 
 ### Added

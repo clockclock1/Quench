@@ -387,8 +387,8 @@ pub struct AgentConfig {
     pub project_instructions: bool,
     /// Whether the `screenshot` / `click` / `type_text` / `press_key` tools are registered.
     ///
-    /// Off by default: these tools drive the real desktop instead of staying inside the
-    /// workspace sandbox, so enabling them is an explicit per-workspace decision.
+    /// Enabled by default using the built-in background-only pure-Rust Freefall backend
+    /// (never moves the foreground mouse cursor or steals window focus).
     pub computer_use: bool,
     /// Built-in pure-Rust desktop-control backend (`Freefall` by default, or `Cua`).
     pub computer_backend: quench_tools::ComputerBackendKind,
@@ -496,7 +496,7 @@ impl AgentConfig {
             thinking_level_explicit: false,
             project_instructions: true,
             custom_mode: None,
-            computer_use: false,
+            computer_use: true,
             computer_backend: quench_tools::ComputerBackendKind::default(),
             provider_kind: ProviderKind::OpenAi,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,

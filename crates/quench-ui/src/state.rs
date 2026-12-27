@@ -14711,18 +14711,18 @@ mod workbench_tests {
     fn computer_use_toggle_is_persisted_on_the_settings_snapshot() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
         assert!(
-            !workbench.settings.computer_use,
-            "screen control must stay opt-in by default"
+            workbench.settings.computer_use,
+            "built-in background computer control must be enabled by default"
         );
 
         workbench.set_settings_tab(SettingsTab::Ai);
         assert_eq!(workbench.settings_tab, SettingsTab::Ai);
         assert_eq!(SettingsTab::Ai.label(), "Behavior");
 
-        workbench.set_computer_use(true);
-        assert!(workbench.settings.computer_use);
         workbench.set_computer_use(false);
         assert!(!workbench.settings.computer_use);
+        workbench.set_computer_use(true);
+        assert!(workbench.settings.computer_use);
     }
 
     #[test]

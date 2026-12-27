@@ -524,7 +524,7 @@ impl Default for DialogueDisplay {
 }
 
 /// Persisted user settings: provider profiles, UI preferences and agent defaults.
-#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Identifier of the profile used for new sessions, if the user picked one.
     #[serde(default)]
@@ -668,7 +668,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
     /// Whether agents may drive this desktop (screenshot, click, type) instead of only files.
-    #[serde(default)]
+    /// Enabled by default (using the built-in background-only Freefall engine).
+    #[serde(default = "default_true")]
     pub computer_use: bool,
     /// Built-in pure-Rust desktop-control backend (`Freefall` by default, or `Cua`).
     #[serde(default)]
@@ -756,6 +757,86 @@ pub struct AppSettings {
     /// Enable opt-in CCR lossless offload of oversized tool outputs (`acp_retrieve`).
     #[serde(default)]
     pub acp_ccr_enabled: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            active_profile_id: None,
+            profiles: Vec::new(),
+            editor_command: None,
+            language: None,
+            theme: None,
+            font_scale: None,
+            ui_font_scale: None,
+            reply_font_scale_factor: None,
+            reading_width: None,
+            drawer_width_ratio: None,
+            session_drawer_layouts: BTreeMap::new(),
+            collapsed_projects: Vec::new(),
+            project_order: Vec::new(),
+            agent_mode: AgentMode::default(),
+            behavior_max_steps: 0,
+            model_idle_timeout_secs: None,
+            permission_mode: PermissionMode::default(),
+            new_session_permission_mode: PermissionMode::default(),
+            session_auto_archive_days: None,
+            global_instructions: String::new(),
+            thinking_level: ThinkingLevel::default(),
+            show_thinking: None,
+            dialogue_display: DialogueDisplay::default(),
+            auto_collapse_thinking: None,
+            transcript_command_first: false,
+            show_context_usage: None,
+            context_usage_remaining: None,
+            enter_to_send: None,
+            transcript_links_embedded: None,
+            sidebar_running_indicators: None,
+            sidebar_session_timestamps: None,
+            sidebar_running_badge: None,
+            sidebar_recent_page_size: None,
+            sidebar_sort: None,
+            sidebar_show_archived: None,
+            sidebar_modules: BTreeMap::new(),
+            sidebar_import: None,
+            reply_font_scale: None,
+            disabled_skills: Vec::new(),
+            proxy: crate::config::NetworkProxyConfig::default(),
+            use_credential_vault: false,
+            sync_path: None,
+            mcp_servers: Vec::new(),
+            computer_use: true,
+            computer_backend: quench_tools::ComputerBackendKind::default(),
+            max_subagent_depth: None,
+            max_active_subagents: None,
+            tool_permissions: BTreeMap::new(),
+            keybindings: BTreeMap::new(),
+            unbound_keybindings: std::collections::BTreeSet::new(),
+            custom_subagents: Vec::new(),
+            disabled_builtin_subagents: Vec::new(),
+            remote_hosts: Vec::new(),
+            webui_port: None,
+            desktop_notifications: false,
+            web_search_backend: quench_tools::WebSearchBackend::default(),
+            tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
+            external_path_grants: Vec::new(),
+            turn_permission_ceiling: crate::config::TurnPermissionCeiling::default(),
+            image_gen: crate::media::ImageGenConfig::default(),
+            voice: crate::voice::VoiceConfig::default(),
+            provider_model_metadata: BTreeMap::new(),
+            provider_model_overrides: BTreeMap::new(),
+            s3_sync: crate::config_sync::S3SyncConfig::default(),
+            ui_font_family: None,
+            reply_font_family: None,
+            code_font_family: None,
+            close_to_tray: false,
+            keep_awake: false,
+            keep_awake_while_app_running: false,
+            prevent_screen_sleep: false,
+            acp_enabled: None,
+            acp_ccr_enabled: false,
+        }
+    }
 }
 
 impl fmt::Debug for AppSettings {
@@ -1014,6 +1095,7 @@ impl AppSettings {
         // This is the app-wide fallback. An explicit session selection goes through
         // AgentConfig::with_thinking_level and can intentionally select Off.
         config.thinking_level = self.thinking_level;
+        config.computer_use = self.computer_use;
         config.computer_backend = self.computer_backend;
         config.custom_subagents = self.custom_subagents.clone();
         config.disabled_builtin_subagents = self.disabled_builtin_subagents.clone();
@@ -3498,5 +3580,35 @@ mod tests {
                 template.id
             );
         }
+    }
+
+    #[test]
+    fn to_agent_config_propagates_computer_use_and_backend() {
+        let mut settings = AppSettings::default();
+        assert!(settings.computer_use);
+        assert_eq!(
+            settings.computer_backend,
+            quench_tools::ComputerBackendKind::Freefall
+        );
+
+        let default_cfg = settings.to_agent_config(".");
+        assert!(default_cfg.computer_use);
+        assert_eq!(
+            default_cfg.computer_backend,
+            quench_tools::ComputerBackendKind::Freefall
+        );
+
+        settings.computer_use = false;
+        settings.computer_backend = quench_tools::ComputerBackendKind::Cua;
+        let disabled_cfg = settings.to_agent_config(".");
+        assert!(!disabled_cfg.computer_use);
+        assert_eq!(
+            disabled_cfg.computer_backend,
+            quench_tools::ComputerBackendKind::Cua
+        );
+
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.computer_use);
+        assert!(legacy.to_agent_config(".").computer_use);
     }
 }
