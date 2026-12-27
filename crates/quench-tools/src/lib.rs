@@ -11,6 +11,7 @@ pub mod computer_cua;
 pub mod computer_cursor;
 pub mod computer_freefall;
 pub mod computer_png;
+pub mod computer_uia;
 pub mod error;
 pub mod mcp;
 pub mod mcp_oauth;

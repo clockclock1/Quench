@@ -710,6 +710,7 @@ fn is_driver_overlay(window: &DesktopWindow) -> bool {
     app.contains("agentcursoroverlay")
         || app.contains("cua-driver")
         || title.contains("quench.agentcursoroverlay")
+        || title.contains("quench.agenthighlightoverlay")
 }
 
 /// Looks up one window by its native id.
@@ -1536,11 +1537,21 @@ async fn dispatch_background_input(
             };
             let cx = (window.width / 2).max(0) as i32;
             let cy = (window.height / 2).max(0) as i32;
-            tokio::task::spawn_blocking(move || backend.scroll(&binding, cx, cy, dx, dy))
-                .await
-                .map_err(|e| {
-                    ToolError::Execution(format!("background scroll task failed: {e}"))
-                })??;
+            let uia_outcome = tokio::task::spawn_blocking(move || {
+                backend.scroll_with_outcome(&binding, cx, cy, dx, dy)
+            })
+            .await
+            .map_err(|e| ToolError::Execution(format!("background scroll task failed: {e}")))??;
+            if let Some(out) = uia_outcome {
+                return Ok(json!({
+                    "effect": out.detail.unwrap_or_else(|| "scrolled".into()),
+                    "route": out.route,
+                    "backend": backend_kind.as_str(),
+                    "element_role": out.role,
+                    "element_label": out.label,
+                    "posted": ticks,
+                }));
+            }
             return Ok(json!({
                 "effect": "unverifiable",
                 "route": format!("builtin_{}_wheel", backend_kind.as_str()),
@@ -1631,11 +1642,23 @@ async fn dispatch_background_input(
                 };
                 let count = click.count;
                 let b = backend.clone();
-                tokio::task::spawn_blocking(move || b.click(&binding, cx, cy, button, count))
-                    .await
-                    .map_err(|e| {
-                        ToolError::Execution(format!("background click task failed: {e}"))
-                    })??;
+                let uia_outcome = tokio::task::spawn_blocking(move || {
+                    b.click_with_outcome(&binding, cx, cy, button, count)
+                })
+                .await
+                .map_err(|e| {
+                    ToolError::Execution(format!("background click task failed: {e}"))
+                })??;
+                if let Some(out) = uia_outcome {
+                    return Ok(json!({
+                        "effect": out.detail.unwrap_or_else(|| "invoked".into()),
+                        "route": out.route,
+                        "backend": backend_kind.as_str(),
+                        "element_role": out.role,
+                        "element_label": out.label,
+                        "posted": count,
+                    }));
+                }
                 return Ok(json!({
                     "effect": "unverifiable",
                     "route": route,
@@ -1649,7 +1672,7 @@ async fn dispatch_background_input(
                 if let Some((cx, cy)) = elem_center {
                     let b_click = b.clone();
                     tokio::task::spawn_blocking(move || {
-                        b_click.click(&binding, cx, cy, NativeMouseButton::Left, 1)
+                        b_click.click_with_outcome(&binding, cx, cy, NativeMouseButton::Left, 1)
                     })
                     .await
                     .map_err(|e| {
@@ -1663,13 +1686,24 @@ async fn dispatch_background_input(
                     token.cancelled().await;
                     flag_worker.store(true, std::sync::atomic::Ordering::Relaxed);
                 });
-                let typed =
-                    tokio::task::spawn_blocking(move || b.type_text(&binding, &text, &cancel_flag))
-                        .await
-                        .map_err(|e| {
-                            ToolError::Execution(format!("background type_text task failed: {e}"))
-                        })??;
+                let (typed, uia_outcome) = tokio::task::spawn_blocking(move || {
+                    b.type_text_with_outcome(&binding, &text, &cancel_flag)
+                })
+                .await
+                .map_err(|e| {
+                    ToolError::Execution(format!("background type_text task failed: {e}"))
+                })??;
                 watcher.abort();
+                if let Some(out) = uia_outcome {
+                    return Ok(json!({
+                        "effect": out.detail.unwrap_or_else(|| "set_value".into()),
+                        "route": out.route,
+                        "backend": backend_kind.as_str(),
+                        "element_role": out.role,
+                        "element_label": out.label,
+                        "posted": typed,
+                    }));
+                }
                 return Ok(json!({
                     "effect": "unverifiable",
                     "route": route,
@@ -3747,17 +3781,22 @@ mod tests {
 
     #[test]
     fn skips_quench_virtual_cursor_overlay() {
-        let overlay = DesktopWindow {
-            window_id: 99,
-            pid: 55,
-            title: crate::computer_cursor::CURSOR_OVERLAY_TITLE.into(),
-            app_name: "quench-ui.exe".into(),
-            z_index: Some(999),
-            width: 96,
-            height: 96,
-            is_on_screen: true,
-            minimized: false,
-        };
-        assert!(is_driver_overlay(&overlay));
+        for title in [
+            crate::computer_cursor::CURSOR_OVERLAY_TITLE,
+            crate::computer_cursor::HIGHLIGHT_OVERLAY_TITLE,
+        ] {
+            let overlay = DesktopWindow {
+                window_id: 99,
+                pid: 55,
+                title: title.into(),
+                app_name: "quench-ui.exe".into(),
+                z_index: Some(999),
+                width: 96,
+                height: 96,
+                is_on_screen: true,
+                minimized: false,
+            };
+            assert!(is_driver_overlay(&overlay), "must skip {title}");
+        }
     }
 }

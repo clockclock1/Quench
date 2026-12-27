@@ -1,27 +1,32 @@
-//! Pure-Rust, click-through, non-activating virtual agent cursor overlay.
+//! Pure-Rust, click-through, non-activating virtual agent cursor & target highlight overlay.
 //!
-//! Displays a lightweight secondary pointer (distinct color and badge for
-//! [`ComputerBackendKind::Freefall`] vs [`ComputerBackendKind::Cua`]) when a
-//! background desktop action executes (`click`, `type_text`, `press_key`,
-//! `scroll`).
+//! Displays a high-speed secondary pointer (distinct color and badge for
+//! [`ComputerBackendKind::Freefall`] vs [`ComputerBackendKind::Cua`]) and an optional
+//! crisp rounded-rectangle highlight frame around the targeted UIA control whenever a
+//! background desktop action executes (`click`, `type_text`, `press_key`, `scroll`).
 //!
 //! Hard non-interference guarantees:
 //! - Uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
 //!   and returns `HTTRANSPARENT` from `WM_NCHITTEST` — every mouse click passes
 //!   straight through and focus is never stolen.
 //! - Never moves or modifies the user's real OS cursor.
-//! - Skipped by `list_windows()` (`WS_EX_TOOLWINDOW` and overlay title).
+//! - Skipped by `list_windows()` (`WS_EX_TOOLWINDOW` and overlay titles).
 //! - Blocks on a channel receive when hidden/idle (0% CPU when not in use).
 
 use crate::computer_backend::{ComputerBackendKind, NativeMouseButton};
+use crate::computer_uia::ScreenRect;
 
 /// Window title used by the virtual cursor overlay (explicitly skipped by `list_windows`).
 pub const CURSOR_OVERLAY_TITLE: &str = "Quench.AgentCursorOverlay";
+/// Window title used by the target-element highlight overlay (explicitly skipped by `list_windows`).
+pub const HIGHLIGHT_OVERLAY_TITLE: &str = "Quench.AgentHighlightOverlay";
 
 /// Square ARGB canvas size in pixels for the software-rendered layered cursor sprite.
 pub const CANVAS_SIZE: usize = 96;
 /// Hotspot offset inside the canvas where the arrow tip sits.
 pub const HOTSPOT: i32 = 48;
+/// Maximum allowed highlight overlay dimension in pixels to bound memory use.
+pub const MAX_HIGHLIGHT_DIM: usize = 1920;
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +141,7 @@ fn glyph_on(ch: char, gx: i32, gy: i32) -> bool {
     }
 }
 
-/// Accent RGB color for the backend badge and pointer fill.
+/// Accent RGB color for the backend badge, pointer fill, and highlight frame.
 #[cfg(any(windows, test))]
 pub(crate) fn backend_color(kind: ComputerBackendKind) -> (u8, u8, u8) {
     match kind {
@@ -147,7 +152,7 @@ pub(crate) fn backend_color(kind: ComputerBackendKind) -> (u8, u8, u8) {
     }
 }
 
-/// Renders one `CANVAS_SIZE x CANVAS_SIZE` premultiplied BGRA sprite frame.
+/// Renders one `CANVAS_SIZE x CANVAS_SIZE` premultiplied BGRA cursor sprite frame.
 #[cfg(any(windows, test))]
 pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
     out.fill(0);
@@ -161,7 +166,6 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
     let cy = HOTSPOT as f32;
     let scale = 1.0 - 0.14 * clamp01(spec.press);
 
-    // Pointer polygon anchored at hotspot (0, 0) in local coordinates.
     let base_verts: [(f32, f32); 7] = [
         (0.0, 0.0),
         (0.0, 21.0),
@@ -174,7 +178,6 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
     let verts: [(f32, f32); 7] = base_verts.map(|(x, y)| (cx + x * scale, cy + y * scale));
     let shadow_verts: [(f32, f32); 7] = verts.map(|(x, y)| (x + 1.2, y + 2.0));
 
-    // Pill badge positioned just below-right of the pointer arrow.
     let badge_cx = cx + 19.5;
     let badge_cy = cy + 22.0;
     let badge_r = 7.2f32;
@@ -203,8 +206,8 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
                 PulseKind::Click(button) if t < 1.0 => {
                     let (rr, rg, rb) = match button {
                         NativeMouseButton::Left => (ar, ag, ab),
-                        NativeMouseButton::Right => (245, 158, 11), // amber
-                        NativeMouseButton::Middle => (16, 185, 129), // emerald
+                        NativeMouseButton::Right => (245, 158, 11),
+                        NativeMouseButton::Middle => (16, 185, 129),
                     };
                     let ring_r = 4.0 + t * 28.0;
                     let ring_fade = (1.0 - t) * (1.0 - t);
@@ -214,8 +217,7 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
                         blend_premul(pix, rr, rg, rb, a);
                     }
                     if dist < ring_r * 0.72 {
-                        let a = 0.14 * ring_fade * opacity;
-                        blend_premul(pix, rr, rg, rb, a);
+                        blend_premul(pix, rr, rg, rb, 0.14 * ring_fade * opacity);
                     }
                 }
                 PulseKind::Type if t < 1.0 => {
@@ -278,7 +280,6 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
                 let inner = ((badge_r - bd) / 1.0).clamp(0.0, 1.0);
                 blend_premul(pix, ar, ag, ab, inner * opacity);
 
-                // Centered 3x5 glyph (1.6x crisp pixel scale -> ~5x8 px).
                 let gx = ((fx - (badge_cx - 2.4)) / 1.6).floor() as i32;
                 let gy = ((fy - (badge_cy - 4.0)) / 1.6).floor() as i32;
                 if glyph_on(glyph, gx, gy) {
@@ -289,11 +290,64 @@ pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
     }
 }
 
-/// Announces a background mouse click at screen coordinates `(screen_x, screen_y)`.
-pub fn notify_click(
+/// Renders an anti-aliased rounded-rectangle highlight frame (premultiplied BGRA) of size
+/// `width x height` around a targeted UIA control.
+#[cfg(any(windows, test))]
+pub(crate) fn render_highlight_frame(
+    kind: ComputerBackendKind,
+    width: usize,
+    height: usize,
+    opacity: f32,
+    out: &mut [u8],
+) {
+    out.fill(0);
+    let alpha = clamp01(opacity);
+    if alpha <= 0.001 || width < 4 || height < 4 || out.len() < width * height * 4 {
+        return;
+    }
+    let (ar, ag, ab) = backend_color(kind);
+    let pad = 2.0f32;
+    let hw = width as f32 * 0.5;
+    let hh = height as f32 * 0.5;
+    let bx = (hw - pad).max(1.0);
+    let by = (hh - pad).max(1.0);
+    let radius = 6.0f32.min(bx).min(by);
+    let border_w = 2.4f32;
+
+    for py in 0..height {
+        let dy = (py as f32 + 0.5 - hh).abs() - (by - radius);
+        let qy = dy.max(0.0);
+        for px in 0..width {
+            let dx = (px as f32 + 0.5 - hw).abs() - (bx - radius);
+            let qx = dx.max(0.0);
+            let sdf = (qx * qx + qy * qy).sqrt() + dx.max(dy).min(0.0) - radius;
+
+            // Skip interior pixels far from border except for subtle tint.
+            let idx = (py * width + px) * 4;
+            let pix: &mut [u8; 4] = match (&mut out[idx..idx + 4]).try_into() {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if sdf < -0.5 {
+                // Soft translucent fill inside the highlighted control.
+                blend_premul(pix, ar, ag, ab, 0.08 * alpha);
+            }
+            if sdf < 1.5 && sdf > -border_w - 0.8 {
+                let outer_cov = (1.5 - sdf).clamp(0.0, 1.0);
+                let inner_cov = (sdf + border_w + 0.8).clamp(0.0, 1.0);
+                let cov = outer_cov.min(inner_cov);
+                blend_premul(pix, ar, ag, ab, cov * 0.92 * alpha);
+            }
+        }
+    }
+}
+
+/// Announces a background mouse click at `(screen_x, screen_y)` with optional target highlight rect.
+pub fn notify_click_rect(
     backend: ComputerBackendKind,
     screen_x: i32,
     screen_y: i32,
+    highlight: Option<ScreenRect>,
     button: NativeMouseButton,
 ) {
     #[cfg(windows)]
@@ -301,23 +355,69 @@ pub fn notify_click(
         backend,
         x: screen_x,
         y: screen_y,
+        highlight,
         pulse: PulseKind::Click(button),
     });
     #[cfg(not(windows))]
-    let _ = (backend, screen_x, screen_y, button);
+    let _ = (backend, screen_x, screen_y, highlight, button);
 }
 
-/// Announces background typing or key press near screen coordinates `(screen_x, screen_y)`.
-pub fn notify_type(backend: ComputerBackendKind, screen_x: i32, screen_y: i32) {
+/// Announces a background mouse click at screen coordinates `(screen_x, screen_y)`.
+pub fn notify_click(
+    backend: ComputerBackendKind,
+    screen_x: i32,
+    screen_y: i32,
+    button: NativeMouseButton,
+) {
+    notify_click_rect(backend, screen_x, screen_y, None, button);
+}
+
+/// Announces background typing or key press with optional target highlight rect.
+pub fn notify_type_rect(
+    backend: ComputerBackendKind,
+    screen_x: i32,
+    screen_y: i32,
+    highlight: Option<ScreenRect>,
+) {
     #[cfg(windows)]
     win32::send(win32::CursorCmd::Action {
         backend,
         x: screen_x,
         y: screen_y,
+        highlight,
         pulse: PulseKind::Type,
     });
     #[cfg(not(windows))]
-    let _ = (backend, screen_x, screen_y);
+    let _ = (backend, screen_x, screen_y, highlight);
+}
+
+/// Announces background typing or key press near screen coordinates `(screen_x, screen_y)`.
+pub fn notify_type(backend: ComputerBackendKind, screen_x: i32, screen_y: i32) {
+    notify_type_rect(backend, screen_x, screen_y, None);
+}
+
+/// Announces background scroll with optional target highlight rect.
+pub fn notify_scroll_rect(
+    backend: ComputerBackendKind,
+    screen_x: i32,
+    screen_y: i32,
+    highlight: Option<ScreenRect>,
+    dx_ticks: i32,
+    dy_ticks: i32,
+) {
+    #[cfg(windows)]
+    win32::send(win32::CursorCmd::Action {
+        backend,
+        x: screen_x,
+        y: screen_y,
+        highlight,
+        pulse: PulseKind::Scroll {
+            dx: dx_ticks,
+            dy: dy_ticks,
+        },
+    });
+    #[cfg(not(windows))]
+    let _ = (backend, screen_x, screen_y, highlight, dx_ticks, dy_ticks);
 }
 
 /// Announces background scroll at screen coordinates `(screen_x, screen_y)`.
@@ -328,18 +428,7 @@ pub fn notify_scroll(
     dx_ticks: i32,
     dy_ticks: i32,
 ) {
-    #[cfg(windows)]
-    win32::send(win32::CursorCmd::Action {
-        backend,
-        x: screen_x,
-        y: screen_y,
-        pulse: PulseKind::Scroll {
-            dx: dx_ticks,
-            dy: dy_ticks,
-        },
-    });
-    #[cfg(not(windows))]
-    let _ = (backend, screen_x, screen_y, dx_ticks, dy_ticks);
+    notify_scroll_rect(backend, screen_x, screen_y, None, dx_ticks, dy_ticks);
 }
 
 #[cfg(windows)]
@@ -359,16 +448,18 @@ mod win32 {
         ReleaseDC, SelectObject,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, HTTRANSPARENT, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
-        ULW_ALPHA, UpdateLayeredWindow, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HTTRANSPARENT, MSG,
+        PM_REMOVE, PeekMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
+        TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
-    const GLIDE_DURATION: Duration = Duration::from_millis(210);
-    const PULSE_DURATION: Duration = Duration::from_millis(420);
-    const IDLE_HOLD: Duration = Duration::from_millis(3200);
-    const FADE_OUT: Duration = Duration::from_millis(450);
+    // High-speed Skydive-class timing: crisp 65ms glide, snappy 320ms pulse, clean fade-out.
+    const GLIDE_DURATION: Duration = Duration::from_millis(65);
+    const PULSE_DURATION: Duration = Duration::from_millis(320);
+    const IDLE_HOLD: Duration = Duration::from_millis(2200);
+    const FADE_OUT: Duration = Duration::from_millis(320);
+    const HIGHLIGHT_DURATION: Duration = Duration::from_millis(480);
     const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
     pub(crate) enum CursorCmd {
@@ -376,6 +467,7 @@ mod win32 {
             backend: ComputerBackendKind,
             x: i32,
             y: i32,
+            highlight: Option<ScreenRect>,
             pulse: PulseKind,
         },
     }
@@ -420,13 +512,15 @@ mod win32 {
         dib: *mut c_void,
         old_obj: *mut c_void,
         bits: *mut u8,
+        width: usize,
+        height: usize,
         visible: bool,
     }
 
     impl LayeredCanvas {
-        fn create() -> Option<Self> {
+        fn create(title_str: &str, width: usize, height: usize) -> Option<Self> {
             let class_name = wide_nul("QuenchAgentCursorOverlayClass");
-            let title = wide_nul(CURSOR_OVERLAY_TITLE);
+            let title = wide_nul(title_str);
             unsafe {
                 let wc = WNDCLASSEXW {
                     cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -442,7 +536,6 @@ mod win32 {
                     lpszClassName: class_name.as_ptr(),
                     hIconSm: null_mut(),
                 };
-                // Ignore re-registration error if already registered.
                 let _ = RegisterClassExW(&wc);
 
                 let ex_style = WS_EX_LAYERED
@@ -457,8 +550,8 @@ mod win32 {
                     WS_POPUP,
                     0,
                     0,
-                    CANVAS_SIZE as i32,
-                    CANVAS_SIZE as i32,
+                    width as i32,
+                    height as i32,
                     null_mut(),
                     null_mut(),
                     null_mut(),
@@ -470,71 +563,116 @@ mod win32 {
 
                 let screen_dc = GetDC(null_mut());
                 if screen_dc.is_null() {
+                    DestroyWindow(hwnd);
                     return None;
                 }
                 let mem_dc = CreateCompatibleDC(screen_dc);
                 if mem_dc.is_null() {
                     ReleaseDC(null_mut(), screen_dc);
+                    DestroyWindow(hwnd);
                     return None;
                 }
 
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: CANVAS_SIZE as i32,
-                        biHeight: -(CANVAS_SIZE as i32), // top-down BGRA
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        biSizeImage: 0,
-                        biXPelsPerMeter: 0,
-                        biYPelsPerMeter: 0,
-                        biClrUsed: 0,
-                        biClrImportant: 0,
-                    },
-                    bmiColors: [Default::default(); 1],
-                };
-                let mut raw_bits: *mut c_void = null_mut();
-                let dib = CreateDIBSection(
-                    screen_dc,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut raw_bits,
-                    null_mut(),
-                    0,
-                );
-                ReleaseDC(null_mut(), screen_dc);
-                if dib.is_null() || raw_bits.is_null() {
+                let Some((dib, bits)) = Self::alloc_dib(screen_dc, width, height) else {
+                    ReleaseDC(null_mut(), screen_dc);
                     DeleteDC(mem_dc);
+                    DestroyWindow(hwnd);
                     return None;
-                }
+                };
+                ReleaseDC(null_mut(), screen_dc);
                 let old_obj = SelectObject(mem_dc, dib);
                 Some(Self {
                     hwnd,
                     mem_dc,
                     dib,
                     old_obj,
-                    bits: raw_bits.cast::<u8>(),
+                    bits,
+                    width,
+                    height,
                     visible: false,
                 })
             }
         }
 
-        fn present(&mut self, screen_x: i32, screen_y: i32, frame: &[u8]) {
-            let byte_len = CANVAS_SIZE * CANVAS_SIZE * 4;
+        unsafe fn alloc_dib(
+            screen_dc: *mut c_void,
+            width: usize,
+            height: usize,
+        ) -> Option<(*mut c_void, *mut u8)> {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [Default::default(); 1],
+            };
+            let mut raw_bits: *mut c_void = null_mut();
+            let dib = unsafe {
+                CreateDIBSection(
+                    screen_dc,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut raw_bits,
+                    null_mut(),
+                    0,
+                )
+            };
+            if dib.is_null() || raw_bits.is_null() {
+                None
+            } else {
+                Some((dib, raw_bits.cast::<u8>()))
+            }
+        }
+
+        fn ensure_size(&mut self, width: usize, height: usize) -> bool {
+            if self.width == width && self.height == height {
+                return true;
+            }
+            if width == 0 || height == 0 || width > MAX_HIGHLIGHT_DIM || height > MAX_HIGHLIGHT_DIM
+            {
+                return false;
+            }
+            unsafe {
+                let screen_dc = GetDC(null_mut());
+                if screen_dc.is_null() {
+                    return false;
+                }
+                let Some((new_dib, new_bits)) = Self::alloc_dib(screen_dc, width, height) else {
+                    ReleaseDC(null_mut(), screen_dc);
+                    return false;
+                };
+                ReleaseDC(null_mut(), screen_dc);
+                let prev = SelectObject(self.mem_dc, new_dib);
+                DeleteObject(prev);
+                self.dib = new_dib;
+                self.bits = new_bits;
+                self.width = width;
+                self.height = height;
+            }
+            true
+        }
+
+        fn present_at(&mut self, left: i32, top: i32, frame: &[u8]) {
+            let byte_len = self.width * self.height * 4;
             if frame.len() < byte_len {
                 return;
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(frame.as_ptr(), self.bits, byte_len);
-                let dst = POINT {
-                    x: screen_x.saturating_sub(HOTSPOT),
-                    y: screen_y.saturating_sub(HOTSPOT),
-                };
+                let dst = POINT { x: left, y: top };
                 let src = POINT { x: 0, y: 0 };
                 let sz = SIZE {
-                    cx: CANVAS_SIZE as i32,
-                    cy: CANVAS_SIZE as i32,
+                    cx: self.width as i32,
+                    cy: self.height as i32,
                 };
                 let blend = BLENDFUNCTION {
                     BlendOp: AC_SRC_OVER as u8,
@@ -576,6 +714,7 @@ mod win32 {
                 SelectObject(self.mem_dc, self.old_obj);
                 DeleteObject(self.dib);
                 DeleteDC(self.mem_dc);
+                DestroyWindow(self.hwnd);
             }
         }
     }
@@ -603,10 +742,16 @@ mod win32 {
     }
 
     fn run_cursor_loop(rx: mpsc::Receiver<CursorCmd>) {
-        let Some(mut canvas) = LayeredCanvas::create() else {
+        let Some(mut cursor) =
+            LayeredCanvas::create(CURSOR_OVERLAY_TITLE, CANVAS_SIZE, CANVAS_SIZE)
+        else {
             return;
         };
-        let mut frame = vec![0u8; CANVAS_SIZE * CANVAS_SIZE * 4];
+        let mut highlight = LayeredCanvas::create(HIGHLIGHT_OVERLAY_TITLE, 64, 64);
+
+        let mut cursor_frame = vec![0u8; CANVAS_SIZE * CANVAS_SIZE * 4];
+        let mut hl_frame = Vec::<u8>::new();
+
         let mut backend = ComputerBackendKind::Freefall;
         let mut start_pos = (0.0f32, 0.0f32);
         let mut cur_pos = (0.0f32, 0.0f32);
@@ -617,9 +762,13 @@ mod win32 {
         let mut last_active = Instant::now();
         let mut pulse = PulseKind::None;
 
+        let mut hl_rect: Option<ScreenRect> = None;
+        let mut hl_at = Instant::now();
+
         loop {
             pump_messages();
-            let first = if canvas.visible {
+            let hl_visible = highlight.as_ref().is_some_and(|h| h.visible);
+            let first = if cursor.visible || hl_visible {
                 match rx.recv_timeout(FRAME_INTERVAL) {
                     Ok(cmd) => Some(cmd),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -637,11 +786,12 @@ mod win32 {
                     backend: kind,
                     x,
                     y,
+                    highlight: rect,
                     pulse: kind_pulse,
                 } => {
                     let now = Instant::now();
                     backend = kind;
-                    if !has_pos || !canvas.visible {
+                    if !has_pos || !cursor.visible {
                         cur_pos = (x as f32, y as f32);
                         start_pos = cur_pos;
                         target_pos = cur_pos;
@@ -655,6 +805,15 @@ mod win32 {
                     pulse = kind_pulse;
                     pulse_at = now;
                     last_active = now;
+                    if let Some(r) = rect
+                        && r.width() >= 4
+                        && r.height() >= 4
+                        && (r.width() as usize) <= MAX_HIGHLIGHT_DIM
+                        && (r.height() as usize) <= MAX_HIGHLIGHT_DIM
+                    {
+                        hl_rect = Some(r);
+                        hl_at = now;
+                    }
                 }
             };
 
@@ -666,10 +825,37 @@ mod win32 {
             }
 
             let now = Instant::now();
+
+            // Render / fade target highlight box independently.
+            if let Some(hl_win) = highlight.as_mut() {
+                if let Some(r) = hl_rect {
+                    let age = now.saturating_duration_since(hl_at);
+                    if age >= HIGHLIGHT_DURATION {
+                        hl_win.hide();
+                        hl_rect = None;
+                    } else {
+                        let w = r.width() as usize;
+                        let h = r.height() as usize;
+                        let op =
+                            1.0 - (age.as_secs_f32() / HIGHLIGHT_DURATION.as_secs_f32()).powi(2);
+                        let need = w * h * 4;
+                        if hl_frame.len() < need {
+                            hl_frame.resize(need, 0);
+                        }
+                        if hl_win.ensure_size(w, h) {
+                            render_highlight_frame(backend, w, h, op, &mut hl_frame[..need]);
+                            hl_win.present_at(r.left, r.top, &hl_frame[..need]);
+                        }
+                    }
+                } else {
+                    hl_win.hide();
+                }
+            }
+
             let idle = now.saturating_duration_since(last_active);
             let total_life = IDLE_HOLD + FADE_OUT;
             if idle >= total_life {
-                canvas.hide();
+                cursor.hide();
                 pulse = PulseKind::None;
                 continue;
             }
@@ -705,9 +891,13 @@ mod win32 {
                     pulse_t,
                     pulse,
                 },
-                &mut frame,
+                &mut cursor_frame,
             );
-            canvas.present(cur_pos.0.round() as i32, cur_pos.1.round() as i32, &frame);
+            cursor.present_at(
+                (cur_pos.0.round() as i32).saturating_sub(HOTSPOT),
+                (cur_pos.1.round() as i32).saturating_sub(HOTSPOT),
+                &cursor_frame,
+            );
         }
     }
 }
@@ -754,11 +944,9 @@ mod tests {
         assert_premultiplied(&cua);
         assert_ne!(ff, cua, "Freefall and Cua cursors must look distinct");
 
-        // Hotspot tip should be visibly painted.
         let tip = (HOTSPOT as usize * CANVAS_SIZE + HOTSPOT as usize) * 4;
         assert!(ff[tip + 3] > 180, "expected opaque arrow tip alpha");
 
-        // Ripple ring at radius ~11px should also be lit.
         let ring = (HOTSPOT as usize * CANVAS_SIZE + (HOTSPOT as usize - 11)) * 4;
         assert!(ff[ring + 3] > 0, "expected click ripple alpha");
     }
@@ -778,7 +966,6 @@ mod tests {
         );
         assert!(buf.iter().all(|&b| b == 0));
 
-        // Exercise remaining pulse variants so non-Windows test builds stay warning-free.
         for pulse in [
             PulseKind::None,
             PulseKind::Type,
@@ -796,5 +983,19 @@ mod tests {
             );
             assert_premultiplied(&buf);
         }
+    }
+
+    #[test]
+    fn renders_premultiplied_highlight_frame_border_and_tint() {
+        let (w, h) = (120usize, 44usize);
+        let mut buf = vec![0u8; w * h * 4];
+        render_highlight_frame(ComputerBackendKind::Freefall, w, h, 1.0, &mut buf);
+        assert_premultiplied(&buf);
+        // Border pixel near top edge should be strongly visible.
+        let top_border = (2 * w + w / 2) * 4;
+        assert!(buf[top_border + 3] > 150, "expected crisp highlight border");
+        // Center pixel should have soft translucent fill only.
+        let center = (h / 2 * w + w / 2) * 4;
+        assert!(buf[center + 3] > 0 && buf[center + 3] < 60);
     }
 }

@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.17] - 2026-12-28
+
+### Added
+
+- Add a pure-Rust **Windows UI Automation (`IUIAutomation`)** background engine (`crates/quench-tools/src/computer_uia.rs`) using the workspace-cached `windows = "0.61.3"` crate (`Win32_System_Com`, `Win32_UI_Accessibility`) so both **Freefall** and **Cua** can perceive and act on modern apps without classic Win32 child `HWND`s (QQNT, VS Code, Chrome, Edge, Electron, WPF, Win11 Notepad).
+  - Bounded `ControlViewWalker()` tree scanning with strict `IsPassword` redaction and smooth fallback to `EnumChildWindows`.
+  - Background semantic actions resolved strictly within the bound window's own UIA subtree (works even when covered/behind other windows, never calls `ElementFromPoint` or `SendInput`): `InvokePattern`, `SelectionItemPattern`, `TogglePattern`, `ValuePattern::SetValue` (instant Unicode/CJK text entry), and `ScrollPattern::Scroll`.
+- Add a second click-through, non-activating target highlight overlay (`Quench.AgentHighlightOverlay`) in `crates/quench-tools/src/computer_cursor.rs` rendering an anti-aliased rounded-rectangle border and faint translucent fill around targeted UIA controls (cyan for **Freefall**, violet for **Cua**, 480ms fade-out), and filter it from `list_windows()` and `is_driver_overlay()`.
+- Add `click_with_outcome`, `type_text_with_outcome`, and `scroll_with_outcome` default methods to `DesktopBackend` so `dispatch_background_input()` returns structured `route` (`uia_invoke`, `uia_select`, `uia_toggle`, `uia_set_value`, `uia_scroll`), `effect`, `element_role`, and `element_label` metadata.
+
+### Changed
+
+- Tune virtual agent cursor timing for snappy Skydive-style responsiveness (`GLIDE_DURATION = 65ms`, `PULSE_DURATION = 320ms`, `IDLE_HOLD = 2200ms`, `FADE_OUT = 320ms`).
+- Recognize UIA `"Document"` and `"ComboBox"` roles inside `is_text_control_class()` so `type_text(element_index=...)` works on Win11 Notepad, QQNT, VS Code, and Chrome editors while keeping password fields rejected.
+- Gate non-Windows cursor rasterizer items (`computer_cursor.rs`) and `FreefallBackend::cursor_kind` (`computer_freefall.rs`) cleanly behind `#[cfg(any(windows, test))]` / `#[cfg(windows)]` (fixing Linux Clippy CI from `12ce307` and `b3f2a99`).
+
+### Fixed
+
+- Stop ancestor semantic invocation when `try_click_at()` encounters an editable control (`Edit`, `Document`, `ComboBox`) so clicking a search box inside a clickable card never invokes the outer card.
+- Hard-reject password ancestors via `ControlFlow::Break(Err(...))` in `try_click_at()` and `try_set_text_at()`, and widen `try_scroll_at()` ancestor search depth from 6 to 10 for deep Electron scroll containers.
+- Release `mem_dc` / `hwnd` cleanly on every failure path inside `LayeredCanvas::create()` and call `DestroyWindow(self.hwnd)` in `Drop`.
+
+### 中文摘要
+
+- **接入纯 Rust Windows UI Automation（`IUIAutomation`）后台语义引擎**：
+  - 新增 `crates/quench-tools/src/computer_uia.rs`（复用已缓存 `windows 0.61.3`，零 `SendInput` / 零前台抢焦点 / 零外部二进制），让 **Freefall** 与 **Cua** 双引擎真正支持 **QQNT、VS Code、Chrome、Edge、Electron、WPF、Win11 记事本** 的语义控件树读取与后台直达操作（`Invoke` / `Select` / `Toggle` / `SetValue` / `Scroll`）。
+  - 仅在绑定窗口自身 UIA 子树内命中（被其他窗口遮挡也能精准操作）；严格脱敏/拒绝密码框；执行后回传真实 `route` / `effect` / 控件角色与标签，减少无意义的截图 OCR 往返。
+- **Skydive 风格高速虚拟光标 + 目标高亮框**：
+  - `computer_cursor.rs` 动画提速至 `65ms` 滑行 + `320ms` 脉冲；新增穿透式目标高亮框 `Quench.AgentHighlightOverlay`（`Freefall` 青色、`Cua` 紫色，自动从 `list_windows` 屏蔽）。
+- **深度复核修复**：
+  - `is_text_control_class()` 补齐 `Document` / `ComboBox` 支持（解决 Win11 记事本 / QQNT / VS Code 文本输入被误拒）。
+  - 修复点击输入框误触发外层卡片 `Invoke`、强化密码框祖先硬拒绝、滚动容器回溯深度扩至 10 层、补全 `LayeredCanvas` 资源释放。
+
 ## [0.21.16] - 2026-12-27
 
 ### Added

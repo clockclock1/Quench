@@ -33,6 +33,9 @@ use crate::computer_backend::{
 };
 use crate::error::ToolError;
 
+#[cfg(windows)]
+type LastClickedPoint = Arc<Mutex<Option<(NativeTargetBinding, (i32, i32))>>>;
+
 /// Default built-in Freefall background desktop backend.
 #[derive(Clone)]
 pub struct FreefallBackend {
@@ -43,6 +46,10 @@ pub struct FreefallBackend {
     /// `type_text` / `press_key` can target it without focusing the window.
     #[cfg(windows)]
     last_clicked: Arc<Mutex<Option<(NativeTargetBinding, isize)>>>,
+    /// Remembers the last window-local point clicked inside a bound instance so subsequent
+    /// `type_text` can use UIA `ValuePattern::SetValue` on Electron/Chromium/WPF inputs.
+    #[cfg(windows)]
+    last_clicked_point: LastClickedPoint,
 }
 
 impl Default for FreefallBackend {
@@ -66,6 +73,8 @@ impl FreefallBackend {
             cursor_kind,
             #[cfg(windows)]
             last_clicked: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            last_clicked_point: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -77,11 +86,26 @@ impl FreefallBackend {
     }
 
     #[cfg(windows)]
+    pub(crate) fn remember_clicked_point(&self, binding: NativeTargetBinding, x: i32, y: i32) {
+        if let Ok(mut guard) = self.last_clicked_point.lock() {
+            *guard = Some((binding, (x, y)));
+        }
+    }
+
+    #[cfg(windows)]
     pub(crate) fn recall_clicked(&self, binding: &NativeTargetBinding) -> Option<isize> {
         self.last_clicked
             .lock()
             .ok()
             .and_then(|guard| (*guard).filter(|(b, _)| b == binding).map(|(_, h)| h))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recall_clicked_point(&self, binding: &NativeTargetBinding) -> Option<(i32, i32)> {
+        self.last_clicked_point
+            .lock()
+            .ok()
+            .and_then(|guard| (*guard).filter(|(b, _)| b == binding).map(|(_, pt)| pt))
     }
 }
 
@@ -145,6 +169,10 @@ impl DesktopBackend for FreefallBackend {
     ) -> Result<NativeUiTreeResult, ToolError> {
         #[cfg(windows)]
         {
+            if let Some(tree) = crate::computer_uia::win32::ui_tree(binding, max_nodes, max_depth)?
+            {
+                return Ok(tree);
+            }
             win32::ui_tree(binding, max_nodes, max_depth)
         }
         #[cfg(not(windows))]
@@ -165,11 +193,35 @@ impl DesktopBackend for FreefallBackend {
         button: NativeMouseButton,
         clicks: u8,
     ) -> Result<(), ToolError> {
+        self.click_with_outcome(binding, x, y, button, clicks)
+            .map(|_| ())
+    }
+
+    fn click_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        button: NativeMouseButton,
+        clicks: u8,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
         #[cfg(windows)]
         {
+            self.remember_clicked_point(*binding, x, y);
+            if clicks <= 1
+                && let Some(outcome) = crate::computer_uia::win32::try_click_at(
+                    binding,
+                    x,
+                    y,
+                    button,
+                    self.cursor_kind,
+                )?
+            {
+                return Ok(Some(outcome));
+            }
             let child = win32::click(binding, x, y, button, clicks, self.cursor_kind)?;
             self.remember_clicked(*binding, child);
-            Ok(())
+            Ok(None)
         }
         #[cfg(not(windows))]
         {
@@ -187,10 +239,29 @@ impl DesktopBackend for FreefallBackend {
         text: &str,
         cancel: &AtomicBool,
     ) -> Result<usize, ToolError> {
+        self.type_text_with_outcome(binding, text, cancel)
+            .map(|(n, _)| n)
+    }
+
+    fn type_text_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        text: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(usize, Option<crate::computer_uia::UiaActionOutcome>), ToolError> {
         #[cfg(windows)]
         {
+            if let Some(outcome) = crate::computer_uia::win32::try_set_text_at(
+                binding,
+                self.recall_clicked_point(binding),
+                text,
+                self.cursor_kind,
+            )? {
+                return Ok((text.chars().count(), Some(outcome)));
+            }
             let preferred = self.recall_clicked(binding);
-            win32::type_text(binding, preferred, text, cancel, self.cursor_kind)
+            let sent = win32::type_text(binding, preferred, text, cancel, self.cursor_kind)?;
+            Ok((sent, None))
         }
         #[cfg(not(windows))]
         {
@@ -231,9 +302,32 @@ impl DesktopBackend for FreefallBackend {
         dx_ticks: i32,
         dy_ticks: i32,
     ) -> Result<(), ToolError> {
+        self.scroll_with_outcome(binding, x, y, dx_ticks, dy_ticks)
+            .map(|_| ())
+    }
+
+    fn scroll_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        dx_ticks: i32,
+        dy_ticks: i32,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
         #[cfg(windows)]
         {
-            win32::scroll(binding, x, y, dx_ticks, dy_ticks, self.cursor_kind)
+            if let Some(outcome) = crate::computer_uia::win32::try_scroll_at(
+                binding,
+                x,
+                y,
+                dx_ticks,
+                dy_ticks,
+                self.cursor_kind,
+            )? {
+                return Ok(Some(outcome));
+            }
+            win32::scroll(binding, x, y, dx_ticks, dy_ticks, self.cursor_kind)?;
+            Ok(None)
         }
         #[cfg(not(windows))]
         {
@@ -500,7 +594,10 @@ pub(crate) mod win32 {
                 return 1;
             }
             let title = window_title(hwnd);
-            if title.trim().is_empty() || title == crate::computer_cursor::CURSOR_OVERLAY_TITLE {
+            if title.trim().is_empty()
+                || title == crate::computer_cursor::CURSOR_OVERLAY_TITLE
+                || title == crate::computer_cursor::HIGHLIGHT_OVERLAY_TITLE
+            {
                 return 1;
             }
             let rect = window_bounds(hwnd);

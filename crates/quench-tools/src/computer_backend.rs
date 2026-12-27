@@ -221,6 +221,45 @@ pub trait DesktopBackend: Send + Sync {
         dx_ticks: i32,
         dy_ticks: i32,
     ) -> Result<(), ToolError>;
+
+    /// Like [`Self::click`], returning structured UIA semantic outcome metadata when handled
+    /// directly via Windows UI Automation.
+    fn click_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        button: NativeMouseButton,
+        clicks: u8,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
+        self.click(binding, x, y, button, clicks).map(|()| None)
+    }
+
+    /// Like [`Self::type_text`], returning structured UIA semantic outcome metadata when
+    /// text was written directly via `ValuePattern::SetValue`.
+    fn type_text_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        text: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(usize, Option<crate::computer_uia::UiaActionOutcome>), ToolError> {
+        self.type_text(binding, text, cancel)
+            .map(|count| (count, None))
+    }
+
+    /// Like [`Self::scroll`], returning structured UIA semantic outcome metadata when handled
+    /// directly via `ScrollPattern::Scroll`.
+    fn scroll_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        dx_ticks: i32,
+        dy_ticks: i32,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
+        self.scroll(binding, x, y, dx_ticks, dy_ticks)
+            .map(|()| None)
+    }
 }
 
 /// Returns `true` when `class_name` identifies a Win32/WinForms/VCL/RichEdit text control
@@ -228,6 +267,8 @@ pub trait DesktopBackend: Send + Sync {
 pub fn is_text_control_class(class_name: &str) -> bool {
     let lower = class_name.to_ascii_lowercase();
     lower == "edit"
+        || lower == "document"
+        || lower == "combobox"
         || lower == "tedit"
         || lower == "trichedit"
         || lower.starts_with("richedit")
@@ -382,6 +423,8 @@ mod tests {
     #[test]
     fn detects_text_controls_and_modifiers() {
         assert!(is_text_control_class("Edit"));
+        assert!(is_text_control_class("Document"));
+        assert!(is_text_control_class("ComboBox"));
         assert!(is_text_control_class("RichEdit50W"));
         assert!(is_text_control_class("WindowsForms10.EDIT.app.0.141b42a"));
         assert!(is_text_control_class("TEdit"));

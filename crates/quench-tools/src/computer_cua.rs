@@ -113,4 +113,36 @@ impl DesktopBackend for CuaRustBackend {
     ) -> Result<(), ToolError> {
         self.inner.scroll(binding, x, y, dx_ticks, dy_ticks)
     }
+
+    fn click_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        button: NativeMouseButton,
+        clicks: u8,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
+        self.inner.click_with_outcome(binding, x, y, button, clicks)
+    }
+
+    fn type_text_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        text: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(usize, Option<crate::computer_uia::UiaActionOutcome>), ToolError> {
+        self.inner.type_text_with_outcome(binding, text, cancel)
+    }
+
+    fn scroll_with_outcome(
+        &self,
+        binding: &NativeTargetBinding,
+        x: i32,
+        y: i32,
+        dx_ticks: i32,
+        dy_ticks: i32,
+    ) -> Result<Option<crate::computer_uia::UiaActionOutcome>, ToolError> {
+        self.inner
+            .scroll_with_outcome(binding, x, y, dx_ticks, dy_ticks)
+    }
 }
