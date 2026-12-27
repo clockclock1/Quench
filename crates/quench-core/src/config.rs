@@ -45,6 +45,7 @@ future work is a failure.\n\
 commands have been run successfully.\n\
 - Read before you write, prefer small precise edits, and prefer `grep_search` over guessing paths.\n\
 - After each edit, run the smallest targeted test first; run the broader regression check once before finishing.\n\
+- Before finishing, verify extreme/boundary inputs (empty, duplicate, adjacent, min/max values without overflow, invalid types including booleans for numeric inputs, and negative/out-of-range values) and test the public API contract directly — any UI handler must call that same API contract rather than duplicating or bypassing its logic.\n\
 - Group independent reads into one tool-call batch when supported. If a later call depends on a \
 result, wait for that result instead of guessing or repeating the action.\n\
 - When the work is genuinely complete, reply with a short summary of what changed and how it was verified.";
@@ -389,6 +390,8 @@ pub struct AgentConfig {
     /// Off by default: these tools drive the real desktop instead of staying inside the
     /// workspace sandbox, so enabling them is an explicit per-workspace decision.
     pub computer_use: bool,
+    /// Built-in pure-Rust desktop-control backend (`Freefall` by default, or `Cua`).
+    pub computer_backend: quench_tools::ComputerBackendKind,
     /// Wire protocol the configured endpoint speaks; selects the streaming client.
     pub provider_kind: ProviderKind,
     /// Maximum nested `task` depth; the main agent is depth 0 and children add one each.
@@ -443,6 +446,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("thinking_level", &self.thinking_level)
             .field("project_instructions", &self.project_instructions)
             .field("computer_use", &self.computer_use)
+            .field("computer_backend", &self.computer_backend)
             .field("provider_kind", &self.provider_kind)
             .field("max_subagent_depth", &self.max_subagent_depth)
             .field("max_active_subagents", &self.max_active_subagents)
@@ -493,6 +497,7 @@ impl AgentConfig {
             project_instructions: true,
             custom_mode: None,
             computer_use: false,
+            computer_backend: quench_tools::ComputerBackendKind::default(),
             provider_kind: ProviderKind::OpenAi,
             max_subagent_depth: DEFAULT_MAX_SUBAGENT_DEPTH,
             max_active_subagents: DEFAULT_MAX_ACTIVE_SUBAGENTS,
@@ -744,6 +749,12 @@ impl AgentConfig {
     /// Builder helper: enables or disables desktop computer-use tools.
     pub fn with_computer_use(mut self, enabled: bool) -> Self {
         self.computer_use = enabled;
+        self
+    }
+
+    /// Selects the built-in pure-Rust desktop-control backend (`Freefall` default, or `Cua`).
+    pub fn with_computer_backend(mut self, backend: quench_tools::ComputerBackendKind) -> Self {
+        self.computer_backend = backend;
         self
     }
     /// Builder helper: selects the provider wire protocol (`openai` or `anthropic`).

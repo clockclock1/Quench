@@ -493,27 +493,93 @@ fn is_find_exec_flag(seg: &str) -> bool {
     tokens.any(|tok| matches!(tok, "-exec" | "-execdir" | "-ok" | "-okdir"))
 }
 
+fn is_git_branch_listing_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-a" | "--all"
+            | "-r"
+            | "--remotes"
+            | "-l"
+            | "--list"
+            | "-v"
+            | "-vv"
+            | "--verbose"
+            | "--show-current"
+            | "--no-color"
+            | "--color"
+            | "--merged"
+            | "--no-merged"
+            | "--contains"
+            | "--no-contains"
+            | "--points-at"
+            | "--column"
+            | "--no-column"
+    ) || tok.starts_with("--color=")
+        || tok.starts_with("--abbrev=")
+        || tok.starts_with("--sort=")
+        || tok.starts_with("--format=")
+        || tok.starts_with("--column=")
+        || tok.starts_with("--merged=")
+        || tok.starts_with("--no-merged=")
+        || tok.starts_with("--contains=")
+        || tok.starts_with("--no-contains=")
+        || tok.starts_with("--points-at=")
+}
+
 fn is_git_readonly_mutation(seg: &str) -> bool {
     let mut tokens = seg.split_whitespace();
     if tokens.next() != Some("git") {
         return false;
     }
     match tokens.next() {
-        Some("branch") => tokens.any(|tok| {
-            matches!(
-                tok,
-                "-d" | "-m"
-                    | "-c"
-                    | "-f"
-                    | "--delete"
-                    | "--move"
-                    | "--copy"
-                    | "--force"
-                    | "--set-upstream-to"
-                    | "--unset-upstream"
-                    | "--edit-description"
-            ) || tok.starts_with("--set-upstream-to=")
-        }),
+        Some("branch") => {
+            let args: Vec<&str> = tokens.collect();
+            if args.is_empty() {
+                return false;
+            }
+            if args.iter().any(|tok| {
+                matches!(
+                    *tok,
+                    "-d" | "-m"
+                        | "-c"
+                        | "-f"
+                        | "-t"
+                        | "--delete"
+                        | "--move"
+                        | "--copy"
+                        | "--force"
+                        | "--track"
+                        | "--set-upstream-to"
+                        | "--unset-upstream"
+                        | "--edit-description"
+                        | "--create-reflog"
+                ) || tok.starts_with("--set-upstream-to=")
+            }) {
+                return true;
+            }
+            let has_listing_flag = args.iter().any(|tok| {
+                matches!(
+                    *tok,
+                    "-l" | "--list"
+                        | "--show-current"
+                        | "--merged"
+                        | "--no-merged"
+                        | "--contains"
+                        | "--no-contains"
+                        | "--points-at"
+                ) || tok.starts_with("--merged=")
+                    || tok.starts_with("--no-merged=")
+                    || tok.starts_with("--contains=")
+                    || tok.starts_with("--no-contains=")
+                    || tok.starts_with("--points-at=")
+            });
+            // Without an explicit listing/query flag, any positional argument creates a branch
+            // (e.g. `git branch example-local` or `git branch feature main`).
+            if !has_listing_flag && args.iter().any(|tok| !is_git_branch_listing_flag(tok)) {
+                return true;
+            }
+            false
+        }
         Some("diff" | "show" | "log") => {
             tokens.any(|tok| tok == "--output" || tok.starts_with("--output="))
         }
@@ -562,40 +628,33 @@ fn is_readonly_segment(seg: &str) -> bool {
     )
 }
 
-fn hash_file_sample(path: &std::path::Path, len: u64, total_hashed: &mut u64) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    const MAX_FULL_HASH_BYTES: u64 = 64 * 1024;
-    const MAX_TOTAL_HASH_BYTES: u64 = 16 * 1024 * 1024;
-    const EDGE_BYTES: usize = 4 * 1024;
+fn hash_file_full(path: &std::path::Path, len: u64, total_hashed: &mut u64) -> Option<u64> {
+    use std::io::Read;
+    const MAX_FULL_HASH_BYTES: u64 = 512 * 1024;
+    const MAX_TOTAL_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
-    if *total_hashed >= MAX_TOTAL_HASH_BYTES {
+    if len > MAX_FULL_HASH_BYTES {
+        return None;
+    }
+    let next_total = total_hashed.checked_add(len)?;
+    if next_total > MAX_TOTAL_HASH_BYTES {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(len as usize);
+    file.read_to_end(&mut buf).ok()?;
+    *total_hashed = next_total;
     let mut h = std::collections::hash_map::DefaultHasher::new();
     len.hash(&mut h);
-    if len <= MAX_FULL_HASH_BYTES {
-        let mut buf = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut buf).ok()?;
-        buf.hash(&mut h);
-        *total_hashed = total_hashed.saturating_add(buf.len() as u64);
-    } else {
-        let mut head = [0u8; EDGE_BYTES];
-        let n_head = file.read(&mut head).ok()?;
-        head[..n_head].hash(&mut h);
-        let tail_start = len.saturating_sub(EDGE_BYTES as u64);
-        file.seek(SeekFrom::Start(tail_start)).ok()?;
-        let mut tail = [0u8; EDGE_BYTES];
-        let n_tail = file.read(&mut tail).ok()?;
-        tail[..n_tail].hash(&mut h);
-        *total_hashed = total_hashed.saturating_add((n_head + n_tail) as u64);
-    }
+    buf.hash(&mut h);
     Some(h.finish())
 }
 
-/// Fast, bounded metadata + content fingerprint of workspace files (skipping common build/cache
-/// dirs and never following symlinks) used to detect mutations performed by unclassified shell
-/// commands, including same-size rewrites with restored mtimes.
+/// Fast, bounded full-content fingerprint of workspace files (skipping common build/cache dirs
+/// and never following symlinks) used to detect mutations performed by unclassified shell
+/// commands, including same-size rewrites with restored mtimes. Returns `None` whenever coverage
+/// would be incomplete (entry cap, oversized file, total byte cap, or IO error) so callers
+/// conservatively mark verification unknown instead of falsely trusting a partial scan.
 fn workspace_state_fingerprint(workspace: &std::path::Path) -> Option<u64> {
     const MAX_ENTRIES: usize = 2_000;
     const SKIP_DIRS: &[&str] = &[
@@ -657,7 +716,7 @@ fn workspace_state_fingerprint(workspace: &std::path::Path) -> Option<u64> {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let content_hash = if ft.is_file() {
-                hash_file_sample(&path, len, &mut total_hashed)
+                Some(hash_file_full(&path, len, &mut total_hashed)?)
             } else {
                 None
             };
@@ -1331,12 +1390,12 @@ impl TurnLoopGuard {
         if self.last_verified_epoch == Some(self.write_epoch) && self.write_epoch > 0 {
             if self.verified_commands_at_epoch >= 3 {
                 hints.push(format!(
-                    "[Verification green at current state] {} check(s) already passed at write_epoch={} with no subsequent file edits. Do not run redundant checks or make speculative edits — deliver a concise final summary and finish now.",
+                    "[Verification green at current state] {} check(s) already passed at write_epoch={} with no subsequent file edits. Do not run redundant checks or make speculative edits — finish if all requested requirements and boundary/contract cases are verified.",
                     self.verified_commands_at_epoch, self.write_epoch
                 ));
             } else if self.just_verified_after_edit {
                 hints.push(
-                    "[Verification green] Your latest edits passed verification with no new failures. If all requested requirements are covered, deliver a concise final summary and finish; if you make further edits, re-verify affected checks.".into(),
+                    "[Verification green] Your latest edits passed verification with no new failures. Confirm extreme boundary/invalid-input cases and direct public API contracts (matching any UI path) are covered before concluding; if everything required is verified, deliver a concise final summary and finish. If you make further edits, re-verify affected checks.".into(),
                 );
             }
         } else if self.edited_since_green {
@@ -5656,6 +5715,22 @@ mod output_recovery_tests {
             ShellCommandKind::ReadOnly
         );
         assert_eq!(
+            classify_shell_command(&make_cmd("f6b", "git branch example-local")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f6c", "git branch feature main")),
+            ShellCommandKind::Mutating
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f6d", "git branch -a")),
+            ShellCommandKind::ReadOnly
+        );
+        assert_eq!(
+            classify_shell_command(&make_cmd("f6e", "git branch --list 'feat/*'")),
+            ShellCommandKind::ReadOnly
+        );
+        assert_eq!(
             classify_shell_command(&make_cmd("f7", "git diff --output=patch.diff")),
             ShellCommandKind::Mutating
         );
@@ -5695,6 +5770,28 @@ mod output_recovery_tests {
         f.set_modified(orig_mtime).unwrap();
         drop(f);
         assert_ne!(workspace_state_fingerprint(tmp.path()), fp0);
+
+        // Regression test for v0.21.12 probe: 128 KiB file middle edit with restored mtime
+        // must be caught by full-content hashing, while > 512 KiB files return `None` (unknown)
+        // rather than silently sampling only edges.
+        let large_src = tmp.path().join("big.dat");
+        let mut payload = vec![b'a'; 128 * 1024];
+        std::fs::write(&large_src, &payload).unwrap();
+        let big_mtime = std::fs::metadata(&large_src).unwrap().modified().unwrap();
+        let fp_big0 = workspace_state_fingerprint(tmp.path());
+        assert!(fp_big0.is_some());
+        payload[64 * 1024] = b'b';
+        std::fs::write(&large_src, &payload).unwrap();
+        let bf = std::fs::File::options()
+            .write(true)
+            .open(&large_src)
+            .unwrap();
+        bf.set_modified(big_mtime).unwrap();
+        drop(bf);
+        assert_ne!(workspace_state_fingerprint(tmp.path()), fp_big0);
+
+        std::fs::write(&large_src, vec![b'x'; 520 * 1024]).unwrap();
+        assert_eq!(workspace_state_fingerprint(tmp.path()), None);
 
         // Unknown verification state clears green without falsely claiming files changed.
         let mut unk_g = TurnLoopGuard::default();

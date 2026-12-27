@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.13] - 2026-12-27
+
+### Added
+
+- Port the pure-Rust **Freefall** background desktop-control engine (`crates/quench-tools/src/computer_freefall.rs`, MIT License) as Quench's default computer-use backend alongside a pure-Rust built-in **`Cua`** backend (`crates/quench-tools/src/computer_cua.rs`), removing any dependency on external Python or `cua-driver` binaries on Windows.
+- Add a pure-Rust minimal PNG encoder (`crates/quench-tools/src/computer_png.rs`) backed by `flate2` + IEEE CRC-32 for off-screen `PrintWindow` window captures, plus a shared backend trait and privacy/password-redaction helpers (`crates/quench-tools/src/computer_backend.rs`).
+- Enforce strict background-only isolation across both backends: every action binds to `(hwnd, pid, start_time)` (`GetProcessTimes`), refuses password controls (`ES_PASSWORD` across Win32/WinForms/VCL/RichEdit), refuses modifier chords (`ctrl`/`alt`/`shift`/`win`), never captures the full desktop, and never calls `SetCursorPos`, `SendInput`, `mouse_event`, `SetForegroundWindow`, or `BringWindowToTop`.
+- Add `computer_backend` (`freefall` default / `cua`) to `AppSettings` and `AgentConfig` with a backend selector in **Settings → Execution**, and add `/freefall`, `/cua`, and `/computer` composer slash commands for direct manual text invocation alongside model tool calls.
+
+### Changed
+
+- Update `DEFAULT_SYSTEM_PROMPT` and `TurnLoopGuard::render_hint()` to emphasize extreme/boundary inputs (empty, duplicate, adjacent, min/max overflow, invalid types including booleans for numeric inputs, negative/out-of-range values) and direct public API contract parity with UI handlers rather than rushing completion immediately after a first green run.
+
+### Fixed
+
+- Classify positional `git branch <name>` (e.g. `git branch example-local`, `git branch feature main`) without explicit listing/query flags as `Mutating` instead of `ReadOnly`, and guard `-t`/`--track`/`--create-reflog`.
+- Upgrade `workspace_state_fingerprint` to full-content hashing up to `512 KiB` per file (`32 MiB` total), catching middle-of-file same-size rewrites with restored `mtime` (e.g. `128 KiB` files), and return `None` (`[Verification status unknown]`) whenever coverage is incomplete rather than silently sampling only file edges.
+
+### 中文摘要
+
+- **纯 Rust 内置双后台计算机操控引擎（零 Python、零外部二进制）**：
+  - 直接移植 `walidboulanouar/freefall`（MIT）纯 Rust Windows 后台引擎作为**默认**引擎（`Freefall`），同时内置纯 Rust 重构的 `Cua` 引擎（`Cua (Rust)`），不再依赖外部 `cua-driver.exe`。
+  - 新增基于 `flate2` + IEEE CRC-32 的纯 Rust PNG 编码器与统一 `DesktopBackend` 契约层，覆盖密码框识别（`ES_PASSWORD`）与 `ui_tree` 脱敏（`[password redacted]`）。
+  - 两种引擎均严格遵循**零前台鼠标/焦点干扰**红线：每次操作校验 `(hwnd, pid, start_time)` 防 PID 复用，截图仅使用 `PrintWindow`（禁用全屏回退），输入仅走 `PostMessageW`（禁止 `SetCursorPos`/`SendInput`/`SetForegroundWindow` 与后台修饰键组合）。
+  - 支持**模型直接工具调用**与**手动输入文字调用**（新增 `/freefall <指令>`、`/cua <指令>`、`/computer <指令>`），并在「设置 → 执行」提供默认引擎切换。
+- **评测修复（基于 `v0.21.12` 复测报告）**：
+  - 系统提示词与 `TurnLoopGuard` 提醒收尾前覆盖极值/边界/非法类型（含布尔值）及直接公共 API 合同（与 UI 路径保持一致），不再仅因首次跑通就催促结束。
+  - 修复 `git branch example-local` 等无列举参数的位置分支创建命令误判为 `ReadOnly` 的问题（改为 `Mutating`）。
+  - `workspace_state_fingerprint` 升级为单文件 `≤512 KiB`（总计 `32 MiB`）全量内容哈希，完整捕获 `128 KiB` 文件中间等长改写 + 恢复 `mtime`；超限或覆盖不完整时直接返回 `None` 保守标记 `[Verification status unknown]`。
+
 ## [0.21.12] - 2026-12-27
 
 ### Added

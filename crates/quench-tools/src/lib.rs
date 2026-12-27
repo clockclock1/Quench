@@ -6,6 +6,10 @@
 pub mod background;
 pub mod builtin;
 pub mod computer;
+pub mod computer_backend;
+pub mod computer_cua;
+pub mod computer_freefall;
+pub mod computer_png;
 pub mod error;
 pub mod mcp;
 pub mod mcp_oauth;
@@ -46,9 +50,11 @@ pub use computer::{
     FOCUS_WINDOW_TOOL_NAME, FocusWindowTool, KeyChord, LIST_WINDOWS_TOOL_NAME, ListWindowsTool,
     MAX_CLICKS, MAX_TYPE_TEXT_CHARS, PRESS_KEY_TOOL_NAME, PressKeyTool, SCREENSHOT_SUBDIR,
     SCREENSHOT_TOOL_NAME, SCREENSHOT_TOOL_TIMEOUT, ScreenshotRegion, ScreenshotTool,
-    TYPE_TEXT_TOOL_NAME, TypeTextTool, computer_tools, cua_driver_source, parse_key_chord,
-    screenshot_path,
+    TYPE_TEXT_TOOL_NAME, TypeTextTool, active_computer_backend, computer_tools,
+    computer_tools_for_backend, cua_driver_source, parse_key_chord, screenshot_path,
+    set_computer_backend,
 };
+pub use computer_backend::ComputerBackendKind;
 pub use error::ToolError;
 pub use mcp::{
     MAX_SERVER_NAME_LEN, MCP_HANDSHAKE_TIMEOUT, MCP_MAX_RESULT_CHARS, MCP_PROTOCOL_VERSION,

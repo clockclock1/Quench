@@ -37,7 +37,45 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
 use crate::builtin::{optional_str, optional_u64, required_str};
+use crate::computer_backend::{
+    ComputerBackendKind, DesktopBackend, NativeMouseButton, NativeUiNode,
+};
+use crate::computer_cua::CuaRustBackend;
+use crate::computer_freefall::FreefallBackend;
 use crate::error::ToolError;
+
+static ACTIVE_BACKEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Returns the active built-in pure-Rust desktop-control backend (`Freefall` by default).
+pub fn active_computer_backend() -> ComputerBackendKind {
+    match ACTIVE_BACKEND.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ComputerBackendKind::Cua,
+        _ => ComputerBackendKind::Freefall,
+    }
+}
+
+/// Switches the active built-in pure-Rust desktop-control backend.
+///
+/// Both backends operate strictly in background mode and never move the foreground mouse
+/// cursor or steal window focus.
+pub fn set_computer_backend(kind: ComputerBackendKind) {
+    let raw = match kind {
+        ComputerBackendKind::Freefall => 0,
+        ComputerBackendKind::Cua => 1,
+    };
+    ACTIVE_BACKEND.store(raw, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn builtin_backend(kind: ComputerBackendKind) -> Arc<dyn DesktopBackend> {
+    static FREEFALL: std::sync::OnceLock<Arc<FreefallBackend>> = std::sync::OnceLock::new();
+    static CUA: std::sync::OnceLock<Arc<CuaRustBackend>> = std::sync::OnceLock::new();
+    match kind {
+        ComputerBackendKind::Freefall => FREEFALL
+            .get_or_init(|| Arc::new(FreefallBackend::new()))
+            .clone(),
+        ComputerBackendKind::Cua => CUA.get_or_init(|| Arc::new(CuaRustBackend::new())).clone(),
+    }
+}
 use crate::sandbox::WorkspaceRoot;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
@@ -479,8 +517,14 @@ fn installed_driver() -> Option<(CuaDriverSource, std::path::PathBuf)> {
         std::env::var_os("PATH").as_deref(),
     )
 }
-/// Passive availability for Settings. Does not launch the driver, capture input, or grant access.
+/// Passive availability for Settings. Does not launch a subprocess, capture input, or grant access.
+///
+/// On Windows, both pure-Rust built-in backends (`Freefall` default and `Cua`) are compiled in
+/// directly, so desktop control is always `Bundled`.
 pub fn cua_driver_source() -> CuaDriverSource {
+    if cfg!(windows) {
+        return CuaDriverSource::Bundled;
+    }
     static SOURCE: std::sync::OnceLock<CuaDriverSource> = std::sync::OnceLock::new();
     *SOURCE
         .get_or_init(|| installed_driver().map_or(CuaDriverSource::Missing, |(source, _)| source))
@@ -493,7 +537,11 @@ pub struct ComputerDriverStatus {
 #[async_trait]
 impl Tool for ComputerDriverStatus {
     fn spec(&self) -> ToolSpec {
-        ToolSpec{name:"computer_driver_status".into(),description:"Check whether Quench desktop control is available and enabled before trying desktop automation. Does not launch the driver or inspect the desktop. If unavailable or disabled, do not substitute external desktop automation.".into(),parameters_schema:json!({"type":"object","properties":{},"additionalProperties":false})}
+        ToolSpec {
+            name: "computer_driver_status".into(),
+            description: "Check which built-in background-only desktop-control backend is active (Freefall by default, or Cua) and whether it is enabled before trying desktop automation. Neither backend moves the foreground mouse or steals focus.".into(),
+            parameters_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+        }
     }
     async fn prepare(&self, _: &Value, _: &ToolContext) -> Result<ToolPreparation, ToolError> {
         Ok(ToolPreparation::Ready)
@@ -504,14 +552,30 @@ impl Tool for ComputerDriverStatus {
         _: ToolPreparation,
         _: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
+        let backend = active_computer_backend();
         let source = cua_driver_source();
-        let text = match source {
-            CuaDriverSource::Bundled => "bundled",
-            CuaDriverSource::Configured => "configured",
-            CuaDriverSource::Path => "installed_on_path",
-            CuaDriverSource::Missing => "not_installed",
+        let driver = if cfg!(windows) {
+            match backend {
+                ComputerBackendKind::Freefall => "builtin-freefall",
+                ComputerBackendKind::Cua => "builtin-cua",
+            }
+        } else {
+            match source {
+                CuaDriverSource::Bundled => "bundled",
+                CuaDriverSource::Configured => "configured",
+                CuaDriverSource::Path => "installed_on_path",
+                CuaDriverSource::Missing => "not_installed",
+            }
         };
-        let data = json!({"driver":text,"controls_enabled":self.controls_enabled,"usable":self.controls_enabled && source!=CuaDriverSource::Missing});
+        let usable = self.controls_enabled && source != CuaDriverSource::Missing;
+        let data = json!({
+            "driver": driver,
+            "backend": backend.as_str(),
+            "background_only": true,
+            "affects_foreground_mouse": false,
+            "controls_enabled": self.controls_enabled,
+            "usable": usable,
+        });
         Ok(ToolOutput {
             content: data.to_string(),
             is_error: false,
@@ -1098,8 +1162,30 @@ fn parse_ui_tree(input: &Value) -> Result<(Option<u64>, u32, u32), ToolError> {
     Ok((window, nodes, depth))
 }
 
-/// Enumerates the desktop's top-level windows through the driver.
+/// Enumerates the desktop's top-level windows using the active built-in pure-Rust backend.
 async fn list_windows(ctx: &ToolContext) -> Result<Vec<DesktopWindow>, ToolError> {
+    if cfg!(windows) {
+        let backend = builtin_backend(active_computer_backend());
+        let rows = tokio::task::spawn_blocking(move || backend.list_windows())
+            .await
+            .map_err(|e| ToolError::Execution(format!("list_windows task failed: {e}")))??;
+        let len = rows.len() as i64;
+        return Ok(rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| DesktopWindow {
+                window_id: w.id,
+                pid: u64::from(w.pid),
+                title: w.title,
+                app_name: w.app_name,
+                z_index: Some(len - i as i64),
+                width: i64::from(w.width),
+                height: i64::from(w.height),
+                is_on_screen: !w.minimized && w.width > 0 && w.height > 0,
+                minimized: w.minimized,
+            })
+            .collect());
+    }
     let args = json!({});
     let first = run_cua("list_windows", &args, ctx, LIST_WINDOWS_TIMEOUT).await;
     let reply = if matches!(&first, Err(ToolError::Execution(message))
@@ -1435,6 +1521,130 @@ async fn dispatch_background_input(
             "window resized after approval; take a fresh window screenshot before retrying".into(),
         ));
     }
+    if cfg!(windows) {
+        let backend_kind = active_computer_backend();
+        let backend = builtin_backend(backend_kind);
+        let binding = backend.bind_window(window.window_id)?;
+        let elem_center = match (element_index(input)?, element_action(tool)) {
+            (None, _) => None,
+            (Some(index), Some(action)) => {
+                let element = fresh_element(window, index, action, ctx).await?;
+                if detail.get("verified_element") != Some(&element.fingerprint) {
+                    return Err(ToolError::InvalidInput(
+                        "the selected control changed after approval; refresh ui_tree before retrying"
+                            .into(),
+                    ));
+                }
+                let node_id = element
+                    .token
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or_else(|| ToolError::Execution("invalid built-in element token".into()))?;
+                let tree = backend.ui_tree(&binding, MAX_UI_TREE_NODES, MAX_UI_TREE_DEPTH)?;
+                let node = tree
+                    .nodes
+                    .into_iter()
+                    .find(|n| n.id == node_id)
+                    .ok_or_else(|| {
+                        ToolError::Execution("selected control disappeared before execution".into())
+                    })?;
+                if node.is_password {
+                    return Err(ToolError::InvalidInput(
+                        "refusing to interact with a password field in background mode".into(),
+                    ));
+                }
+                Some((node.x + node.width / 2, node.y + node.height / 2))
+            }
+            (Some(_), None) => {
+                return Err(ToolError::InvalidInput(
+                    "this tool does not support element_index".into(),
+                ));
+            }
+        };
+        let route = format!("builtin_{}_background", backend_kind.as_str());
+        match tool {
+            "click" => {
+                let click = validate_click(input)?;
+                let (cx, cy) = elem_center.or(click.point).ok_or_else(|| {
+                    ToolError::InvalidInput("click requires x/y or element_index".into())
+                })?;
+                let button = match click.button {
+                    ClickButton::Left => NativeMouseButton::Left,
+                    ClickButton::Right => NativeMouseButton::Right,
+                    ClickButton::Middle => NativeMouseButton::Middle,
+                };
+                let count = click.count;
+                let b = backend.clone();
+                tokio::task::spawn_blocking(move || b.click(&binding, cx, cy, button, count))
+                    .await
+                    .map_err(|e| {
+                        ToolError::Execution(format!("background click task failed: {e}"))
+                    })??;
+                return Ok(json!({
+                    "effect": "unverifiable",
+                    "route": route,
+                    "backend": backend_kind.as_str(),
+                    "posted": count,
+                }));
+            }
+            "type_text" => {
+                let text = parse_type_text(input)?;
+                let b = backend.clone();
+                if let Some((cx, cy)) = elem_center {
+                    let b_click = b.clone();
+                    tokio::task::spawn_blocking(move || {
+                        b_click.click(&binding, cx, cy, NativeMouseButton::Left, 1)
+                    })
+                    .await
+                    .map_err(|e| {
+                        ToolError::Execution(format!("background element select failed: {e}"))
+                    })??;
+                }
+                let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag_worker = cancel_flag.clone();
+                let token = ctx.cancel.clone();
+                let watcher = tokio::spawn(async move {
+                    token.cancelled().await;
+                    flag_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+                let typed =
+                    tokio::task::spawn_blocking(move || b.type_text(&binding, &text, &cancel_flag))
+                        .await
+                        .map_err(|e| {
+                            ToolError::Execution(format!("background type_text task failed: {e}"))
+                        })??;
+                watcher.abort();
+                return Ok(json!({
+                    "effect": "unverifiable",
+                    "route": route,
+                    "backend": backend_kind.as_str(),
+                    "posted": typed,
+                }));
+            }
+            "press_key" => {
+                let chord = validate_background_key(input)?;
+                let key = chord.driver_key().to_owned();
+                let b = backend.clone();
+                tokio::task::spawn_blocking(move || b.press_key(&binding, &key, &[]))
+                    .await
+                    .map_err(|e| {
+                        ToolError::Execution(format!("background press_key task failed: {e}"))
+                    })??;
+                return Ok(json!({
+                    "effect": "unverifiable",
+                    "route": route,
+                    "backend": backend_kind.as_str(),
+                    "posted": 1,
+                }));
+            }
+            other => {
+                return Err(ToolError::InvalidInput(format!(
+                    "unsupported built-in background action `{other}`"
+                )));
+            }
+        }
+    }
     let args = match (element_index(input)?, element_action(tool)) {
         (None, _) => target.driver_args(args),
         (Some(index), Some(action)) => {
@@ -1570,11 +1780,77 @@ async fn pause_for_driver_read_retry(ctx: &ToolContext) -> Result<(), ToolError>
     }
 }
 
+fn native_tree_to_driver_json(
+    target: &DesktopWindow,
+    tree: crate::computer_backend::NativeUiTreeResult,
+    session: Option<&str>,
+) -> Value {
+    let elements: Vec<Value> = tree
+        .nodes
+        .iter()
+        .map(|node: &NativeUiNode| {
+            let mut actions = Vec::new();
+            if node.enabled && !node.is_password {
+                actions.push("invoke");
+                if crate::computer_backend::is_text_control_class(&node.role) {
+                    actions.push("set_value");
+                }
+            }
+            json!({
+                "index": node.id,
+                "role": node.role,
+                "label": if node.is_password { "[password redacted]" } else { node.label.as_str() },
+                "enabled": node.enabled,
+                "is_password": node.is_password,
+                "actions": actions,
+                "bounds": { "x": node.x, "y": node.y, "width": node.width, "height": node.height },
+                "element_token": format!("native:{}:{}", target.window_id, node.id),
+            })
+        })
+        .collect();
+    json!({
+        "tree_markdown": tree.markdown,
+        "elements": elements,
+        "total_element_count": tree.nodes.len(),
+        "elements_complete": true,
+        "ui_tree_revision": 1,
+        "session": session,
+    })
+}
+
 async fn read_exact_window_state(
     target: &DesktopWindow,
     args: &Value,
     ctx: &ToolContext,
 ) -> Result<Value, ToolError> {
+    if cfg!(windows) {
+        let backend = builtin_backend(active_computer_backend());
+        let win_id = target.window_id;
+        let max_nodes = args
+            .get("max_elements")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(MAX_UI_TREE_NODES)) as u32;
+        let max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(MAX_UI_TREE_DEPTH)) as u32;
+        let target_copy = target.clone();
+        let session = args
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let tree = tokio::task::spawn_blocking(move || {
+            let binding = backend.bind_window(win_id)?;
+            backend.ui_tree(&binding, max_nodes, max_depth)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(format!("ui_tree task failed: {e}")))??;
+        return Ok(native_tree_to_driver_json(
+            &target_copy,
+            tree,
+            session.as_deref(),
+        ));
+    }
     let first = run_cua("get_window_state", args, ctx, UI_TREE_TIMEOUT).await;
     if !matches!(&first, Err(ToolError::Execution(message)) if message == &empty_driver_output("get_window_state"))
     {
@@ -1656,6 +1932,12 @@ impl Tool for ScreenshotTool {
         let out_file = path.to_string_lossy().to_string();
 
         let reply = match region {
+            ScreenshotRegion::Full if cfg!(windows) => {
+                return Err(ToolError::InvalidInput(
+                    "background-only mode requires an explicit window id (`region`: {\"window\": <id>}); full-desktop capture is disabled to avoid interfering with foreground work. Call `list_windows` first."
+                        .into(),
+                ));
+            }
             ScreenshotRegion::Full => {
                 run_cua(
                     "get_desktop_state",
@@ -1664,6 +1946,28 @@ impl Tool for ScreenshotTool {
                     SCREENSHOT_TOOL_TIMEOUT,
                 )
                 .await?
+            }
+            ScreenshotRegion::Window(id) if cfg!(windows) => {
+                let backend = builtin_backend(active_computer_backend());
+                let capture = tokio::task::spawn_blocking(move || {
+                    let binding = backend.bind_window(id)?;
+                    backend.capture_window(&binding)
+                })
+                .await
+                .map_err(|e| ToolError::Execution(format!("screenshot task failed: {e}")))??;
+                let resolved = ctx.workspace.resolve_for_write(&path)?;
+                if let Some(parent) = resolved.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ToolError::Execution(format!("failed to create screenshot dir: {e}"))
+                    })?;
+                }
+                std::fs::write(&resolved, &capture.png_bytes).map_err(|e| {
+                    ToolError::Execution(format!("failed to write screenshot PNG: {e}"))
+                })?;
+                json!({
+                    "screenshot_width": capture.width,
+                    "screenshot_height": capture.height,
+                })
             }
             ScreenshotRegion::Window(id) => {
                 let windows = list_windows(ctx).await?;
@@ -2515,7 +2819,8 @@ impl Tool for FocusWindowTool {
     }
 }
 
-/// Every desktop-control tool, in a stable order.
+/// Every desktop-control tool, in a stable order (uses the active built-in backend:
+/// `Freefall` by default, or built-in pure-Rust `Cua`).
 pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         Arc::new(ScreenshotTool),
@@ -2526,6 +2831,12 @@ pub fn computer_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(UiTreeTool),
         Arc::new(ListWindowsTool),
     ]
+}
+
+/// Sets the active built-in backend and returns the desktop-control tool set.
+pub fn computer_tools_for_backend(backend: ComputerBackendKind) -> Vec<Arc<dyn Tool>> {
+    set_computer_backend(backend);
+    computer_tools()
 }
 
 #[cfg(test)]

@@ -3395,6 +3395,70 @@ impl QuenchApp {
             cx.notify();
             return true;
         }
+        let mut outgoing = text.clone();
+        let desktop_invocation =
+            if let Some(rest) = trimmed.strip_prefix("/freefall ").map(str::trim) {
+                Some((quench_core::ComputerBackendKind::Freefall, rest))
+            } else if let Some(rest) = trimmed.strip_prefix("/cua ").map(str::trim) {
+                Some((quench_core::ComputerBackendKind::Cua, rest))
+            } else {
+                trimmed
+                    .strip_prefix("/computer ")
+                    .map(str::trim)
+                    .map(|rest| (self.workbench.settings.computer_backend, rest))
+            };
+        if let Some((backend, task)) = desktop_invocation
+            && !task.is_empty()
+        {
+            if !self.workbench.settings.computer_use {
+                let locale = self.workbench.locale;
+                if let Some(state) = self.workbench.active_state_mut() {
+                    state.push_notice(
+                        NoticeLevel::Warning,
+                        match locale {
+                            Locale::ZhCn => {
+                                "请先在「设置 → 执行」中开启计算机操控（内置纯 Rust 后台模式，不影响前台鼠标）。"
+                            }
+                            Locale::ZhTw => {
+                                "請先在「設定 → 執行」中開啟電腦操控（內建純 Rust 背景模式，不影響前景滑鼠）。"
+                            }
+                            _ => {
+                                "Enable Computer Use in Settings → Execution first (built-in pure-Rust background mode; never affects foreground mouse)."
+                            }
+                        },
+                    );
+                }
+                cx.notify();
+                return false;
+            }
+            quench_core::set_computer_backend(backend);
+            let locale = self.workbench.locale;
+            if let Some(state) = self.workbench.active_state_mut() {
+                state.push_notice(
+                    NoticeLevel::Info,
+                    match locale {
+                        Locale::ZhCn => format!(
+                            "已使用内置 {} 后台引擎（不影响前台鼠标或焦点）",
+                            backend.label()
+                        ),
+                        Locale::ZhTw => format!(
+                            "已使用內建 {} 背景引擎（不影響前景滑鼠或焦點）",
+                            backend.label()
+                        ),
+                        _ => format!(
+                            "Using built-in {} background backend (no foreground mouse/focus interference)",
+                            backend.label()
+                        ),
+                    },
+                );
+            }
+            outgoing = format!(
+                "[Desktop control via built-in {} (background-only; NEVER move the foreground mouse, activate windows, or steal focus)]\n\
+                 Call `list_windows` first to resolve the target `window_id` and `pid`, then use `screenshot`/`ui_tree`/`click`/`type_text`/`press_key`/`scroll` strictly on that background window.\n\n\
+                 User request: {task}",
+                backend.label()
+            );
+        }
         let unsupported = !self.pending_images.is_empty() && !self.active_profile_accepts_images();
         let preview_failed = self
             .workbench
@@ -3424,7 +3488,7 @@ impl QuenchApp {
             let attachments = self.workbench.active_attachments().to_vec();
             if self
                 .workbench
-                .enqueue_with_images(text.clone(), attachments, images)
+                .enqueue_with_images(outgoing.clone(), attachments, images)
                 .is_some()
             {
                 self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
@@ -3441,7 +3505,7 @@ impl QuenchApp {
             }
             return false;
         }
-        if let Some(command) = self.workbench.submit_composer(&text, images) {
+        if let Some(command) = self.workbench.submit_composer(&outgoing, images) {
             self.composer_send_epoch = self.composer_send_epoch.wrapping_add(1);
             self.pending_images.clear();
             self.workbench.record_history(&text);
@@ -4837,6 +4901,14 @@ impl QuenchApp {
                 });
                 cx.notify();
             }
+            "/freefall" | "/cua" | "/computer" => {
+                let prefix = format!("{cmd} ");
+                self.textarea.update(cx, |state, cx| {
+                    state.set_value(prefix.clone(), window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            }
             "/voice" => self.pick_audio_to_transcribe(cx),
             "/mic" => self.toggle_voice_recording(cx),
             "/import" => self.import_transcript(window, cx),
@@ -5513,6 +5585,17 @@ impl QuenchApp {
     /// conversation keeps its previous tool set until a new session starts.
     fn set_computer_use(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.workbench.set_computer_use(enabled);
+        let settings = self.workbench.settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
+    fn set_computer_backend(
+        &mut self,
+        backend: quench_core::ComputerBackendKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.workbench.set_computer_backend(backend);
         let settings = self.workbench.settings.clone();
         self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
         cx.notify();
@@ -11025,6 +11108,14 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |enabled: bool, _window: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |app, cx| app.set_computer_use(enabled, cx));
+                }
+            })),
+            set_computer_backend: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |backend: quench_core::ComputerBackendKind,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_computer_backend(backend, cx));
                 }
             })),
             set_tool_permission: Some(std::rc::Rc::new({

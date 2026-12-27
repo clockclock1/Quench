@@ -1220,6 +1220,7 @@ type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
 type NumericFontScaleHandler = Rc<dyn Fn(f32, &mut Window, &mut App)>;
 type BoolHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+type ComputerBackendHandler = Rc<dyn Fn(quench_core::ComputerBackendKind, &mut Window, &mut App)>;
 type ProjectSessionHandler = Rc<dyn Fn(String, quench_core::SessionId, &mut Window, &mut App)>;
 type ToolPermissionHandler = Rc<dyn Fn(&str, ToolPermission, &mut Window, &mut App)>;
 type DepthHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -1335,6 +1336,8 @@ pub struct SettingsActions {
     pub set_font_scale: Option<FontScaleHandler>,
     /// Toggles the opt-in screen-control tools.
     pub set_computer_use: Option<BoolHandler>,
+    /// Switches the built-in pure-Rust desktop-control backend (`Freefall` default / `Cua`).
+    pub set_computer_backend: Option<ComputerBackendHandler>,
     /// Sets the per-tool permission (`allow` / `ask` / `deny`) for one built-in tool.
     pub set_tool_permission: Option<ToolPermissionHandler>,
     /// Sets how many levels of `task` subagents may nest (1–4).
@@ -9278,86 +9281,102 @@ fn render_execution(
         ));
     }
 
+    let mut backend_chips = segment_track(tokens);
+    for (backend, label) in [
+        (
+            quench_core::ComputerBackendKind::Freefall,
+            if matches!(locale, Locale::ZhCn | Locale::ZhTw) {
+                "Freefall（默认）"
+            } else {
+                "Freefall (Default)"
+            },
+        ),
+        (quench_core::ComputerBackendKind::Cua, "Cua (Rust)"),
+    ] {
+        let cb = actions.set_computer_backend.clone();
+        let selected = backend == settings.computer_backend;
+        backend_chips = backend_chips.child(
+            segment_button(
+                Button::new(SharedString::from(format!(
+                    "settings-computer-backend-{}",
+                    backend.as_str()
+                )))
+                .tab_stop(true)
+                .label(label),
+                selected,
+                tokens,
+            )
+            .on_click(move |_, w, cx| {
+                if let Some(cb) = &cb {
+                    cb(backend, w, cx);
+                }
+            }),
+        );
+    }
+
     div()
         .flex()
         .flex_col()
         .gap(px(12.0))
         .child(actions.focus.mark(
-            settings_section(tokens).child(settings_row(
-                t(locale, TextKey::ComputerUseLabel),
-                None,
-                chips,
-                tokens,
-            )),
+            settings_section(tokens)
+                .child(settings_row(
+                    t(locale, TextKey::ComputerUseLabel),
+                    None,
+                    chips,
+                    tokens,
+                ))
+                .child(settings_row(
+                    if matches!(locale, Locale::ZhCn | Locale::ZhTw) {
+                        "桌面操控引擎"
+                    } else {
+                        "Control backend"
+                    },
+                    Some(SharedString::from(if matches!(
+                        locale,
+                        Locale::ZhCn | Locale::ZhTw
+                    ) {
+                        "均已内置为纯 Rust 后台模式，不会移动前台鼠标或抢夺焦点。"
+                    } else {
+                        "Both are built-in pure-Rust background drivers; never move the foreground mouse or steal focus."
+                    })),
+                    backend_chips,
+                    tokens,
+                )),
             &[TextKey::ComputerUseLabel],
             tokens,
         ))
         .child(
             Label::new({
-                use quench_core::CuaDriverSource::*;
-                let index = match quench_core::cua_driver_source() {
-                    Bundled => 0,
-                    Configured => 1,
-                    Path => 2,
-                    Missing => 3,
-                };
-                let names = match locale {
-                    Locale::ZhCn => [
-                        "已检测到随应用提供的驱动",
-                        "已检测到配置的驱动",
-                        "已在 PATH 中检测到驱动",
-                        "未安装驱动",
-                    ],
-                    Locale::ZhTw => [
-                        "已偵測到隨程式提供的驅動",
-                        "已偵測到設定的驅動",
-                        "已在 PATH 偵測到驅動",
-                        "未安裝驅動",
-                    ],
-                    Locale::Ja => [
-                        "同梱ドライバーあり",
-                        "設定済みドライバーを検出",
-                        "PATH 上でドライバーを検出",
-                        "ドライバー未インストール",
-                    ],
-                    Locale::Ko => [
-                        "번들 드라이버 사용 가능",
-                        "설정된 드라이버 감지됨",
-                        "PATH에서 드라이버 감지됨",
-                        "드라이버 미설치",
-                    ],
-                    Locale::Fr => [
-                        "Pilote fourni disponible",
-                        "Pilote configuré détecté",
-                        "Pilote détecté dans PATH",
-                        "Pilote non installé",
-                    ],
-                    Locale::De => [
-                        "Mitgelieferter Treiber verfügbar",
-                        "Konfigurierter Treiber erkannt",
-                        "Treiber im PATH erkannt",
-                        "Treiber nicht installiert",
-                    ],
-                    Locale::Es => [
-                        "Controlador incluido disponible",
-                        "Controlador configurado detectado",
-                        "Controlador detectado en PATH",
-                        "Controlador no instalado",
-                    ],
-                    Locale::PtBr => [
-                        "Driver incluído disponível",
-                        "Driver configurado detectado",
-                        "Driver detectado no PATH",
-                        "Driver não instalado",
-                    ],
-                    Locale::En => [
+                let active = settings.computer_backend.label();
+                if cfg!(windows) {
+                    match locale {
+                        Locale::ZhCn => format!(
+                            "内置纯 Rust 引擎就绪（当前：{active} · 仅后台窗口消息，不影响前台鼠标）· 可直接对话调用，或输入 /freefall、/cua、/computer 手动调用"
+                        ),
+                        Locale::ZhTw => format!(
+                            "內建純 Rust 引擎就緒（目前：{active} · 僅背景視窗訊息，不影響前景滑鼠）· 可直接對話呼叫，或輸入 /freefall、/cua、/computer 手動呼叫"
+                        ),
+                        _ => format!(
+                            "Built-in pure-Rust backend ready (active: {active} · background-only, never affects foreground mouse) · Invoke via chat or /freefall, /cua, /computer"
+                        ),
+                    }
+                } else {
+                    use quench_core::CuaDriverSource::*;
+                    let index = match quench_core::cua_driver_source() {
+                        Bundled => 0,
+                        Configured => 1,
+                        Path => 2,
+                        Missing => 3,
+                    };
+                    let names = [
                         "Bundled driver available",
                         "Configured driver detected",
                         "Driver detected on PATH",
                         "Driver not installed",
-                    ],
-                };
-                format!("{} · {}", names[index], t(locale, TextKey::ComputerUseHint))
+                    ];
+                    format!("{} · {}", names[index], t(locale, TextKey::ComputerUseHint))
+                }
             })
             .id("settings-computer-use-hint")
             .text_size(px(TEXT_SMALL_PX))

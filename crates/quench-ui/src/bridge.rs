@@ -7473,6 +7473,7 @@ impl Worker {
         // tools inside it are shared `Arc`s, so one server process serves all sessions.
         let mut tools = config.builtin_registry_with_skills();
         self.mcp.extend_registry(&mut tools);
+        quench_core::set_computer_backend(config.computer_backend);
         register_computer_capabilities(
             &mut tools,
             meta.parent_session_id.is_none() && scheduled.is_none(),
@@ -7940,6 +7941,8 @@ impl Worker {
         }
         self.base.model_idle_timeout_secs = settings.effective_model_idle_timeout_secs();
         self.base.computer_use = settings.computer_use;
+        self.base.computer_backend = settings.computer_backend;
+        quench_core::set_computer_backend(settings.computer_backend);
         self.base.agent_mode = settings.agent_mode;
         self.base.permission_mode = settings.permission_mode;
         settings.needs_onboarding()

@@ -670,6 +670,9 @@ pub struct AppSettings {
     /// Whether agents may drive this desktop (screenshot, click, type) instead of only files.
     #[serde(default)]
     pub computer_use: bool,
+    /// Built-in pure-Rust desktop-control backend (`Freefall` by default, or `Cua`).
+    #[serde(default)]
+    pub computer_backend: quench_tools::ComputerBackendKind,
     /// Maximum nested sub-agent depth for `task` calls; `None` uses the built-in default.
     #[serde(default)]
     pub max_subagent_depth: Option<usize>,
@@ -780,6 +783,7 @@ impl fmt::Debug for AppSettings {
             .field("sync_path", &self.sync_path)
             .field("mcp_servers", &self.mcp_servers)
             .field("computer_use", &self.computer_use)
+            .field("computer_backend", &self.computer_backend)
             .field("max_subagent_depth", &self.max_subagent_depth)
             .field("max_active_subagents", &self.max_active_subagents)
             .field("tool_permissions", &self.tool_permissions)
@@ -1010,6 +1014,7 @@ impl AppSettings {
         // This is the app-wide fallback. An explicit session selection goes through
         // AgentConfig::with_thinking_level and can intentionally select Off.
         config.thinking_level = self.thinking_level;
+        config.computer_backend = self.computer_backend;
         config.custom_subagents = self.custom_subagents.clone();
         config.disabled_builtin_subagents = self.disabled_builtin_subagents.clone();
         let acp = self.acp_config_for_window(config.effective_context_window_tokens() as usize);
@@ -2233,6 +2238,7 @@ mod tests {
             sync_path: Some("sync/quench.vault.json".to_string()),
             mcp_servers: vec![McpServerConfig::new("docs", "npx", ["-y", "docs-server"])],
             computer_use: true,
+            computer_backend: quench_tools::ComputerBackendKind::Freefall,
             max_subagent_depth: Some(3),
             tool_permissions: std::collections::BTreeMap::from([(
                 "run_command".to_string(),

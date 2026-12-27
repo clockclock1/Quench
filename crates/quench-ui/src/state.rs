@@ -4527,7 +4527,7 @@ impl ComposerCompletion {
 }
 
 /// Built-in workbench slash commands (English fallback for headless tests).
-pub const SLASH_COMMANDS: [SlashCommand; 14] = [
+pub const SLASH_COMMANDS: [SlashCommand; 17] = [
     SlashCommand {
         name: "/acp",
         description: "Inspect Billion-Context compression blocks & compressible ranges",
@@ -4584,10 +4584,22 @@ pub const SLASH_COMMANDS: [SlashCommand; 14] = [
         name: "/voice",
         description: "Transcribe an audio file (Whisper) into the composer",
     },
+    SlashCommand {
+        name: "/freefall",
+        description: "Run background desktop control with built-in Freefall (default)",
+    },
+    SlashCommand {
+        name: "/cua",
+        description: "Run background desktop control with built-in pure-Rust Cua",
+    },
+    SlashCommand {
+        name: "/computer",
+        description: "Run background desktop control with the active backend",
+    },
 ];
 
 /// Localized built-in workbench slash commands.
-pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 14] {
+pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 17] {
     [
         SlashCommand {
             name: "/acp",
@@ -4648,6 +4660,30 @@ pub fn slash_commands_for_locale(locale: Locale) -> [SlashCommand; 14] {
         SlashCommand {
             name: "/voice",
             description: t(locale, TextKey::SlashVoiceDesc),
+        },
+        SlashCommand {
+            name: "/freefall",
+            description: match locale {
+                Locale::ZhCn => "调用内置 Freefall 后台操控桌面（默认，不影响前台鼠标）",
+                Locale::ZhTw => "呼叫內建 Freefall 背景操控桌面（預設，不影響前景滑鼠）",
+                _ => "Run background desktop control with built-in Freefall (default)",
+            },
+        },
+        SlashCommand {
+            name: "/cua",
+            description: match locale {
+                Locale::ZhCn => "调用内置纯 Rust Cua 后台操控桌面（不影响前台鼠标）",
+                Locale::ZhTw => "呼叫內建純 Rust Cua 背景操控桌面（不影響前景滑鼠）",
+                _ => "Run background desktop control with built-in pure-Rust Cua",
+            },
+        },
+        SlashCommand {
+            name: "/computer",
+            description: match locale {
+                Locale::ZhCn => "调用当前默认后台桌面操控引擎（默认 Freefall）",
+                Locale::ZhTw => "呼叫目前預設背景桌面操控引擎（預設 Freefall）",
+                _ => "Run background desktop control with the active backend",
+            },
         },
     ]
 }
@@ -6509,6 +6545,11 @@ impl WorkbenchState {
     /// conversation only after a new session starts.
     pub fn set_computer_use(&mut self, enabled: bool) {
         self.settings.computer_use = enabled;
+    }
+
+    pub fn set_computer_backend(&mut self, backend: quench_core::ComputerBackendKind) {
+        self.settings.computer_backend = backend;
+        quench_core::set_computer_backend(backend);
     }
 
     /// A selection applies only to the identified chat. Do not project an unconfirmed
@@ -14717,8 +14758,14 @@ mod workbench_tests {
         assert!(workbench.context_inspector_open);
         assert!(!workbench.search_open);
 
-        assert_eq!(matching_slash_commands("/com").len(), 1);
-        assert_eq!(matching_slash_commands("/com")[0].name, "/compact");
+        assert_eq!(matching_slash_commands("/compa").len(), 1);
+        assert_eq!(matching_slash_commands("/compa")[0].name, "/compact");
+        assert_eq!(matching_slash_commands("/compu").len(), 1);
+        assert_eq!(matching_slash_commands("/compu")[0].name, "/computer");
+        assert_eq!(matching_slash_commands("/free").len(), 1);
+        assert_eq!(matching_slash_commands("/free")[0].name, "/freefall");
+        assert_eq!(matching_slash_commands("/cua").len(), 1);
+        assert_eq!(matching_slash_commands("/cua")[0].name, "/cua");
         assert!(matching_slash_commands("/compact now").is_empty());
 
         let items = vec![
