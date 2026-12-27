@@ -37,6 +37,7 @@ use crate::error::ToolError;
 #[derive(Clone)]
 pub struct FreefallBackend {
     /// Cursor badge / accent color emitted to the virtual agent cursor overlay.
+    #[cfg(windows)]
     cursor_kind: ComputerBackendKind,
     /// Remembers the last child window clicked inside a bound instance so subsequent
     /// `type_text` / `press_key` can target it without focusing the window.
@@ -58,7 +59,10 @@ impl FreefallBackend {
 
     /// Creates a Freefall engine instance presenting the given backend cursor identity.
     pub(crate) fn new_with_cursor(cursor_kind: ComputerBackendKind) -> Self {
+        #[cfg(not(windows))]
+        let _ = cursor_kind;
         Self {
+            #[cfg(windows)]
             cursor_kind,
             #[cfg(windows)]
             last_clicked: Arc::new(Mutex::new(None)),
