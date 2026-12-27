@@ -23,6 +23,7 @@ pub const CANVAS_SIZE: usize = 96;
 /// Hotspot offset inside the canvas where the arrow tip sits.
 pub const HOTSPOT: i32 = 48;
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PulseKind {
     None,
@@ -31,6 +32,7 @@ pub(crate) enum PulseKind {
     Scroll { dx: i32, dy: i32 },
 }
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameSpec {
     pub backend: ComputerBackendKind,
@@ -43,11 +45,13 @@ pub(crate) struct FrameSpec {
     pub pulse: PulseKind,
 }
 
+#[cfg(any(windows, test))]
 #[inline]
 fn clamp01(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
+#[cfg(any(windows, test))]
 #[inline]
 fn blend_premul(dst: &mut [u8; 4], r: u8, g: u8, b: u8, alpha: f32) {
     let a = clamp01(alpha);
@@ -72,6 +76,7 @@ fn blend_premul(dst: &mut [u8; 4], r: u8, g: u8, b: u8, alpha: f32) {
 }
 
 /// Signed distance from point `(px, py)` to segment `a -> b`.
+#[cfg(any(windows, test))]
 #[inline]
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let vx = bx - ax;
@@ -90,6 +95,7 @@ fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 
 }
 
 /// Signed distance to a closed polygon (negative inside, positive outside).
+#[cfg(any(windows, test))]
 fn sd_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
     let n = verts.len();
     let mut min_d = f32::INFINITY;
@@ -112,6 +118,7 @@ fn sd_polygon(px: f32, py: f32, verts: &[(f32, f32)]) -> f32 {
 }
 
 /// Minimal 3x5 bitmap glyphs for the miniature backend badge (`F` and `C`).
+#[cfg(any(windows, test))]
 fn glyph_on(ch: char, gx: i32, gy: i32) -> bool {
     if !(0..3).contains(&gx) || !(0..5).contains(&gy) {
         return false;
@@ -130,6 +137,7 @@ fn glyph_on(ch: char, gx: i32, gy: i32) -> bool {
 }
 
 /// Accent RGB color for the backend badge and pointer fill.
+#[cfg(any(windows, test))]
 pub(crate) fn backend_color(kind: ComputerBackendKind) -> (u8, u8, u8) {
     match kind {
         // Freefall: crisp cyan-teal
@@ -140,6 +148,7 @@ pub(crate) fn backend_color(kind: ComputerBackendKind) -> (u8, u8, u8) {
 }
 
 /// Renders one `CANVAS_SIZE x CANVAS_SIZE` premultiplied BGRA sprite frame.
+#[cfg(any(windows, test))]
 pub(crate) fn render_cursor_frame(spec: FrameSpec, out: &mut [u8]) {
     out.fill(0);
     let opacity = clamp01(spec.opacity);
@@ -768,5 +777,24 @@ mod tests {
             &mut buf,
         );
         assert!(buf.iter().all(|&b| b == 0));
+
+        // Exercise remaining pulse variants so non-Windows test builds stay warning-free.
+        for pulse in [
+            PulseKind::None,
+            PulseKind::Type,
+            PulseKind::Scroll { dx: 0, dy: -1 },
+        ] {
+            render_cursor_frame(
+                FrameSpec {
+                    backend: ComputerBackendKind::Cua,
+                    opacity: 1.0,
+                    press: 0.0,
+                    pulse_t: 0.4,
+                    pulse,
+                },
+                &mut buf,
+            );
+            assert_premultiplied(&buf);
+        }
     }
 }
