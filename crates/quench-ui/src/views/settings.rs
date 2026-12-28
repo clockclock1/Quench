@@ -3123,6 +3123,8 @@ fn render_service_dialog(
         model_copy(locale, "Add AI service", "添加 AI 服务", "新增 AI 服務")
     };
     let (connection_text, connection_color) = connection_line(locale, connection, tokens);
+    let compact_setup = usable_width < 810.;
+    let outer_scroll = chooser || compact_setup;
     let content = if chooser {
         render_provider_service_chooser(locale, inputs, actions, tokens).into_any_element()
     } else {
@@ -3135,7 +3137,7 @@ fn render_service_dialog(
             false,
             fetching_models,
             fetched_models_error,
-            usable_width < 810.,
+            compact_setup,
             viewport_height,
             inputs,
             actions,
@@ -3158,16 +3160,17 @@ fn render_service_dialog(
             div()
                 .id("provider-setup-dialog")
                 .w(px(usable_width))
-                .h(px((viewport_height - 64.).clamp(280., 720.)))
+                .h(px((viewport_height - 48.).clamp(320., 860.)))
                 .flex()
                 .flex_col()
-                .gap(px(12.))
-                .p(px(if usable_width < 730. { 14. } else { 20. }))
+                .gap(px(10.))
+                .p(px(if usable_width < 730. { 14. } else { 18. }))
                 .rounded(px(16.))
                 .border_1()
                 .border_color(tokens.border_subtle)
                 .bg(tokens.surface)
                 .shadow(tokens.shadow_popover())
+                .overflow_hidden()
                 .occlude()
                 .child(
                     div()
@@ -3302,16 +3305,24 @@ fn render_service_dialog(
                             div()
                                 .id("provider-setup-body")
                                 .size_full()
-                                .pr(px(9.))
-                                .overflow_y_scroll()
-                                .track_scroll(&inputs.provider_form_scroll)
+                                .min_h(px(0.))
+                                .flex()
+                                .flex_col()
+                                .when(outer_scroll, |el| {
+                                    el.pr(px(9.))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&inputs.provider_form_scroll)
+                                })
+                                .when(!outer_scroll, |el| el.overflow_hidden())
                                 .child(content),
                         )
-                        .child(model_pane_scrollbar(
-                            "provider-setup-visible-scroll",
-                            &inputs.provider_form_scroll,
-                            tokens,
-                        )),
+                        .children(outer_scroll.then(|| {
+                            model_pane_scrollbar(
+                                "provider-setup-visible-scroll",
+                                &inputs.provider_form_scroll,
+                                tokens,
+                            )
+                        })),
                 )
                 .relative()
                 .focus_trap("provider-setup-focus", &inputs.provider_scope)
@@ -3431,6 +3442,7 @@ fn render_providers_tab(
             .focus
             .mark(
                 div()
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(9.))
@@ -3571,8 +3583,11 @@ fn render_providers_tab(
     div()
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(10.))
         .w_full()
+        .when(show_editor && !compact_setup, |el| {
+            el.flex_1().min_h(px(0.))
+        })
         .children((!show_editor).then(services))
         .children(show_editor.then(connection))
         .children((onboarding && show_editor).then(|| {
@@ -4732,7 +4747,8 @@ fn render_provider_model_panes(
         .flex()
         .flex_col()
         .min_w(px(0.))
-        .h(px(pane_height - 60.))
+        .when(compact, |el| el.h(px(pane_height - 60.)))
+        .when(!compact, |el| el.absolute().inset_0())
         .rounded(px(7.))
         .bg(tokens.surface_deep)
         .overflow_y_scroll()
@@ -4860,7 +4876,8 @@ fn render_provider_model_panes(
         };
         list = list.child(
             div()
-                .h(px(pane_height - 64.))
+                .when(compact, |el| el.h(px(pane_height - 64.)))
+                .when(!compact, |el| el.size_full())
                 .flex()
                 .flex_col()
                 .items_center()
@@ -5091,7 +5108,8 @@ fn render_provider_model_panes(
     if chosen_matches == 0 {
         chosen = chosen.child(
             div()
-                .h(px(pane_height - 111.))
+                .when(compact, |el| el.h(px(pane_height - 111.)))
+                .when(!compact, |el| el.size_full())
                 .flex()
                 .flex_col()
                 .items_center()
@@ -5139,9 +5157,11 @@ fn render_provider_model_panes(
             .flex()
             .flex_col()
             .when(compact, |pane| pane.flex_none().w_full())
-            .when(!compact, |pane| pane.flex_1())
+            .when(!compact, |pane| {
+                pane.flex_1().min_h(px(0.)).overflow_hidden()
+            })
             .min_w(px(0.))
-            .gap(px(11.))
+            .gap(px(10.))
             .p(px(12.))
             .border_1()
             .border_color(tokens.border_subtle)
@@ -5151,6 +5171,7 @@ fn render_provider_model_panes(
     div()
         .flex()
         .when(compact, |el| el.flex_col())
+        .when(!compact, |el| el.flex_1().min_h(px(0.)))
         .items_stretch()
         .w_full()
         .gap(px(12.))
@@ -5273,6 +5294,7 @@ fn render_provider_model_panes(
                     div()
                         .relative()
                         .min_w(px(0.))
+                        .when(!compact, |el| el.flex_1().min_h(px(180.)))
                         .child(
                             gpui_kit::base::ScrollBounce::new(
                                 "provider-catalog-wheel",
@@ -5334,7 +5356,7 @@ fn render_provider_model_panes(
                     div()
                         .relative()
                         .min_w(px(0.))
-                        .when(!compact, |el| el.flex_1().min_h(px(pane_height - 112.)))
+                        .when(!compact, |el| el.flex_1().min_h(px(180.)))
                         .child(
                             gpui_kit::base::ScrollBounce::new(
                                 "provider-configured-wheel",

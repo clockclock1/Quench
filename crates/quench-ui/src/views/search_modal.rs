@@ -601,8 +601,7 @@ pub(crate) fn render(
                         .child("↵  Enter"),
                 )
                 .with_animation("palette-in", crate::motion::surface_in(), |el, p| {
-                    el.top(px(crate::motion::slide_up(p, 8.0)))
-                        .opacity(crate::motion::settle_opacity(p))
+                    el.opacity(crate::motion::settle_opacity(p))
                 }),
         )
         .with_animation("palette-scrim-in", crate::motion::pop_in(), move |el, p| {

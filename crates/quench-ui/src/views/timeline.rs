@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::timeline_scroll::{self, MessageScrollerState};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{SelectionFormat, TextView, TextViewState};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -402,25 +402,30 @@ fn attach_text_copy_handlers(
             }
         })
     });
-    el.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+    // Open on MouseUp so gpui-base's inner link MouseUp handler fires first and
+    // calls stop_propagation() when right-clicking a file/artifact hyperlink.
+    // Only show the text copy menu when the user actually has text selected.
+    el.on_mouse_up(MouseButton::Right, move |event, window, cx| {
         let selected = {
-            let global = gpui_kit::base::TextSelection::selected_text(window, cx)
-                .trim()
-                .to_string();
-            if !global.is_empty() {
-                Some(global)
-            } else {
-                document.as_ref().and_then(|d| {
-                    let entity = d.upgrade()?;
-                    let local = entity.read(cx).selected_text().trim().to_string();
-                    (!local.is_empty()).then_some(local)
-                })
-            }
+            let local = document.as_ref().and_then(|d| {
+                let entity = d.upgrade()?;
+                let text = entity.read(cx).selected_text().trim().to_string();
+                (!text.is_empty()).then_some(text)
+            });
+            local.or_else(|| {
+                let global = gpui_kit::base::TextSelection::selected_text(window, cx)
+                    .trim()
+                    .to_string();
+                (!global.is_empty()).then_some(global)
+            })
+        };
+        let Some(selected_text) = selected else {
+            return;
         };
         text_menu.update(cx, |state, _| {
             state.open = Some(TextContextMenuEntry {
                 position: (f32::from(event.position.x), f32::from(event.position.y)),
-                selected,
+                selected: Some(selected_text),
                 full_text: full_text.clone(),
                 document: document.clone(),
                 copy_key: copy_key.clone(),
@@ -513,7 +518,8 @@ fn render_text_context_menu(
         .shadow(tokens.shadow_popover())
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
     let copy_key_hint = if cfg!(target_os = "macos") {
         "⌘C"
@@ -648,7 +654,8 @@ fn render_text_context_menu(
                                     close_r.update(cx, |s, _| s.open = None);
                                     cx.stop_propagation();
                                     window.refresh();
-                                }),
+                                })
+                                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
                         ),
                 )
                 .child(
@@ -1151,10 +1158,69 @@ fn reply_text_motion(active: bool, reduced: bool) -> gpui_kit::component::text::
     }
 }
 
+const GLYPH_NOTIFY_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
+const STREAM_PARSE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(24);
+const STREAM_PARSE_HEAVY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(48);
+const LIVE_PROGRESS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+const LIVE_PROGRESS_HEAVY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(64);
+const STREAM_HEAVY_BYTES: usize = 8 * 1024;
+
+fn has_unclosed_code_fence(text: &str) -> bool {
+    let mut open: Option<(u8, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start().as_bytes();
+        let Some(&first) = trimmed.first() else {
+            continue;
+        };
+        if first != b'`' && first != b'~' {
+            continue;
+        }
+        let count = trimmed.iter().take_while(|&&b| b == first).count();
+        if count < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((first, count)),
+            Some((open_ch, open_count))
+                if open_ch == first
+                    && count >= open_count
+                    && trimmed[count..].iter().all(u8::is_ascii_whitespace) =>
+            {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+fn stream_parse_min_interval(text: &str, active: bool) -> std::time::Duration {
+    if !active || text.len() <= 256 {
+        return std::time::Duration::ZERO;
+    }
+    if text.len() > STREAM_HEAVY_BYTES || has_unclosed_code_fence(text) {
+        STREAM_PARSE_HEAVY_INTERVAL
+    } else {
+        STREAM_PARSE_MIN_INTERVAL
+    }
+}
+
+fn live_progress_min_interval(text: &str, active: bool) -> std::time::Duration {
+    if !active || text.len() <= 256 {
+        return std::time::Duration::ZERO;
+    }
+    if text.len() > STREAM_HEAVY_BYTES || has_unclosed_code_fence(text) {
+        LIVE_PROGRESS_HEAVY_INTERVAL
+    } else {
+        LIVE_PROGRESS_MIN_INTERVAL
+    }
+}
+
 #[derive(Default)]
 struct GlyphFramePulse {
     fingerprint: Cell<Option<u64>>,
     until: Cell<Option<std::time::Instant>>,
+    last_notify: Cell<Option<std::time::Instant>>,
     scheduled: Cell<bool>,
 }
 
@@ -1458,13 +1524,26 @@ fn next_glyph_frame(
     // on_next_frame itself schedules the platform frame. request_animation_frame
     // is only valid from a rendering view, not from this callback.
     window.on_next_frame(move |window, cx| {
-        if cx.reduce_motion() || !pulse.moving(cx.background_executor().now()) {
+        let now = cx.background_executor().now();
+        if cx.reduce_motion() || !pulse.moving(now) {
             pulse.scheduled.set(false);
+            pulse.last_notify.set(Some(now));
             // Paint the fully settled text on the boundary.
             let _ = document.update(cx, |_, cx| cx.notify());
             return;
         }
-        if document.update(cx, |_, cx| cx.notify()).is_ok() {
+        let due = pulse
+            .last_notify
+            .get()
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= GLYPH_NOTIFY_MIN_INTERVAL);
+        if due {
+            pulse.last_notify.set(Some(now));
+            if document.update(cx, |_, cx| cx.notify()).is_err() {
+                pulse.scheduled.set(false);
+                return;
+            }
+        }
+        if document.upgrade().is_some() {
             next_glyph_frame(document, pulse, window);
         } else {
             pulse.scheduled.set(false);
@@ -1494,6 +1573,7 @@ struct CachedDocument {
     shown_len: usize,
     active: bool,
     source_cost: usize,
+    last_parse_push: Option<std::time::Instant>,
     state: Entity<TextViewState>,
 }
 
@@ -1547,6 +1627,23 @@ impl RichCache {
             let state = entry.state.clone();
             self.entries
                 .push_back(previous.expect("entry just matched"));
+            return state;
+        }
+
+        let now = cx.background_executor().now();
+        let min_interval = stream_parse_min_interval(text, active);
+        let throttled = previous.as_ref().is_some_and(|entry| {
+            active
+                && entry.active
+                && entry.artifact_hash == artifacts.fingerprint
+                && entry
+                    .last_parse_push
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < min_interval)
+        });
+        if throttled {
+            let entry = previous.expect("entry just matched");
+            let state = entry.state.clone();
+            self.entries.push_back(entry);
             return state;
         }
 
@@ -1615,6 +1712,7 @@ impl RichCache {
             shown_len: text.len(),
             active,
             source_cost,
+            last_parse_push: Some(now),
             state: state.clone(),
         });
         state
@@ -2703,10 +2801,15 @@ fn render_turn_changes_summary(
                     .hover(move |s| s.bg(chip_hover))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| open_cb(path.clone(), line, window, cx))
-                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
-                        cx.stop_propagation();
-                        ctx_cb(ctx_path.clone(), line, event.position, window, cx);
+                    .on_mouse_down(MouseButton::Right, {
+                        let text_menu = ctx.text_menu.clone();
+                        move |event, window, cx| {
+                            cx.stop_propagation();
+                            text_menu.update(cx, |s, _| s.open = None);
+                            ctx_cb(ctx_path.clone(), line, event.position, window, cx);
+                        }
                     })
+                    .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(Icons::file(11.0, tag_color))
                     .child(
                         Label::new(SharedString::from(short))
@@ -3515,6 +3618,10 @@ struct ProgressDocument {
     row: std::sync::Weak<TimelineItem>,
     state: Entity<TextViewState>,
     scroll: ProgressScroll,
+    last_push: Cell<Option<std::time::Instant>>,
+    last_active: Cell<bool>,
+    pending_text: Rc<RefCell<Option<String>>>,
+    flush_scheduled: Rc<Cell<bool>>,
 }
 
 fn live_progress_view(
@@ -3526,6 +3633,7 @@ fn live_progress_view(
     window: &mut Window,
     cx: &mut App,
 ) -> (Entity<TextViewState>, ProgressScroll) {
+    let now = cx.background_executor().now();
     let doc = window.use_keyed_state(
         SharedString::from(format!("reported-progress-{scope}-{id}")),
         cx,
@@ -3542,22 +3650,89 @@ fn live_progress_view(
                 }
             }),
             scroll: ProgressScroll::new(),
+            last_push: Cell::new(Some(now)),
+            last_active: Cell::new(active),
+            pending_text: Rc::new(RefCell::new(None)),
+            flush_scheduled: Rc::new(Cell::new(false)),
         },
     );
-    if doc.read(cx).row.as_ptr() != Arc::as_ptr(row) {
-        doc.update(cx, |doc, cx| {
-            doc.state.update(cx, |view, cx| {
-                view.set_motion(reply_text_motion(active, cx.reduce_motion()));
-                view.set_text(text, cx);
-                cx.notify();
+    let mut deferred = false;
+    let needs_sync = {
+        let current = doc.read(cx);
+        current.row.as_ptr() != Arc::as_ptr(row) || current.last_active.get() != active
+    };
+    if needs_sync {
+        let min_interval = live_progress_min_interval(text, active);
+        let can_defer = {
+            let current = doc.read(cx);
+            active
+                && current.last_active.get()
+                && current
+                    .last_push
+                    .get()
+                    .is_some_and(|prev| now.saturating_duration_since(prev) < min_interval)
+        };
+        if can_defer {
+            deferred = true;
+            let (pending, scheduled, state_weak, scroll, elapsed) = {
+                let current = doc.read(cx);
+                let elapsed = current
+                    .last_push
+                    .get()
+                    .map_or(min_interval, |prev| now.saturating_duration_since(prev));
+                (
+                    current.pending_text.clone(),
+                    current.flush_scheduled.clone(),
+                    current.state.downgrade(),
+                    current.scroll.clone(),
+                    elapsed,
+                )
+            };
+            *pending.borrow_mut() = Some(text.to_owned());
+            doc.update(cx, |doc, _| {
+                doc.row = Arc::downgrade(row);
             });
-            doc.row = Arc::downgrade(row);
-        });
+            if !scheduled.replace(true) {
+                let wait = min_interval.saturating_sub(elapsed);
+                let doc_weak = doc.downgrade();
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    scheduled.set(false);
+                    let Some(latest) = pending.borrow_mut().take() else {
+                        return;
+                    };
+                    let flushed_at = cx.background_executor().now();
+                    let _ = state_weak.update(cx, |view, cx| {
+                        view.set_text(&latest, cx);
+                        cx.notify();
+                    });
+                    let _ = doc_weak.update(cx, |doc, _| {
+                        doc.last_push.set(Some(flushed_at));
+                    });
+                    if scroll.follow.get() {
+                        scroll.native.scroll_to_bottom();
+                    }
+                })
+                .detach();
+            }
+        } else {
+            doc.update(cx, |doc, cx| {
+                *doc.pending_text.borrow_mut() = None;
+                doc.state.update(cx, |view, cx| {
+                    view.set_motion(reply_text_motion(active, cx.reduce_motion()));
+                    view.set_text(text, cx);
+                    cx.notify();
+                });
+                doc.row = Arc::downgrade(row);
+                doc.last_push.set(Some(now));
+                doc.last_active.set(active);
+            });
+        }
     }
     let doc = doc.read(cx);
     // Apply follow on the next layout, even if the current geometry has not
     // caught up with the async parse. Never move a detached or completed pane.
-    if active && doc.scroll.follow.get() {
+    if active && !deferred && doc.scroll.follow.get() {
         doc.scroll.native.scroll_to_bottom();
     }
     let state = doc.state.clone();
@@ -3634,6 +3809,10 @@ fn render_thinking_row(
                     }
                 }),
                 scroll: ProgressScroll::new(),
+                last_push: Cell::new(None),
+                last_active: Cell::new(active),
+                pending_text: Rc::new(RefCell::new(None)),
+                flush_scheduled: Rc::new(Cell::new(false)),
             },
         )
     });
@@ -3901,6 +4080,7 @@ fn render_thinking_row(
                         .motion(reply_text_motion(active, cx.reduce_motion()))
                         .style(ctx.rich_style.clone())
                         .selectable(true)
+                        .selection_format(SelectionFormat::Source)
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                 ),
@@ -4557,10 +4737,15 @@ fn render_item(
                         .text_size(px(body_px))
                         .line_height(line_height)
                         .text_color(tokens.text_primary)
-                        .child(ctx.route_message_links(crate::theme::apply_markdown_chrome(
-                            user_md.style(rich_style).selectable(true),
-                            tokens,
-                        ))),
+                        .child(
+                            ctx.route_message_links(crate::theme::apply_markdown_chrome(
+                                user_md
+                                    .style(rich_style)
+                                    .selectable(true)
+                                    .selection_format(SelectionFormat::Source),
+                                tokens,
+                            )),
+                        ),
                 )
             });
 
@@ -4770,7 +4955,8 @@ fn render_item(
                             }
                             style
                         })
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_format(SelectionFormat::Source),
                     tokens,
                 ))
                 .code_block_actions(move |code_block, _window, _cx| {
@@ -5170,7 +5356,8 @@ fn render_item(
                                 .min_w(px(0.))
                                 .max_w_full()
                                 .whitespace_normal()
-                                .selectable(true),
+                                .selectable(true)
+                                .selection_format(SelectionFormat::Source),
                                 tokens,
                             )),
                     )
@@ -5249,6 +5436,7 @@ fn render_item(
                         )
                         .style(rich_style)
                         .selectable(true)
+                        .selection_format(SelectionFormat::Source)
                         .text_size(px(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary),
                         tokens,
@@ -5727,7 +5915,8 @@ fn render_tool_step(
                             args_md,
                         )
                         .style(rich_style.clone())
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_format(SelectionFormat::Source),
                     )
             });
 
@@ -5859,7 +6048,8 @@ fn render_tool_step(
                             output_md,
                         )
                         .style(rich_style)
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_format(SelectionFormat::Source),
                     ),
             );
         }
@@ -8341,7 +8531,10 @@ pub(crate) mod process_window_test {
                 });
                 TimelineHarness {
                     scene: Some((500., 800., UiThemeMode::PureWhite)),
-                    display: Default::default(),
+                    display: quench_core::settings::DialogueDisplay {
+                        follow_live_items: false,
+                        ..Default::default()
+                    },
                     state,
                     scroller: cx.new(|cx| MessageScrollerState::new(1, cx)),
                 }
@@ -8484,7 +8677,8 @@ pub(crate) mod process_window_test {
                 state.apply_event(AgentEvent::ApprovalPending { request:quench_core::ApprovalRequest { turn_id:7, call_id:"approval".into(), kind:quench_core::ApprovalKind::ToolExecution { tool_name:"run_command".into(), summary:"fixture".into(), arguments:args } } });
                 state.apply_event(AgentEvent::StateChanged { state:AgentState::AwaitingApproval });
                 state.set_process_disclosure(ProcessDisclosure::Turn(7), false);
-                TimelineHarness { scene:Some((500.,800.,UiThemeMode::PureWhite)), display:Default::default(), state, scroller:cx.new(|cx| MessageScrollerState::new(1,cx)) }
+                let count = state.items.blocks().len();
+                TimelineHarness { scene:Some((500.,800.,UiThemeMode::PureWhite)), display:Default::default(), state, scroller:cx.new(|cx| MessageScrollerState::new(count,cx)) }
             });
             *slot.borrow_mut()=Some(view.clone()); gpui_kit::base::Root::new(view,window,cx)
         });
@@ -8567,6 +8761,9 @@ pub(crate) mod process_window_test {
             }),
             captured: result,
         });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(70));
         for _ in 0..4 {
             vcx.run_until_parked();
             vcx.update(|w, cx| w.draw(cx).clear(cx));
@@ -8594,6 +8791,9 @@ pub(crate) mod process_window_test {
             reasoning.push_str("Latest reported marker beyond the old cutoff.");
             cx.notify();
         });
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(70));
         for _ in 0..4 {
             vcx.run_until_parked();
             vcx.update(|w, cx| w.draw(cx).clear(cx));
@@ -10157,6 +10357,64 @@ pub(crate) mod process_window_test {
     }
 
     #[test]
+    fn stream_parse_throttling_scales_with_size_and_unclosed_code_fences() {
+        let short = "hello world";
+        let medium = "a".repeat(512);
+        let long = "a".repeat(STREAM_HEAVY_BYTES + 1);
+        let open_fence = format!("{medium}\n```js\nSCREENS.home = function() {{");
+        let closed_fence = format!("{medium}\n```js\nSCREENS.home = function() {{}}\n```\n");
+
+        assert!(!has_unclosed_code_fence(short));
+        assert!(has_unclosed_code_fence(&open_fence));
+        assert!(!has_unclosed_code_fence(&closed_fence));
+
+        // Sealed/completed or very small first bursts flush immediately.
+        assert_eq!(
+            stream_parse_min_interval(&long, false),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            stream_parse_min_interval(short, true),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            live_progress_min_interval(&long, false),
+            std::time::Duration::ZERO
+        );
+
+        // Normal streaming uses moderate frame cadence; long/open-fence backs off further.
+        assert_eq!(
+            stream_parse_min_interval(&medium, true),
+            STREAM_PARSE_MIN_INTERVAL
+        );
+        assert_eq!(
+            stream_parse_min_interval(&closed_fence, true),
+            STREAM_PARSE_MIN_INTERVAL
+        );
+        assert_eq!(
+            stream_parse_min_interval(&open_fence, true),
+            STREAM_PARSE_HEAVY_INTERVAL
+        );
+        assert_eq!(
+            stream_parse_min_interval(&long, true),
+            STREAM_PARSE_HEAVY_INTERVAL
+        );
+
+        assert_eq!(
+            live_progress_min_interval(&medium, true),
+            LIVE_PROGRESS_MIN_INTERVAL
+        );
+        assert_eq!(
+            live_progress_min_interval(&open_fence, true),
+            LIVE_PROGRESS_HEAVY_INTERVAL
+        );
+        assert_eq!(
+            live_progress_min_interval(&long, true),
+            LIVE_PROGRESS_HEAVY_INTERVAL
+        );
+    }
+
+    #[test]
     fn stream_reveal_pacer_drains_line_by_line_after_fast_seal_without_dumping() {
         use std::time::{Duration, Instant};
         let t0 = Instant::now();
@@ -10796,6 +11054,16 @@ pub(crate) mod process_window_test {
         let body = v
             .debug_bounds("reply-text-body-1")
             .expect("assistant reply body");
+        // Right-click with NO selection must not open the text copy context menu.
+        let idle_pos = point(body.left() + px(24.), body.top() + px(24.));
+        v.simulate_mouse_down(idle_pos, MouseButton::Right, Modifiers::default());
+        v.simulate_mouse_up(idle_pos, MouseButton::Right, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(
+            v.debug_bounds("timeline-text-context-menu").is_none(),
+            "text context menu must stay closed when no text is selected"
+        );
+
         let start = point(body.left() + px(4.), body.top() + px(8.));
         let end = point(body.right() - px(10.), body.bottom() - px(8.));
         v.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
@@ -10818,14 +11086,15 @@ pub(crate) mod process_window_test {
         assert!(
             clipboard
                 .as_deref()
-                .is_some_and(|t| t.contains("Admin@12345") && t.contains("127.0.0.1:8000")),
-            "ctrl-c did not copy selection: clipboard={clipboard:?}, selected={selected:?}"
+                .is_some_and(|t| t.contains("`Admin@12345`") && t.contains("`127.0.0.1:8000`")),
+            "ctrl-c did not preserve Markdown formatting: clipboard={clipboard:?}, selected={selected:?}"
         );
 
         // Right-click with active selection opens the context menu AT the cursor
         // (window coordinates, never shifted by the timeline's parent origin).
         let menu_pos = point(body.left() + px(24.), body.top() + px(24.));
         v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.simulate_mouse_up(menu_pos, MouseButton::Right, Modifiers::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
         let menu_bounds = v
             .debug_bounds("timeline-text-context-menu")
@@ -10848,8 +11117,17 @@ pub(crate) mod process_window_test {
         v.update(|w, cx| w.draw(cx).clear(cx));
         assert!(v.debug_bounds("timeline-text-context-menu").is_none());
 
+        let reselect = |v: &mut gpui_kit::VisualTestContext| {
+            v.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            v.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+            v.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            v.update(|w, cx| w.draw(cx).clear(cx));
+        };
+
         // Right-click → "Select all" selects the whole message so Ctrl+C copies everything.
+        reselect(v);
         v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.simulate_mouse_up(menu_pos, MouseButton::Right, Modifiers::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
         let select_all_btn = v
             .debug_bounds("tcm-select-all")
@@ -10873,7 +11151,9 @@ pub(crate) mod process_window_test {
         );
 
         // Right-click → "Copy all text" copies verbatim markdown; backdrop closes menu.
+        reselect(v);
         v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.simulate_mouse_up(menu_pos, MouseButton::Right, Modifiers::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
         let copy_all_btn = v.debug_bounds("tcm-copy-all").expect("copy all menu row");
         v.simulate_mouse_down(
@@ -10884,7 +11164,9 @@ pub(crate) mod process_window_test {
         v.update(|w, cx| w.draw(cx).clear(cx));
         assert!(v.debug_bounds("timeline-text-context-menu").is_none());
         // Click outside closes an open context menu.
+        reselect(v);
         v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.simulate_mouse_up(menu_pos, MouseButton::Right, Modifiers::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
         assert!(v.debug_bounds("timeline-text-context-menu").is_some());
         v.simulate_mouse_down(

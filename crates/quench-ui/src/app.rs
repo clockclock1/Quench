@@ -74,7 +74,7 @@ use crate::state::{
     matching_slash_commands_for_locale, welcome_suggestions_for_locale,
 };
 use crate::theme::{
-    AppearanceTypography, FontScale, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
+    AppearanceTypography, FontScale, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
     apply_native_type_scale, apply_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
@@ -471,145 +471,6 @@ pub fn window_options() -> WindowOptions {
     }
 }
 
-/// Process-local registry enforcing at most one IDE window per project while
-/// allowing different projects to run side-by-side in separate OS windows.
-#[derive(Default)]
-struct ProjectWindowRegistry {
-    entries: Vec<ProjectWindowEntry>,
-}
-
-struct ProjectWindowEntry {
-    project_key: String,
-    window: gpui_kit::AnyWindowHandle,
-    entity: WeakEntity<QuenchApp>,
-}
-
-impl gpui_kit::Global for ProjectWindowRegistry {}
-
-impl ProjectWindowRegistry {
-    fn register(
-        &mut self,
-        project_key: String,
-        window: gpui_kit::AnyWindowHandle,
-        entity: WeakEntity<QuenchApp>,
-    ) {
-        self.entries
-            .retain(|entry| entry.window != window && entry.entity.upgrade().is_some());
-        self.entries.push(ProjectWindowEntry {
-            project_key,
-            window,
-            entity,
-        });
-    }
-
-    fn unregister(&mut self, window: gpui_kit::AnyWindowHandle) {
-        self.entries
-            .retain(|entry| entry.window != window && entry.entity.upgrade().is_some());
-    }
-
-    fn find_by_project(
-        &self,
-        project_key: &str,
-    ) -> Option<(gpui_kit::AnyWindowHandle, WeakEntity<QuenchApp>)> {
-        self.entries
-            .iter()
-            .find(|entry| entry.project_key == project_key && entry.entity.upgrade().is_some())
-            .map(|entry| (entry.window, entry.entity.clone()))
-    }
-
-    fn remaining_excluding(&self, window: gpui_kit::AnyWindowHandle) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.window != window && entry.entity.upgrade().is_some())
-            .count()
-    }
-}
-
-/// Pure key-indexed model used to unit-test per-project single-window uniqueness rules.
-#[cfg(test)]
-#[derive(Default)]
-struct WindowSlotMap {
-    slots: Vec<(String, u64)>,
-}
-
-#[cfg(test)]
-impl WindowSlotMap {
-    fn register(&mut self, path: &std::path::Path, window_id: u64) {
-        let key = crate::state::workspace_identity_key(path);
-        self.slots.retain(|(_, id)| *id != window_id);
-        self.slots.push((key, window_id));
-    }
-
-    fn find_by_project(&self, path: &std::path::Path) -> Option<u64> {
-        let key = crate::state::workspace_identity_key(path);
-        self.slots
-            .iter()
-            .find(|(k, _)| k == &key)
-            .map(|(_, id)| *id)
-    }
-
-    fn unregister(&mut self, window_id: u64) -> usize {
-        self.slots.retain(|(_, id)| *id != window_id);
-        self.slots.len()
-    }
-}
-
-fn focus_project_window(project_key: &str, cx: &mut App) -> bool {
-    let target = cx
-        .try_global::<ProjectWindowRegistry>()
-        .and_then(|reg| reg.find_by_project(project_key));
-    let Some((handle, entity)) = target else {
-        return false;
-    };
-    let focused = handle
-        .update(cx, |_, window, cx| {
-            let _ = entity.update(cx, |app, cx| {
-                if let Some(tray) = &app.tray_icon {
-                    tray.show_for_exit_prompt();
-                }
-                window.activate_window();
-                app.textarea.update(cx, |state, cx| state.focus(window, cx));
-            });
-        })
-        .is_ok();
-    if !focused && cx.try_global::<ProjectWindowRegistry>().is_some() {
-        cx.global_mut::<ProjectWindowRegistry>().unregister(handle);
-    }
-    focused
-}
-
-fn open_ide_project_window(folder: PathBuf, cx: &mut App) {
-    let key = crate::state::workspace_identity_key(&folder);
-    if focus_project_window(&key, cx) {
-        return;
-    }
-    let mut config = AgentConfig::from_env();
-    config.workspace = folder.clone();
-    let mut options = window_options();
-    if let Some(name) = folder.file_name().and_then(|n| n.to_str())
-        && !name.trim().is_empty()
-        && let Some(titlebar) = options.titlebar.as_mut()
-    {
-        titlebar.title = Some(SharedString::from(format!("Quench — {name}")));
-    }
-    let startup_project = Some(folder);
-    if let Err(error) = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| {
-            QuenchApp::new_window(
-                config,
-                false,
-                false,
-                startup_project,
-                crate::browser_workspace::Archive::default(),
-                window,
-                cx,
-            )
-        })
-    }) {
-        tracing::error!(%error, "failed to open IDE project window");
-    }
-}
-
 /// Target of a timeline toggle click (a tool card, a thinking block, or a compaction divider).
 enum TimelineToggleKey {
     Tool(String),
@@ -886,10 +747,6 @@ pub struct QuenchApp {
     tray_icon: Option<crate::tray::PersistentTrayIcon>,
     /// Only the primary workbench persists a restorable, normal window rectangle.
     window_placement: Option<crate::window_placement::Tracker>,
-    /// When spawned as a dedicated IDE project window, locks startup session selection here.
-    startup_project: Option<PathBuf>,
-    /// Window handle registered in [`ProjectWindowRegistry`].
-    project_window_handle: Option<gpui_kit::AnyWindowHandle>,
     _placement_bounds_subscription: Subscription,
     _placement_display_subscription: Subscription,
     /// Cached native window handle for taskbar attention flash.
@@ -997,7 +854,7 @@ pub struct QuenchApp {
 }
 
 impl QuenchApp {
-    /// Builds the primary workbench, starting the agent bridge for `config` and loading sessions.
+    /// Builds the workbench, starting the agent bridge for `config` and loading the sessions.
     pub fn new(
         config: AgentConfig,
         owns_data_directory: bool,
@@ -1005,40 +862,11 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build_window::<true>(
-            config,
-            owns_data_directory,
-            true,
-            None,
-            browser_archive,
-            window,
-            cx,
-        )
+        Self::build::<true>(config, owns_data_directory, browser_archive, window, cx)
     }
 
-    /// Builds either the primary window or a secondary IDE project window.
-    pub fn new_window(
-        config: AgentConfig,
-        owns_data_directory: bool,
-        is_primary_window: bool,
-        startup_project: Option<PathBuf>,
-        browser_archive: crate::browser_workspace::Archive,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::build_window::<true>(
-            config,
-            owns_data_directory,
-            is_primary_window,
-            startup_project,
-            browser_archive,
-            window,
-            cx,
-        )
-    }
-
-    // Preserve the 5-arg signature used by native UI probes and tests.
-    #[cfg(all(test, feature = "ui-test-support"))]
+    // The native UI regression test mounts this exact window without starting a runtime,
+    // inspecting existing sessions, installing a tray icon, or persisting window state.
     fn build<const DESKTOP_IO: bool>(
         config: AgentConfig,
         owns_data_directory: bool,
@@ -1046,33 +874,7 @@ impl QuenchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build_window::<DESKTOP_IO>(
-            config,
-            owns_data_directory,
-            true,
-            None,
-            browser_archive,
-            window,
-            cx,
-        )
-    }
-
-    // The native UI regression test mounts this exact window without starting a runtime,
-    // inspecting existing sessions, installing a tray icon, or persisting window state.
-    fn build_window<const DESKTOP_IO: bool>(
-        config: AgentConfig,
-        owns_data_directory: bool,
-        is_primary_window: bool,
-        startup_project: Option<PathBuf>,
-        browser_archive: crate::browser_workspace::Archive,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
         let mut workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
-        if startup_project.is_some() {
-            workbench.settings.ide_mode = Some(true);
-            workbench.sidebar_collapsed = false;
-        }
         workbench.browser_archive = browser_archive;
         workbench.active_context_window_tokens = config.effective_context_window_tokens();
         apply_to_gpui(workbench.theme_mode, cx);
@@ -1089,7 +891,7 @@ impl QuenchApp {
                     }
                     let load_sessions = BridgeCommand::LoadDesktopSessions {
                         marker_root: desktop_root.clone(),
-                        prune: owns_data_directory && is_primary_window,
+                        prune: owns_data_directory,
                     };
                     if let Err(error) = bridge.send(load_sessions) {
                         tracing::warn!(%error, "failed to request the session list");
@@ -1235,10 +1037,7 @@ impl QuenchApp {
             })
         });
         let window_placement = desktop_root.clone().and_then(|root| {
-            crate::window_placement::Tracker::start(
-                root,
-                is_primary_window && (!cfg!(windows) || owns_data_directory),
-            )
+            crate::window_placement::Tracker::start(root, !cfg!(windows) || owns_data_directory)
         });
         let placement_bounds_subscription = cx
             .observe_window_bounds(window, |app: &mut Self, window, cx| {
@@ -1257,16 +1056,11 @@ impl QuenchApp {
         if let Some(hwnd) = native_hwnd {
             crate::window_placement::enable_native_window_transitions(hwnd);
         }
-        let tray_icon = if is_primary_window {
-            native_hwnd.map(|hwnd| {
-                let icon = crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent");
-                icon.set_locale(locale);
-                icon
-            })
-        } else {
-            None
-        };
-        let project_window_handle = DESKTOP_IO.then(|| window.window_handle());
+        let tray_icon = native_hwnd.map(|hwnd| {
+            let icon = crate::tray::PersistentTrayIcon::attach(hwnd, "Quench — Coding Agent");
+            icon.set_locale(locale);
+            icon
+        });
         let focus_handle = cx.focus_handle();
         let composer_subscription =
             crate::views::composer::subscribe(&textarea, window, cx, |this, intent, cx| {
@@ -1631,8 +1425,6 @@ impl QuenchApp {
             pending_terminal_command: None,
             tray_icon,
             window_placement,
-            startup_project: startup_project.clone(),
-            project_window_handle,
             _placement_bounds_subscription: placement_bounds_subscription,
             _placement_display_subscription: placement_display_subscription,
             native_hwnd,
@@ -1717,38 +1509,24 @@ impl QuenchApp {
         if let Some(parent) = native_hwnd {
             app.dispatch(BridgeCommand::BrowserReparent { parent }, cx);
         }
-        if let Some(handle) = project_window_handle {
-            let key = crate::state::workspace_identity_key(
-                startup_project.as_deref().unwrap_or(&config.workspace),
-            );
-            let weak = cx.weak_entity();
-            if cx.try_global::<ProjectWindowRegistry>().is_none() {
-                cx.set_global(ProjectWindowRegistry::default());
-            }
-            cx.global_mut::<ProjectWindowRegistry>()
-                .register(key, handle, weak);
-        }
         if let Some(events) = events {
             app.spawn_pump(events, cx);
             // Check installation identity after initialization; never launch anything on startup.
-            if is_primary_window {
-                cx.on_next_frame(window, move |app, _window, cx| {
-                    app.dispatch(
-                        BridgeCommand::InitializeUpdateCache {
-                            primary: owns_data_directory,
-                        },
-                        cx,
-                    );
-                });
-            }
+            cx.on_next_frame(window, move |app, _window, cx| {
+                app.dispatch(
+                    BridgeCommand::InitializeUpdateCache {
+                        primary: owns_data_directory,
+                    },
+                    cx,
+                );
+            });
             // Windows supports multiple open windows sharing one data directory. Only the
             // owner schedules network checks; manual checks remain available everywhere.
             // SingleInstanceGuard is currently Windows-only.
-            if is_primary_window && (!cfg!(windows) || owns_data_directory) {
+            if !cfg!(windows) || owns_data_directory {
                 app.start_automatic_update_checks(cx);
             }
-            if is_primary_window
-                && let Some(root) = desktop_root
+            if let Some(root) = desktop_root
                 && (!cfg!(windows) || owns_data_directory)
             {
                 app.start_open_folder_watcher(root, window, cx);
@@ -1786,14 +1564,6 @@ impl QuenchApp {
                 };
                 if this
                     .update_in(cx, |app, window, cx| {
-                        let key = crate::state::workspace_identity_key(&folder);
-                        if focus_project_window(&key, cx) {
-                            return;
-                        }
-                        if app.workbench.ide_mode_enabled() {
-                            open_ide_project_window(folder, cx);
-                            return;
-                        }
                         app.workbench.scheduled_page_open = false;
                         app.workbench.settings_open = false;
                         app.dispatch(
@@ -1804,7 +1574,6 @@ impl QuenchApp {
                             cx,
                         );
                         app.create_session(folder, false, cx);
-                        app.sync_window_project_registration(cx);
                         if let Some(tray) = &app.tray_icon {
                             tray.show_for_exit_prompt();
                         }
@@ -1847,8 +1616,8 @@ impl QuenchApp {
     }
 
     /// Wait for real bridge work instead of polling at an unrelated 16 ms cadence.
-    /// Small ordered batches and a cooperative pause under backlog leave room for input
-    /// dispatch and for GPUI's native display-paced animation requests.
+    /// Small ordered batches and an 8 ms cooperative pause under sustained backlog
+    /// keep Win32 input/paint messages responsive even during heavy tool/SSE bursts.
     fn spawn_pump(
         &mut self,
         mut events: tokio::sync::mpsc::UnboundedReceiver<BridgeEvent>,
@@ -1870,7 +1639,7 @@ impl QuenchApp {
                 }
                 if !events.is_empty() {
                     cx.background_executor()
-                        .timer(Duration::from_millis(2))
+                        .timer(Duration::from_millis(8))
                         .await;
                 }
             }
@@ -2907,10 +2676,6 @@ impl QuenchApp {
             self.dispatch(BridgeCommand::LoadTurnSnapshots { session_id: sid }, cx);
         }
         if settings_loaded {
-            if self.startup_project.is_some() {
-                self.workbench.settings.ide_mode = Some(true);
-                self.workbench.sidebar_collapsed = false;
-            }
             let enter_to_send = self.workbench.settings.enter_to_send.unwrap_or(true);
             self.textarea
                 .update(cx, |input, cx| input.set_submit_on_enter(enter_to_send, cx));
@@ -2933,11 +2698,6 @@ impl QuenchApp {
         // requested (freshly created or freshly opened), or one whose files a tool just changed.
         // Without this the panel spins on `DiffPending` or shows a stale summary until the user
         // clicks refresh by hand.
-        if (created || opened.is_some() || wrote_files || worktree_changed || preview_scope_changed)
-            && self.workbench.ide_mode_enabled()
-        {
-            self.refresh_workspace_tree(cx);
-        }
         if (created || opened.is_some() || wrote_files || worktree_changed || preview_scope_changed)
             && self.workbench.drawer_open
         {
@@ -2983,46 +2743,6 @@ impl QuenchApp {
     /// Navigate once through the same cancellable preview path as a sidebar click.
     /// A startup receipt can never send a prompt or take focus back from the user.
     fn open_initial_session(&mut self, initial: Option<SessionId>, cx: &mut Context<Self>) {
-        if let Some(folder) = self.startup_project.clone() {
-            if self.initial_sessions_loaded {
-                return;
-            }
-            self.initial_sessions_loaded = true;
-            self.workbench.settings.ide_mode = Some(true);
-            self.workbench.sidebar_collapsed = false;
-            self.dispatch(
-                BridgeCommand::RegisterProjectFolder {
-                    path: folder.clone(),
-                    request_id: None,
-                },
-                cx,
-            );
-            let target_key = crate::state::workspace_identity_key(&folder);
-            let matching = self
-                .workbench
-                .sessions
-                .iter()
-                .filter(|meta| {
-                    meta.parent_session_id.is_none()
-                        && !meta.archived
-                        && crate::state::workspace_identity_key(&meta.primary_workspace)
-                            == target_key
-                })
-                .max_by(|a, b| {
-                    a.updated_at_ms
-                        .cmp(&b.updated_at_ms)
-                        .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-                })
-                .map(|meta| meta.id.clone());
-            if let Some(id) = matching {
-                self.select_session(id, cx);
-            } else {
-                self.create_session(folder, false, cx);
-            }
-            self.sync_window_project_registration(cx);
-            self.refresh_workspace_tree(cx);
-            return;
-        }
         use crate::state::StartupNavigation;
         match self
             .workbench
@@ -3034,87 +2754,8 @@ impl QuenchApp {
                     tracker.viewed_session(None);
                 }
             }
-            StartupNavigation::Open(id) => {
-                self.select_session(id, cx);
-                self.sync_window_project_registration(cx);
-            }
+            StartupNavigation::Open(id) => self.select_session(id, cx),
         }
-    }
-
-    /// Updates this window's active project key in [`ProjectWindowRegistry`].
-    fn sync_window_project_registration(&self, cx: &mut Context<Self>) {
-        let Some(handle) = self.project_window_handle else {
-            return;
-        };
-        let key =
-            crate::state::workspace_identity_key(&self.workbench.active_base_workspace_path());
-        let weak = cx.weak_entity();
-        if cx.try_global::<ProjectWindowRegistry>().is_none() {
-            cx.set_global(ProjectWindowRegistry::default());
-        }
-        cx.global_mut::<ProjectWindowRegistry>()
-            .register(key, handle, weak);
-    }
-
-    /// Opens a folder/project from IDE mode controls: focuses an existing window if that
-    /// project is already open anywhere, otherwise opens a new window for a different project.
-    fn prompt_open_folder_in_ide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = match self.workbench.locale {
-            Locale::ZhCn => "选择要打开的项目文件夹",
-            Locale::ZhTw => "選擇要開啟的專案資料夾",
-            _ => "Open a project folder",
-        };
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |app, window, cx| {
-                    let target_key = crate::state::workspace_identity_key(&path);
-                    let current_key = crate::state::workspace_identity_key(
-                        &app.workbench.active_base_workspace_path(),
-                    );
-                    if target_key == current_key {
-                        app.refresh_workspace_tree(cx);
-                        window.activate_window();
-                        app.textarea.update(cx, |state, cx| state.focus(window, cx));
-                        return;
-                    }
-                    if focus_project_window(&target_key, cx) {
-                        let msg = match app.workbench.locale {
-                            Locale::ZhCn => "该项目已在另一个窗口中打开",
-                            Locale::ZhTw => "該專案已在另一個視窗中開啟",
-                            _ => "Project is already open in another window",
-                        };
-                        app.show_toast(msg, cx);
-                        return;
-                    }
-                    if app.workbench.active_meta().is_none() && app.workbench.projects.is_empty() {
-                        app.workbench.scheduled_page_open = false;
-                        app.workbench.settings_open = false;
-                        app.dispatch(
-                            BridgeCommand::RegisterProjectFolder {
-                                path: path.clone(),
-                                request_id: None,
-                            },
-                            cx,
-                        );
-                        app.create_session(path, false, cx);
-                        app.sync_window_project_registration(cx);
-                        app.refresh_workspace_tree(cx);
-                        app.textarea.update(cx, |state, cx| state.focus(window, cx));
-                    } else {
-                        open_ide_project_window(path, cx);
-                    }
-                });
-            }
-        })
-        .detach();
     }
 
     /// Prompts the user to pick a local project folder, registers it in the sidebar, and opens a
@@ -8155,18 +7796,6 @@ impl QuenchApp {
         }
         self.exit_in_progress = true;
         self.exit_confirmation.pending = false;
-        let handle = self.project_window_handle;
-        let should_quit = handle
-            .and_then(|h| {
-                cx.try_global::<ProjectWindowRegistry>()
-                    .map(|reg| reg.remaining_excluding(h) == 0)
-            })
-            .unwrap_or(true);
-        if let Some(h) = handle
-            && cx.try_global::<ProjectWindowRegistry>().is_some()
-        {
-            cx.global_mut::<ProjectWindowRegistry>().unregister(h);
-        }
         self.finish_window_placement(window, cx);
         let bridge = self.bridge.take();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
@@ -8190,9 +7819,7 @@ impl QuenchApp {
                 .await;
             let _ = cx.update(|window, cx| {
                 window.remove_window();
-                if should_quit {
-                    cx.quit();
-                }
+                cx.quit();
             });
         })
         .detach();
@@ -8217,11 +7844,6 @@ impl QuenchApp {
         ) {
             ExitAction::Wait => return false,
             ExitAction::Close => {
-                if let Some(h) = self.project_window_handle
-                    && cx.try_global::<ProjectWindowRegistry>().is_some()
-                {
-                    cx.global_mut::<ProjectWindowRegistry>().unregister(h);
-                }
                 self.finish_window_placement(window, cx);
                 return true;
             }
@@ -8582,23 +8204,6 @@ impl QuenchApp {
         self.workbench
             .record_active_session_drawer_layout(self.layout.width);
         self.persist_layout(cx);
-        cx.notify();
-    }
-
-    /// Toggles Cursor-style IDE mode (left file explorer, right agent chat,
-    /// project-scoped top-bar session switcher) and persists the preference.
-    fn toggle_ide_mode(&mut self, cx: &mut Context<Self>) {
-        let enabled = self.workbench.toggle_ide_mode();
-        if enabled {
-            self.sync_window_project_registration(cx);
-            self.refresh_workspace_tree(cx);
-        }
-        self.dispatch(
-            BridgeCommand::SaveSettings {
-                settings: self.workbench.settings.clone(),
-            },
-            cx,
-        );
         cx.notify();
     }
 
@@ -14591,58 +14196,12 @@ impl Render for QuenchApp {
 
         let dock_actions = (self.right_dock.width > 0.)
             .then(|| std::rc::Rc::new(self.worktree_actions(weak.clone())));
-        let ide_enabled = self.workbench.ide_mode_enabled();
-        let ide_project_name = self.workbench.active_project_display_name();
-        let ide_scoped_sessions = if ide_enabled {
-            self.workbench
-                .project_scoped_sessions()
-                .into_iter()
-                .map(|meta| {
-                    (
-                        meta.id.clone(),
-                        if meta.title.trim().is_empty() {
-                            crate::views::sidebar::new_task_label(locale).to_owned()
-                        } else {
-                            meta.title.clone()
-                        },
-                        meta.updated_at_ms,
-                        meta.worktree_branch.is_some(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         let top_bar = {
             let toggle_handle = weak.clone();
             let worktree_handle = weak.clone();
             let search_handle = weak.clone();
             let drawer_handle = weak.clone();
             let close_handle = weak.clone();
-            let ide_toggle_handle = weak.clone();
-            let ide_folder_handle = weak.clone();
-            let ide_menu_handle = weak.clone();
-            let ide_bar = crate::views::top_bar::IdeTopBar {
-                enabled: ide_enabled,
-                project_name: ide_project_name.clone(),
-                session_count: ide_scoped_sessions.len(),
-                session_menu_open: ide_enabled && self.workbench.ide_session_menu_open,
-                on_toggle_mode: std::rc::Rc::new(move |_window, cx| {
-                    let _ = ide_toggle_handle.update(cx, |app, cx| app.toggle_ide_mode(cx));
-                }),
-                on_open_folder: std::rc::Rc::new(move |window, cx| {
-                    let _ = ide_folder_handle.update(cx, |app, cx| {
-                        app.workbench.ide_session_menu_open = false;
-                        app.prompt_open_folder_in_ide(window, cx);
-                    });
-                }),
-                on_toggle_session_menu: std::rc::Rc::new(move |_window, cx| {
-                    let _ = ide_menu_handle.update(cx, |app, cx| {
-                        app.workbench.toggle_ide_session_menu();
-                        cx.notify();
-                    });
-                }),
-            };
             let agent_state = active_state
                 .map(|state| state.agent_state)
                 .unwrap_or(quench_core::AgentState::Idle);
@@ -14681,7 +14240,6 @@ impl Render for QuenchApp {
                 }),
                 branch.as_deref(),
                 worktree_diff_counts,
-                Some(ide_bar),
                 move |window, cx| {
                     let _ = close_handle.update(cx, |app, cx| {
                         if !app
@@ -14868,45 +14426,18 @@ impl Render for QuenchApp {
         };
 
         let sidebar = sidebar_visible.then(|| {
-            if ide_enabled {
-                let explorer_actions = dock_actions
-                    .clone()
-                    .unwrap_or_else(|| std::rc::Rc::new(self.worktree_actions(weak.clone())));
-                let touched = active_state
-                    .map(|state| state.items.touched_files())
-                    .unwrap_or_default();
-                let open_folder_h = weak.clone();
-                crate::views::worktree_drawer::render_ide_file_explorer(
-                    locale,
-                    &ide_project_name,
-                    touched,
-                    &self.workbench.workspace_tree_files,
-                    &self.workbench.collapsed_tree_dirs,
-                    &explorer_actions,
-                    move |window, cx| {
-                        let _ = open_folder_h.update(cx, |app, cx| {
-                            app.workbench.ide_session_menu_open = false;
-                            app.prompt_open_folder_in_ide(window, cx);
-                        });
-                    },
-                    &tokens,
-                )
-                .into_any_element()
-            } else {
-                let actions = self.sidebar_actions(weak.clone());
-                crate::views::sidebar::render(
-                    &self.workbench,
-                    &model,
-                    self.rename_input.clone(),
-                    self.filter_input.clone(),
-                    actions,
-                    &tokens,
-                    self.left_dock.content_width(),
-                    window,
-                    cx,
-                )
-                .into_any_element()
-            }
+            let actions = self.sidebar_actions(weak.clone());
+            crate::views::sidebar::render(
+                &self.workbench,
+                &model,
+                self.rename_input.clone(),
+                self.filter_input.clone(),
+                actions,
+                &tokens,
+                self.left_dock.content_width(),
+                window,
+                cx,
+            )
         });
 
         let settings_panel =
@@ -16233,264 +15764,6 @@ impl Render for QuenchApp {
                 )
                 .with_priority(2)
             });
-        let ide_session_menu_overlay =
-            (ide_enabled && self.workbench.ide_session_menu_open).then(|| {
-                let vp = window.viewport_size();
-                let menu_w = 296.0_f32;
-                let menu_x =
-                    (caption_left + 12.0).clamp(8.0, (f32::from(vp.width) - menu_w - 8.0).max(8.0));
-                let menu_y = crate::theme::TOP_BAR_HEIGHT + 4.0;
-                let active_id = self.workbench.active_session_id.clone();
-                let close_bg = weak.clone();
-                let close_bg_r = weak.clone();
-                let new_chat_h = weak.clone();
-                let open_folder_h = weak.clone();
-                let row_hover = tokens.tile_hover;
-                let active_bg = tokens.tile_hover;
-                let text_primary = tokens.text_primary;
-                let text_muted = tokens.text_muted;
-                let accent = tokens.accent;
-                let project_scope_label = match locale {
-                    Locale::ZhCn => format!("当前项目 · {} 个会话", ide_scoped_sessions.len()),
-                    Locale::ZhTw => format!("目前專案 · {} 個工作階段", ide_scoped_sessions.len()),
-                    _ => format!("Current project · {} chats", ide_scoped_sessions.len()),
-                };
-                let new_chat_label = match locale {
-                    Locale::ZhCn => "在此项目中新建会话",
-                    Locale::ZhTw => "在此專案中新增工作階段",
-                    _ => "New chat in this project",
-                };
-                let switch_folder_label = match locale {
-                    Locale::ZhCn => "切换文件夹 / 项目…",
-                    Locale::ZhTw => "切換資料夾 / 專案…",
-                    _ => "Open folder / project…",
-                };
-                let empty_label = match locale {
-                    Locale::ZhCn => "当前项目暂无会话",
-                    Locale::ZhTw => "目前專案尚無工作階段",
-                    _ => "No chats in this project yet",
-                };
-
-                let mut list = div()
-                    .id("ide-session-switcher-list")
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .max_h(px(340.0))
-                    .overflow_y_scroll();
-
-                if ide_scoped_sessions.is_empty() {
-                    list = list.child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(12.0))
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(text_muted)
-                            .child(empty_label),
-                    );
-                } else {
-                    for (idx, (id, title, _updated, is_worktree)) in
-                        ide_scoped_sessions.iter().enumerate()
-                    {
-                        let is_active = active_id.as_ref() == Some(id);
-                        let select_h = weak.clone();
-                        let target_id = id.clone();
-                        list = list.child(
-                            div()
-                                .id(SharedString::from(format!("ide-session-item-{idx}")))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .w_full()
-                                .h(px(32.0))
-                                .px(px(10.0))
-                                .rounded(px(6.0))
-                                .when(is_active, |el| el.bg(active_bg))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(row_hover))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = select_h.update(cx, |app, cx| {
-                                        app.workbench.ide_session_menu_open = false;
-                                        app.select_session(target_id.clone(), cx);
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(if *is_worktree {
-                                            Icons::branch(12.0, accent)
-                                        } else {
-                                            Icons::sparkles(12.0, text_muted)
-                                        })
-                                        .child(
-                                            Label::new(SharedString::from(title.clone()))
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                .text_color(text_primary),
-                                        ),
-                                )
-                                .children(is_active.then(|| Icons::check(12.0, accent))),
-                        );
-                    }
-                }
-
-                let card = div()
-                    .id("ide-session-switcher-card")
-                    .debug_selector(|| "ide-session-switcher-card".into())
-                    .w(px(menu_w))
-                    .p(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .rounded(px(10.0))
-                    .bg(tokens.surface)
-                    .border_1()
-                    .border_color(tokens.border)
-                    .shadow(tokens.shadow_dialog())
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .px(px(8.0))
-                            .pt(px(2.0))
-                            .pb(px(4.0))
-                            .child(
-                                Label::new(SharedString::from(ide_project_name.clone()))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                    .text_color(text_primary),
-                            )
-                            .child(
-                                Label::new(SharedString::from(project_scope_label))
-                                    .flex_none()
-                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                                    .text_color(text_muted),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("ide-new-session-in-project")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .w_full()
-                            .h(px(30.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(tokens.accent_tint)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(row_hover))
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = new_chat_h.update(cx, |app, cx| {
-                                    app.workbench.ide_session_menu_open = false;
-                                    let workspace = app.workbench.active_base_workspace_path();
-                                    app.create_session(workspace, false, cx);
-                                    app.textarea.update(cx, |state, cx| state.focus(window, cx));
-                                });
-                            })
-                            .child(Icons::plus(13.0, accent))
-                            .child(
-                                Label::new(new_chat_label)
-                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(accent),
-                            ),
-                    )
-                    .child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
-                    .child(list)
-                    .child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
-                    .child(
-                        div()
-                            .id("ide-switcher-open-folder")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .w_full()
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(row_hover))
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = open_folder_h.update(cx, |app, cx| {
-                                    app.workbench.ide_session_menu_open = false;
-                                    app.prompt_open_folder_in_ide(window, cx);
-                                });
-                            })
-                            .child(Icons::folder_open(12.0, text_muted))
-                            .child(
-                                Label::new(switch_folder_label)
-                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                    .text_color(text_muted),
-                            ),
-                    );
-
-                gpui_kit::deferred(
-                    div()
-                        .id("ide-session-switcher-overlay")
-                        .child(
-                            gpui_kit::anchored()
-                                .position_mode(gpui_kit::AnchoredPositionMode::Window)
-                                .position(gpui_kit::point(px(0.0), px(0.0)))
-                                .child(
-                                    div()
-                                        .id("ide-session-switcher-backdrop")
-                                        .w(vp.width)
-                                        .h(vp.height)
-                                        .occlude()
-                                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = close_bg.update(cx, |app, cx| {
-                                                app.workbench.ide_session_menu_open = false;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = close_bg_r.update(cx, |app, cx| {
-                                                app.workbench.ide_session_menu_open = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        )
-                        .child(
-                            gpui_kit::anchored()
-                                .position_mode(gpui_kit::AnchoredPositionMode::Window)
-                                .position(gpui_kit::point(px(menu_x), px(menu_y)))
-                                .snap_to_window_with_margin(px(8.0))
-                                .child(card),
-                        ),
-                )
-                .with_priority(3)
-            });
         let file_link_menu_overlay = self.workbench.file_link_menu.as_ref().map(|menu| {
             let rel_path = menu.rel_path.clone();
             let line = menu.line;
@@ -16498,14 +15771,8 @@ impl Render for QuenchApp {
             let is_web_previewable =
                 crate::views::timeline::is_browser_previewable_artifact(&rel_path);
             let menu_w = 228.0_f32;
-            let menu_h = if is_web_previewable {
-                286.0_f32
-            } else {
-                254.0_f32
-            };
             let vp = window.viewport_size();
-            let x = raw_x.clamp(8.0, (f32::from(vp.width) - menu_w - 8.0).max(8.0));
-            let y = raw_y.clamp(8.0, (f32::from(vp.height) - menu_h - 8.0).max(8.0));
+            let click_pos = gpui_kit::point(px(raw_x), px(raw_y));
             let close_bg = weak.clone();
             let close_bg_r = weak.clone();
             let row_hover = tokens.tile_hover;
@@ -16545,9 +15812,6 @@ impl Render for QuenchApp {
 
             let mut card = div()
                 .id("file-link-context-menu-card")
-                .absolute()
-                .left(px(x))
-                .top(px(y))
                 .w(px(menu_w))
                 .p(px(5.0))
                 .flex()
@@ -16557,10 +15821,11 @@ impl Render for QuenchApp {
                 .bg(tokens.surface)
                 .border_1()
                 .border_color(tokens.border)
-                .shadow(tokens.shadow_card())
+                .shadow(tokens.shadow_popover())
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .w_full()
@@ -16749,32 +16014,54 @@ impl Render for QuenchApp {
             }
 
             let menu_anim_id = gpui_kit::ElementId::Name(
-                format!("file-link-menu-in-{rel_path}-{}-{}", x as i32, y as i32).into(),
+                format!(
+                    "file-link-menu-in-{rel_path}-{}-{}",
+                    raw_x as i32, raw_y as i32
+                )
+                .into(),
             );
             gpui_kit::deferred(
                 div()
-                    .id("file-link-context-menu-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = close_bg.update(cx, |app, cx| {
-                            app.workbench.file_link_menu = None;
-                            cx.notify();
-                        });
-                    })
-                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = close_bg_r.update(cx, |app, cx| {
-                            app.workbench.file_link_menu = None;
-                            cx.notify();
-                        });
-                    })
+                    .id("file-link-context-menu-layer")
                     .child(
-                        card.with_animation(menu_anim_id, crate::motion::pop_in(), |el, p| {
-                            el.opacity(crate::motion::settle_opacity(p))
-                        }),
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                            .position(gpui_kit::point(px(0.0), px(0.0)))
+                            .child(
+                                div()
+                                    .id("file-link-context-menu-backdrop")
+                                    .w(vp.width)
+                                    .h(vp.height)
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = close_bg.update(cx, |app, cx| {
+                                            app.workbench.file_link_menu = None;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = close_bg_r.update(cx, |app, cx| {
+                                            app.workbench.file_link_menu = None;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_up(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    )
+                    .child(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                            .position(click_pos)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(card.with_animation(
+                                menu_anim_id,
+                                crate::motion::pop_in(),
+                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                            )),
                     ),
             )
             .with_priority(3)
@@ -16892,7 +16179,6 @@ impl Render for QuenchApp {
             .child(top_bar)
             .child(body_row)
             .children(permission_backdrop)
-            .children(ide_session_menu_overlay)
             .children(file_link_menu_overlay)
             .children(search_modal)
             .children(shortcuts_overlay)
@@ -17228,43 +16514,6 @@ fn image_lightbox_bounds(viewport_w: f32, viewport_h: f32) -> (f32, f32, f32, f3
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn project_window_slot_map_enforces_one_window_per_project_and_multi_project() {
-        let mut map = super::WindowSlotMap::default();
-        let alpha = std::path::Path::new(if cfg!(windows) {
-            r"D:\code\Alpha"
-        } else {
-            "/work/alpha"
-        });
-        let alpha_equiv = std::path::Path::new(if cfg!(windows) {
-            "d:/code/alpha/"
-        } else {
-            "/work/alpha/"
-        });
-        let beta = std::path::Path::new(if cfg!(windows) {
-            r"D:\code\Beta"
-        } else {
-            "/work/beta"
-        });
-
-        // First project opens in window 1.
-        map.register(alpha, 1);
-        assert_eq!(map.find_by_project(alpha), Some(1));
-        assert_eq!(map.find_by_project(alpha_equiv), Some(1));
-        assert_eq!(map.find_by_project(beta), None);
-
-        // Different project opens in window 2 side-by-side.
-        map.register(beta, 2);
-        assert_eq!(map.find_by_project(alpha_equiv), Some(1));
-        assert_eq!(map.find_by_project(beta), Some(2));
-
-        // Closing window 2 leaves window 1 alive (1 remaining); closing window 1 leaves 0.
-        assert_eq!(map.unregister(2), 1);
-        assert_eq!(map.find_by_project(beta), None);
-        assert_eq!(map.find_by_project(alpha), Some(1));
-        assert_eq!(map.unregister(1), 0);
-    }
-
     #[test]
     fn image_lightbox_bounds_scale_with_viewport_and_stay_padded() {
         let (card_w, card_h, img_w, img_h) = super::image_lightbox_bounds(1280.0, 800.0);

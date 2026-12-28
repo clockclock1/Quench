@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.21] - 2026-12-28
+
+### Removed
+
+- Completely remove **IDE mode** (`AppSettings::ide_mode`, titlebar toggle, `IdeTopBar`, `render_ide_file_explorer`, project-scoped session dropdown, and multi-window `ProjectWindowRegistry` / `WindowSlotMap`), restoring the streamlined single-window layout while retaining the Windows Explorer folder context menu (**Open in Quench**).
+
+### Changed
+
+- Remove the outer vertical scrollbar from the **Add AI Service** setup dialog on desktop widths so connection settings and both model panes adapt to the window height cleanly.
+- Add **main-thread anti-freeze streaming throttling**: increase `spawn_pump` backlog pause (`2ms` → `8ms`), throttle `GlyphFramePulse` notifications, scale `RichCache::document` Markdown re-parse intervals for large outputs and unclosed code fences, and coalesce `live_progress_view` updates through a trailing flush timer.
+
+### Fixed
+
+- Require an active text selection before opening the timeline right-click copy menu, move the listener to `on_mouse_up(MouseButton::Right)` so inner file hyperlinks keep their own menu, copy full **Markdown** source via `SelectionFormat::Source` (for both `Ctrl+C` and context-menu **Copy**), switch the file-link context menu to `AnchoredPositionMode::Window`, and prevent right-click bleed-through across menu overlays and changed-file rows.
+- Remove vertical slide offset jitter on `search_modal` and `dock-overflow-surface` entrance transitions (switching to pure opacity fades) and fix block-count indexing in `folded_active_turn_keeps_narration_attachments_and_approval_status_visible`.
+
+### 中文摘要
+
+- **彻底移除 IDE 模式**：删除单窗口 IDE 布局与多窗口 `ProjectWindowRegistry`，恢复精简的单窗口体验（保留资源管理器文件夹右键「在 Quench 中打开」）。
+- **模型配置弹窗优化**：桌面宽度下移除「添加 AI 服务」弹窗最外层上下滚动条，自适应窗口高度一览无余。
+- **主线程防卡死优化**：对事件泵回压、动画帧通知、大文本/未闭合代码块 Markdown 流式重解析及实时进度视图进行节流与尾合并刷新。
+- **右键菜单与 Markdown 复制修复**：仅在框选文本后弹出右键菜单，不再抢占超链接右键菜单；`Ctrl+C` 与右键复制统一输出完整 Markdown（`SelectionFormat::Source`）；文件超链接菜单改为窗口坐标跟随鼠标，并修复菜单浮层与已修改文件行的右键事件穿透。
+- **动效与测试修复**：移除搜索弹窗与工作区溢出菜单入场时的纵向位移抖动（改为纯透明度渐变），并修复折起活跃回合测试中的块数量计算。
+
 ## [0.21.20] - 2026-12-28
 
 ### Added

@@ -152,7 +152,6 @@ impl Render for Scene {
             }),
             None,
             None,
-            None,
             |_, _| {},
             |_, _| {},
             |_, _| {},

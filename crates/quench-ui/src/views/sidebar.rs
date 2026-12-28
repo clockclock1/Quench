@@ -228,7 +228,7 @@ fn rail_label(
     }
 }
 
-pub(crate) fn new_task_label(locale: Locale) -> &'static str {
+pub(super) fn new_task_label(locale: Locale) -> &'static str {
     rail_label(locale, "New task", "新建任务", "新建任務")
 }
 

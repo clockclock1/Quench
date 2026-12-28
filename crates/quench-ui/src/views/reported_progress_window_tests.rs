@@ -154,6 +154,8 @@ fn reported_progress_panel_keeps_wheel_and_streaming_anchor_inside_real_timeline
                 v.scroller.update(cx, |s, cx| s.update_tail(count, cx));
                 cx.notify();
             });
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(70));
             paint!();
         };
     }

@@ -757,10 +757,6 @@ pub struct AppSettings {
     /// Enable opt-in CCR lossless offload of oversized tool outputs (`acp_retrieve`).
     #[serde(default)]
     pub acp_ccr_enabled: bool,
-    /// Whether the desktop workbench uses IDE mode (left file explorer, right agent chat,
-    /// and project-scoped top-bar session switcher).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ide_mode: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -839,7 +835,6 @@ impl Default for AppSettings {
             prevent_screen_sleep: false,
             acp_enabled: None,
             acp_ccr_enabled: false,
-            ide_mode: None,
         }
     }
 }
@@ -895,7 +890,6 @@ impl fmt::Debug for AppSettings {
             .field("prevent_screen_sleep", &self.prevent_screen_sleep)
             .field("acp_enabled", &self.acp_enabled)
             .field("acp_ccr_enabled", &self.acp_ccr_enabled)
-            .field("ide_mode", &self.ide_mode)
             .finish()
     }
 }

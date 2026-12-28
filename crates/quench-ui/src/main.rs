@@ -137,12 +137,10 @@ fn run_workbench() -> anyhow::Result<()> {
         }
         tracing::info!(
             target: "quench_ui::startup",
-            "existing Quench instance detected; handing off and exiting"
+            "existing Quench instance detected; focusing existing window and exiting"
         );
         #[cfg(windows)]
-        if startup_folder.is_none() {
-            focus_existing_window();
-        }
+        focus_existing_window();
         return Ok(());
     }
     let owns_data_directory = single_instance
