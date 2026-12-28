@@ -247,7 +247,22 @@ impl Message {
                 value
             }
             Role::Tool => {
-                let mut value = json!({ "role": "tool", "content": self.content });
+                let content = if self.images.is_empty() {
+                    Value::String(self.content.clone())
+                } else {
+                    let mut parts: Vec<Value> = Vec::with_capacity(self.images.len() + 1);
+                    if !self.content.is_empty() {
+                        parts.push(json!({ "type": "text", "text": self.content }));
+                    }
+                    for image in &self.images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": image },
+                        }));
+                    }
+                    Value::Array(parts)
+                };
+                let mut value = json!({ "role": "tool", "content": content });
                 if let Some(id) = &self.tool_call_id {
                     value["tool_call_id"] = Value::String(id.clone());
                 }
@@ -472,6 +487,31 @@ mod tests {
         assert!(
             serialized.get("images").is_none(),
             "empty image list must not appear in the transcript"
+        );
+    }
+
+    #[test]
+    fn tool_images_project_as_content_parts_and_plain_string_when_empty() {
+        let c1 = ToolCall::new("call-1", "screenshot", "{}");
+        let plain = Message::tool(&c1, "saved ok").to_openai();
+        assert_eq!(plain["content"], json!("saved ok"));
+        assert_eq!(plain["tool_call_id"], json!("call-1"));
+
+        let c2 = ToolCall::new("call-2", "screenshot", "{}");
+        let mut with_img = Message::tool(&c2, "saved ok");
+        with_img.images.push("data:image/png;base64,CCC".into());
+        let wire = with_img.to_openai();
+        assert_eq!(wire["role"], json!("tool"));
+        assert_eq!(wire["tool_call_id"], json!("call-2"));
+        let parts = wire["content"].as_array().expect("content must be parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], json!({ "type": "text", "text": "saved ok" }));
+        assert_eq!(
+            parts[1],
+            json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,CCC" },
+            })
         );
     }
 }

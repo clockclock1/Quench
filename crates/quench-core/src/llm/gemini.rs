@@ -166,6 +166,26 @@ fn build_request(request: &LlmRequest, endpoint: &str, model: &str) -> Result<Va
     // Only provider-assigned IDs are returned on the wire. Local fallback IDs
     // connect tool events to transcript rows but are never sent to Google.
     let mut native_ids = std::collections::HashMap::<&str, String>::new();
+    fn inline_image_part(image: &str) -> Result<Value, LlmError> {
+        let Some((mime, bytes)) = image
+            .strip_prefix("data:")
+            .and_then(|s| s.split_once(";base64,"))
+        else {
+            return Err(LlmError::Config(
+                "Gemini images must be base64 data URLs".into(),
+            ));
+        };
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif"
+        ) {
+            return Err(LlmError::Config(
+                "image format not supported by the Gemini transport".into(),
+            ));
+        }
+        Ok(json!({"inlineData": {"mimeType": mime, "data": bytes}}))
+    }
+
     for m in &request.messages {
         match m.role {
             Role::System => {
@@ -179,23 +199,7 @@ fn build_request(request: &LlmRequest, endpoint: &str, model: &str) -> Result<Va
                     parts.push(json!({"text": m.content}));
                 }
                 for image in &m.images {
-                    let Some((mime, bytes)) = image
-                        .strip_prefix("data:")
-                        .and_then(|s| s.split_once(";base64,"))
-                    else {
-                        return Err(LlmError::Config(
-                            "Gemini images must be base64 data URLs".into(),
-                        ));
-                    };
-                    if !matches!(
-                        mime,
-                        "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif"
-                    ) {
-                        return Err(LlmError::Config(
-                            "image format not supported by the Gemini transport".into(),
-                        ));
-                    }
-                    parts.push(json!({"inlineData": {"mimeType": mime, "data": bytes}}));
+                    parts.push(inline_image_part(image)?);
                 }
                 add_content(&mut contents, "user", parts);
             }
@@ -244,11 +248,11 @@ fn build_request(request: &LlmRequest, endpoint: &str, model: &str) -> Result<Va
                 {
                     reply["id"] = json!(id);
                 }
-                add_content(
-                    &mut contents,
-                    "user",
-                    vec![json!({"functionResponse": reply})],
-                );
+                let mut parts = vec![json!({"functionResponse": reply})];
+                for image in &m.images {
+                    parts.push(inline_image_part(image)?);
+                }
+                add_content(&mut contents, "user", parts);
             }
         }
     }

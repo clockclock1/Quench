@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.18] - 2026-12-28
+
+### Added
+
+- Enable multimodal tool-result screenshot attachment across **all 4 provider protocols** (`Anthropic`, `OpenAiResponses`, `OpenAi` Chat Completions, and `GoogleGemini`), strictly gated on `supports_vision == Some(true)`:
+  - `Message::to_openai()` (`crates/quench-core/src/conversation.rs`) serializes `Role::Tool` images as standard OpenAI `content` parts (`text` + `image_url`), leaving text-only tool messages unchanged.
+  - `gemini::build_request()` (`crates/quench-core/src/llm/gemini.rs`) shares `inline_image_part()` between `Role::User` and `Role::Tool`, attaching sibling `inlineData` parts alongside `functionResponse`.
+  - Updated `browser_cdp.rs` end-to-end tests and added `tool_images_project_as_content_parts_and_plain_string_when_empty`.
+- Add `deepseek-flash` capability metadata entry (`128_000` context / `16_384` max output, `vision: false`, `tools: true`, `reasoning: true`) to `crates/quench-core/src/models.rs`.
+- Politely wake lazy Chromium / Electron / QQNT UIA accessibility trees inside `computer_uia::win32::ui_tree()` by sending `WM_GETOBJECT(OBJID_CLIENT)` (with `SMTO_ABORTIFHUNG`) to the root window and `Chrome_RenderWidgetHostHWND` / `Chrome_WidgetWin_*` children when only `<= 2` shell nodes are visible, retrying after a brief settle delay (strictly background-only).
+
+### Fixed
+
+- Enable `DsmlStreamFilter` during `fresh_correction` retry steps (`!text_only_correction && (replay.is_none() || fresh_correction)`) in `crates/quench-core/src/runtime.rs`, closing the gap where leaked `<｜｜DSML｜｜ calls>` markup slipped through after a schema-validation retry. Add regression test `parses_doubled_fullwidth_bar_multiple_read_file_calls` in `crates/quench-core/src/llm/dsml.rs`.
+
+### 中文摘要
+
+- **修复重试轮 DSML 泄漏**：
+  - 将 `runtime.rs` 中 `dsml_text_filter` 启用条件改为 `!text_only_correction && (replay.is_none() || fresh_correction)`，解决工具参数校验重试时 `<｜｜DSML｜｜ calls>` 绕过拦截直接吐到界面的问题；补充对应多调用回归测试。
+- **四套 LLM 协议全部打通工具回传截图**：
+  - 为 `OpenAi` Chat Completions（`Role::Tool` 多模态 `image_url` 分片）和 `GoogleGemini`（`functionResponse` 同级 `inlineData`）补齐工具截图回传；至此 `Anthropic`、`OpenAiResponses`、`OpenAi`、`GoogleGemini` 均支持（仍严格要求 `supports_vision == Some(true)`）。
+- **补齐 `deepseek-flash` 能力表与 QQNT/Electron UIA 唤醒**：
+  - 在 `models.rs` 补齐 `deepseek-flash` 能力条目（`128K/16K`、支持工具与推理）。
+  - 在 `computer_uia.rs` 当顶层 `ui_tree` 仅返回 `<= 2` 个空壳节点时，后台发送 `WM_GETOBJECT(OBJID_CLIENT)` 唤醒 `Chrome_RenderWidgetHostHWND` 等子窗口并重扫（零前台干扰）。
+
 ## [0.21.17] - 2026-12-28
 
 ### Added

@@ -129,6 +129,10 @@ pub static CATALOG: &[(&str, ModelCapabilities)] = &[
         "deepseek-reasoner",
         ModelCapabilities::new(64_000, 8_192, false, false, true),
     ),
+    (
+        "deepseek-flash",
+        ModelCapabilities::new(128_000, 16_384, false, true, true),
+    ),
     // ---- Google ----
     (
         "gemini-2.5-pro",

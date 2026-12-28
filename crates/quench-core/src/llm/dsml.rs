@@ -650,4 +650,24 @@ mod tests {
         assert!(c2.calls.is_empty());
         assert_eq!(format!("{}{}", c2.visible, f2.finish()), empty);
     }
+
+    #[test]
+    fn parses_doubled_fullwidth_bar_multiple_read_file_calls() {
+        let raw = "<｜｜DSML｜｜ calls> <｜｜DSML｜｜ invoke name=\"read_file\"> <｜｜DSML｜｜ parameter name=\"path\" string=\"true\">frontend/src/router/index.js</｜｜DSML｜｜ parameter> </｜｜DSML｜｜ invoke> <｜｜DSML｜｜ invoke name=\"read_file\"> <｜｜DSML｜｜ parameter name=\"path\" string=\"true\">frontend/package.json</｜｜DSML｜｜ parameter> </｜｜DSML｜｜ invoke> </｜｜DSML｜｜ calls>";
+        let mut filter = DsmlStreamFilter::new();
+        let chunk = filter.push(raw);
+        let tail = filter.finish();
+        assert!(format!("{}{tail}", chunk.visible).is_empty());
+        assert_eq!(chunk.calls.len(), 2);
+        assert_eq!(chunk.calls[0].name, "read_file");
+        assert_eq!(
+            chunk.calls[0].arguments_value(),
+            json!({"path": "frontend/src/router/index.js"})
+        );
+        assert_eq!(chunk.calls[1].name, "read_file");
+        assert_eq!(
+            chunk.calls[1].arguments_value(),
+            json!({"path": "frontend/package.json"})
+        );
+    }
 }

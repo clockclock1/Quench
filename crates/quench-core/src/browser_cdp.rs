@@ -1289,7 +1289,11 @@ mod tests {
         for (protocol, vision, expected) in [
             (ProviderKind::Anthropic, Some(true), true),
             (ProviderKind::OpenAiResponses, Some(true), true),
-            (ProviderKind::OpenAi, Some(true), false),
+            (ProviderKind::OpenAi, Some(true), true),
+            (ProviderKind::OpenAi, Some(false), false),
+            (ProviderKind::OpenAi, None, false),
+            (ProviderKind::GoogleGemini, Some(true), true),
+            (ProviderKind::GoogleGemini, Some(false), false),
             (ProviderKind::Anthropic, Some(false), false),
             (ProviderKind::Anthropic, None, false),
         ] {

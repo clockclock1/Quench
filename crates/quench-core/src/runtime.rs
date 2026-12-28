@@ -2485,7 +2485,8 @@ impl TurnRunner {
                     .acp
                     .enabled
                     .then(crate::acp::AcpTagStreamFilter::new);
-                let mut dsml_text_filter = (!text_only_correction && replay.is_none())
+                let mut dsml_text_filter = (!text_only_correction
+                    && (replay.is_none() || fresh_correction))
                     .then(crate::llm::dsml::DsmlStreamFilter::new);
 
                 self.metrics.begin_request(measured_context);
@@ -3845,9 +3846,10 @@ impl TurnRunner {
                     .and_then(serde_json::Value::as_str)
                     == Some("window");
             if browser || window {
-                // Only explicitly known vision models using an API with native
-                // multimodal tool results. Chat Completions and generic Gemini
-                // profiles remain path-only; do not impersonate a user to send pixels.
+                // Only explicitly known vision models using an API that carries
+                // multimodal tool results (Anthropic, OpenAI Responses, OpenAI
+                // Chat Completions, and Google Gemini). Never impersonate a user
+                // to send pixels.
                 let supports_tool_images = self
                     .config
                     .model_request_policy
@@ -3855,7 +3857,10 @@ impl TurnRunner {
                     == Some(true)
                     && matches!(
                         self.config.provider_kind,
-                        crate::ProviderKind::Anthropic | crate::ProviderKind::OpenAiResponses
+                        crate::ProviderKind::Anthropic
+                            | crate::ProviderKind::OpenAiResponses
+                            | crate::ProviderKind::OpenAi
+                            | crate::ProviderKind::GoogleGemini
                     );
                 let image = output
                     .metadata

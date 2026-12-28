@@ -170,6 +170,88 @@ pub(crate) mod win32 {
     const HIT_TIME_BUDGET: Duration = Duration::from_millis(450);
     const MAX_HIT_NODES: usize = 600;
     const MAX_HIT_DEPTH: u32 = 16;
+    const WM_GETOBJECT: u32 = 0x003D;
+    const OBJID_CLIENT: isize = -4;
+    const WAKE_TIMEOUT_MS: u32 = 180;
+    const WAKE_SETTLE_DELAY: Duration = Duration::from_millis(180);
+
+    /// Politely wakes lazy accessibility trees inside Chromium / Electron / QQNT child
+    /// windows (`Chrome_RenderWidgetHostHWND` and peers) via `WM_GETOBJECT(OBJID_CLIENT)`
+    /// without activating the window or touching the foreground cursor.
+    fn wake_chromium_accessibility(
+        root_hwnd: windows_sys::Win32::Foundation::HWND,
+        binding: &NativeTargetBinding,
+    ) -> Vec<windows_sys::Win32::Foundation::HWND> {
+        use windows_sys::Win32::Foundation::LPARAM;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumChildWindows, GetClassNameW, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+        };
+        use windows_sys::core::BOOL;
+
+        struct WakeCtx {
+            binding: NativeTargetBinding,
+            render_hosts: Vec<windows_sys::Win32::Foundation::HWND>,
+        }
+        unsafe extern "system" fn cb(
+            child: windows_sys::Win32::Foundation::HWND,
+            lparam: LPARAM,
+        ) -> BOOL {
+            let ctx = unsafe { &mut *(lparam as *mut WakeCtx) };
+            if !crate::computer_freefall::win32::owned_by(child, &ctx.binding) {
+                return 1;
+            }
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetClassNameW(child, buf.as_mut_ptr(), buf.len() as i32) };
+            let class = if n > 0 {
+                String::from_utf16_lossy(&buf[..n as usize])
+            } else {
+                String::new()
+            };
+            if class == "Chrome_RenderWidgetHostHWND"
+                || class.starts_with("Chrome_WidgetWin_")
+                || class == "Intermediate D3D Window"
+            {
+                let mut result = 0usize;
+                unsafe {
+                    let _ = SendMessageTimeoutW(
+                        child,
+                        WM_GETOBJECT,
+                        0,
+                        OBJID_CLIENT,
+                        SMTO_ABORTIFHUNG,
+                        WAKE_TIMEOUT_MS,
+                        &mut result,
+                    );
+                }
+                if class == "Chrome_RenderWidgetHostHWND" {
+                    ctx.render_hosts.push(child);
+                }
+            }
+            1
+        }
+
+        // Also ping the root HWND itself.
+        let mut root_res = 0usize;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                root_hwnd,
+                WM_GETOBJECT,
+                0,
+                OBJID_CLIENT,
+                SMTO_ABORTIFHUNG,
+                WAKE_TIMEOUT_MS,
+                &mut root_res,
+            );
+        }
+        let mut ctx = WakeCtx {
+            binding: *binding,
+            render_hosts: Vec::new(),
+        };
+        unsafe {
+            EnumChildWindows(root_hwnd, Some(cb), (&mut ctx as *mut WakeCtx) as LPARAM);
+        }
+        ctx.render_hosts
+    }
 
     fn ensure_com_init() {
         // Ignore RPC_E_CHANGED_MODE (STA already active on this thread); UIA works in both.
@@ -395,7 +477,51 @@ pub(crate) mod win32 {
             out: nodes,
         };
         walk(&mut ctx, &root, 0);
-        let nodes = ctx.out;
+        let mut nodes = ctx.out;
+
+        // Electron / Chromium / QQNT lazily disable their UIA tree until an accessibility
+        // client pings `WM_GETOBJECT(OBJID_CLIENT)`. Wake once when only the bare shell
+        // (`<= 2` nodes) is visible, then re-walk the root or `Chrome_RenderWidgetHostHWND`.
+        if nodes.len() <= 2 {
+            let render_hosts = wake_chromium_accessibility(raw_hwnd, binding);
+            std::thread::sleep(WAKE_SETTLE_DELAY);
+            let retry_deadline = Instant::now() + TREE_TIME_BUDGET;
+            let mut retry_ctx = WalkCtx {
+                walker: &walker,
+                win_left: win_rect.left,
+                win_top: win_rect.top,
+                depth_cap,
+                limit,
+                deadline: retry_deadline,
+                out: Vec::with_capacity(limit.min(128)),
+            };
+            walk(&mut retry_ctx, &root, 0);
+            if retry_ctx.out.len() > nodes.len() {
+                nodes = retry_ctx.out;
+            }
+            if nodes.len() <= 2 {
+                for host in render_hosts {
+                    if let Ok(host_elem) = unsafe { uia.ElementFromHandle(HWND(host as *mut _)) }
+                        && verify_element_pid(&host_elem, binding).is_ok()
+                    {
+                        let mut host_ctx = WalkCtx {
+                            walker: &walker,
+                            win_left: win_rect.left,
+                            win_top: win_rect.top,
+                            depth_cap,
+                            limit,
+                            deadline: Instant::now() + TREE_TIME_BUDGET,
+                            out: Vec::with_capacity(limit.min(128)),
+                        };
+                        walk(&mut host_ctx, &host_elem, 0);
+                        if host_ctx.out.len() > nodes.len() {
+                            nodes = host_ctx.out;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         if nodes.len() <= 1 {
             return Ok(None);
