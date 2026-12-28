@@ -158,6 +158,7 @@ impl Render for Probe {
             tabs,
             None,
             None,
+            None,
             |_, _| {},
             |_, _| {},
             |_, _| {},

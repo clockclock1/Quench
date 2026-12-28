@@ -515,7 +515,7 @@ impl Default for DialogueDisplay {
     fn default() -> Self {
         Self {
             expand_running: true,
-            follow_live_items: false,
+            follow_live_items: true,
             tool_durations: true,
             changed_files: true,
             turn_stats: true,
@@ -757,6 +757,10 @@ pub struct AppSettings {
     /// Enable opt-in CCR lossless offload of oversized tool outputs (`acp_retrieve`).
     #[serde(default)]
     pub acp_ccr_enabled: bool,
+    /// Whether the desktop workbench uses IDE mode (left file explorer, right agent chat,
+    /// and project-scoped top-bar session switcher).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ide_mode: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -835,6 +839,7 @@ impl Default for AppSettings {
             prevent_screen_sleep: false,
             acp_enabled: None,
             acp_ccr_enabled: false,
+            ide_mode: None,
         }
     }
 }
@@ -890,6 +895,7 @@ impl fmt::Debug for AppSettings {
             .field("prevent_screen_sleep", &self.prevent_screen_sleep)
             .field("acp_enabled", &self.acp_enabled)
             .field("acp_ccr_enabled", &self.acp_ccr_enabled)
+            .field("ide_mode", &self.ide_mode)
             .finish()
     }
 }
@@ -994,7 +1000,7 @@ impl AppSettings {
     /// Defaults for new Desktop profiles only; an existing file with these
     /// fields absent keeps its previous display behavior.
     pub fn apply_fresh_desktop_display_defaults(&mut self) {
-        self.context_usage_remaining.get_or_insert(true);
+        self.context_usage_remaining.get_or_insert(false);
         self.sidebar_running_indicators.get_or_insert(true);
         self.transcript_links_embedded.get_or_insert(cfg!(windows));
     }
@@ -2108,12 +2114,12 @@ mod tests {
         assert_eq!(settings.context_usage_remaining, None);
         assert_eq!(settings.sidebar_running_indicators, None);
         settings.apply_fresh_desktop_display_defaults();
-        assert_eq!(settings.context_usage_remaining, Some(true));
+        assert_eq!(settings.context_usage_remaining, Some(false));
         assert_eq!(settings.sidebar_running_indicators, Some(true));
         settings.sidebar_running_indicators = Some(false);
-        settings.context_usage_remaining = Some(false);
+        settings.context_usage_remaining = Some(true);
         settings.apply_fresh_desktop_display_defaults();
-        assert_eq!(settings.context_usage_remaining, Some(false));
+        assert_eq!(settings.context_usage_remaining, Some(true));
         assert_eq!(settings.sidebar_running_indicators, Some(false));
     }
 
@@ -3388,7 +3394,7 @@ mod tests {
         let old: AppSettings = serde_json::from_str("{}").unwrap();
         let on = DialogueDisplay {
             expand_running: true,
-            follow_live_items: false,
+            follow_live_items: true,
             tool_durations: true,
             changed_files: true,
             turn_stats: true,

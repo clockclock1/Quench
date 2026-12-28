@@ -91,6 +91,34 @@ portuguese.AddToPath=Adicionar a CLI do Quench (quench.exe) ao PATH
 russian.AddToPath=Добавить Quench CLI (quench.exe) в PATH
 dutch.AddToPath=Quench CLI (quench.exe) toevoegen aan PATH
 
+english.AddFolderContextMenu=Add "Open in Quench" to folder context menu
+zhcn.AddFolderContextMenu=在文件夹右键菜单中添加“在 Quench 中打开”
+zhtw.AddFolderContextMenu=在資料夾右鍵選單中加入「在 Quench 中開啟」
+japanese.AddFolderContextMenu=フォルダの右クリックメニューに「Quench で開く」を追加する
+korean.AddFolderContextMenu=폴더 우클릭 메뉴에 "Quench에서 열기" 추가
+german.AddFolderContextMenu=„In Quench öffnen“ zum Ordner-Kontextmenü hinzufügen
+french.AddFolderContextMenu=Ajouter « Ouvrir dans Quench » au menu contextuel des dossiers
+spanish.AddFolderContextMenu=Añadir «Abrir en Quench» al menú contextual de carpetas
+italian.AddFolderContextMenu=Aggiungi «Apri in Quench» al menu contestuale delle cartelle
+brazilianportuguese.AddFolderContextMenu=Adicionar "Abrir no Quench" ao menu de contexto de pastas
+portuguese.AddFolderContextMenu=Adicionar "Abrir no Quench" ao menu de contexto de pastas
+russian.AddFolderContextMenu=Добавить «Открыть в Quench» в контекстное меню папок
+dutch.AddFolderContextMenu="Openen in Quench" toevoegen aan het contextmenu van mappen
+
+english.OpenInQuenchMenu=Open in Quench
+zhcn.OpenInQuenchMenu=在 Quench 中打开
+zhtw.OpenInQuenchMenu=在 Quench 中開啟
+japanese.OpenInQuenchMenu=Quench で開く
+korean.OpenInQuenchMenu=Quench에서 열기
+german.OpenInQuenchMenu=In Quench öffnen
+french.OpenInQuenchMenu=Ouvrir dans Quench
+spanish.OpenInQuenchMenu=Abrir en Quench
+italian.OpenInQuenchMenu=Apri in Quench
+brazilianportuguese.OpenInQuenchMenu=Abrir no Quench
+portuguese.OpenInQuenchMenu=Abrir no Quench
+russian.OpenInQuenchMenu=Открыть в Quench
+dutch.OpenInQuenchMenu=Openen in Quench
+
 english.LockedTarget=Setup has not changed any files. Still in use: %1. Finish running tasks, choose Quit in every Quench tray icon (closing a window may only hide it), and close any Quench CLI using this folder. Then retry Setup.
 zhcn.LockedTarget=安装程序尚未修改任何文件。仍被占用：%1。请先完成运行中的任务，从每个 Quench 托盘图标选择“退出”（关窗口可能只是隐藏），并关闭使用此目录的 Quench 命令行，再重试安装。
 zhtw.LockedTarget=安裝程式尚未修改任何檔案。仍被使用：%1。請先完成執行中的工作，從每個 Quench 系統匣圖示選擇「結束」，並關閉使用此目錄的 Quench 命令列，再重試安裝。
@@ -105,6 +133,16 @@ zhtw.UpdateRecoveryFailed=Quench 無法安全自動重新啟動。請手動開�
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "{cm:AddToPath}"
+Name: "contextmenu"; Description: "{cm:AddFolderContextMenu}"
+
+[Registry]
+; HKA writes HKCU for per-user installs (no UAC) and HKLM for per-machine installs.
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenInQuenchMenu}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\quench-ui.exe"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quench-ui.exe"" ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenInQuenchMenu}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\quench-ui.exe"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quench-ui.exe"" ""%V"""; Tasks: contextmenu
 
 [Files]
 Source: "{#MyStageDir}\quench-ui.exe"; DestDir: "{app}"; Flags: ignoreversion

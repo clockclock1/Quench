@@ -5684,6 +5684,8 @@ pub struct WorkbenchState {
     pub workspace_tree_files: Vec<String>,
     /// Active right-click context menu for an artifact hyperlink in the timeline.
     pub file_link_menu: Option<FileLinkContextMenu>,
+    /// Whether the top-bar project-scoped session switcher dropdown is open in IDE mode.
+    pub ide_session_menu_open: bool,
     /// Total connected MCP tools across healthy servers.
     pub mcp_connected_tools: usize,
     /// MCP server connection failures as `(server_name, error)`.
@@ -5964,6 +5966,7 @@ impl WorkbenchState {
             radial_menu_open: false,
             workspace_tree_files: Vec::new(),
             file_link_menu: None,
+            ide_session_menu_open: false,
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
             mcp_oauth_status: std::collections::HashMap::new(),
@@ -6503,6 +6506,71 @@ impl WorkbenchState {
         self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
     }
 
+    /// Whether IDE layout mode (left file explorer + right agent chat + top-bar
+    /// project-scoped session switcher) is currently active.
+    pub fn ide_mode_enabled(&self) -> bool {
+        self.settings.ide_mode.unwrap_or(false)
+    }
+
+    /// Switches IDE layout mode on or off, returning the new active state.
+    pub fn toggle_ide_mode(&mut self) -> bool {
+        let next = !self.ide_mode_enabled();
+        self.settings.ide_mode = Some(next);
+        self.close_transient_overlays();
+        if next && self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
+        }
+        next
+    }
+
+    /// Toggles the IDE top-bar project-scoped session switcher dropdown.
+    pub fn toggle_ide_session_menu(&mut self) {
+        let next = !self.ide_session_menu_open;
+        self.close_transient_overlays();
+        self.ide_session_menu_open = next;
+    }
+
+    /// Display name of the currently active project/workspace folder.
+    pub fn active_project_display_name(&self) -> String {
+        let base = self.active_base_workspace_path();
+        let target = workspace_identity_key(&base);
+        if let Some(project) = self
+            .projects
+            .iter()
+            .find(|p| workspace_identity_key(&p.path) == target && !p.name.trim().is_empty())
+        {
+            return project.name.trim().to_string();
+        }
+        base.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| base.display().to_string())
+    }
+
+    /// Returns only top-level, non-archived sessions belonging to the active project.
+    ///
+    /// Strictly scoped so IDE mode's top-bar switcher can never jump directly to a
+    /// session owned by a different project.
+    pub fn project_scoped_sessions(&self) -> Vec<&SessionMeta> {
+        let target = workspace_identity_key(&self.active_base_workspace_path());
+        let mut scoped: Vec<&SessionMeta> = self
+            .sessions
+            .iter()
+            .filter(|meta| {
+                meta.parent_session_id.is_none()
+                    && !meta.archived
+                    && workspace_identity_key(&meta.primary_workspace) == target
+            })
+            .collect();
+        scoped.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| b.id.as_str().cmp(a.id.as_str()))
+        });
+        scoped
+    }
+
     /// Switches the active colour palette mode.
     pub fn set_theme_mode(&mut self, mode: UiThemeMode) {
         self.theme_mode = mode;
@@ -6566,6 +6634,7 @@ impl WorkbenchState {
             || self.session_menu.is_some()
             || self.sidebar_project_menu.is_some()
             || self.file_link_menu.is_some()
+            || self.ide_session_menu_open
     }
 
     /// Closes every transient popover, dropdown, and context menu in one step.
@@ -6575,6 +6644,7 @@ impl WorkbenchState {
         self.sidebar_project_menu = None;
         self.project_feedback = None;
         self.file_link_menu = None;
+        self.ide_session_menu_open = false;
     }
 
     /// Updates the reading text scale used in the conversation timeline.
@@ -17752,6 +17822,98 @@ mod conversation_presentation_tests {
         assert_eq!(s.agent_state, AgentState::Idle);
         assert!(s.submit_user_message("next task").is_some());
     }
+
+    #[test]
+    fn ide_mode_toggle_and_project_scoped_sessions_exclude_other_projects() {
+        let proj_a = PathBuf::from(if cfg!(windows) {
+            r"D:\code\Alpha"
+        } else {
+            "/work/alpha"
+        });
+        let proj_a_equiv = PathBuf::from(if cfg!(windows) {
+            "d:/code/alpha/"
+        } else {
+            "/work/alpha/"
+        });
+        let proj_b = PathBuf::from(if cfg!(windows) {
+            r"D:\code\Beta"
+        } else {
+            "/work/beta"
+        });
+        let mut wb = WorkbenchState::new(proj_a.clone(), "m");
+        wb.sidebar_collapsed = true;
+        assert!(!wb.ide_mode_enabled());
+        assert!(wb.toggle_ide_mode());
+        assert!(wb.ide_mode_enabled());
+        assert!(
+            !wb.sidebar_collapsed,
+            "enabling IDE mode reveals the left file explorer"
+        );
+        wb.toggle_ide_session_menu();
+        assert!(wb.has_transient_overlay());
+        wb.close_transient_overlays();
+        assert!(!wb.ide_session_menu_open);
+
+        let make_meta = |id: &str, primary: PathBuf, updated: u64| {
+            let mut m = SessionMeta::new(
+                SessionId::new(id).unwrap(),
+                format!("title-{id}"),
+                primary.clone(),
+                "m",
+            );
+            m.primary_workspace = primary;
+            m.updated_at_ms = updated;
+            m
+        };
+        let a_old = make_meta("a-old", proj_a.clone(), 10);
+        let mut a_new = make_meta("a-new", proj_a_equiv.clone(), 30);
+        // Worktree session whose cwd differs from its primary_workspace still belongs to Alpha.
+        a_new.workspace = proj_a.join(".worktrees/wt-1");
+        let mut a_archived = make_meta("a-arch", proj_a.clone(), 40);
+        a_archived.archived = true;
+        let mut a_child = make_meta("a-child", proj_a.clone(), 50);
+        a_child.parent_session_id = Some(SessionId::new("a-new").unwrap());
+        let b_other = make_meta("b-other", proj_b, 99);
+
+        wb.sessions = vec![a_old, a_new, a_archived, a_child, b_other];
+        wb.active_session_id = Some(SessionId::new("a-new").unwrap());
+
+        let ids: Vec<&str> = wb
+            .project_scoped_sessions()
+            .into_iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["a-new", "a-old"]);
+        assert_eq!(wb.active_project_display_name(), "alpha");
+        wb.projects.push(quench_core::ProjectRecord::new(
+            "p-alpha",
+            "Alpha Project",
+            proj_a,
+        ));
+        assert_eq!(wb.active_project_display_name(), "Alpha Project");
+
+        assert!(!wb.toggle_ide_mode());
+        assert!(!wb.ide_mode_enabled());
+    }
+}
+
+/// Normalizes a workspace path into a comparison key for strict project scoping.
+pub(crate) fn workspace_identity_key(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        let bytes = norm.as_bytes();
+        if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'/' {
+            break;
+        }
+        norm.pop();
+    }
+    #[cfg(windows)]
+    {
+        norm.make_ascii_lowercase();
+    }
+    norm
 }
 
 /// Returns `true` when `path` ends with a Markdown file extension (`.md`, `.markdown`, `.mdx`).

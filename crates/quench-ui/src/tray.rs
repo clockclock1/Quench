@@ -551,6 +551,93 @@ pub fn single_instance_lock_name(data_root: &Path) -> String {
     format!("Local\\QuenchSingleInstance-{hash:016x}")
 }
 
+/// Path to the transient single-instance handoff file used when Explorer opens a folder in Quench.
+pub fn open_folder_request_path(data_root: &Path) -> std::path::PathBuf {
+    data_root.join("open-folder-request.txt")
+}
+
+/// Normalizes a folder path passed on the command line (including Windows Explorer's `"%V"` quirk
+/// where a drive root like `"D:\"` escapes the trailing quote and arrives as `D:"`).
+pub fn normalize_startup_folder_arg(raw: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    let s = raw.to_str()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.starts_with("--") {
+        return None;
+    }
+    let cleaned = if let Some(prefix) = trimmed.strip_suffix('"') {
+        let bytes = prefix.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            format!("{prefix}\\")
+        } else {
+            prefix.trim_matches('"').to_string()
+        }
+    } else {
+        trimmed.trim_matches('"').to_string()
+    };
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(cleaned);
+    if !path.is_dir() {
+        return None;
+    }
+    match std::fs::canonicalize(&path) {
+        Ok(canon) => {
+            #[cfg(windows)]
+            {
+                if let Some(stripped) = canon
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(r"\\?\"))
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(std::path::PathBuf::from(stripped));
+                }
+            }
+            Some(canon)
+        }
+        Err(_) => Some(path),
+    }
+}
+
+/// Parses `--open-folder <dir>` or a bare positional `<dir>` from command-line arguments.
+pub fn parse_startup_folder_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--open-folder" {
+            return iter
+                .next()
+                .and_then(|next| normalize_startup_folder_arg(&next));
+        }
+        if let Some(rest) = arg.to_str().and_then(|s| s.strip_prefix("--open-folder=")) {
+            return normalize_startup_folder_arg(std::ffi::OsStr::new(rest));
+        }
+        if let Some(dir) = normalize_startup_folder_arg(&arg) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Atomically writes a folder-open handoff request for the owning Quench instance.
+pub fn write_open_folder_request(data_root: &Path, folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_root)?;
+    let target = open_folder_request_path(data_root);
+    let tmp = data_root.join("open-folder-request.tmp");
+    std::fs::write(&tmp, folder.to_string_lossy().as_bytes())?;
+    let _ = std::fs::remove_file(&target);
+    std::fs::rename(&tmp, &target)
+}
+
+/// Consumes and validates a pending folder-open handoff request, removing the file immediately.
+pub fn consume_open_folder_request(data_root: &Path) -> Option<std::path::PathBuf> {
+    let target = open_folder_request_path(data_root);
+    let raw = std::fs::read_to_string(&target).ok()?;
+    let _ = std::fs::remove_file(&target);
+    normalize_startup_folder_arg(std::ffi::OsStr::new(raw.trim()))
+}
+
 /// Process-wide single-instance guard keyed by Quench's data directory.
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
@@ -658,5 +745,52 @@ mod tests {
         flash_taskbar_unread(0);
         let tray = PersistentTrayIcon::attach(0, "Quench");
         assert!(!tray.is_active());
+    }
+
+    #[test]
+    fn startup_folder_arg_and_handoff_file_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let expected = normalize_startup_folder_arg(dir.path().as_os_str()).unwrap();
+
+        let positional = parse_startup_folder_args([
+            std::ffi::OsString::from("quench-ui.exe"),
+            dir.path().as_os_str().to_os_string(),
+        ]);
+        assert_eq!(positional, Some(expected.clone()));
+
+        let flagged = parse_startup_folder_args([
+            std::ffi::OsString::from("quench-ui.exe"),
+            std::ffi::OsString::from("--open-folder"),
+            dir.path().as_os_str().to_os_string(),
+        ]);
+        assert_eq!(flagged, Some(expected.clone()));
+
+        let equals = parse_startup_folder_args([
+            std::ffi::OsString::from("quench-ui.exe"),
+            std::ffi::OsString::from(format!("--open-folder={}", dir.path().display())),
+        ]);
+        assert_eq!(equals, Some(expected.clone()));
+
+        assert!(
+            parse_startup_folder_args([
+                std::ffi::OsString::from("quench-ui.exe"),
+                std::ffi::OsString::from("--unknown-flag"),
+                dir.path().join("does-not-exist").into_os_string(),
+            ])
+            .is_none()
+        );
+
+        #[cfg(windows)]
+        {
+            let root = normalize_startup_folder_arg(std::ffi::OsStr::new("D:\""));
+            if Path::new("D:\\").is_dir() {
+                assert!(root.is_some());
+            }
+        }
+
+        write_open_folder_request(data.path(), &expected).unwrap();
+        assert_eq!(consume_open_folder_request(data.path()), Some(expected));
+        assert_eq!(consume_open_folder_request(data.path()), None);
     }
 }

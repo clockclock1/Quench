@@ -9,10 +9,10 @@
 
 use super::controls::FocusVisibleButton as _;
 use gpui_kit::AnimationExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement,
@@ -252,6 +252,27 @@ fn short_tokens(tokens: u64) -> String {
     }
 }
 
+/// Shared callback invoked by IDE mode titlebar controls.
+pub type TopBarAction = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Top-bar controls for IDE mode (left file explorer + project-scoped session switcher).
+pub struct IdeTopBar {
+    /// Whether IDE mode is currently active.
+    pub enabled: bool,
+    /// Display name of the active project/folder.
+    pub project_name: String,
+    /// Number of sessions belonging strictly to the active project.
+    pub session_count: usize,
+    /// Whether the project-scoped session switcher dropdown is currently open.
+    pub session_menu_open: bool,
+    /// Toggle between standard session-rail layout and IDE layout.
+    pub on_toggle_mode: TopBarAction,
+    /// Open native folder/project picker in IDE mode.
+    pub on_open_folder: TopBarAction,
+    /// Toggle the project-scoped session switcher dropdown.
+    pub on_toggle_session_menu: TopBarAction,
+}
+
 /// Renders the minimal 40px split integrated title/header bar.
 ///
 /// The left segment seamlessly matches the sidebar background with **no bottom hairline**,
@@ -271,6 +292,7 @@ pub fn render(
     drawer_title_lane: Option<(f32, gpui_kit::AnyElement)>,
     worktree_branch: Option<&str>,
     worktree_diff_counts: Option<(usize, usize)>,
+    ide_bar: Option<IdeTopBar>,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
     on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
     on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
@@ -281,20 +303,27 @@ pub fn render(
     let drawer_maximized = focus_progress >= 1.;
     let left_reserved = sidebar_control_lane_width(sidebar_width);
     let new_task = super::sidebar::new_task_label(locale);
+    let ide_enabled = ide_bar.as_ref().is_some_and(|ide| ide.enabled);
     let branch_reserved = if worktree_branch.is_some() {
         BRANCH_PILL_WIDTH
     } else {
         0.
     };
+    let ide_reserved = if ide_enabled { 184.0 } else { 0.0 };
     let extra_chrome = drawer_title_lane
         .as_ref()
         .map_or(0., |(width, _)| *width + ACTION_GAP);
     let show_status_pill =
         !drawer_maximized && agent_state != AgentState::Idle && viewport_width >= 760.;
     let status_reserved = if show_status_pill { 108.0 } else { 0.0 };
-    let title_budget =
-        (viewport_width - left_reserved - branch_reserved - status_reserved - 220.0 - extra_chrome)
-            .clamp(0.0, 460.0);
+    let title_budget = (viewport_width
+        - left_reserved
+        - branch_reserved
+        - status_reserved
+        - ide_reserved
+        - 248.0
+        - extra_chrome)
+        .clamp(0.0, 460.0);
     let visible_title = (!drawer_maximized && title_budget >= 48.0).then(|| {
         display_session_title(session_title, has_messages)
             .unwrap_or(new_task)
@@ -350,18 +379,189 @@ pub fn render(
                 .keyboard_focus_ring(),
         ));
 
+    let ide_toggle_button = ide_bar.as_ref().map(|ide| {
+        let on_toggle_ide = ide.on_toggle_mode.clone();
+        let active = ide.enabled;
+        let tip = if active {
+            super::settings::model_copy(
+                locale,
+                "Exit IDE mode (show session list)",
+                "退出 IDE 模式（返回会话列表）",
+                "退出 IDE 模式（返回工作階段列表）",
+            )
+        } else {
+            super::settings::model_copy(
+                locale,
+                "IDE mode (file explorer + chat)",
+                "IDE 模式（左侧文件管理器 + 右侧对话）",
+                "IDE 模式（左側檔案總管 + 右側對話）",
+            )
+        };
+        let label = super::settings::model_copy(locale, "IDE", "IDE", "IDE");
+        titlebar_interactive(
+            Button::new("toggle-ide-mode")
+                .debug_selector(|| "topbar-ide-toggle".into())
+                .icon(Icons::code(
+                    13.0,
+                    if active {
+                        tokens.accent
+                    } else {
+                        tokens.text_secondary
+                    },
+                ))
+                .label(label)
+                .small()
+                .ghost()
+                .selected(active)
+                .h(px(26.0))
+                .px(px(8.0))
+                .rounded(px(ITEM_RADIUS))
+                .tooltip(tip)
+                .accessibility_label(tip)
+                .tab_stop(true)
+                .on_click(move |_, window, cx| on_toggle_ide(window, cx))
+                .keyboard_focus_ring(),
+        )
+    });
+
     let center_cluster = div()
         .opacity(1. - focus_progress.clamp(0., 1.))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
         .pl(px(12.0))
         .pr(px(8.0))
+        .children(
+            ide_bar
+                .as_ref()
+                .filter(|ide| ide.enabled && !drawer_maximized)
+                .map(|ide| {
+                    let on_open_folder = ide.on_open_folder.clone();
+                    let folder_name = ide.project_name.clone();
+                    let hover_bg = tokens.tile_hover;
+                    let keyline = tokens.border_focus;
+                    let folder_tip = super::settings::model_copy(
+                        locale,
+                        "Open or switch project folder",
+                        "打开或切换项目文件夹",
+                        "開啟或切換專案資料夾",
+                    );
+                    titlebar_interactive(
+                        div()
+                            .id("ide-open-folder-top")
+                            .debug_selector(|| "ide-open-folder-top".into())
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .max_w(px(164.0))
+                            .overflow_hidden()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(tokens.tile)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .focusable()
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .focus_visible(move |s| s.border_color(keyline))
+                            .active(|s| s.opacity(0.8))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(folder_tip)
+                                    .build(window, cx)
+                            })
+                            .on_click(move |_, window, cx| on_open_folder(window, cx))
+                            .child(Icons::folder_open(12.0, tokens.accent))
+                            .child(
+                                Label::new(SharedString::from(folder_name))
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                    .text_color(tokens.text_primary),
+                            ),
+                    )
+                }),
+        )
         .children(visible_title.map(|title| {
+            if let Some(ide) = ide_bar.as_ref().filter(|ide| ide.enabled) {
+                let on_toggle_menu = ide.on_toggle_session_menu.clone();
+                let count = ide.session_count;
+                let open = ide.session_menu_open;
+                let hover_bg = tokens.tile_hover;
+                let keyline = tokens.border_focus;
+                let tip = super::settings::model_copy(
+                    locale,
+                    "Switch chat in this project",
+                    "切换当前项目中的会话",
+                    "切換目前專案中的工作階段",
+                );
+                return titlebar_interactive(
+                    div()
+                        .id("ide-session-switcher")
+                        .debug_selector(|| "ide-session-switcher".into())
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .max_w(px(title_budget.max(96.0)))
+                        .overflow_hidden()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(ITEM_RADIUS))
+                        .bg(if open {
+                            tokens.tile_hover
+                        } else {
+                            tokens.canvas.opacity(0.0)
+                        })
+                        .border_1()
+                        .border_color(if open {
+                            tokens.border
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .focus_visible(move |s| s.border_color(keyline))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| on_toggle_menu(window, cx))
+                        .child(
+                            Label::new(SharedString::from(title))
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .children((count > 0).then(|| {
+                            Label::new(SharedString::from(count.to_string()))
+                                .flex_none()
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                        }))
+                        .child(if open {
+                            Icons::chevron_up(12.0, tokens.text_secondary)
+                        } else {
+                            Icons::chevron_down(12.0, tokens.text_secondary)
+                        }),
+                )
+                .into_any_element();
+            }
             let anim_id = SharedString::from(format!("topbar-title-in-{title}"));
             div()
                 .relative()
@@ -381,6 +581,7 @@ pub fn render(
                     el.top(px(crate::motion::slide_up(p, 4.0)))
                         .opacity(crate::motion::settle_opacity(p))
                 })
+                .into_any_element()
         }))
         .children(show_status_pill.then(|| {
             let color = state_color(agent_state, tokens);
@@ -483,6 +684,7 @@ pub fn render(
         .items_center()
         .gap(px(ACTION_GAP))
         .pr(px(CAPTION_INSET))
+        .children(ide_toggle_button)
         .child(titlebar_interactive(
             Button::new("open-search")
                 .debug_selector(|| "topbar-search".into())
@@ -598,6 +800,7 @@ mod tests {
                     180.,
                     false,
                     0.,
+                    None,
                     None,
                     None,
                     None,

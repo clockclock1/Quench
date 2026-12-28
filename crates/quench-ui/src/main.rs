@@ -96,13 +96,17 @@ fn open_desktop_log(root: &std::path::Path) -> std::io::Result<std::fs::File> {
 #[cfg(windows)]
 fn focus_existing_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        FindWindowW, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+        ShowWindow,
     };
     use windows::core::w;
     unsafe {
         if let Ok(hwnd) = FindWindowW(None, w!("Quench"))
             && !hwnd.0.is_null()
         {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
@@ -112,20 +116,33 @@ fn focus_existing_window() {
 }
 
 fn run_workbench() -> anyhow::Result<()> {
-    let config = AgentConfig::from_env();
-    let single_instance = quench_core::data_root()
-        .ok()
-        .map(|root| quench_ui::tray::SingleInstanceGuard::acquire(&root));
+    let mut config = AgentConfig::from_env();
+    let startup_folder = quench_ui::tray::parse_startup_folder_args(std::env::args_os());
+    let data_root = quench_core::data_root().ok();
+    if let Some(folder) = startup_folder.as_ref() {
+        config.workspace = folder.clone();
+    }
+    let single_instance = data_root
+        .as_ref()
+        .map(|root| quench_ui::tray::SingleInstanceGuard::acquire(root));
     if single_instance
         .as_ref()
         .is_some_and(quench_ui::tray::SingleInstanceGuard::is_secondary_instance)
     {
+        if let Some(folder) = startup_folder.as_ref()
+            && let Some(root) = data_root.as_ref()
+            && let Err(error) = quench_ui::tray::write_open_folder_request(root, folder)
+        {
+            tracing::warn!(%error, "failed to write open-folder handoff request");
+        }
         tracing::info!(
             target: "quench_ui::startup",
-            "existing Quench instance detected; focusing existing window and exiting"
+            "existing Quench instance detected; handing off and exiting"
         );
         #[cfg(windows)]
-        focus_existing_window();
+        if startup_folder.is_none() {
+            focus_existing_window();
+        }
         return Ok(());
     }
     let owns_data_directory = single_instance

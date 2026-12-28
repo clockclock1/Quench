@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.20] - 2026-12-28
+
+### Added
+
+- Add Cursor-style **IDE mode** (`AppSettings::ide_mode`, toggled from the titlebar **IDE** button): switches the left slot to a dedicated project file explorer (reusing the manageable file tree with **Open folder / project** and refresh controls), keeps the agent chat on the right, and moves session switching to a top-bar dropdown **strictly scoped to the active project** (plus new chat in the current project and switch folder actions).
+- Support **multi-window IDE mode** via an in-process `ProjectWindowRegistry`: different projects open in independent OS windows (`Quench — <project>`), while reopening the same project focuses its existing window (including normalized Windows path equivalence). Secondary windows omit duplicate tray icons, update checks, and placement persistence, and closing one only removes that window without quitting the remaining project windows.
+- Add Windows Explorer folder and directory background context menu entry (**Open in Quench**, localized across all 13 installer languages) in `packaging/windows/quench.iss` (`HKA` registry keys, enabled by default as an optional installer task), with CLI `--open-folder` / positional folder parsing and atomic single-instance handoff (`open-folder-request.txt`).
+
+### Changed
+
+- Fresh installs now default **Live auto-expand active thinking** (`dialogue_display.follow_live_items`) to **enabled** and **Context usage display** (`context_usage_remaining`) to **Used** (`Some(false)`). Existing saved preferences are preserved unchanged.
+
+### Fixed
+
+- Position the timeline text right-click copy context menu using `AnchoredPositionMode::Window` with `snap_to_window_with_margin(8px)` so it follows the mouse cursor instead of anchoring at an offset relative to the scrolling timeline container.
+
+### 中文摘要
+
+- 新增参照 Cursor 的 **IDE 界面模式**（顶栏 **IDE** 按钮一键切换并持久化）：左侧为可拖拽调宽的文件资源管理器（带打开文件夹/项目与刷新按钮），右侧为 Agent 对话区；会话切换移至顶栏下拉浮层并严格限定在当前项目内（不会列出或切换其他项目的会话）。
+- 新增 **IDE 模式多窗口支持**：不同项目可同时打开独立窗口，同一项目始终只保留一个窗口（重复打开直接聚焦已有窗口）；副窗口不重复创建托盘图标或执行自动更新检查，关闭副窗口不影响其他窗口。
+- Windows 安装包与桌面端新增资源管理器文件夹及空白处右键菜单 **「在 Quench 中打开」**（支持冷启动与单实例交接打开/聚焦对应项目窗口）。
+- 首次安装默认开启 **实时自动展开当前思考**，并将 **上下文用量显示** 默认设为 **已占用**（不影响已保存偏好的旧配置）。
+- 修复时间线文本右键复制菜单未跟随鼠标位置的问题（改为窗口坐标系 `AnchoredPositionMode::Window` 定位）。
+
 ## [0.21.19] - 2026-12-28
 
 ### Added

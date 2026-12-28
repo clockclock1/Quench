@@ -446,19 +446,8 @@ fn render_text_context_menu(
         .read(cx)
         .clone();
     let menu_w = 196.0_f32;
-    let has_sel = entry.selected.is_some();
-    let has_doc = entry.document.as_ref().and_then(|d| d.upgrade()).is_some();
-    let item_count = usize::from(has_sel) + 1 + usize::from(has_doc);
-    let menu_h = (item_count as f32) * 30.0 + 16.0 + if has_sel { 6.0 } else { 0.0 };
     let vp = window.viewport_size();
-    let x = entry
-        .position
-        .0
-        .clamp(8.0, (f32::from(vp.width) - menu_w - 8.0).max(8.0));
-    let y = entry
-        .position
-        .1
-        .clamp(8.0, (f32::from(vp.height) - menu_h - 8.0).max(8.0));
+    let click_pos = gpui_kit::point(px(entry.position.0), px(entry.position.1));
 
     let row_hover = tokens.tile_hover;
     let text_primary = tokens.text_primary;
@@ -512,9 +501,6 @@ fn render_text_context_menu(
     let mut card = div()
         .id("timeline-text-context-menu-card")
         .debug_selector(|| "timeline-text-context-menu".into())
-        .absolute()
-        .left(px(x))
-        .top(px(y))
         .w(px(menu_w))
         .p(px(5.0))
         .flex()
@@ -634,32 +620,47 @@ fn render_text_context_menu(
     Some(
         gpui_kit::deferred(
             div()
-                .id("timeline-text-context-menu-backdrop")
-                .track_focus(&menu_focus)
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_key_down(move |event, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        close_esc.update(cx, |s, _| s.open = None);
-                        cx.stop_propagation();
-                        window.refresh();
-                    }
-                })
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    close_l.update(cx, |s, _| s.open = None);
-                    cx.stop_propagation();
-                    window.refresh();
-                })
-                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                    close_r.update(cx, |s, _| s.open = None);
-                    cx.stop_propagation();
-                    window.refresh();
-                })
+                .id("timeline-text-context-menu-layer")
                 .child(
-                    card.with_animation(menu_anim_id, crate::motion::pop_in(), |el, p| {
-                        el.opacity(crate::motion::settle_opacity(p))
-                    }),
+                    gpui_kit::anchored()
+                        .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                        .position(gpui_kit::point(px(0.0), px(0.0)))
+                        .child(
+                            div()
+                                .id("timeline-text-context-menu-backdrop")
+                                .track_focus(&menu_focus)
+                                .w(vp.width)
+                                .h(vp.height)
+                                .occlude()
+                                .on_key_down(move |event, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        close_esc.update(cx, |s, _| s.open = None);
+                                        cx.stop_propagation();
+                                        window.refresh();
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    close_l.update(cx, |s, _| s.open = None);
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                                    close_r.update(cx, |s, _| s.open = None);
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                }),
+                        ),
+                )
+                .child(
+                    gpui_kit::anchored()
+                        .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                        .position(click_pos)
+                        .snap_to_window_with_margin(px(8.0))
+                        .child(card.with_animation(
+                            menu_anim_id,
+                            crate::motion::pop_in(),
+                            |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                        )),
                 ),
         )
         .with_priority(4)
@@ -10821,11 +10822,19 @@ pub(crate) mod process_window_test {
             "ctrl-c did not copy selection: clipboard={clipboard:?}, selected={selected:?}"
         );
 
-        // Right-click with active selection opens the context menu and copies selection.
+        // Right-click with active selection opens the context menu AT the cursor
+        // (window coordinates, never shifted by the timeline's parent origin).
         let menu_pos = point(body.left() + px(24.), body.top() + px(24.));
         v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
         v.update(|w, cx| w.draw(cx).clear(cx));
-        assert!(v.debug_bounds("timeline-text-context-menu").is_some());
+        let menu_bounds = v
+            .debug_bounds("timeline-text-context-menu")
+            .expect("context menu bounds");
+        assert!(
+            (menu_bounds.origin.x - menu_pos.x).abs() < px(2.)
+                && (menu_bounds.origin.y - menu_pos.y).abs() < px(2.),
+            "context menu did not open at mouse cursor: menu={menu_bounds:?}, click={menu_pos:?}"
+        );
         let copy_sel_btn = v
             .debug_bounds("tcm-copy-selection")
             .expect("copy selection menu row");

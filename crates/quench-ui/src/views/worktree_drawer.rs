@@ -3417,7 +3417,176 @@ fn files_management_bar(
         .children(status_banner)
 }
 
-fn render_manageable_file_tree(
+/// Renders the Cursor-style left-hand file explorer used in IDE mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_ide_file_explorer(
+    locale: Locale,
+    project_name: &str,
+    touched_files: &[TouchedFile],
+    workspace_tree_files: &[String],
+    collapsed_tree_dirs: &HashSet<String>,
+    actions: &Rc<WorktreePanelActions>,
+    on_open_folder: impl Fn(&mut Window, &mut App) + 'static,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    let open_folder_label =
+        super::settings::model_copy(locale, "Open folder", "打开文件夹", "開啟資料夾");
+    let open_folder_tip = super::settings::model_copy(
+        locale,
+        "Open folder or project",
+        "打开文件夹或项目",
+        "開啟資料夾或專案",
+    );
+    let explorer_label =
+        super::settings::model_copy(locale, "EXPLORER", "文件资源管理器", "檔案總管");
+    let open_folder_hdr = std::rc::Rc::new(on_open_folder);
+    let open_folder_empty = open_folder_hdr.clone();
+    let refresh_actions = actions.clone();
+
+    let header = div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(10.0))
+        .pt(px(8.0))
+        .pb(px(6.0))
+        .border_b_1()
+        .border_color(tokens.border_subtle)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(4.0))
+                .child(
+                    Label::new(explorer_label)
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(tokens.text_muted),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .child(
+                            Button::new("ide-open-folder-icon")
+                                .debug_selector(|| "ide-open-folder-icon".into())
+                                .icon(Icons::folder_plus(13.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(open_folder_tip)
+                                .accessibility_label(open_folder_tip)
+                                .tab_stop(true)
+                                .on_click(move |_, window, cx| open_folder_hdr(window, cx))
+                                .keyboard_focus_ring(),
+                        )
+                        .child(
+                            Button::new("ide-tree-refresh")
+                                .icon(Icons::refresh(12.0, tokens.text_secondary))
+                                .xsmall()
+                                .ghost()
+                                .tooltip(i18n::t(locale, TextKey::RefreshTip))
+                                .accessibility_label(i18n::t(locale, TextKey::RefreshTip))
+                                .tab_stop(true)
+                                .on_click(move |_, window, cx| {
+                                    call(&refresh_actions.refresh_tree, window, cx)
+                                })
+                                .keyboard_focus_ring(),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w(px(0.0))
+                .child(Icons::folder_open(13.0, tokens.accent))
+                .child(
+                    Label::new(SharedString::from(project_name.to_owned()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary),
+                ),
+        );
+
+    let body = if touched_files.is_empty() && workspace_tree_files.is_empty() {
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .child(
+                div()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(tokens.text_secondary)
+                    .whitespace_normal()
+                    .child(super::settings::model_copy(
+                        locale,
+                        "No files in this folder yet. Open a folder or project to browse files.",
+                        "当前目录暂无文件，点击下方按钮打开文件夹或项目。",
+                        "目前目錄尚無檔案，點擊下方按鈕開啟資料夾或專案。",
+                    )),
+            )
+            .child(
+                Button::new("ide-open-folder-btn")
+                    .debug_selector(|| "ide-open-folder-btn".into())
+                    .icon(Icons::folder_open(13.0, tokens.accent_fg))
+                    .label(open_folder_label)
+                    .small()
+                    .primary()
+                    .tab_stop(true)
+                    .on_click(move |_, window, cx| open_folder_empty(window, cx))
+                    .keyboard_focus_ring(),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .p(px(6.0))
+            .child(render_manageable_file_tree(
+                locale,
+                touched_files,
+                workspace_tree_files,
+                collapsed_tree_dirs,
+                actions,
+                tokens,
+            ))
+            .into_any_element()
+    };
+
+    div()
+        .id("ide-file-explorer")
+        .debug_selector(|| "ide-file-explorer".into())
+        .flex()
+        .flex_col()
+        .size_full()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(tokens.workbench_rail())
+        .border_r_1()
+        .border_color(tokens.border_subtle)
+        .child(header)
+        .child(body)
+}
+
+pub(crate) fn render_manageable_file_tree(
     locale: Locale,
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
