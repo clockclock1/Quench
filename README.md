@@ -1,6 +1,6 @@
 # Quench
 
-[English](README.md) · [简体中文](README.zh-CN.md) | [Download](https://github.com/clockclock1/Quench/releases/latest) · [Changelog](CHANGELOG.md) · [Operations guide](docs/AGENT_OPERATIONS.md)
+[English](README.md) · [简体中文](README.zh-CN.md) | [Download](https://github.com/clockclock1/Quench/releases/latest) · [Benchmarks](docs/BENCHMARKS.md) · [Changelog](CHANGELOG.md) · [Operations guide](docs/AGENT_OPERATIONS.md)
 
 Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and a terminal client (`quench`). Open a repository, choose a model, and ask it to trace a bug. You can inspect the files it read, review its proposed edit, approve the test command, and see the result in the same conversation. Use an isolated Git worktree when you want to review a task before bringing its changes back to your branch.
 
@@ -96,6 +96,6 @@ cargo +nightly run --locked -p quench-ui
 | List evaluation fixtures (no provider request) | `cargo run --locked -p quench-eval -- --list` |
 | Run one evaluation (requires a configured provider) | `cargo run --locked -p quench-eval -- --filter 01_bugfix_range_merge --max-steps 20 --out evals/results/smoke` |
 
-The [ten evaluation tasks](evals/tasks) cover bug fixes, cross-file refactors, new modules, failing tests and Windows line endings. Offline tests use local fixtures; passing them does not certify every live provider, search engine or external driver. For an offline Cargo run, dependencies and the toolchain must already be cached. See [development conventions](AGENTS.md) and the [tag-triggered release workflow](.github/workflows/release.yml).
+The [ten evaluation tasks](evals/tasks) cover bug fixes, cross-file refactors, new modules, failing tests and Windows line endings; see the [extended suite](evals/extended) and recorded [benchmark results](docs/BENCHMARKS.md). Offline tests use local fixtures; passing them does not certify every live provider, search engine or external driver. For an offline Cargo run, dependencies and the toolchain must already be cached. See [development conventions](AGENTS.md) and the [tag-triggered release workflow](.github/workflows/release.yml).
 
 Quench is available under [Apache-2.0](LICENSE). Third-party projects and bundled data retain their own licenses; see [third-party notices](THIRD_PARTY_NOTICES.txt).

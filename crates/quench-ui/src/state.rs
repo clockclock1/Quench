@@ -4696,7 +4696,7 @@ pub fn matching_slash_commands(draft: &str) -> Vec<SlashCommand> {
 /// Returns localized matching built-in slash commands while the first line starts with `/`.
 pub fn matching_slash_commands_for_locale(locale: Locale, draft: &str) -> Vec<SlashCommand> {
     let trimmed = draft.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains('\n') || trimmed.contains(' ') {
+    if !trimmed.starts_with('/') || trimmed.chars().any(char::is_whitespace) {
         return Vec::new();
     }
     let query = trimmed.to_ascii_lowercase();
@@ -4773,6 +4773,55 @@ impl From<&str> for MentionCandidate {
         Self::File(s.to_owned())
     }
 }
+/// Maximum title characters kept in an inserted conversation reference token.
+const MENTION_CHAT_TITLE_CHARS: usize = 12;
+
+/// Strips a conversation-only `@` filter prefix (`chat:`, `会话:`, or full-width `会话：`).
+pub(crate) fn strip_chat_mention_prefix(query: &str) -> Option<&str> {
+    query
+        .strip_prefix("chat:")
+        .or_else(|| query.strip_prefix("会话:"))
+        .or_else(|| query.strip_prefix("会话："))
+}
+
+/// Sanitizes, collapses whitespace, and caps a conversation title for mention tokens.
+fn compact_chat_title(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '@' | '[' | ']') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut iter = collapsed.chars();
+    let prefix: String = iter.by_ref().take(MENTION_CHAT_TITLE_CHARS).collect();
+    if iter.next().is_some() {
+        let trimmed = prefix.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '，' | '。' | '、' | '；' | '：' | ',' | '.' | ';' | ':' | '「' | '（' | '('
+                )
+        });
+        format!("{trimmed}…")
+    } else {
+        prefix
+    }
+}
+
+/// Returns `true` when `prev` may immediately precede an `@` mention trigger.
+///
+/// Blocks ASCII word/email-local characters (so `email@domain.com`, `x@"a b`,
+/// `user:pass@host`, and `@@` do not open the popover), while allowing whitespace,
+/// punctuation, brackets, emoji, and CJK text directly before `@` (e.g. `阿文的保护@`).
+fn is_mention_boundary(prev: char) -> bool {
+    !prev.is_ascii_alphanumeric() && !matches!(prev, '.' | '_' | '-' | '+' | '%' | '@' | ':')
+}
+
 impl MentionCandidate {
     pub fn text(&self) -> &str {
         match self {
@@ -4783,37 +4832,31 @@ impl MentionCandidate {
     pub fn path_token(&self) -> String {
         match self {
             Self::File(s) => s.clone(),
-            Self::Conversation { id, title } => format!(
-                "chat:{} [{}]",
-                title
-                    .chars()
-                    .take(48)
-                    .map(
-                        |c| if c.is_control() || matches!(c, '"' | '@' | '[' | ']') {
-                            ' '
-                        } else {
-                            c
-                        }
-                    )
-                    .collect::<String>(),
-                id.as_str()
-            ),
+            Self::Conversation { id, title } => {
+                let compact = compact_chat_title(title);
+                if compact.is_empty() {
+                    format!("chat:{}", id.as_str())
+                } else {
+                    format!("chat:{compact} [{}]", id.as_str())
+                }
+            }
         }
     }
 }
 
 /// Extracts the active `@query` token at the trailing end of `draft`, if any.
 ///
-/// Only triggers when `@` sits at position 0 or immediately follows whitespace.
-/// The unquoted form stops at the first whitespace; the quoted form `@"…"` (used
-/// for paths containing spaces) runs until its closing quote and is reported
-/// without the quotes while the user is still typing it. A complete quoted
-/// mention yields `None`, because there is nothing left to complete.
+/// Triggers when `@` sits at position 0 or immediately follows a valid boundary
+/// (whitespace, CJK text, punctuation, brackets, or emoji — not ASCII identifiers
+/// or email local parts). The unquoted form stops at the first whitespace; the
+/// quoted form `@"…"` (used for paths/tokens containing spaces) runs until its
+/// closing quote and is reported without the quotes while still being typed.
+/// A complete quoted mention yields `None`.
 pub fn extract_at_mention(draft: &str) -> Option<&str> {
     let at_idx = draft.rfind('@')?;
     if at_idx > 0 {
         let prev = draft[..at_idx].chars().next_back()?;
-        if !prev.is_whitespace() {
+        if !is_mention_boundary(prev) {
             return None;
         }
     }
@@ -4848,7 +4891,7 @@ pub(crate) fn pick_mention_at(
 }
 
 /// Renders a mention token, quoting paths that contain whitespace.
-fn render_at_mention(path: &str) -> String {
+pub(crate) fn render_at_mention(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         format!("@\"{path}\" ")
     } else {
@@ -4871,7 +4914,7 @@ pub fn apply_at_mention(draft: &str, path: &str) -> String {
         || draft[..at_idx]
             .chars()
             .next_back()
-            .is_some_and(char::is_whitespace);
+            .is_some_and(is_mention_boundary);
     // The trailing token must still be an in-progress mention: either unquoted
     // with no whitespace, or a quoted form that has not been closed yet.
     let rest = &draft[at_idx + 1..];
@@ -7357,9 +7400,7 @@ impl WorkbenchState {
 
     fn update_mention_rows(&mut self, mut files: Vec<String>) {
         let raw = self.mention_query.as_deref().unwrap_or("");
-        let only = raw
-            .strip_prefix("chat:")
-            .or_else(|| raw.strip_prefix("会话:"));
+        let only = strip_chat_mention_prefix(raw);
         let query = only.unwrap_or(raw).trim().to_lowercase();
         let scope = self.active_meta().map(|m| m.primary_workspace.as_path());
         let mut chats: Vec<_> = self
@@ -10411,7 +10452,7 @@ impl WorkbenchState {
                     self.update_cache_generation = self.update_cache_generation.wrapping_add(1);
                 }
                 let interval = if error.is_none() && verified {
-                    Duration::from_secs(6 * 60 * 60)
+                    Duration::from_secs(60 * 60)
                 } else {
                     Duration::from_secs(30 * 60)
                 };
@@ -10974,9 +11015,17 @@ mod tests {
             error: None,
         });
         assert!(
-            work.begin_update_check(true, now + Duration::from_secs(5 * 3600))
+            work.begin_update_check(true, now + Duration::from_secs(59 * 60))
                 .is_none()
         );
+        assert!(matches!(
+            work.begin_update_check(true, now + Duration::from_secs(61 * 60)),
+            Some(BridgeCommand::CheckForUpdates)
+        ));
+        work.apply_bridge_event(BridgeEvent::UpdateCheckFinished {
+            release: Some(updater_release_fixture(true)),
+            error: None,
+        });
         assert!(matches!(
             work.begin_update_check(false, now),
             Some(BridgeCommand::CheckForUpdates)
@@ -14767,6 +14816,8 @@ mod workbench_tests {
         assert_eq!(matching_slash_commands("/cua").len(), 1);
         assert_eq!(matching_slash_commands("/cua")[0].name, "/cua");
         assert!(matching_slash_commands("/compact now").is_empty());
+        assert!(matching_slash_commands("/compact\tnow").is_empty());
+        assert!(matching_slash_commands("/compact\u{3000}now").is_empty());
 
         let items = vec![
             TimelineItem::ToolCallCard {
@@ -15255,14 +15306,53 @@ mod workbench_tests {
     fn at_mention_extraction_and_application_respect_word_boundaries() {
         assert_eq!(extract_at_mention("@src/lib"), Some("src/lib"));
         assert_eq!(extract_at_mention("inspect @Cargo"), Some("Cargo"));
+        assert_eq!(extract_at_mention("阿文的保护@"), Some(""));
+        assert_eq!(extract_at_mention("阿文的保护@src"), Some("src"));
+        assert_eq!(extract_at_mention("看看（@"), Some(""));
+        assert_eq!(extract_at_mention("🙂@de"), Some("de"));
         assert_eq!(extract_at_mention("email@domain.com"), None);
+        assert_eq!(extract_at_mention("user.name@host"), None);
+        assert_eq!(extract_at_mention("user:pass@host"), None);
+        assert_eq!(extract_at_mention("foo@@bar"), None);
         assert_eq!(extract_at_mention("check @foo bar"), None);
 
         assert_eq!(
             apply_at_mention("inspect @Car", "Cargo.toml"),
             "inspect @Cargo.toml "
         );
+        assert_eq!(
+            apply_at_mention("阿文的保护@", "src/lib.rs"),
+            "阿文的保护@src/lib.rs "
+        );
         assert_eq!(apply_at_mention("@", "README.md"), "@README.md ");
+    }
+
+    #[test]
+    fn conversation_mention_token_compacts_long_titles_and_matches_registered_form() {
+        let long = MentionCandidate::Conversation {
+            id: SessionId::new("s-my6mduj63").unwrap(),
+            title: "请用单个 HTML 文件（不依赖任何外部库或 CDN）实现一个可交互的 2D「落沙物理模拟器」。"
+                .into(),
+        };
+        let token = long.path_token();
+        assert_eq!(token, "chat:请用单个 HTML 文件… [s-my6mduj63]");
+        assert_eq!(
+            render_at_mention(&token).trim_end(),
+            "@\"chat:请用单个 HTML 文件… [s-my6mduj63]\""
+        );
+
+        let empty = MentionCandidate::Conversation {
+            id: SessionId::new("s-empty").unwrap(),
+            title: "  \"[]\"  ".into(),
+        };
+        let empty_token = empty.path_token();
+        assert_eq!(empty_token, "chat:s-empty");
+        assert_eq!(render_at_mention(&empty_token).trim_end(), "@chat:s-empty");
+
+        assert_eq!(strip_chat_mention_prefix("chat:abc"), Some("abc"));
+        assert_eq!(strip_chat_mention_prefix("会话:abc"), Some("abc"));
+        assert_eq!(strip_chat_mention_prefix("会话：abc"), Some("abc"));
+        assert_eq!(strip_chat_mention_prefix("src/lib.rs"), None);
     }
 
     #[test]

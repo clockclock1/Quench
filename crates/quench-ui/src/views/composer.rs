@@ -2235,8 +2235,8 @@ fn render_capsule(
             for (idx, rel_path) in mention_candidates.iter().take(12).enumerate() {
                 let actions_ref = actions.clone();
                 let picked = rel_path.clone();
-                let display = match rel_path {
-                    crate::state::MentionCandidate::File(s) => s.clone(),
+                let (display, badge, tooltip) = match rel_path {
+                    crate::state::MentionCandidate::File(s) => (s.clone(), None, s.clone()),
                     crate::state::MentionCandidate::Conversation { title, id } => {
                         let kind = match locale {
                             Locale::ZhCn => "会话",
@@ -2247,11 +2247,19 @@ fn render_capsule(
                             Locale::Es => "Conversación",
                             Locale::Fr => "Conversation",
                             Locale::PtBr => "Conversa",
-                            Locale::En => "Conversation",
+                            Locale::En => "Chat",
                         };
-                        format!("{kind}: {title}  ·  {}", id.as_str())
+                        (
+                            title.clone(),
+                            Some(format!("{kind} · {}", id.as_str())),
+                            format!("{kind}: {title}  ·  {}", id.as_str()),
+                        )
                     }
                 };
+                let is_conversation = matches!(
+                    rel_path,
+                    crate::state::MentionCandidate::Conversation { .. }
+                );
                 let selected = idx == highlighted;
                 let row = super::controls::action_button(keyboard_controls, ("mention-row", idx))
                     .debug_selector(move || format!("mention-row-{idx}"))
@@ -2260,10 +2268,10 @@ fn render_capsule(
                     .tab_stop(false) // Arrow/Enter navigation remains in the composer.
                     .toggled(selected)
                     .accessibility_label(SharedString::from(format!(
-                        "{}: {display}",
+                        "{}: {tooltip}",
                         t(locale, TextKey::MentionFilesHeader)
                     )))
-                    .tooltip(SharedString::from(display.clone()))
+                    .tooltip(SharedString::from(tooltip))
                     .w_full()
                     .flex_none()
                     .flex()
@@ -2281,16 +2289,11 @@ fn render_capsule(
                         }
                     });
                 menu = menu.child(
-                    row.child(
-                        if matches!(
-                            rel_path,
-                            crate::state::MentionCandidate::Conversation { .. }
-                        ) {
-                            Icons::layers(12.0, tokens.accent)
-                        } else {
-                            Icons::file(12.0, tokens.text_secondary)
-                        },
-                    )
+                    row.child(if is_conversation {
+                        Icons::layers(12.0, tokens.accent)
+                    } else {
+                        Icons::file(12.0, tokens.text_secondary)
+                    })
                     .child(
                         div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                             Label::new(SharedString::from(display))
@@ -2298,10 +2301,27 @@ fn render_capsule(
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(tokens.ui_text(TEXT_MONO_PX))
+                                .text_size(tokens.ui_text(if is_conversation {
+                                    TEXT_SMALL_PX
+                                } else {
+                                    TEXT_MONO_PX
+                                }))
                                 .text_color(tokens.text_primary),
                         ),
-                    ),
+                    )
+                    .when_some(badge, |el, text| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(tokens.surface_deep)
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child(SharedString::from(text)),
+                        )
+                    }),
                 );
             }
         }

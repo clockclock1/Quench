@@ -1548,7 +1548,7 @@ impl QuenchApp {
                     break;
                 };
                 // A manual completion may bring a long deadline forward (e.g. an offline
-                // retry after 30 min instead of 6 h). Re-read state before that can be due.
+                // retry after 30 min instead of 1 h). Re-read state before that can be due.
                 // This only wakes the timer: the monotonic gate prevents extra network calls.
                 delay = next.min(Duration::from_secs(5 * 60));
             }
@@ -3792,7 +3792,7 @@ impl QuenchApp {
         let changed = query != self.workbench.mention_query;
         self.workbench.set_mention_query(query.clone());
         if let Some(query) =
-            query.filter(|q| changed && !q.starts_with("chat:") && !q.starts_with("会话:"))
+            query.filter(|q| changed && crate::state::strip_chat_mention_prefix(q).is_none())
         {
             let workspace = self.workbench.active_workspace_path();
             self.dispatch(BridgeCommand::ListWorkspaceFiles { workspace, query }, cx);
@@ -3833,7 +3833,9 @@ impl QuenchApp {
                 BridgeCommand::RegisterConversationReference {
                     owner,
                     source: id,
-                    token: format!("@\"{path}\""),
+                    token: crate::state::render_at_mention(&path)
+                        .trim_end()
+                        .to_string(),
                 },
                 cx,
             );
@@ -4874,6 +4876,21 @@ impl QuenchApp {
         self.textarea.update(cx, |state, cx| {
             state.set_value("", window, cx);
         });
+        self.on_composer_text_changed("", cx);
+        let prefill =
+            |this: &mut Self, prefix: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                this.textarea.update(cx, |state, cx| {
+                    state.set_value(prefix, window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::component::input::Position::new(0, prefix.chars().count() as u32),
+                        window,
+                        cx,
+                    );
+                    state.focus(window, cx);
+                });
+                this.on_composer_text_changed(prefix, cx);
+                cx.notify();
+            };
         match cmd {
             "/acp" => {
                 if let Some(session_id) = self.workbench.active_session_id.clone() {
@@ -4884,31 +4901,15 @@ impl QuenchApp {
             "/new" => self.run_command_action(CommandAction::NewChat, window, cx),
             "/worktree" => self.run_command_action(CommandAction::NewWorktree, window, cx),
             "/drawer" => self.toggle_drawer(cx),
+            "/export" => self.run_command_action(CommandAction::ExportMarkdown, window, cx),
             "/theme" => self.run_command_action(CommandAction::ToggleTheme, window, cx),
             "/settings" => self.run_command_action(CommandAction::OpenSettings, window, cx),
             "/clear" => cx.notify(),
-            "/bg" => {
-                self.textarea.update(cx, |state, cx| {
-                    state.set_value("/bg ", window, cx);
-                    state.focus(window, cx);
-                });
-                cx.notify();
-            }
-            "/imagine" => {
-                self.textarea.update(cx, |state, cx| {
-                    state.set_value("/imagine ", window, cx);
-                    state.focus(window, cx);
-                });
-                cx.notify();
-            }
-            "/freefall" | "/cua" | "/computer" => {
-                let prefix = format!("{cmd} ");
-                self.textarea.update(cx, |state, cx| {
-                    state.set_value(prefix.clone(), window, cx);
-                    state.focus(window, cx);
-                });
-                cx.notify();
-            }
+            "/bg" => prefill(self, "/bg ", window, cx),
+            "/imagine" => prefill(self, "/imagine ", window, cx),
+            "/freefall" => prefill(self, "/freefall ", window, cx),
+            "/cua" => prefill(self, "/cua ", window, cx),
+            "/computer" => prefill(self, "/computer ", window, cx),
             "/voice" => self.pick_audio_to_transcribe(cx),
             "/mic" => self.toggle_voice_recording(cx),
             "/import" => self.import_transcript(window, cx),
@@ -5404,16 +5405,27 @@ impl QuenchApp {
         if completion.is_open() {
             match (keystroke.key.as_str(), plain) {
                 ("up", true) => {
-                    self.move_completion(-1, cx);
-                    return true;
+                    if completion.rows() > 0 {
+                        self.move_completion(-1, cx);
+                        return true;
+                    }
+                    return false;
                 }
                 ("down", true) => {
-                    self.move_completion(1, cx);
-                    return true;
+                    if completion.rows() > 0 {
+                        self.move_completion(1, cx);
+                        return true;
+                    }
+                    return false;
                 }
                 ("enter" | "tab", true) => {
-                    self.accept_completion(window, cx);
-                    return true;
+                    if completion.rows() > 0 {
+                        self.accept_completion(window, cx);
+                        return true;
+                    }
+                    self.workbench.dismiss_completion();
+                    cx.notify();
+                    return false;
                 }
                 ("escape", true) => {
                     self.workbench.dismiss_completion();
@@ -9038,6 +9050,10 @@ impl QuenchApp {
             && crate::views::timeline::is_browser_previewable_artifact(rel_path)
         {
             self.preview_file_in_right_browser(rel_path, cx);
+            return;
+        }
+        if line.is_none() && crate::views::timeline::is_reveal_only_artifact(rel_path) {
+            self.reveal_file_in_explorer(rel_path, cx);
             return;
         }
         self.workbench.preview_highlight_line = line.map(|l| l as usize);

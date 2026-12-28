@@ -366,8 +366,374 @@ type FileLinkContextFn =
     Arc<dyn Fn(String, Option<u32>, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
+#[derive(Clone)]
+struct TextContextMenuEntry {
+    position: (f32, f32),
+    selected: Option<String>,
+    full_text: String,
+    document: Option<gpui_kit::WeakEntity<TextViewState>>,
+    copy_key: String,
+}
+
+#[derive(Default)]
+struct TextContextMenuState {
+    scope: u64,
+    open: Option<TextContextMenuEntry>,
+}
+
+fn attach_text_copy_handlers(
+    el: gpui_kit::Stateful<gpui_kit::Div>,
+    text_menu: Entity<TextContextMenuState>,
+    full_text: String,
+    document: Option<gpui_kit::WeakEntity<TextViewState>>,
+    copy_key: String,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let focus_doc = document.clone();
+    let el = el.when_some(focus_doc, |el, doc| {
+        el.on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            // Double/triple-click in gpui-base suppresses WindowSelectionState,
+            // which otherwise skips focusing TextView; focus it so Ctrl+C works
+            // immediately even when the composer previously held focus.
+            if event.click_count >= 2
+                && let Some(entity) = doc.upgrade()
+            {
+                let handle = entity.read(cx).focus_handle().clone();
+                handle.focus(window, cx);
+            }
+        })
+    });
+    el.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+        let selected = {
+            let global = gpui_kit::base::TextSelection::selected_text(window, cx)
+                .trim()
+                .to_string();
+            if !global.is_empty() {
+                Some(global)
+            } else {
+                document.as_ref().and_then(|d| {
+                    let entity = d.upgrade()?;
+                    let local = entity.read(cx).selected_text().trim().to_string();
+                    (!local.is_empty()).then_some(local)
+                })
+            }
+        };
+        text_menu.update(cx, |state, _| {
+            state.open = Some(TextContextMenuEntry {
+                position: (f32::from(event.position.x), f32::from(event.position.y)),
+                selected,
+                full_text: full_text.clone(),
+                document: document.clone(),
+                copy_key: copy_key.clone(),
+            });
+        });
+        cx.stop_propagation();
+        window.refresh();
+    })
+}
+
+fn render_text_context_menu(
+    text_menu: &Entity<TextContextMenuState>,
+    locale: Locale,
+    copy: &CopyFn,
+    on_code_copied: &CodeCopyFn,
+    tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<gpui_kit::AnyElement> {
+    let entry = text_menu.read(cx).open.clone()?;
+    let menu_focus = window
+        .use_keyed_state("timeline-text-menu-focus", cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let menu_w = 196.0_f32;
+    let has_sel = entry.selected.is_some();
+    let has_doc = entry.document.as_ref().and_then(|d| d.upgrade()).is_some();
+    let item_count = usize::from(has_sel) + 1 + usize::from(has_doc);
+    let menu_h = (item_count as f32) * 30.0 + 16.0 + if has_sel { 6.0 } else { 0.0 };
+    let vp = window.viewport_size();
+    let x = entry
+        .position
+        .0
+        .clamp(8.0, (f32::from(vp.width) - menu_w - 8.0).max(8.0));
+    let y = entry
+        .position
+        .1
+        .clamp(8.0, (f32::from(vp.height) - menu_h - 8.0).max(8.0));
+
+    let row_hover = tokens.tile_hover;
+    let text_primary = tokens.text_primary;
+    let text_muted = tokens.text_muted;
+    type MenuPressFn = Box<dyn Fn(&mut Window, &mut App)>;
+    let menu_row = |id: &'static str,
+                    icon: gpui_kit::AnyElement,
+                    label: &'static str,
+                    shortcut: Option<&'static str>,
+                    on_press: MenuPressFn| {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(row_hover))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_press(window, cx);
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon)
+                    .child(
+                        Label::new(label)
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(text_primary),
+                    ),
+            )
+            .when_some(shortcut, |el, keys| {
+                el.child(
+                    Label::new(keys)
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(text_muted),
+                )
+            })
+    };
+
+    let mut card = div()
+        .id("timeline-text-context-menu-card")
+        .debug_selector(|| "timeline-text-context-menu".into())
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(menu_w))
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .rounded(px(10.0))
+        .bg(tokens.surface)
+        .border_1()
+        .border_color(tokens.border)
+        .shadow(tokens.shadow_popover())
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+    let copy_key_hint = if cfg!(target_os = "macos") {
+        "⌘C"
+    } else {
+        "Ctrl+C"
+    };
+    let select_all_hint = if cfg!(target_os = "macos") {
+        "⌘A"
+    } else {
+        "Ctrl+A"
+    };
+
+    if let Some(selected) = entry.selected.clone() {
+        let state_ref = text_menu.clone();
+        let copy_cb = copy.clone();
+        let notify_cb = on_code_copied.clone();
+        let key = entry.copy_key.clone();
+        card = card.child(menu_row(
+            "tcm-copy-selection",
+            Icons::copy(13.0, tokens.accent).into_any_element(),
+            match locale {
+                Locale::ZhCn => "复制",
+                Locale::ZhTw => "複製",
+                _ => "Copy",
+            },
+            Some(copy_key_hint),
+            Box::new(move |window, cx| {
+                copy_cb(selected.clone(), cx);
+                notify_cb(format!("{key}-sel"), cx);
+                state_ref.update(cx, |s, _| s.open = None);
+                window.refresh();
+            }),
+        ));
+        card = card.child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(2.0))
+                .bg(tokens.border_subtle),
+        );
+    }
+
+    {
+        let state_ref = text_menu.clone();
+        let copy_cb = copy.clone();
+        let notify_cb = on_code_copied.clone();
+        let full = entry.full_text.clone();
+        let key = entry.copy_key.clone();
+        card = card.child(menu_row(
+            "tcm-copy-all",
+            Icons::copy(13.0, text_muted).into_any_element(),
+            match locale {
+                Locale::ZhCn => "复制全部内容",
+                Locale::ZhTw => "複製全部內容",
+                _ => "Copy all text",
+            },
+            None,
+            Box::new(move |window, cx| {
+                copy_cb(full.clone(), cx);
+                notify_cb(key.clone(), cx);
+                state_ref.update(cx, |s, _| s.open = None);
+                window.refresh();
+            }),
+        ));
+    }
+
+    if let Some(doc_weak) = entry.document.clone()
+        && doc_weak.upgrade().is_some()
+    {
+        let state_ref = text_menu.clone();
+        card = card.child(menu_row(
+            "tcm-select-all",
+            Icons::file(13.0, text_muted).into_any_element(),
+            match locale {
+                Locale::ZhCn => "全选",
+                Locale::ZhTw => "全選",
+                _ => "Select all",
+            },
+            Some(select_all_hint),
+            Box::new(move |window, cx| {
+                if let Some(doc) = doc_weak.upgrade() {
+                    let handle = doc.read(cx).focus_handle().clone();
+                    handle.focus(window, cx);
+                    doc.update(cx, |state, cx| {
+                        state.select_all(cx);
+                    });
+                }
+                state_ref.update(cx, |s, _| s.open = None);
+                window.refresh();
+            }),
+        ));
+    }
+
+    let close_l = text_menu.clone();
+    let close_r = text_menu.clone();
+    let close_esc = text_menu.clone();
+    let menu_anim_id = gpui_kit::ElementId::Name(
+        format!(
+            "text-context-menu-in-{}-{}",
+            entry.position.0 as i32, entry.position.1 as i32
+        )
+        .into(),
+    );
+    Some(
+        gpui_kit::deferred(
+            div()
+                .id("timeline-text-context-menu-backdrop")
+                .track_focus(&menu_focus)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_key_down(move |event, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        close_esc.update(cx, |s, _| s.open = None);
+                        cx.stop_propagation();
+                        window.refresh();
+                    }
+                })
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    close_l.update(cx, |s, _| s.open = None);
+                    cx.stop_propagation();
+                    window.refresh();
+                })
+                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                    close_r.update(cx, |s, _| s.open = None);
+                    cx.stop_propagation();
+                    window.refresh();
+                })
+                .child(
+                    card.with_animation(menu_anim_id, crate::motion::pop_in(), |el, p| {
+                        el.opacity(crate::motion::settle_opacity(p))
+                    }),
+                ),
+        )
+        .with_priority(4)
+        .into_any_element(),
+    )
+}
+
 const FILE_LINK_SCHEME: &str = "quench-file://";
 
+/// Returns `true` when `rel_path` is a binary archive/installer package that is best
+/// revealed in the OS file manager rather than opened in the text preview pane.
+pub(crate) fn is_reveal_only_artifact(rel_path: &str) -> bool {
+    let lower = rel_path.trim().to_ascii_lowercase();
+    [
+        ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".exe", ".msi", ".dmg",
+        ".deb", ".rpm", ".apk", ".iso", ".whl",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn has_plausible_file_extension(basename: &str) -> bool {
+    let Some((_, ext)) = basename.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn looks_like_explicit_file_path(normalized: &str, stripped_workspace_prefix: bool) -> bool {
+    if normalized.is_empty() || normalized.ends_with('/') {
+        return false;
+    }
+    if normalized
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '*' | '?' | '<' | '>' | '|' | '"'))
+    {
+        return false;
+    }
+    // Reject traversal segments (`..`) and URL-like prefixes (`scheme://`).
+    if normalized.contains("://")
+        || normalized
+            .split('/')
+            .any(|seg| seg == ".." || seg.trim().is_empty())
+    {
+        return false;
+    }
+    // Reject single leading `/` (web/API routes like `/api/ping`, `/jobs`, `/dashboard/*`)
+    // and absolute paths outside the workspace (the sandbox refuses opening them).
+    if normalized.starts_with('/') || is_windows_drive_path(normalized) {
+        return false;
+    }
+    if !stripped_workspace_prefix && !normalized.contains('/') {
+        return false;
+    }
+    let Some(basename) = normalized.rsplit('/').next().filter(|b| !b.is_empty()) else {
+        return false;
+    };
+    // Avoid linkifying shell commands like `node --check foo.js` or compound expressions.
+    if normalized.contains(" --") || normalized.contains("&&") {
+        return false;
+    }
+    has_plausible_file_extension(basename)
+}
 /// Returns `true` when `rel_path` is a browser-previewable HTML/SVG artifact.
 pub(crate) fn is_browser_previewable_artifact(rel_path: &str) -> bool {
     let lower = rel_path.trim().to_ascii_lowercase();
@@ -529,10 +895,6 @@ impl ArtifactLinkIndex {
         index
     }
 
-    fn is_empty(&self) -> bool {
-        self.exact.is_empty()
-    }
-
     fn resolve_candidate(&self, raw: &str) -> Option<(String, Option<u32>)> {
         let trimmed = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '`'));
         if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
@@ -562,9 +924,9 @@ impl ArtifactLinkIndex {
             return None;
         }
         let mut lower = normalized.to_ascii_lowercase();
-        if !self.workspace_prefix_lower.is_empty()
-            && lower.starts_with(&self.workspace_prefix_lower)
-        {
+        let stripped_workspace_prefix = !self.workspace_prefix_lower.is_empty()
+            && lower.starts_with(&self.workspace_prefix_lower);
+        if stripped_workspace_prefix {
             normalized = normalized[self.workspace_prefix_lower.len()..].to_string();
             lower = normalized.to_ascii_lowercase();
         }
@@ -577,6 +939,12 @@ impl ArtifactLinkIndex {
         {
             return Some((found.clone(), line));
         }
+        // Fallback for valid explicit paths that were not in the bounded/gitignored
+        // workspace tree cache (e.g. `.run/*.zip`, `deploy/serve_frontend.py`, or
+        // files generated by `run_command` such as `D:\...\job_analysis_deploy.zip`).
+        if looks_like_explicit_file_path(&normalized, stripped_workspace_prefix) {
+            return Some((normalized, line));
+        }
         None
     }
 }
@@ -588,7 +956,7 @@ fn linkify_artifact_markdown<'a>(
     markdown: &'a str,
     index: &ArtifactLinkIndex,
 ) -> std::borrow::Cow<'a, str> {
-    if index.is_empty() || !markdown.contains('`') {
+    if !markdown.contains('`') {
         return std::borrow::Cow::Borrowed(markdown);
     }
 
@@ -1293,6 +1661,7 @@ struct TimelineRenderCtx<'a> {
     artifact_index: &'a Arc<ArtifactLinkIndex>,
     on_open_file_link: &'a OpenFileLinkFn,
     on_file_link_context: &'a FileLinkContextFn,
+    text_menu: &'a Entity<TextContextMenuState>,
     process_running: bool,
     embedded_assistant: bool,
     content_width: f32,
@@ -1357,25 +1726,14 @@ impl TimelineRenderCtx<'_> {
         motion
     }
 
-    fn message_markdown(
+    fn message_markdown_paced_doc(
         &self,
         index: usize,
         id: crate::state::ItemId,
         text: &str,
         window: &mut Window,
         cx: &mut App,
-    ) -> TextView {
-        self.message_markdown_paced(index, id, text, window, cx).0
-    }
-
-    fn message_markdown_paced(
-        &self,
-        index: usize,
-        id: crate::state::ItemId,
-        text: &str,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (TextView, bool) {
+    ) -> (TextView, Entity<TextViewState>, bool) {
         let row = self
             .snapshot
             .row_handle(index)
@@ -1414,7 +1772,7 @@ impl TimelineRenderCtx<'_> {
             window.request_animation_frame();
         }
         paint_stream_glyphs(&document, display_text, revealing, window, cx);
-        (TextView::new(&document), revealing)
+        (TextView::new(&document), document, revealing)
     }
 
     fn route_message_links(&self, view: TextView) -> TextView {
@@ -1423,6 +1781,7 @@ impl TimelineRenderCtx<'_> {
         let artifacts = self.artifact_index.clone();
         let open_file = self.on_open_file_link.clone();
         let context_menu = self.on_file_link_context.clone();
+        let text_menu = self.text_menu.clone();
         let locale = self.locale;
         view.link(move |link, _| {
             if decode_file_link_url(&link.url).is_some() {
@@ -1458,6 +1817,7 @@ impl TimelineRenderCtx<'_> {
             if let Some((rel_path, line)) = decode_file_link_url(url) {
                 match event {
                     gpui_kit::ClickEvent::Mouse(click) if click.up.button == MouseButton::Right => {
+                        text_menu.update(cx, |s, _| s.open = None);
                         context_menu(rel_path, line, click.up.position, window, cx);
                     }
                     gpui_kit::ClickEvent::Mouse(click)
@@ -1609,6 +1969,23 @@ pub(crate) fn render(
         })
         .read(cx)
         .clone();
+    let text_menu = window
+        .use_keyed_state("timeline-text-context-menu", cx, |_, _| {
+            TextContextMenuState {
+                scope: motion_scope,
+                open: None,
+            }
+        })
+        .clone();
+    if text_menu.read(cx).scope != motion_scope {
+        text_menu.update(cx, |s, _| {
+            s.scope = motion_scope;
+            s.open = None;
+        });
+    }
+    let text_menu_render = text_menu.clone();
+    let text_menu_overlay =
+        render_text_context_menu(&text_menu, locale, &copy, &code_copied, &tokens, window, cx);
 
     div()
         .flex()
@@ -1670,6 +2047,7 @@ pub(crate) fn render(
                         artifact_index: &artifact_index,
                         on_open_file_link: &on_open_file_link,
                         on_file_link_context: &on_file_link_context,
+                        text_menu: &text_menu_render,
                         process_running: false,
                         embedded_assistant: false,
                         content_width: crate::theme::conversation_content_width(
@@ -1731,6 +2109,7 @@ pub(crate) fn render(
                     artifact_index: &artifact_index,
                     on_open_file_link: &on_open_file_link,
                     on_file_link_context: &on_file_link_context,
+                    text_menu: &text_menu_render,
                     process_running: false,
                     embedded_assistant: false,
                     content_width: crate::theme::conversation_content_width(
@@ -1784,6 +2163,7 @@ pub(crate) fn render(
             cx,
         ))
         .children(nav)
+        .children(text_menu_overlay)
         .into_any_element()
 }
 
@@ -3502,20 +3882,27 @@ fn render_thinking_row(
                 cx.stop_propagation();
             })
             .child(
-                div()
-                    .debug_selector(move || format!("timeline-thinking-content-{id}"))
-                    .w_full()
-                    .min_w(px(0.))
-                    .flex_none()
-                    .pr(px(12.))
-                    .child(
-                        TextView::new(&document)
-                            .motion(reply_text_motion(active, cx.reduce_motion()))
-                            .style(ctx.rich_style.clone())
-                            .selectable(true)
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary),
-                    ),
+                attach_text_copy_handlers(
+                    div()
+                        .id(("timeline-thinking-copy", id))
+                        .debug_selector(move || format!("timeline-thinking-content-{id}"))
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex_none()
+                        .pr(px(12.)),
+                    ctx.text_menu.clone(),
+                    reasoning.to_owned(),
+                    Some(document.downgrade()),
+                    format!("thinking-msg-{id}"),
+                )
+                .child(
+                    TextView::new(&document)
+                        .motion(reply_text_motion(active, cx.reduce_motion()))
+                        .style(ctx.rich_style.clone())
+                        .selectable(true)
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary),
+                ),
             );
         // Give this pane wheel ownership inside the virtualized transcript, as for
         // tool output. Keep its scrollbar outside the moving Markdown content.
@@ -3889,7 +4276,8 @@ fn render_item(
         } => {
             let supplement = matches!(item, TimelineItem::Supplement { .. });
             let id = *id;
-            let mut thumbnails = div().flex().flex_wrap().gap(px(6.)).max_w_full();
+            let (body_text, attached_files) = split_prompt_attachments(text);
+            let has_files = !attached_files.is_empty();
             let image_count = images.len();
             let has_images = image_count != 0;
             let image_label = format!(
@@ -3897,6 +4285,18 @@ fn render_item(
                 image_count,
                 i18n::t(locale, TextKey::AttachImageCount)
             );
+            let mut thumbnails = div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap(px(6.))
+                .max_w(px(620.));
+            let (thumb_w, thumb_h, thumb_r) = if image_count == 1 {
+                (220., 148., 12.)
+            } else {
+                (108., 84., 10.)
+            };
             for (position, url) in images.iter().enumerate() {
                 let url = url.clone();
                 let key = SharedString::from(format!("user-image-{id}-{position}"));
@@ -3909,24 +4309,37 @@ fn render_item(
                     });
                 }
                 let open = ctx.open_image.clone();
+                let hover_border = tokens.accent.opacity(0.55);
                 let tile = div()
                     .id(key)
                     .debug_selector(move || format!("user-image-{id}-{position}"))
                     .max_w_full()
-                    .rounded(px(ITEM_RADIUS))
-                    .overflow_hidden();
+                    .rounded(px(thumb_r))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .bg(tokens.surface_deep)
+                    .hover(move |s| s.border_color(hover_border));
+                let fallback_color = tokens.text_muted;
                 let tile = if let Some(img) = cache.read(cx).1.clone() {
                     tile.cursor_pointer()
                         .child(
                             gpui_kit::img(img)
+                                .object_fit(gpui_kit::ObjectFit::Cover)
                                 .with_fallback(move || {
                                     div()
+                                        .w(px(thumb_w))
+                                        .h(px(thumb_h))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(fallback_color)
                                         .child(i18n::t(locale, TextKey::ImagePreviewFailed))
                                         .into_any_element()
                                 })
-                                .w(px(132.))
-                                .h(px(96.))
+                                .w(px(thumb_w))
+                                .h(px(thumb_h))
                                 .max_w_full(),
                         )
                         .on_click(move |_, _, cx| open(url.to_string(), cx))
@@ -3934,10 +4347,110 @@ fn render_item(
                     tile.flex()
                         .items_center()
                         .gap(px(4.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(tokens.text_muted)
                         .child(Icons::paperclip(14., tokens.text_muted))
                         .child(i18n::t(locale, TextKey::ImagePreviewFailed))
                 };
                 thumbnails = thumbnails.child(tile);
+            }
+            let mut file_cards = div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.))
+                .max_w(px(620.));
+            for (file_idx, raw_path) in attached_files.iter().enumerate() {
+                let (file_name, ext_opt, parent_opt) = attachment_display_parts(raw_path);
+                let tint = match ext_opt.as_deref() {
+                    Some("MD" | "TXT" | "LOG" | "CSV") => tokens.accent,
+                    Some("RS" | "TS" | "TSX" | "JS" | "JSX" | "PY" | "VUE" | "GO" | "JAVA") => {
+                        tokens.status_ok
+                    }
+                    Some("PDF" | "DOC" | "DOCX" | "XLS" | "XLSX" | "PPT" | "PPTX") => {
+                        tokens.status_approval
+                    }
+                    _ => tokens.text_secondary,
+                };
+                let subtitle = match (ext_opt.as_deref(), parent_opt.as_deref()) {
+                    (Some(ext), Some(parent)) => format!("{ext} · {parent}"),
+                    (Some(ext), None) => ext.to_owned(),
+                    (None, Some(parent)) => parent.to_owned(),
+                    (None, None) => String::new(),
+                };
+                let full_path = (*raw_path).to_owned();
+                let tip_path = SharedString::from(full_path.clone());
+                let open_cb = ctx.on_open_file_link.clone();
+                let chip_hover = tokens.tile_hover;
+                let border_hover = tokens.accent.opacity(0.45);
+                let mut meta_col = div().flex().flex_col().min_w(px(0.)).max_w(px(280.)).child(
+                    Label::new(SharedString::from(file_name))
+                        .id(SharedString::from(format!(
+                            "user-attach-name-{id}-{file_idx}"
+                        )))
+                        .min_w(px(0.))
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .overflow_hidden()
+                        .text_size(px(12.5))
+                        .line_height(px(16.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(tokens.text_primary),
+                );
+                if !subtitle.is_empty() {
+                    meta_col = meta_col.child(
+                        Label::new(SharedString::from(subtitle))
+                            .id(SharedString::from(format!(
+                                "user-attach-sub-{id}-{file_idx}"
+                            )))
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .line_height(px(14.))
+                            .text_color(tokens.text_muted),
+                    );
+                }
+                file_cards = file_cards.child(
+                    div()
+                        .id(SharedString::from(format!("user-attach-{id}-{file_idx}")))
+                        .debug_selector(move || format!("user-attach-{id}-{file_idx}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.))
+                        .max_w(px(340.))
+                        .min_w(px(0.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(11.))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .hover(move |s| s.bg(chip_hover).border_color(border_hover))
+                        .cursor_pointer()
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip_path.clone())
+                                .build(w, cx)
+                        })
+                        .on_click(move |_, window, cx| open_cb(full_path.clone(), None, window, cx))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(7.))
+                                .bg(tint.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icons::file(14., tint)),
+                        )
+                        .child(meta_col),
+                );
             }
             let source_row = ctx
                 .snapshot
@@ -3945,7 +4458,7 @@ fn render_item(
                 .expect("rendered user message")
                 .clone();
             let copy_action = copy.clone();
-            let preview = long_prompt_preview(text);
+            let preview = long_prompt_preview(body_text);
             let fold = ProcessDisclosure::UserPrompt(id);
             let expanded = ctx.disclosure_open(fold, false);
             let toggle = ctx.toggle_group.clone();
@@ -3954,132 +4467,135 @@ fn render_item(
             // Treat `Supplement` as a first-class user bubble with identical styling and alignment.
             let base_border = tokens.accent.opacity(0.10);
             let accent_color = tokens.accent;
-            let bubble = div()
-                .debug_selector(move || format!("user-bubble-{index}"))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .max_w(px(620.0))
-                .min_w_0()
-                .when(preview.is_some(), |el| el.w_full())
-                .px(px(if tokens.column_width < 440. { 10. } else { 14. }))
-                .py(px(if tokens.column_width < 440. { 6. } else { 8. }))
-                .rounded(px(if preview.is_some() || has_images {
-                    CARD_RADIUS
-                } else {
-                    USER_BUBBLE_RADIUS
-                }))
-                .rounded_br(px(6.))
-                .border_1()
-                .border_color(base_border)
-                .bg(tokens.user_bubble)
-                .when(has_images, |el| {
-                    el.child(thumbnails).child(
-                        div()
-                            .text_size(px(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                            .child(image_label),
-                    )
-                })
-                .when(preview.is_some(), |el| {
-                    let label = i18n::t(
-                        locale,
-                        if expanded {
-                            TextKey::PromptCollapse
-                        } else {
-                            TextKey::PromptExpand
-                        },
-                    );
-                    let focus = window
-                        .use_keyed_state(
-                            SharedString::from(format!(
-                                "user-prompt-focus-{}-{id}",
-                                ctx.motion_scope
-                            )),
-                            cx,
-                            |_, cx| cx.focus_handle(),
-                        )
-                        .read(cx)
-                        .clone();
-                    el.child(
-                        div().flex().items_center().child(
-                            action_button(
-                                keyboard_controls,
-                                SharedString::from(format!("user-prompt-toggle-{id}")),
-                            )
-                            .debug_selector(move || format!("user-prompt-toggle-{id}"))
-                            .xsmall()
-                            .ghost()
-                            .track_focus(&focus)
-                            .tab_stop(true)
-                            .aria_expanded(expanded)
-                            .accessibility_label(label)
-                            .label(label)
-                            .on_click(move |_, window, cx| {
-                                window.focus(&focus, cx);
-                                toggle(fold, !expanded, cx);
-                            }),
-                        ),
-                    )
-                })
-                .when_some(preview.filter(|_| !expanded), |el, prefix| {
-                    el.child(
-                        div()
-                            .debug_selector(move || format!("user-prompt-preview-{id}"))
-                            .min_w_0()
-                            .max_w_full()
-                            .line_clamp(4)
-                            .max_h(line_height * 4.)
-                            .text_size(px(body_px))
-                            .line_height(line_height)
-                            .text_color(tokens.text_primary)
-                            .child(SharedString::from(format!("{prefix}\u{2026}"))),
-                    )
-                })
-                .when(!text.is_empty() && (preview.is_none() || expanded), |el| {
-                    el.child(
-                        div()
-                            .debug_selector(move || format!("user-prompt-full-{id}"))
-                            .text_size(px(body_px))
-                            .line_height(line_height)
-                            .text_color(tokens.text_primary)
-                            .child(
-                                ctx.route_message_links(crate::theme::apply_markdown_chrome(
-                                    ctx.message_markdown(index, id, text, window, cx)
-                                        .style(rich_style)
-                                        .selectable(true),
-                                    tokens,
-                                )),
-                            ),
-                    )
-                });
-
-            let bubble: gpui_kit::AnyElement = if animate_send {
-                let glow_id =
-                    ElementId::Name(format!("user-send-glow-{}-{id}", ctx.motion_scope).into());
-                bubble
-                    .with_animation(
-                        glow_id,
-                        crate::motion::enter(crate::motion::MESSAGE_SEND_MS),
-                        move |el, p| {
-                            let glow = crate::motion::send_bubble_glow(p);
-                            if glow <= 0.01 {
-                                el
-                            } else {
-                                el.border_color(accent_color.opacity(0.10 + 0.45 * glow))
-                                    .shadow(vec![gpui_kit::BoxShadow {
-                                        color: accent_color.opacity(0.28 * glow),
-                                        offset: gpui_kit::point(px(0.), px(6. * (1. - p))),
-                                        blur_radius: px(18. * glow),
-                                        spread_radius: px(0.),
-                                        inset: false,
-                                    }])
-                            }
-                        },
-                    )
-                    .into_any_element()
+            let has_attachments_strip = has_images || has_files;
+            let has_body = !body_text.is_empty();
+            let (user_md, user_doc, _) =
+                ctx.message_markdown_paced_doc(index, id, body_text, window, cx);
+            let bubble_core = attach_text_copy_handlers(
+                div()
+                    .id(("user-bubble-copy", id))
+                    .debug_selector(move || format!("user-bubble-{index}")),
+                ctx.text_menu.clone(),
+                body_text.to_owned(),
+                Some(user_doc.downgrade()),
+                format!("user-msg-{id}"),
+            )
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .max_w(px(620.0))
+            .min_w_0()
+            .when(preview.is_some(), |el| el.w_full())
+            .px(px(if tokens.column_width < 440. { 10. } else { 14. }))
+            .py(px(if tokens.column_width < 440. { 6. } else { 8. }))
+            .rounded(px(if preview.is_some() {
+                CARD_RADIUS
             } else {
-                bubble.into_any_element()
+                USER_BUBBLE_RADIUS
+            }))
+            .rounded_br(px(6.))
+            .border_1()
+            .border_color(base_border)
+            .bg(tokens.user_bubble)
+            .when(preview.is_some(), |el| {
+                let label = i18n::t(
+                    locale,
+                    if expanded {
+                        TextKey::PromptCollapse
+                    } else {
+                        TextKey::PromptExpand
+                    },
+                );
+                let focus = window
+                    .use_keyed_state(
+                        SharedString::from(format!("user-prompt-focus-{}-{id}", ctx.motion_scope)),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone();
+                el.child(
+                    div().flex().items_center().child(
+                        action_button(
+                            keyboard_controls,
+                            SharedString::from(format!("user-prompt-toggle-{id}")),
+                        )
+                        .debug_selector(move || format!("user-prompt-toggle-{id}"))
+                        .xsmall()
+                        .ghost()
+                        .track_focus(&focus)
+                        .tab_stop(true)
+                        .aria_expanded(expanded)
+                        .accessibility_label(label)
+                        .label(label)
+                        .on_click(move |_, window, cx| {
+                            window.focus(&focus, cx);
+                            toggle(fold, !expanded, cx);
+                        }),
+                    ),
+                )
+            })
+            .when_some(preview.filter(|_| !expanded), |el, prefix| {
+                el.child(
+                    div()
+                        .debug_selector(move || format!("user-prompt-preview-{id}"))
+                        .min_w_0()
+                        .max_w_full()
+                        .line_clamp(4)
+                        .max_h(line_height * 4.)
+                        .text_size(px(body_px))
+                        .line_height(line_height)
+                        .text_color(tokens.text_primary)
+                        .child(SharedString::from(format!("{prefix}\u{2026}"))),
+                )
+            })
+            .when(has_body && (preview.is_none() || expanded), |el| {
+                el.child(
+                    div()
+                        .debug_selector(move || format!("user-prompt-full-{id}"))
+                        .text_size(px(body_px))
+                        .line_height(line_height)
+                        .text_color(tokens.text_primary)
+                        .child(ctx.route_message_links(crate::theme::apply_markdown_chrome(
+                            user_md.style(rich_style).selectable(true),
+                            tokens,
+                        ))),
+                )
+            });
+
+            let bubble: gpui_kit::AnyElement = if has_body {
+                if animate_send {
+                    let glow_id =
+                        ElementId::Name(format!("user-send-glow-{}-{id}", ctx.motion_scope).into());
+                    bubble_core
+                        .with_animation(
+                            glow_id,
+                            crate::motion::enter(crate::motion::MESSAGE_SEND_MS),
+                            move |el, p| {
+                                let glow = crate::motion::send_bubble_glow(p);
+                                if glow <= 0.01 {
+                                    el
+                                } else {
+                                    el.border_color(accent_color.opacity(0.10 + 0.45 * glow))
+                                        .shadow(vec![gpui_kit::BoxShadow {
+                                            color: accent_color.opacity(0.28 * glow),
+                                            offset: gpui_kit::point(px(0.), px(6. * (1. - p))),
+                                            blur_radius: px(18. * glow),
+                                            spread_radius: px(0.),
+                                            inset: false,
+                                        }])
+                                }
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    bubble_core.into_any_element()
+                }
+            } else {
+                // Attachments-only message: avoid rendering an empty text bubble box.
+                div()
+                    .debug_selector(move || format!("user-bubble-{index}"))
+                    .into_any_element()
             };
 
             let block = div()
@@ -4087,13 +4603,28 @@ fn render_item(
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap(px(4.0))
+                .gap(px(if has_attachments_strip { 6.0 } else { 4.0 }))
                 .max_w_full()
                 .when(preview.is_some(), |el| {
                     el.w_full().min_w_0().max_w(px(600.))
                 })
                 .id(("user-message", index))
                 .group("timeline-message")
+                .when(has_images, |el| {
+                    el.child(thumbnails).when(image_count > 1, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(tokens.surface_deep)
+                                .text_size(px(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted)
+                                .child(image_label),
+                        )
+                    })
+                })
+                .when(has_files, |el| el.child(file_cards))
                 .child(bubble)
                 .child(
                     message_actions(index, "user-tools", tokens)
@@ -4225,7 +4756,8 @@ fn render_item(
             let code_header_bg = tokens.inset_control_surface();
             let code_header_border = crate::theme::markdown_frame_border(tokens);
             let on_preview_code = ctx.on_preview_code.clone();
-            let (md_view, is_revealing) = ctx.message_markdown_paced(index, id, text, window, cx);
+            let (md_view, assistant_doc, is_revealing) =
+                ctx.message_markdown_paced_doc(index, id, text, window, cx);
             let mut view = ctx
                 .route_message_links(crate::theme::apply_markdown_chrome(
                     md_view
@@ -4379,21 +4911,27 @@ fn render_item(
                 )
             });
 
-            let mut body = div()
-                .id(("assistant-message", index))
-                .debug_selector(move || format!("reply-text-body-{index}"))
-                .group("timeline-message")
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .w_full()
-                .when_some(ctx.reply_font_family, |body, family| {
-                    body.font_family(SharedString::from(family.to_owned()))
-                })
-                .text_size(px(TEXT_BODY_PX * ctx.typography.reply))
-                .line_height(px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.reply))
-                .text_color(text_tone)
-                .children(view_el);
+            let mut body = attach_text_copy_handlers(
+                div()
+                    .id(("assistant-message", index))
+                    .debug_selector(move || format!("reply-text-body-{index}")),
+                ctx.text_menu.clone(),
+                text.clone(),
+                Some(assistant_doc.downgrade()),
+                format!("assistant-msg-{id}"),
+            )
+            .group("timeline-message")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .when_some(ctx.reply_font_family, |body, family| {
+                body.font_family(SharedString::from(family.to_owned()))
+            })
+            .text_size(px(TEXT_BODY_PX * ctx.typography.reply))
+            .line_height(px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.reply))
+            .text_color(text_tone)
+            .children(view_el);
 
             if streaming {
                 let reduced = cx.reduce_motion();
@@ -5215,25 +5753,30 @@ fn render_tool_step(
             } else {
                 i18n::t(locale, TextKey::Copy)
             };
-            let console = div()
-                .id(SharedString::from(format!("console-{id}")))
-                .w_full()
-                .min_w(px(0.))
-                .overflow_x_scroll()
-                .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
-                .overflow_y_scroll()
-                .track_scroll(&console_scroll)
-                .p(px(8.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.canvas)
-                .text_size(px(mono_px))
-                .line_height(rems(MONO_LINE_HEIGHT_REMS))
-                .text_color(tokens.text_muted)
-                .whitespace_normal()
-                .child(gpui_kit::base::SelectableText::new(
-                    SharedString::from(format!("console-text-{id}")),
-                    streamed,
-                ));
+            let console = attach_text_copy_handlers(
+                div().id(SharedString::from(format!("console-{id}"))),
+                ctx.text_menu.clone(),
+                streamed.to_string(),
+                None,
+                format!("console-out-{}-{id}", ctx.motion_scope),
+            )
+            .w_full()
+            .min_w(px(0.))
+            .overflow_x_scroll()
+            .max_h(px(TOOL_CONSOLE_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .track_scroll(&console_scroll)
+            .p(px(8.0))
+            .rounded(px(ITEM_RADIUS))
+            .bg(tokens.canvas)
+            .text_size(px(mono_px))
+            .line_height(rems(MONO_LINE_HEIGHT_REMS))
+            .text_color(tokens.text_muted)
+            .whitespace_normal()
+            .child(gpui_kit::base::SelectableText::new(
+                SharedString::from(format!("console-text-{id}")),
+                streamed,
+            ));
             details = details.child(
                 div()
                     .flex()
@@ -6063,6 +6606,105 @@ fn render_live_activity(
     centered_row(tokens, block_idx, px(4.0), px(4.0), row).into_any_element()
 }
 
+/// Splits a trailing `[Attached files]\n- <path>...` section produced by
+/// [`crate::state::format_prompt_with_attachments`] from the user's message body.
+fn split_prompt_attachments(text: &str) -> (&str, Vec<&str>) {
+    const MARKER: &str = "[Attached files]";
+    let (body, section) = if let Some(rest) = text.strip_prefix(MARKER) {
+        ("", rest)
+    } else if let Some(idx) = text.rfind(&format!("\n\n{MARKER}")) {
+        (&text[..idx], &text[idx + 2 + MARKER.len()..])
+    } else if let Some(idx) = text.rfind(&format!("\r\n\r\n{MARKER}")) {
+        (&text[..idx], &text[idx + 4 + MARKER.len()..])
+    } else {
+        return (text, Vec::new());
+    };
+    let section = section
+        .strip_prefix("\r\n")
+        .or_else(|| section.strip_prefix('\n'));
+    let Some(section) = section else {
+        return (text, Vec::new());
+    };
+    let mut files = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(path) = trimmed.strip_prefix("- ").map(str::trim) else {
+            return (text, Vec::new());
+        };
+        if path.is_empty() {
+            return (text, Vec::new());
+        }
+        files.push(path);
+    }
+    if files.is_empty() {
+        (text, Vec::new())
+    } else {
+        (body.trim_end(), files)
+    }
+}
+
+/// Extracts `(file_name, uppercase_ext, parent_dir_name)` for clean attachment card display.
+fn attachment_display_parts(raw_path: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    let mut parts = trimmed.rsplit(['/', '\\']).filter(|seg| !seg.is_empty());
+    let file_name = parts.next().unwrap_or(trimmed).to_owned();
+    let parent = parts.next().map(str::to_owned);
+    let ext = file_name
+        .rsplit_once('.')
+        .filter(|(stem, e)| !stem.is_empty() && !e.is_empty() && e.len() <= 5)
+        .map(|(_, e)| e.to_ascii_uppercase());
+    (file_name, ext, parent)
+}
+
+#[cfg(test)]
+mod attachment_card_tests {
+    use super::{attachment_display_parts, split_prompt_attachments};
+
+    #[test]
+    fn splits_trailing_attached_files_without_touching_plain_text() {
+        let raw = "给我口述下这个项目\n\n[Attached files]\n- E:\\WXWork\\2026-12\\SRS-V1.4.md\n- src/main.rs";
+        let (body, files) = split_prompt_attachments(raw);
+        assert_eq!(body, "给我口述下这个项目");
+        assert_eq!(
+            files,
+            vec!["E:\\WXWork\\2026-12\\SRS-V1.4.md", "src/main.rs"]
+        );
+
+        let only = "[Attached files]\n- README.md";
+        let (body_only, files_only) = split_prompt_attachments(only);
+        assert_eq!(body_only, "");
+        assert_eq!(files_only, vec!["README.md"]);
+
+        let crlf = "hi\r\n\r\n[Attached files]\r\n- a.txt\r\n- b.txt";
+        let (b2, f2) = split_prompt_attachments(crlf);
+        assert_eq!(b2, "hi");
+        assert_eq!(f2, vec!["a.txt", "b.txt"]);
+
+        let plain = "just a normal message with [Attached files] mentioned inline";
+        let (bp, fp) = split_prompt_attachments(plain);
+        assert_eq!(bp, plain);
+        assert!(fp.is_empty());
+    }
+
+    #[test]
+    fn extracts_compact_filename_ext_and_parent() {
+        let (name, ext, parent) = attachment_display_parts(
+            r"E:\ApplicationStorage\CompanyWechat\2026-12\真人互动游戏娱乐单门店管理与控制系统-SRS-V1.4.md",
+        );
+        assert_eq!(name, "真人互动游戏娱乐单门店管理与控制系统-SRS-V1.4.md");
+        assert_eq!(ext.as_deref(), Some("MD"));
+        assert_eq!(parent.as_deref(), Some("2026-12"));
+
+        let (name2, ext2, parent2) = attachment_display_parts("Makefile");
+        assert_eq!(name2, "Makefile");
+        assert_eq!(ext2, None);
+        assert_eq!(parent2, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6630,6 +7272,45 @@ mod tests {
             index.resolve_candidate(r"D:\code\测试\测试22\pelican-bike.html"),
             Some(("pelican-bike.html".into(), None))
         );
+
+        // Gitignored / run_command-generated / >400-file explicit paths must still linkify,
+        // while web/API routes, credentials, hashes, and traversal paths stay plain code.
+        let deploy_index = ArtifactLinkIndex::build(Path::new(r"D:\code\bishe\2026116"), &[], &[]);
+        let deploy_md = concat!(
+            "`D:\\code\\bishe\\2026116\\job_analysis_deploy.zip`\n",
+            "已验证 `deploy/serve_frontend.py` 与 `/api`、`/jobs`、`/quality`、`/prediction`、`/dashboard/*`。\n",
+            "旧包为 `.run/job_analysis_deploy.previous.zip`，目录 `frontend/dist`。\n",
+            "账号 `admin` / `Admin@12345`，服务 `127.0.0.1:8000`，越界 `../secret.zip`。\n",
+        );
+        let deploy_out = linkify_artifact_markdown(deploy_md, &deploy_index);
+        assert!(deploy_out.contains(
+            "[`D:\\code\\bishe\\2026116\\job_analysis_deploy.zip`](quench-file://job_analysis_deploy.zip)"
+        ));
+        assert!(
+            deploy_out
+                .contains("[`deploy/serve_frontend.py`](quench-file://deploy/serve_frontend.py)")
+        );
+        assert!(deploy_out.contains(
+            "[`.run/job_analysis_deploy.previous.zip`](quench-file://.run/job_analysis_deploy.previous.zip)"
+        ));
+        for plain in [
+            "`/api`",
+            "`/jobs`",
+            "`/quality`",
+            "`/prediction`",
+            "`/dashboard/*`",
+            "`frontend/dist`",
+            "`admin`",
+            "`Admin@12345`",
+            "`127.0.0.1:8000`",
+            "`../secret.zip`",
+        ] {
+            assert!(
+                deploy_out.contains(plain)
+                    && !deploy_out.contains(&format!("[{plain}](quench-file://")),
+                "should stay plain inline code: {plain} in {deploy_out}"
+            );
+        }
     }
 }
 
@@ -10074,5 +10755,135 @@ pub(crate) mod process_window_test {
             "supplement action buttons must align to its right edge: actions={sup_actions:?} bubble={sup_bubble:?}"
         );
         assert!(copy.left() < edit.left() && edit.left() < branch.left());
+    }
+
+    #[gpui_kit::test]
+    fn assistant_markdown_list_and_inline_code_can_be_selected_and_copied_with_ctrl_c(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Modifiers, MouseButton, point};
+        cx.update(gpui_kit::init);
+        let markdown = "账号：\n\n- 管理员：`admin` / `Admin@12345`\n- 访客：`viewer` / `Viewer@12345`\n\n运行状态：\n\n- MySQL：本机 3306 端口已在运行，`job_analysis` 库的数据正常，共有 20078 条岗位记录。\n- 后端服务：FastAPI 运行在 `127.0.0.1:8000`。\n- 前端服务：Vite 运行在 `127.0.0.1:5174`。\n";
+        let (view, v) = cx.add_window_view(|w, cx| {
+            let h = cx.new(|cx| {
+                let mut state = AppState::new("C:/fixture", "fixture");
+                state.submit_user_message("check status").unwrap();
+                state.apply_event(AgentEvent::StateChanged {
+                    state: AgentState::Thinking,
+                });
+                state.apply_event(AgentEvent::TextDelta {
+                    turn_id: 1,
+                    delta: markdown.into(),
+                });
+                state.apply_event(AgentEvent::TurnCompleted {
+                    turn_id: 1,
+                    final_text: markdown.into(),
+                });
+                let count = state.items.blocks().len();
+                TimelineHarness {
+                    scene: Some((720., 640., UiThemeMode::PiDark)),
+                    display: quench_core::settings::DialogueDisplay::default(),
+                    state,
+                    scroller: cx.new(|cx| MessageScrollerState::new(count, cx)),
+                }
+            });
+            gpui_kit::base::Root::new(h, w, cx)
+        });
+        let _ = view;
+        v.update(|w, cx| w.draw(cx).clear(cx));
+
+        let body = v
+            .debug_bounds("reply-text-body-1")
+            .expect("assistant reply body");
+        let start = point(body.left() + px(4.), body.top() + px(8.));
+        let end = point(body.right() - px(10.), body.bottom() - px(8.));
+        v.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        v.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        v.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+
+        let selected = v.update(|w, cx| gpui_kit::base::TextSelection::selected_text(w, cx));
+        assert!(
+            selected.contains("admin") && selected.contains("Admin@12345"),
+            "drag-selection missing inline code: selected={selected:?}, body={body:?}"
+        );
+        assert!(
+            selected.contains("job_analysis") && selected.contains("127.0.0.1:8000"),
+            "drag-selection missing later list lines: selected={selected:?}"
+        );
+
+        v.simulate_keystrokes("ctrl-c");
+        let clipboard = v.read_from_clipboard().and_then(|c| c.text());
+        assert!(
+            clipboard
+                .as_deref()
+                .is_some_and(|t| t.contains("Admin@12345") && t.contains("127.0.0.1:8000")),
+            "ctrl-c did not copy selection: clipboard={clipboard:?}, selected={selected:?}"
+        );
+
+        // Right-click with active selection opens the context menu and copies selection.
+        let menu_pos = point(body.left() + px(24.), body.top() + px(24.));
+        v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_some());
+        let copy_sel_btn = v
+            .debug_bounds("tcm-copy-selection")
+            .expect("copy selection menu row");
+        assert!(v.debug_bounds("tcm-copy-all").is_some());
+        assert!(v.debug_bounds("tcm-select-all").is_some());
+        v.simulate_mouse_down(
+            copy_sel_btn.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_none());
+
+        // Right-click → "Select all" selects the whole message so Ctrl+C copies everything.
+        v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let select_all_btn = v
+            .debug_bounds("tcm-select-all")
+            .expect("select all menu row");
+        v.simulate_mouse_down(
+            select_all_btn.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_none());
+        v.simulate_keystrokes("ctrl-c");
+        let after_select_all = v.read_from_clipboard().and_then(|c| c.text());
+        assert!(
+            after_select_all
+                .as_deref()
+                .is_some_and(|t| t.contains("账号")
+                    && t.contains("Admin@12345")
+                    && t.contains("127.0.0.1:5174")),
+            "select-all + ctrl-c failed: {after_select_all:?}"
+        );
+
+        // Right-click → "Copy all text" copies verbatim markdown; backdrop closes menu.
+        v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        let copy_all_btn = v.debug_bounds("tcm-copy-all").expect("copy all menu row");
+        v.simulate_mouse_down(
+            copy_all_btn.center(),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_none());
+        // Click outside closes an open context menu.
+        v.simulate_mouse_down(menu_pos, MouseButton::Right, Modifiers::default());
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_some());
+        v.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        v.update(|w, cx| w.draw(cx).clear(cx));
+        assert!(v.debug_bounds("timeline-text-context-menu").is_none());
     }
 }

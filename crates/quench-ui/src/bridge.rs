@@ -4858,7 +4858,7 @@ impl Worker {
             BridgeCommand::ListWorkspaceTree { workspace } => {
                 let dir = workspace.clone();
                 let files = tokio::task::spawn_blocking(move || {
-                    quench_core::list_workspace_files(&dir, "", 400)
+                    quench_core::list_workspace_files(&dir, "", 1200)
                 })
                 .await
                 .unwrap_or_default();

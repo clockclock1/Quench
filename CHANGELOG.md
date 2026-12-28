@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.19] - 2026-12-28
+
+### Added
+
+- Add right-click context menu for selectable text across the conversation timeline (`assistant-message`, user prompt bubbles, thinking content, and tool console output) with localized **Copy** (`Ctrl+C` / `⌘C`), **Copy all text**, and **Select all** (`Ctrl+A` / `⌘A`), coexisting cleanly with artifact file-link menus.
+- Add public English and Chinese benchmark reports ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), [`docs/BENCHMARKS.zh-CN.md`](docs/BENCHMARKS.zh-CN.md)) linked from both READMEs, summarizing verified headless evaluation runs (`v0.21.9–v0.21.13-local` vs Codex CLI, partial Aider Polyglot/Exercism subset, `v0.21.0` vs Pi 1.11.0 baseline, and built-in `quench-eval` baseline).
+
+### Changed
+
+- Redesign sent user message image and file attachment rendering in `crates/quench-ui/src/views/timeline.rs`: display rounded image cards (`220×148` single / `108×84` grid) and compact click-to-open file cards (`EXT · parent_dir`) above the text bubble instead of raw `[Attached files]` path lists, while preserving the underlying prompt wire format and copy text.
+- Shorten automatic background update check interval after a verified successful check from **6 hours** to **1 hour** (failed/unverified retries remain at 30 minutes).
+- Increase `ListWorkspaceTree` indexing limit from `400` to `1200` files in `crates/quench-ui/src/bridge.rs`.
+- Polish `@` conversation mention rows in the composer popover with a clean title and right-aligned `Chat · <id>` badge.
+- Remove 12 internal planning/parity/audit markdown files (`SPEC.md`, `SPEC_EVAL.md`, `docs/PI_*`, `docs/QUENCH_*`, `docs/SETTINGS_PARITY.zh-CN.md`, `docs/SPEC_PARITY_V2.md`, `docs/PROJECT_OVERVIEW.zh-CN.md`, `docs/AGENT_RUN_INSPECTOR.md`).
+
+### Fixed
+
+- Allow `@` mention autocomplete immediately after CJK text, punctuation, brackets, and emoji (e.g., `阿文的保护@`), while still blocking ASCII word/email/URL characters (`email@domain.com`, `user:pass@host`, `@@`, `x@"a b`).
+- Compact long conversation titles in inserted `@chat:` mention tokens to 12 characters with trailing punctuation trimmed, and ensure `RegisterConversationReference` registers the exact rendered token (`render_at_mention`).
+- Support full-width Chinese colon `会话：` in conversation-only mention filtering, and prevent empty `@` mention popovers (`rows == 0`) from swallowing `Up`/`Down`/`Enter`/`Tab`.
+- Wire missing `/export` slash command handler to `CommandAction::ExportMarkdown`, sync composer draft state on immediate slash commands (including `/clear`), move caret to end for argument commands (`/bg`, `/imagine`, `/freefall`, `/cua`, `/computer`), and reject Unicode/tab whitespace in `matching_slash_commands_for_locale`.
+- Focus `TextViewState` on double/triple-click so `Ctrl+C` works immediately even when the composer textarea previously held focus.
+- Linkify explicit in-workspace file paths (including gitignored or shell-generated files like `.run/*.zip`, `deploy/serve_frontend.py`, and `D:\...\job_analysis_deploy.zip`) while keeping Web/API routes, credentials, hashes, traversal paths, and out-of-workspace absolute paths as plain inline code; reveal archive/installer packages (`.zip`, `.tar`, `.gz`, `.7z`, `.exe`, `.msi`, etc.) directly in the OS file manager on left-click.
+
+### 中文摘要
+
+- **对话文本复制与右键菜单**：为助手回复（含段落、列表、行内代码）、用户气泡、思考正文与工具控制台补齐右键菜单（**复制** / **复制全部内容** / **全选**），并修复双击/三击后 `Ctrl+C` 焦点丢失问题。
+- **文件超链接补全与归档定位**：支持将工作区内显式路径（含 `.gitignore` 忽略或命令行生成的文件，如 `job_analysis_deploy.zip`、`.run/*.zip`、`deploy/serve_frontend.py`）转为可点击超链接，严格排除 `/api`、`/jobs`、账号密码与越界路径；点击 `.zip`/`.exe` 等安装包直接定位到文件管理器，并将文件树缓存上限提升至 `1200`。
+- **`@` 与 `/` 补全修复**：支持中文/标点/Emoji 后直接触发 `@`（如 `阿文的保护@`），精简长标题会话引用 token 至 12 字符并修复注册 token 不一致问题，兼容全角 `会话：`，空匹配不再吞按键；补齐缺失的 `/export` 处理、同步草稿、修复带参命令光标与 Unicode 空白判定。
+- **发送附件卡片美化与更新间隔调整**：将图片与文件卡片移到用户气泡上方并精简展示（保留原始协议文本）；检查更新成功且元数据已验证后的自动检查间隔由 **6 小时**改为 **1 小时**。
+- **仓库文档清理与公开评测**：移除 12 个内部规划/对比/督战文档，新增脱敏后的中英文公开评测报告 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) 与 [`docs/BENCHMARKS.zh-CN.md`](docs/BENCHMARKS.zh-CN.md)。
+
 ## [0.21.18] - 2026-12-28
 
 ### Added

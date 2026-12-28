@@ -1,6 +1,6 @@
 # Quench
 
-[English](README.md) · [简体中文](README.zh-CN.md) | [下载安装](https://github.com/clockclock1/Quench/releases/latest) · [更新日志](CHANGELOG.md) · [操作手册](docs/AGENT_OPERATIONS.md)
+[English](README.md) · [简体中文](README.zh-CN.md) | [下载安装](https://github.com/clockclock1/Quench/releases/latest) · [评测数据](docs/BENCHMARKS.zh-CN.md) · [更新日志](CHANGELOG.md) · [操作手册](docs/AGENT_OPERATIONS.md)
 
 Quench 是一款用 Rust 编写的原生编程智能体，提供桌面工作台（`quench-ui`）和终端客户端（`quench`）。打开代码库、选好模型，就可以让它排查一个报错：它读了哪些文件、准备改哪几行、想跑什么测试、结果如何，都能在同一段对话里核对。想把一次任务的修改与主分支分开，可以先在独立的 Git 工作树中完成，审查后再合并。
 
@@ -96,6 +96,6 @@ cargo +nightly run --locked -p quench-ui
 | 列出评测任务（不请求模型） | `cargo run --locked -p quench-eval -- --list` |
 | 运行一个评测（需要配置模型服务） | `cargo run --locked -p quench-eval -- --filter 01_bugfix_range_merge --max-steps 20 --out evals/results/smoke` |
 
-[十个评测任务](evals/tasks)涵盖修复缺陷、跨文件重构、新增模块、修复失败测试及 Windows 换行处理。离线测试使用本地测试数据，不能代表每个线上模型、搜索服务或外部驱动都已实测通过。Cargo 离线运行前需备好工具链和依赖缓存。另见[开发约定](AGENTS.md)和[由标签触发的发布流程](.github/workflows/release.yml)。
+[十个评测任务](evals/tasks)涵盖修复缺陷、跨文件重构、新增模块、修复失败测试及 Windows 换行处理；另有[扩展题库](evals/extended)与已归档的[实测评测数据](docs/BENCHMARKS.zh-CN.md)。离线测试使用本地测试数据，不能代表每个线上模型、搜索服务或外部驱动都已实测通过。Cargo 离线运行前需备好工具链和依赖缓存。另见[开发约定](AGENTS.md)和[由标签触发的发布流程](.github/workflows/release.yml)。
 
 Quench 按 [Apache-2.0](LICENSE) 许可提供。第三方项目及随包数据保留各自的许可证，见[第三方声明](THIRD_PARTY_NOTICES.txt)。
