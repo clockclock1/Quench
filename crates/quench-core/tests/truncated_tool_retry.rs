@@ -604,16 +604,27 @@ async fn ambiguous_names_discard_siblings_and_only_request_text_without_false_co
                 .iter()
                 .any(|e| matches!(e, AgentEvent::TurnCompleted { .. }))
         );
-        // Even a provider ignoring the text-only request cannot repeat, approve, or dispatch.
-        let o = run(vec![checkpoint(), fault.clone(), fault], false).await;
+        // Even a provider repeatedly ignoring the text-only request cannot repeat, approve, or dispatch.
+        // Retries up to 3 bounded text-only attempts before interrupting.
+        let o = run(
+            vec![
+                checkpoint(),
+                fault.clone(),
+                fault.clone(),
+                fault.clone(),
+                fault,
+            ],
+            false,
+        )
+        .await;
         assert_eq!(o.effects, ["before"]);
-        assert_eq!(o.requests.len(), 3);
+        assert_eq!(o.requests.len(), 5);
         assert_eq!(
             o.events
                 .iter()
                 .filter(|e| matches!(e, AgentEvent::Retrying { .. }))
                 .count(),
-            1
+            3
         );
         assert!(
             o.records
@@ -810,11 +821,19 @@ async fn corrected_duplicate_id_or_nonread_operation_never_reexecutes_even_in_au
 async fn repeated_schema_failure_is_bounded_and_manual_continue_preserves_prior_result() {
     let fault = shape_fault(r#"{"label":"bad","extra":1}"#, true);
     let o = scripted(
-        vec![checkpoint(), fault.clone(), fault.clone(), fault, done()],
+        vec![
+            checkpoint(),
+            fault.clone(),
+            fault.clone(),
+            fault.clone(),
+            fault.clone(),
+            fault,
+            done(),
+        ],
         Action::ManualContinue,
     )
     .await;
-    assert_eq!(o.requests.len(), 5);
+    assert_eq!(o.requests.len(), 7);
     assert_eq!(o.effects, ["before"]);
     assert_eq!(
         visible_text(&o).matches("I checked the workspace.").count(),
@@ -823,7 +842,7 @@ async fn repeated_schema_failure_is_bounded_and_manual_continue_preserves_prior_
     assert!(o.records.iter().any(|r|matches!(r,SessionRecord::ModelInterrupted{turn_id:1,exhausted:true,partial_text,..} if partial_text=="I checked the workspace.")));
     assert!(o.events.iter().any(|e|matches!(e,AgentEvent::Error{message,..} if message.contains("field not supported") && !message.contains("Regenerated output did not match"))));
     assert!(
-        o.requests[4]["messages"]
+        o.requests[6]["messages"]
             .as_array()
             .unwrap()
             .iter()

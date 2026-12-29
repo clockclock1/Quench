@@ -10603,6 +10603,142 @@ impl QuenchApp {
                     });
                 }
             }),
+            delete_workspace_sessions: Rc::new({
+                let weak = weak.clone();
+                move |workspace, window, cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.sidebar_project_menu = None;
+                        let ws_canon = std::fs::canonicalize(&workspace).ok();
+                        let same_ws = |p: &std::path::Path| {
+                            if p == workspace {
+                                return true;
+                            }
+                            if let (Some(pc), Some(tc)) =
+                                (std::fs::canonicalize(p).ok(), ws_canon.as_deref())
+                            {
+                                if pc == tc {
+                                    return true;
+                                }
+                                #[cfg(windows)]
+                                {
+                                    return pc
+                                        .to_string_lossy()
+                                        .eq_ignore_ascii_case(&tc.to_string_lossy());
+                                }
+                            }
+                            #[cfg(windows)]
+                            {
+                                p.to_string_lossy()
+                                    .eq_ignore_ascii_case(&workspace.to_string_lossy())
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                false
+                            }
+                        };
+                        let count = app
+                            .workbench
+                            .sessions
+                            .iter()
+                            .filter(|m| same_ws(&m.primary_workspace) || same_ws(&m.workspace))
+                            .count();
+                        let locale = app.workbench.locale;
+                        if count == 0 {
+                            let (title, msg, ok_lbl) = match locale {
+                                Locale::ZhCn => (
+                                    "删除整个工作区的会话",
+                                    "该工作区暂无可删除的会话。",
+                                    "知道了",
+                                ),
+                                Locale::ZhTw => (
+                                    "刪除整個工作區的會話",
+                                    "該工作區暫無可刪除的會話。",
+                                    "知道了",
+                                ),
+                                _ => (
+                                    "Delete all workspace sessions",
+                                    "No sessions to delete in this workspace.",
+                                    "OK",
+                                ),
+                            };
+                            drop(window.prompt(
+                                gpui_kit::PromptLevel::Info,
+                                title,
+                                Some(msg),
+                                &[gpui_kit::PromptButton::ok(ok_lbl)],
+                                cx,
+                            ));
+                            return;
+                        }
+                        let ws_name = app
+                            .workbench
+                            .projects
+                            .iter()
+                            .find(|p| same_ws(&p.path))
+                            .map(|p| p.name.clone())
+                            .or_else(|| {
+                                workspace
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| workspace.display().to_string());
+                        let (title, detail, cancel_lbl, confirm_lbl) = match locale {
+                            Locale::ZhCn => (
+                                "删除整个工作区的会话",
+                                format!(
+                                    "确定永久删除工作区「{ws_name}」下的全部 {count} 个会话吗？（包含子代理和已归档会话，项目目录文件不会被删除，此操作不可撤销。）"
+                                ),
+                                "取消",
+                                "全部删除",
+                            ),
+                            Locale::ZhTw => (
+                                "刪除整個工作區的會話",
+                                format!(
+                                    "確定永久刪除工作區「{ws_name}」下的全部 {count} 個會話嗎？（包含子代理與已封存會話，專案目錄檔案不會被刪除，此操作無法復原。）"
+                                ),
+                                "取消",
+                                "全部刪除",
+                            ),
+                            _ => (
+                                "Delete all workspace sessions",
+                                format!(
+                                    "Permanently delete all {count} sessions in \"{ws_name}\"? (Includes subagent and archived sessions. Files on disk will not be deleted. This cannot be undone.)"
+                                ),
+                                "Cancel",
+                                "Delete all",
+                            ),
+                        };
+                        let answer = window.prompt(
+                            gpui_kit::PromptLevel::Warning,
+                            title,
+                            Some(&detail),
+                            &[
+                                gpui_kit::PromptButton::cancel(cancel_lbl),
+                                gpui_kit::PromptButton::new(confirm_lbl),
+                            ],
+                            cx,
+                        );
+                        let target = workspace.clone();
+                        cx.spawn_in(window, async move |this, cx| {
+                            if answer.await.ok() != Some(1) {
+                                return;
+                            }
+                            let _ = this.update_in(cx, |app, _, cx| {
+                                app.dispatch(
+                                    BridgeCommand::DeleteWorkspaceSessions {
+                                        workspace: target,
+                                        force_worktree: false,
+                                    },
+                                    cx,
+                                );
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    });
+                }
+            }),
             register_project: Rc::new({
                 let weak = weak.clone();
                 move |path, cx| {

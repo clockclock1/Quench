@@ -334,6 +334,56 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
             italic = !italic;
             continue;
         }
+        if ch == '[' {
+            let mut look = chars.clone();
+            let mut label = String::new();
+            let mut found_close = false;
+            for c in look.by_ref() {
+                if c == ']' {
+                    found_close = true;
+                    break;
+                }
+                if c == '\n' {
+                    break;
+                }
+                label.push(c);
+            }
+            if found_close && look.peek() == Some(&'(') {
+                look.next();
+                let mut url = String::new();
+                let mut depth = 1usize;
+                let mut url_closed = false;
+                for c in look.by_ref() {
+                    if c == '(' {
+                        depth += 1;
+                        url.push(c);
+                    } else if c == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            url_closed = true;
+                            break;
+                        }
+                        url.push(c);
+                    } else if c == '\n' {
+                        break;
+                    } else {
+                        url.push(c);
+                    }
+                }
+                if url_closed && !label.is_empty() {
+                    flush(&mut buf, &mut spans, bold, italic);
+                    let mut link_style = Style::default()
+                        .fg(theme::INFO)
+                        .add_modifier(Modifier::UNDERLINED);
+                    if bold {
+                        link_style = link_style.add_modifier(Modifier::BOLD);
+                    }
+                    spans.push(Span::styled(label, link_style));
+                    chars = look;
+                    continue;
+                }
+            }
+        }
         buf.push(ch);
     }
     flush(&mut buf, &mut spans, bold, italic);
@@ -553,5 +603,18 @@ mod tests {
         assert_eq!(lines[3].spans[0].style.fg, Some(theme::ERR));
         assert_eq!(lines[4].spans[0].style.fg, Some(theme::OK));
         assert_eq!(lines[5].spans[0].style.fg, Some(theme::TEXT_SECONDARY));
+    }
+
+    #[test]
+    fn renders_inline_markdown_links_without_raw_brackets() {
+        let lines = render_markdown("录制完成: [demo_run.mp4](demo_run.mp4)", 60);
+        let text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "录制完成: demo_run.mp4");
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .any(|s| s.content == "demo_run.mp4" && s.style.fg == Some(theme::INFO))
+        );
     }
 }

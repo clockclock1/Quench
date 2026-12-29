@@ -207,6 +207,12 @@ fn build_config(
             }
             if std::env::var_os(ENV_MODEL).is_some() {
                 from_saved = from_saved.with_model(config.model.clone());
+                let win = from_saved.effective_context_window_tokens();
+                from_saved.context_window_tokens = win;
+                let mut acp = quench_core::acp::AcpConfig::default_for_window(win as usize);
+                acp.enabled = saved.is_acp_enabled();
+                acp.ccr.enabled = saved.acp_ccr_enabled;
+                from_saved = from_saved.with_acp(acp);
             }
             config = from_saved;
         } else if store.apply_cli_web_preferences(&mut config).is_err() {
@@ -225,6 +231,14 @@ fn build_config(
 
     if let Some(model) = &args.model {
         config = config.with_model(model.clone());
+        let win = config.effective_context_window_tokens();
+        config.context_window_tokens = win;
+        let prev_enabled = config.acp.enabled;
+        let prev_ccr = config.acp.ccr.enabled;
+        let mut acp = quench_core::acp::AcpConfig::default_for_window(win as usize);
+        acp.enabled = prev_enabled;
+        acp.ccr.enabled = prev_ccr;
+        config = config.with_acp(acp);
     }
     if let Some(mode) = args.mode {
         config = config.with_agent_mode(mode);
@@ -287,14 +301,68 @@ async fn run_print_mode(config: AgentConfig, prompt: String) -> Result<()> {
     Ok(())
 }
 
-fn init_tracing() {
+/// Thread-safe append-only file writer used by `tracing` in full-screen TUI mode
+/// so log lines never write to `stderr` and corrupt the alternate screen buffer.
+#[derive(Clone)]
+struct SharedLogFile(Arc<std::sync::Mutex<std::fs::File>>);
+
+impl std::io::Write for SharedLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut file = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        file.flush()
+    }
+}
+
+fn open_tui_log_file() -> Option<SharedLogFile> {
+    let dir = quench_core::paths::data_root().ok()?.join("logs");
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("quench-tui.log"))
+        .ok()?;
+    Some(SharedLogFile(Arc::new(std::sync::Mutex::new(file))))
+}
+
+fn init_tracing(use_tui: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .try_init();
+    if use_tui {
+        // In full-screen TUI mode, stdout and stderr share the console screen buffer.
+        // Never write logs to stderr, or any WARN/ERROR will scroll and garble the frame.
+        if let Some(log_file) = open_tui_log_file() {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(move || log_file.clone())
+                .try_init();
+        } else {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::io::sink)
+                .try_init();
+        }
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
 }
 
 fn flush_stdout() {
@@ -331,7 +399,6 @@ enum Mode {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
     let argv = std::env::args().skip(1).collect::<Vec<_>>();
     if manage::run(&argv)? {
         return Ok(());
@@ -346,9 +413,29 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let use_tui = args.print_prompt.is_none() && !args.no_tui && is_tty;
+    init_tracing(use_tui);
+    let mut relaunch_session_id = None;
     let workspace = match &args.workspace {
         Some(path) => path.clone(),
-        None => std::env::current_dir().context("cannot read the current directory")?,
+        None => {
+            let cwd = std::env::current_dir().context("cannot read the current directory")?;
+            if use_tui
+                && args.resume.is_none()
+                && !args.continue_latest
+                && let Some(relaunch) = tui::consume_relaunch_context(&cwd)
+            {
+                let _ = std::env::set_current_dir(&relaunch.workspace);
+                relaunch_session_id = relaunch
+                    .session_id
+                    .as_deref()
+                    .and_then(|id| SessionId::new(id).ok());
+                relaunch.workspace
+            } else {
+                cwd
+            }
+        }
     };
     let workspace_root = WorkspaceRoot::new(&workspace).with_context(|| {
         format!(
@@ -357,8 +444,6 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let use_tui = args.print_prompt.is_none() && !args.no_tui && is_tty;
     let (config, profiles, language) = build_config(workspace_root.root(), &args, !use_tui);
 
     if let Some(prompt) = args.print_prompt {
@@ -366,12 +451,10 @@ async fn main() -> Result<()> {
     }
 
     if use_tui {
-        let resume_session_id = args
-            .resume
-            .as_deref()
-            .map(SessionId::new)
-            .transpose()
-            .context("invalid `--resume` session id")?;
+        let resume_session_id = match args.resume.as_deref() {
+            Some(id) => Some(SessionId::new(id).context("invalid `--resume` session id")?),
+            None => relaunch_session_id,
+        };
         let session_store = FileSessionStore::default_location()
             .ok()
             .map(|s| Arc::new(s) as Arc<dyn SessionStore>);

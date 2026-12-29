@@ -152,6 +152,90 @@ fn load_saved_proxy() -> Option<quench_core::NetworkProxyConfig> {
         .map(|saved| saved.proxy)
 }
 
+const TUI_RELAUNCH_FILE: &str = "tui-relaunch.json";
+const TUI_RELAUNCH_MAX_AGE_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TuiRelaunchContext {
+    pub workspace: PathBuf,
+    pub session_id: Option<String>,
+    pub created_at_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn save_relaunch_context_in(
+    dir: &std::path::Path,
+    workspace: &std::path::Path,
+    session_id: &SessionId,
+    created_at_ms: u64,
+) {
+    if !workspace.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let payload = serde_json::json!({
+        "workspace": workspace.to_string_lossy(),
+        "session_id": session_id.as_str(),
+        "created_at_ms": created_at_ms,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::write(dir.join(TUI_RELAUNCH_FILE), bytes);
+    }
+}
+
+fn clear_relaunch_context_in(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join(TUI_RELAUNCH_FILE));
+}
+
+fn consume_relaunch_context_in(
+    dir: &std::path::Path,
+    current_dir: &std::path::Path,
+    install_dir: Option<&std::path::Path>,
+    now_ms: u64,
+) -> Option<TuiRelaunchContext> {
+    let path = dir.join(TUI_RELAUNCH_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let created_at_ms = value.get("created_at_ms")?.as_u64()?;
+    if now_ms.saturating_sub(created_at_ms) > TUI_RELAUNCH_MAX_AGE_MS {
+        return None;
+    }
+    let install = install_dir?;
+    let install_canon = std::fs::canonicalize(install).ok();
+    if !workspace_matches(current_dir, install, install_canon.as_deref()) {
+        return None;
+    }
+    let workspace = PathBuf::from(value.get("workspace")?.as_str()?);
+    if !workspace.is_dir() {
+        return None;
+    }
+    let session_id = value
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(TuiRelaunchContext {
+        workspace,
+        session_id,
+        created_at_ms,
+    })
+}
+
+/// Consumes any fresh one-shot relaunch state saved right before a TUI in-place update.
+pub(crate) fn consume_relaunch_context(
+    current_dir: &std::path::Path,
+) -> Option<TuiRelaunchContext> {
+    let dir = quench_core::paths::data_root().ok()?.join("updates");
+    let install_dir = quench_core::paths::install_root().ok();
+    consume_relaunch_context_in(&dir, current_dir, install_dir.as_deref(), now_epoch_ms())
+}
+
 fn update_cache_dir() -> Result<PathBuf, String> {
     let dir = quench_core::paths::data_root()
         .map_err(|e| e.to_string())?
@@ -394,6 +478,10 @@ fn apply_staged_update(state: &mut TuiState) {
             state.flash(msg);
             return;
         }
+        let relaunch_dir = update_cache_dir().ok();
+        if let Some(dir) = &relaunch_dir {
+            save_relaunch_context_in(dir, &state.workspace, &state.session_id, now_epoch_ms());
+        }
         match updates::launch_cli_silent_update(&pkg, updates::RelaunchTarget::Cli) {
             Ok(()) => {
                 let msg = loc.update_silent_handoff_notice(state.glyphs.ellipsis);
@@ -405,6 +493,9 @@ fn apply_staged_update(state: &mut TuiState) {
                 return;
             }
             Err(err) => {
+                if let Some(dir) = &relaunch_dir {
+                    clear_relaunch_context_in(dir);
+                }
                 let msg = err.to_string();
                 state.update_phase = UpdatePhase::Failed;
                 state.update_error = Some(msg.clone());
@@ -413,14 +504,18 @@ fn apply_staged_update(state: &mut TuiState) {
             }
         }
     }
+    let relaunch_dir = update_cache_dir().ok();
+    let is_win_exe = cfg!(windows)
+        && pkg
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if is_win_exe && let Some(dir) = &relaunch_dir {
+        save_relaunch_context_in(dir, &state.workspace, &state.session_id, now_epoch_ms());
+    }
     match updates::launch_interactive_installer(&pkg) {
         Ok(()) => {
-            let is_win_exe = cfg!(windows)
-                && pkg
-                    .file_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
             if is_win_exe {
                 state.transcript.push(TranscriptEntry::System {
                     text: loc.update_applying_notice().to_string(),
@@ -436,6 +531,9 @@ fn apply_staged_update(state: &mut TuiState) {
             }
         }
         Err(err) => {
+            if is_win_exe && let Some(dir) = &relaunch_dir {
+                clear_relaunch_context_in(dir);
+            }
             let msg = err.to_string();
             state.update_phase = UpdatePhase::Failed;
             state.update_error = Some(msg.clone());
@@ -479,6 +577,11 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
         );
     }
     state.locale = i18n::TuiLocale::detect(opts.language.as_deref());
+    if let Ok(settings_store) = FileSettingsStore::default_location()
+        && let Ok(Some(saved)) = settings_store.load_settings()
+    {
+        state.apply_app_settings(&saved);
+    }
     if !records.is_empty() {
         state.load_from_records(&records);
         state.transcript.push(TranscriptEntry::System {
@@ -546,10 +649,11 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let mut dirty = true;
     let mut had_flash = state.active_flash().is_some();
     let mut tick_count: u64 = 0;
+    let mut ascii_row_hashes: Vec<u64> = Vec::new();
 
     let result = loop {
         if dirty {
-            if let Err(err) = draw_frame_atomic(&mut terminal, &mut state) {
+            if let Err(err) = draw_frame_atomic(&mut terminal, &mut state, &mut ascii_row_hashes) {
                 break Err(err.into());
             }
             dirty = false;
@@ -611,6 +715,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                         // Avoid full-screen black flash on modern terminals; only clear on legacy conhost.
                         if state.glyphs.ascii {
                             let _ = terminal.clear();
+                            ascii_row_hashes.clear();
                         }
                         dirty = true;
                     }
@@ -646,9 +751,15 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
 /// Ratatui's built-in `Terminal::draw()` flushes cell diffs while the cursor is still visible
 /// and calls `show_cursor()` before `set_cursor_position()`, which makes the white hardware
 /// cursor visibly flash over the bottom status bar during busy spinner updates.
+///
+/// On legacy Windows `conhost.exe` (`g.ascii`), every row whose contents changed is erased
+/// with `Clear(CurrentLine)` (`\x1b[2K`) and rewritten end-to-end from column 0 so stale
+/// glyphs from earlier scrolls or wide-CJK desyncs (`ft,`, `left,`, `骑`, `^ 向上上`) can
+/// never survive in the console buffer.
 fn draw_frame_atomic(
     terminal: &mut Terminal<CrosstermBackend<io::BufWriter<Stdout>>>,
     state: &mut TuiState,
+    ascii_row_hashes: &mut Vec<u64>,
 ) -> io::Result<()> {
     let sync = !state.glyphs.ascii;
     if sync {
@@ -660,8 +771,21 @@ fn draw_frame_atomic(
         let mut frame = terminal.get_frame();
         ui::draw_deferred_cursor(&mut frame, state)
     };
-    terminal.flush()?;
-    terminal.swap_buffers();
+    if state.glyphs.ascii {
+        let mut row_bytes = Vec::with_capacity(4096);
+        flush_ascii_rows(
+            terminal.current_buffer_mut(),
+            &mut row_bytes,
+            ascii_row_hashes,
+        )?;
+        if !row_bytes.is_empty() {
+            terminal.backend_mut().write_all(&row_bytes)?;
+        }
+        terminal.swap_buffers();
+    } else {
+        terminal.flush()?;
+        terminal.swap_buffers();
+    }
     if let Some((cx, cy)) = cursor_pos {
         queue!(terminal.backend_mut(), MoveTo(cx, cy), Show)?;
     }
@@ -669,6 +793,131 @@ fn draw_frame_atomic(
         terminal.backend_mut().write_all(b"\x1b[?2026l")?;
     }
     terminal.backend_mut().flush()
+}
+
+fn hash_buffer_row(buf: &ratatui::buffer::Buffer, y: u16) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for x in buf.area.x..buf.area.right() {
+        let cell = &buf[(x, y)];
+        cell.symbol().hash(&mut hasher);
+        cell.fg.hash(&mut hasher);
+        cell.bg.hash(&mut hasher);
+        cell.modifier.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn flush_ascii_rows<W: io::Write>(
+    buf: &ratatui::buffer::Buffer,
+    writer: &mut W,
+    prev_hashes: &mut Vec<u64>,
+) -> io::Result<()> {
+    use crossterm::style::{
+        Attribute as CAttr, Color as CColor, Print, SetAttribute, SetBackgroundColor,
+        SetForegroundColor,
+    };
+    use ratatui::style::{Color, Modifier};
+
+    fn map_color(c: Color) -> CColor {
+        match c {
+            Color::Reset => CColor::Reset,
+            Color::Black => CColor::Black,
+            Color::Red => CColor::DarkRed,
+            Color::Green => CColor::DarkGreen,
+            Color::Yellow => CColor::DarkYellow,
+            Color::Blue => CColor::DarkBlue,
+            Color::Magenta => CColor::DarkMagenta,
+            Color::Cyan => CColor::DarkCyan,
+            Color::Gray => CColor::Grey,
+            Color::DarkGray => CColor::DarkGrey,
+            Color::LightRed => CColor::Red,
+            Color::LightGreen => CColor::Green,
+            Color::LightYellow => CColor::Yellow,
+            Color::LightBlue => CColor::Blue,
+            Color::LightMagenta => CColor::Magenta,
+            Color::LightCyan => CColor::Cyan,
+            Color::White => CColor::White,
+            Color::Rgb(r, g, b) => CColor::Rgb { r, g, b },
+            Color::Indexed(i) => CColor::AnsiValue(i),
+        }
+    }
+
+    let h = buf.area.height as usize;
+    if prev_hashes.len() != h {
+        prev_hashes.clear();
+        prev_hashes.resize(h, u64::MAX);
+    }
+
+    let mut cur_fg = Color::Reset;
+    let mut cur_bg = Color::Reset;
+    let mut cur_bold = false;
+    let mut wrote_any = false;
+
+    for (row_idx, prev_hash) in prev_hashes.iter_mut().enumerate().take(h) {
+        let y = buf.area.y + row_idx as u16;
+        let hash = hash_buffer_row(buf, y);
+        if *prev_hash == hash {
+            continue;
+        }
+        *prev_hash = hash;
+        wrote_any = true;
+
+        queue!(
+            writer,
+            MoveTo(buf.area.x, y),
+            SetForegroundColor(CColor::Reset),
+            SetBackgroundColor(CColor::Reset),
+            SetAttribute(CAttr::Reset),
+            Clear(ClearType::CurrentLine)
+        )?;
+        cur_fg = Color::Reset;
+        cur_bg = Color::Reset;
+        cur_bold = false;
+
+        let mut x = buf.area.x;
+        let right = buf.area.right();
+        while x < right {
+            let cell = &buf[(x, y)];
+            let sym = cell.symbol();
+            let bold = cell.modifier.contains(Modifier::BOLD);
+            if bold != cur_bold {
+                queue!(
+                    writer,
+                    SetAttribute(if bold {
+                        CAttr::Bold
+                    } else {
+                        CAttr::NormalIntensity
+                    })
+                )?;
+                cur_bold = bold;
+            }
+            if cell.fg != cur_fg {
+                queue!(writer, SetForegroundColor(map_color(cell.fg)))?;
+                cur_fg = cell.fg;
+            }
+            if cell.bg != cur_bg {
+                queue!(writer, SetBackgroundColor(map_color(cell.bg)))?;
+                cur_bg = cell.bg;
+            }
+            let step = markdown::display_width(sym).max(1) as u16;
+            if x.saturating_add(step) > right {
+                break;
+            }
+            queue!(writer, Print(sym))?;
+            x = x.saturating_add(step);
+        }
+    }
+
+    if wrote_any && (cur_fg != Color::Reset || cur_bg != Color::Reset || cur_bold) {
+        queue!(
+            writer,
+            SetForegroundColor(CColor::Reset),
+            SetBackgroundColor(CColor::Reset),
+            SetAttribute(CAttr::Reset)
+        )?;
+    }
+    Ok(())
 }
 
 fn matching_profile_id(config: &AgentConfig, profiles: &[ProviderProfile]) -> Option<String> {
@@ -801,6 +1050,54 @@ fn seed_new_session_meta(
     }
 }
 
+fn workspace_matches(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    b_canon: Option<&std::path::Path>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Some(ac), Some(bc)) = (std::fs::canonicalize(a).ok(), b_canon) {
+        if ac == bc {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            return ac
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&bc.to_string_lossy());
+        }
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn sessions_for_workspace(
+    store: &Arc<dyn SessionStore>,
+    workspace: &std::path::Path,
+) -> Vec<SessionMeta> {
+    let ws_canon = std::fs::canonicalize(workspace).ok();
+    store
+        .list_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| {
+            m.parent_session_id.is_none()
+                && !m.archived
+                && (workspace_matches(&m.workspace, workspace, ws_canon.as_deref())
+                    || workspace_matches(&m.primary_workspace, workspace, ws_canon.as_deref()))
+        })
+        .collect()
+}
+
 fn load_or_create_session(
     workspace: &std::path::Path,
     config: &AgentConfig,
@@ -816,17 +1113,11 @@ fn load_or_create_session(
             let records = s.load_records(&id).unwrap_or_default();
             return (meta, records, true);
         }
-        if continue_latest && let Ok(sessions) = s.list_sessions() {
-            let ws_canon = std::fs::canonicalize(workspace).ok();
-            if let Some(meta) = sessions.into_iter().find(|m| {
-                m.workspace == workspace
-                    || ws_canon.as_ref().is_some_and(|c| {
-                        std::fs::canonicalize(&m.workspace).ok().as_ref() == Some(c)
-                    })
-            }) {
-                let records = s.load_records(&meta.id).unwrap_or_default();
-                return (meta, records, true);
-            }
+        if continue_latest
+            && let Some(meta) = sessions_for_workspace(s, workspace).into_iter().next()
+        {
+            let records = s.load_records(&meta.id).unwrap_or_default();
+            return (meta, records, true);
         }
         let id = SessionId::generate();
         let meta = SessionMeta::new(id, "New session", workspace, config.model.clone());
@@ -1500,14 +1791,21 @@ async fn handle_key(
 
     // 7. Composer editing & submission.
     match key.code {
-        KeyCode::Enter
-            if key.modifiers.contains(KeyModifiers::SHIFT)
-                || key.modifiers.contains(KeyModifiers::ALT) =>
-        {
-            state.composer.insert_char('\n');
-            state.refresh_popup();
-        }
         KeyCode::Enter => {
+            let has_send_mod = key.modifiers.contains(KeyModifiers::ALT)
+                || key.modifiers.contains(KeyModifiers::CONTROL);
+            let is_newline_mod = key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT);
+            let should_send = if state.enter_to_send {
+                !is_newline_mod
+            } else {
+                has_send_mod
+            };
+            if !should_send {
+                state.composer.insert_char('\n');
+                state.refresh_popup();
+                return None;
+            }
             let text = state.composer.text.trim().to_string();
             if text.is_empty() {
                 return None;
@@ -1519,7 +1817,7 @@ async fn handle_key(
             if let Some(rest) = text.strip_prefix('/') {
                 return execute_slash_command(rest, state, command_tx, store, bg_tx);
             }
-            if state.session_title == "New session" {
+            if state::is_default_session_title(&state.session_title) {
                 let title: String = text
                     .lines()
                     .next()
@@ -2102,7 +2400,42 @@ fn apply_model_choice(
     command_tx: &mpsc::UnboundedSender<UserCommand>,
     store: Option<&Arc<dyn SessionStore>>,
 ) {
+    let settings_store = FileSettingsStore::default_location().ok();
+    let saved_settings = settings_store
+        .as_ref()
+        .and_then(|s| s.load_settings().ok().flatten());
     if let Some(pid) = &choice.profile_id
+        && let Some(settings) = saved_settings.as_ref()
+        && settings.profiles.iter().any(|p| &p.id == pid)
+    {
+        let picked = SessionModel::pick(
+            settings,
+            pid,
+            &choice.model,
+            Some(state.config.thinking_level),
+        )
+        .unwrap_or_else(|| SessionModel {
+            profile_id: pid.clone(),
+            model: choice.model.clone(),
+            thinking_level: state.config.thinking_level,
+        });
+        let mut next = picked
+            .project(settings)
+            .to_agent_config(state.workspace.clone())
+            .with_thinking_level(picked.thinking_level);
+        next.agent_mode = state.config.agent_mode;
+        next.permission_mode = state.config.permission_mode;
+        next.web_search_backend = state.config.web_search_backend.clone();
+        if let Some(ss) = settings_store.as_ref() {
+            let _ = ss.apply_cli_web_preferences(&mut next);
+        }
+        for (k, v) in &state.config.tool_permissions {
+            next.tool_permissions.entry(k.clone()).or_insert(*v);
+        }
+        next.context_window_tokens = next.effective_context_window_tokens();
+        state.config = next.clone();
+        let _ = command_tx.send(UserCommand::UpdateConfig { config: next });
+    } else if let Some(pid) = &choice.profile_id
         && let Some(profile) = state.profiles.iter().find(|p| &p.id == pid)
     {
         let mut next = profile.to_agent_config(&state.workspace);
@@ -2111,9 +2444,6 @@ fn apply_model_choice(
         next.permission_mode = state.config.permission_mode;
         next.thinking_level = state.config.thinking_level;
         next.web_search_backend = state.config.web_search_backend.clone();
-        if let Ok(settings_store) = quench_core::FileSettingsStore::default_location() {
-            let _ = settings_store.apply_cli_web_preferences(&mut next);
-        }
         for (k, v) in &state.config.tool_permissions {
             next.tool_permissions.entry(k.clone()).or_insert(*v);
         }
@@ -2121,18 +2451,38 @@ fn apply_model_choice(
         state.config = next.clone();
         let _ = command_tx.send(UserCommand::UpdateConfig { config: next });
     } else {
-        state.config = state.config.clone().with_model(choice.model.clone());
-        let _ = command_tx.send(UserCommand::UpdateConfig {
-            config: state.config.clone(),
-        });
+        let mut next = state.config.clone().with_model(choice.model.clone());
+        next.context_window_tokens = next.effective_context_window_tokens();
+        state.config = next.clone();
+        let _ = command_tx.send(UserCommand::UpdateConfig { config: next });
     }
     persist_session_model(store, state, choice.profile_id.as_deref());
+    let win_label =
+        state::format_short_tokens(u64::from(state.config.effective_context_window_tokens()));
     state.flash(format!(
-        "{} {} {}",
+        "{} {} {} [{win_label}]",
         state.locale.pick("Model", "模型", "模型"),
         state.glyphs.arrow,
         state.config.model
     ));
+}
+
+fn format_busy_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs >= 3600 {
+        format!(
+            "{}h {:02}m {:02}s",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    } else if secs >= 60 {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        format!("{ms}ms")
+    }
 }
 
 fn switch_session(
@@ -2198,16 +2548,15 @@ fn execute_slash_command(
             if arg.is_empty() {
                 state.open_model_picker();
             } else {
-                state.config = state.config.clone().with_model(arg.clone());
-                let _ = command_tx.send(UserCommand::UpdateConfig {
-                    config: state.config.clone(),
-                });
-                persist_session_model(store, state, None);
-                state.flash(format!(
-                    "{} {} {arg}",
-                    state.locale.pick("Model", "模型", "模型"),
-                    state.glyphs.arrow
-                ));
+                let profile_id = matching_profile_id(&state.config, &state.profiles);
+                let choice = state::ModelChoice {
+                    profile_id,
+                    profile_name: String::new(),
+                    model: arg,
+                    is_current: true,
+                    context_window: state.config.effective_context_window_tokens(),
+                };
+                apply_model_choice(&choice, state, command_tx, store);
             }
         }
         "mode" => {
@@ -2326,43 +2675,287 @@ fn execute_slash_command(
                 lines: rows,
             });
         }
-        "cost" => {
+        "settings" => {
+            let loc = state.locale;
+            let sub = arg.trim().to_ascii_lowercase();
+            let settings_store = FileSettingsStore::default_location().ok();
+            let Some(saved) = settings_store
+                .as_ref()
+                .and_then(|s| s.load_settings().ok().flatten())
+            else {
+                state.flash(loc.settings_unavailable());
+                return None;
+            };
+            if sub == "reload" {
+                state.profiles = saved.profiles.clone();
+                state.apply_app_settings(&saved);
+                let prev_mode = state.config.agent_mode;
+                let prev_perm = state.config.permission_mode;
+                let prev_model = state.config.model.clone();
+                let prev_thinking = state.config.thinking_level;
+                let mut next = if let Some(pid) =
+                    matching_profile_id(&state.config, &saved.profiles)
+                    && let Some(picked) =
+                        SessionModel::pick(&saved, &pid, &prev_model, Some(prev_thinking))
+                {
+                    picked
+                        .project(&saved)
+                        .to_agent_config(state.workspace.clone())
+                        .with_thinking_level(picked.thinking_level)
+                } else {
+                    saved.to_agent_config(state.workspace.clone())
+                };
+                next.agent_mode = prev_mode;
+                next.permission_mode = prev_perm;
+                next.context_window_tokens = next.effective_context_window_tokens();
+                state.config = next.clone();
+                let _ = command_tx.send(UserCommand::UpdateConfig { config: next });
+                state.flash(loc.settings_reloaded());
+            }
+            let win_label = state::format_short_tokens(u64::from(
+                state.config.effective_context_window_tokens(),
+            ));
+            let yes_no = |v: bool| {
+                loc.pick(
+                    if v { "on" } else { "off" },
+                    if v { "开" } else { "关" },
+                    if v { "開" } else { "關" },
+                )
+            };
+            let steps = match state.config.effective_step_limit() {
+                Some(n) => n.to_string(),
+                None => loc.pick("unlimited", "无限", "無限").to_string(),
+            };
+            let proxy_label = if saved.proxy.enabled && !saved.proxy.url.trim().is_empty() {
+                saved.proxy.url.trim().to_string()
+            } else {
+                yes_no(false).to_string()
+            };
+            let mcp_enabled = saved.mcp_servers.iter().filter(|m| !m.disabled).count();
+            let lines = vec![
+                format!(
+                    "{}: {} ({win_label})",
+                    loc.pick("Model / window", "模型 / 窗口", "模型 / 視窗"),
+                    state.config.model
+                ),
+                format!(
+                    "{}: {} / {} / {}",
+                    loc.pick(
+                        "Mode / perm / think",
+                        "模式 / 权限 / 思考",
+                        "模式 / 權限 / 思考"
+                    ),
+                    loc.agent_mode(state.config.agent_mode),
+                    loc.permission_mode(state.config.permission_mode),
+                    loc.thinking_level(state.config.effective_thinking_level())
+                ),
+                format!(
+                    "{}: {}s | {}: {steps}",
+                    loc.pick("Idle timeout", "空闲超时", "閒置逾時"),
+                    state.config.model_idle_timeout_secs,
+                    loc.pick("Max steps", "最大步数", "最大步數")
+                ),
+                String::new(),
+                format!(
+                    "-- {} --",
+                    loc.pick("Display & Input", "显示与输入", "顯示與輸入")
+                ),
+                format!(
+                    "  show_thinking: {} | auto_collapse: {}",
+                    yes_no(state.show_thinking),
+                    yes_no(!state.expand_reasoning)
+                ),
+                format!(
+                    "  show_context: {} | remaining: {} | enter_to_send: {}",
+                    yes_no(state.show_context_usage),
+                    yes_no(state.context_usage_remaining),
+                    yes_no(state.enter_to_send)
+                ),
+                format!(
+                    "  tool_durations: {} | changed_files: {} | turn_stats: {}",
+                    yes_no(state.dialogue_display.tool_durations),
+                    yes_no(state.dialogue_display.changed_files),
+                    yes_no(state.dialogue_display.turn_stats)
+                ),
+                format!(
+                    "  expand_running: {} | follow_live: {} | cmd_first: {}",
+                    yes_no(state.dialogue_display.expand_running),
+                    yes_no(state.dialogue_display.follow_live_items),
+                    yes_no(state.transcript_command_first)
+                ),
+                String::new(),
+                format!(
+                    "-- {} --",
+                    loc.pick("Runtime & Tools", "运行时与工具", "執行階段與工具")
+                ),
+                format!(
+                    "  proxy: {proxy_label} | computer_use: {}",
+                    yes_no(state.config.computer_use)
+                ),
+                format!(
+                    "  acp: {} | ccr: {} | ceiling: {:?}",
+                    yes_no(state.config.acp.enabled),
+                    yes_no(state.config.acp.ccr.enabled),
+                    state.config.turn_permission_ceiling
+                ),
+                format!(
+                    "  disabled_skills: {} | custom_subagents: {} | mcp: {mcp_enabled}",
+                    saved.disabled_skills.len(),
+                    saved.custom_subagents.len()
+                ),
+                format!(
+                    "  global_instructions: {} bytes | tool_permissions: {}",
+                    saved.global_instructions.trim().len(),
+                    saved.tool_permissions.len()
+                ),
+            ];
+            state.modal_scroll = 0;
+            state.modal = Some(ModalState::Info {
+                title: loc.settings_title().to_string(),
+                lines,
+            });
+        }
+        "copy" => {
+            if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+                match clipboard::write_text(&reply) {
+                    Ok(()) => state.flash(state.locale.copied_last_reply()),
+                    Err(err) => state.flash(state.locale.flash_clipboard_error(&err)),
+                }
+            } else {
+                state.flash(state.locale.no_reply_to_copy());
+            }
+        }
+        "cost" | "context" => {
             let window = state.config.effective_context_window_tokens();
-            let pct = (state.context_ratio() * 100.0).round() as u32;
+            let used = state.context_tokens_used();
+            let remaining = u64::from(window).saturating_sub(used);
+            let ratio = state.context_ratio();
+            let pct_str = state::format_context_percent(ratio);
             let cost = state
                 .estimated_cost()
                 .unwrap_or_else(|| state.locale.unknown_pricing().to_string());
+            let stats = state.session_metrics.stats();
             let loc = state.locale;
+            let mut lines = vec![
+                format!(
+                    "{}: {}",
+                    loc.pick("Model", "模型", "模型"),
+                    state.config.model
+                ),
+                format!(
+                    "{}: {} / {} ({pct_str})",
+                    loc.pick("Context used", "当前上下文占用", "目前上下文佔用"),
+                    state::format_short_tokens(used),
+                    state::format_short_tokens(u64::from(window))
+                ),
+                format!(
+                    "{}: {} / {} tok",
+                    loc.pick("Exact tokens", "精确上下文", "精確上下文"),
+                    used,
+                    window
+                ),
+                format!(
+                    "{}: {} tok",
+                    loc.pick("Remaining", "剩余可用", "剩餘可用"),
+                    remaining
+                ),
+            ];
+            if let Some(ctx) = state.request_context {
+                lines.push(String::new());
+                lines.push(format!(
+                    "-- {} --",
+                    loc.pick(
+                        "Latest Request Breakdown (est.)",
+                        "最近请求组成（估算）",
+                        "最近請求組成（估算）"
+                    )
+                ));
+                lines.push(format!(
+                    "  system {}  conv {}  tools {}",
+                    state::format_short_tokens(ctx.system),
+                    state::format_short_tokens(ctx.conversation),
+                    state::format_short_tokens(ctx.tool_schemas)
+                ));
+                lines.push(format!(
+                    "  calls {}  results {}  reasoning {}",
+                    state::format_short_tokens(ctx.tool_calls),
+                    state::format_short_tokens(ctx.tool_results),
+                    state::format_short_tokens(ctx.reasoning)
+                ));
+            }
+            lines.push(String::new());
+            lines.push(format!(
+                "-- {} --",
+                loc.pick("Session Totals", "会话累计", "會話累計")
+            ));
+            let prompt_total = stats.prompt_tokens.unwrap_or(state.total_prompt_tokens);
+            let output_total = stats
+                .completion_tokens
+                .unwrap_or(state.total_completion_tokens);
+            lines.push(format!(
+                "  {}: {} | {}: {}",
+                loc.pick("Prompt", "输入", "輸入"),
+                prompt_total,
+                loc.pick("Output", "输出", "輸出"),
+                output_total
+            ));
+            if let (Some(uncached), Some(cached)) =
+                (stats.uncached_input_tokens, stats.cache_read_tokens)
+            {
+                let hit = stats
+                    .cache_hit_percent
+                    .map(|p| format!("{p:.1}%"))
+                    .unwrap_or_else(|| "-".to_string());
+                lines.push(format!(
+                    "  {}: {} | {}: {} | {}: {hit}",
+                    loc.pick("Uncached", "未缓存", "未快取"),
+                    uncached,
+                    loc.pick("Cache read", "缓存命中", "快取命中"),
+                    cached,
+                    loc.pick("Hit rate", "命中率", "命中率")
+                ));
+            }
+            lines.push(format!(
+                "  {}: {cost}",
+                loc.pick("Estimated cost", "预估费用", "預估費用")
+            ));
+            if stats.output_tps.is_some()
+                || stats.mean_ttft_ms.is_some()
+                || stats.model_ms.is_some()
+                || stats.tool_ms.is_some()
+            {
+                lines.push(String::new());
+                lines.push(format!(
+                    "-- {} --",
+                    loc.pick("Performance", "性能与耗时", "效能與耗時")
+                ));
+                let tps = stats
+                    .output_tps
+                    .map(|v| format!("{v:.1} tok/s"))
+                    .unwrap_or_else(|| "-".to_string());
+                let ttft = stats
+                    .mean_ttft_ms
+                    .map(|ms| format!("{:.2}s", ms / 1000.0))
+                    .unwrap_or_else(|| "-".to_string());
+                let model_t = stats
+                    .model_ms
+                    .map(format_busy_ms)
+                    .unwrap_or_else(|| "-".to_string());
+                let tool_t = stats
+                    .tool_ms
+                    .map(format_busy_ms)
+                    .unwrap_or_else(|| "-".to_string());
+                lines.push(format!("  TPS: {tps} | TTFT: {ttft}"));
+                lines.push(format!(
+                    "  {}: {model_t} | {}: {tool_t}",
+                    loc.pick("Model time", "模型耗时", "模型耗時"),
+                    loc.pick("Tool time", "工具耗时", "工具耗時")
+                ));
+            }
             state.modal_scroll = 0;
             state.modal = Some(ModalState::Info {
                 title: loc.cost_title().to_string(),
-                lines: vec![
-                    format!(
-                        "{}: {}",
-                        loc.pick("Model", "模型", "模型"),
-                        state.config.model
-                    ),
-                    format!(
-                        "{}: {}",
-                        loc.pick("Prompt tokens", "提示词 token", "提示詞 token"),
-                        state.total_prompt_tokens
-                    ),
-                    format!(
-                        "{}: {}",
-                        loc.pick("Completion tokens", "补全 token", "補全 token"),
-                        state.total_completion_tokens
-                    ),
-                    format!(
-                        "{}: {} / {} ({pct}%)",
-                        loc.pick("Last context", "最近上下文", "最近上下文"),
-                        state.last_context_prompt_tokens,
-                        window
-                    ),
-                    format!(
-                        "{}: {cost}",
-                        loc.pick("Estimated cost", "预估费用", "預估費用")
-                    ),
-                ],
+                lines,
             });
         }
         "update" => {
@@ -2423,9 +3016,7 @@ fn execute_slash_command(
                 state.tool_index_by_call.clear();
                 state.todos.clear();
                 state.work_runs.clear();
-                state.total_prompt_tokens = 0;
-                state.total_completion_tokens = 0;
-                state.last_context_prompt_tokens = 0;
+                state.reset_session_counters();
                 state.scroll_to_bottom();
                 state.flash(state.locale.started_new_session());
                 return Some(rt);
@@ -2437,16 +3028,23 @@ fn execute_slash_command(
                 state.flash(state.locale.session_store_unavailable());
                 return None;
             };
-            let sessions = s.list_sessions().unwrap_or_default();
+            let sessions = sessions_for_workspace(s, &state.workspace);
             if !arg.is_empty()
                 && let Some(meta) = sessions
                     .iter()
                     .find(|m| m.id.as_str() == arg || m.id.as_str().starts_with(&arg))
                     .cloned()
+                    .or_else(|| {
+                        s.list_sessions()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|m| m.id.as_str() == arg)
+                    })
             {
                 return switch_session(meta, state, store);
             }
             state.modal_scroll = 0;
+            state.picker_scroll = 0;
             state.modal = Some(ModalState::SessionPicker {
                 items: sessions,
                 filter: arg,
@@ -2547,5 +3145,107 @@ mod tests {
             fresh_state.config.permission_mode,
             PermissionMode::AcceptEdits
         );
+    }
+
+    #[test]
+    fn resume_filters_sessions_to_current_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("project-a");
+        let ws_b = dir.path().join("project-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+
+        let s_a = SessionMeta::new(SessionId::new("s-a1").unwrap(), "A chat", &ws_a, "m");
+        let s_b = SessionMeta::new(SessionId::new("s-b1").unwrap(), "B chat", &ws_b, "m");
+        let mut s_child = SessionMeta::new(SessionId::new("s-child").unwrap(), "Child", &ws_a, "m");
+        s_child.parent_session_id = Some(s_a.id.clone());
+        let mut s_arch = SessionMeta::new(SessionId::new("s-arch").unwrap(), "Arch", &ws_a, "m");
+        s_arch.archived = true;
+
+        for m in [&s_a, &s_b, &s_child, &s_arch] {
+            store.save_meta(m).unwrap();
+        }
+
+        let listed = sessions_for_workspace(&store, &ws_a);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, s_a.id);
+    }
+
+    #[test]
+    fn tui_relaunch_context_restores_workspace_only_from_install_dir_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let updates_dir = dir.path().join("updates");
+        let install_dir = dir.path().join("install");
+        let project_dir = dir.path().join("my-project");
+        let other_dir = dir.path().join("other");
+        for d in [&updates_dir, &install_dir, &project_dir, &other_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sid = SessionId::new("s-relaunch-1").unwrap();
+
+        // Happy path: relaunched from install dir within TTL restores both workspace and session.
+        save_relaunch_context_in(&updates_dir, &project_dir, &sid, 1_000);
+        let restored =
+            consume_relaunch_context_in(&updates_dir, &install_dir, Some(&install_dir), 5_000)
+                .expect("should restore relaunch context");
+        assert_eq!(restored.workspace, project_dir);
+        assert_eq!(restored.session_id.as_deref(), Some("s-relaunch-1"));
+        // One-shot: file is deleted after consumption.
+        assert!(!updates_dir.join(TUI_RELAUNCH_FILE).exists());
+
+        // Starting manually inside a different project folder must NOT be hijacked.
+        save_relaunch_context_in(&updates_dir, &project_dir, &sid, 1_000);
+        assert!(
+            consume_relaunch_context_in(&updates_dir, &other_dir, Some(&install_dir), 5_000)
+                .is_none()
+        );
+        assert!(!updates_dir.join(TUI_RELAUNCH_FILE).exists());
+
+        // Expired relaunch context is discarded.
+        save_relaunch_context_in(&updates_dir, &project_dir, &sid, 1_000);
+        assert!(
+            consume_relaunch_context_in(
+                &updates_dir,
+                &install_dir,
+                Some(&install_dir),
+                1_000 + TUI_RELAUNCH_MAX_AGE_MS + 1,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn flush_ascii_rows_erases_changed_rows_and_skips_unchanged_rows() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use ratatui::style::Style;
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 3));
+        buf.set_string(0, 0, "header", Style::default());
+        buf.set_string(0, 1, "测试骑车", Style::default());
+        buf.set_string(0, 2, "ready", Style::default());
+        let mut hashes = Vec::new();
+        let mut out = Vec::new();
+        flush_ascii_rows(&buf, &mut out, &mut hashes).unwrap();
+        let first = String::from_utf8(out).unwrap();
+        assert_eq!(first.matches("\x1b[2K").count(), 3);
+        assert!(first.contains("测试骑车"));
+
+        // Re-flushing an identical frame emits zero bytes.
+        let mut out_idle = Vec::new();
+        flush_ascii_rows(&buf, &mut out_idle, &mut hashes).unwrap();
+        assert!(out_idle.is_empty());
+
+        // Shortening row 1 (dropping '骑车') clears ONLY row 1 with ESC[2K.
+        let mut buf2 = buf.clone();
+        buf2.set_string(0, 1, "测试        ", Style::default());
+        let mut out_row1 = Vec::new();
+        flush_ascii_rows(&buf2, &mut out_row1, &mut hashes).unwrap();
+        let second = String::from_utf8(out_row1).unwrap();
+        assert_eq!(second.matches("\x1b[2K").count(), 1);
+        assert!(!second.contains("骑"));
+        assert!(!second.contains("header"));
+        assert!(!second.contains("ready"));
     }
 }

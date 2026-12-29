@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentState, ApprovalKind, ApprovalRequest, PermissionMode,
-    ProviderProfile, SessionId, SessionMeta, SessionRecord, TodoItem, TodoStatus, WorkSnapshot,
-    models,
+    ProviderProfile, SessionId, SessionMeta, SessionRecord, SettingsStore, TodoItem, TodoStatus,
+    WorkSnapshot, models,
 };
 
 /// Maximum buffered live output characters kept per tool card.
@@ -70,6 +70,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/cost",
         args: "",
+    },
+    SlashCommand {
+        name: "/context",
+        args: "",
+    },
+    SlashCommand {
+        name: "/copy",
+        args: "",
+    },
+    SlashCommand {
+        name: "/settings",
+        args: "[reload]",
     },
     SlashCommand {
         name: "/update",
@@ -501,6 +513,7 @@ pub struct ModelChoice {
     pub profile_name: String,
     pub model: String,
     pub is_current: bool,
+    pub context_window: u32,
 }
 
 /// Selectable action buttons inside the interactive `/update` modal.
@@ -579,7 +592,13 @@ pub struct TuiState {
     pub approval: Option<ApprovalModal>,
     pub side_panel: SidePanel,
     pub expand_reasoning: bool,
+    pub show_thinking: bool,
+    pub dialogue_display: quench_core::settings::DialogueDisplay,
+    pub enter_to_send: bool,
+    pub transcript_command_first: bool,
     pub expand_tool_output: bool,
+    pub show_context_usage: bool,
+    pub context_usage_remaining: bool,
     pub todos: Vec<TodoItem>,
     pub work_runs: HashMap<SessionId, WorkSnapshot>,
     pub scroll_from_bottom: usize,
@@ -596,6 +615,10 @@ pub struct TuiState {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub last_context_prompt_tokens: u64,
+    pub request_context: Option<quench_core::metrics::RequestContext>,
+    pub estimated_context_chars: usize,
+    pub session_metrics: quench_core::metrics::SessionMetrics,
+    pub context_compacted_since_request: bool,
     pub turn_started_at: Option<Instant>,
     pub retry_notice: Option<String>,
     pub last_ctrl_c: Option<Instant>,
@@ -645,8 +668,14 @@ impl TuiState {
             modal: None,
             approval: None,
             side_panel: SidePanel::None,
-            expand_reasoning: true,
+            expand_reasoning: false,
+            show_thinking: true,
+            dialogue_display: quench_core::settings::DialogueDisplay::default(),
+            enter_to_send: true,
+            transcript_command_first: false,
             expand_tool_output: false,
+            show_context_usage: true,
+            context_usage_remaining: false,
             todos: Vec::new(),
             work_runs: HashMap::new(),
             scroll_from_bottom: 0,
@@ -663,6 +692,10 @@ impl TuiState {
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             last_context_prompt_tokens: 0,
+            request_context: None,
+            estimated_context_chars: 0,
+            session_metrics: quench_core::metrics::SessionMetrics::default(),
+            context_compacted_since_request: false,
             turn_started_at: None,
             retry_notice: None,
             last_ctrl_c: None,
@@ -742,20 +775,61 @@ impl TuiState {
         !matches!(self.agent_state, AgentState::Idle)
     }
 
+    /// Applies desktop UI display, behavior, and interaction preferences from [`AppSettings`].
+    pub fn apply_app_settings(&mut self, settings: &quench_core::AppSettings) {
+        self.show_thinking = settings.show_thinking.unwrap_or(true);
+        self.expand_reasoning = !settings.auto_collapse_thinking.unwrap_or(true);
+        self.dialogue_display = settings.dialogue_display;
+        self.show_context_usage = settings.show_context_usage.unwrap_or(true);
+        self.context_usage_remaining = settings.context_usage_remaining.unwrap_or(false);
+        self.enter_to_send = settings.enter_to_send.unwrap_or(true);
+        self.transcript_command_first = settings.transcript_command_first;
+        self.locale = super::i18n::TuiLocale::detect(settings.language.as_deref());
+    }
+
+    /// Resets all per-session counters and derived metrics (used on `/new` and session switch).
+    pub fn reset_session_counters(&mut self) {
+        self.total_prompt_tokens = 0;
+        self.total_completion_tokens = 0;
+        self.last_context_prompt_tokens = 0;
+        self.request_context = None;
+        self.estimated_context_chars = 0;
+        self.session_metrics = quench_core::metrics::SessionMetrics::default();
+        self.context_compacted_since_request = false;
+        self.last_snapshot_summary = None;
+        self.retry_notice = None;
+        self.turn_started_at = None;
+        self.approval = None;
+    }
+
+    /// Estimated prompt tokens currently occupying the active model's context window.
+    /// Mirrors Desktop UI: authoritative `prompt_tokens` (or latest request estimate)
+    /// plus streaming incremental text estimated at ~4 characters per token.
+    pub fn context_tokens_used(&self) -> u64 {
+        let base = if self.last_context_prompt_tokens > 0 {
+            self.last_context_prompt_tokens
+        } else {
+            self.request_context.map_or(0, |ctx| ctx.estimated_tokens())
+        };
+        base.saturating_add((self.estimated_context_chars / 4) as u64)
+    }
+
     pub fn context_ratio(&self) -> f64 {
         let window = self.config.effective_context_window_tokens();
         if window == 0 {
             return 0.0;
         }
-        (self.last_context_prompt_tokens as f64 / f64::from(window)).clamp(0.0, 1.0)
+        (self.context_tokens_used() as f64 / f64::from(window)).clamp(0.0, 1.0)
     }
 
     pub fn estimated_cost(&self) -> Option<String> {
-        let usd = models::estimate_cost_usd(
-            &self.config.model,
-            self.total_prompt_tokens,
-            self.total_completion_tokens,
-        )?;
+        let stats = self.session_metrics.stats();
+        let (p, c) = stats
+            .prompt_tokens
+            .zip(stats.completion_tokens)
+            .filter(|&(p, c)| p > 0 || c > 0)
+            .unwrap_or((self.total_prompt_tokens, self.total_completion_tokens));
+        let usd = models::estimate_cost_usd(&self.config.model, p, c)?;
         Some(models::format_cost_usd(usd))
     }
 
@@ -795,7 +869,9 @@ impl TuiState {
         self.tool_index_by_call.clear();
         self.todos.clear();
         self.work_runs.clear();
+        self.reset_session_counters();
         for record in records {
+            self.session_metrics.observe_record(record);
             match record {
                 SessionRecord::UserMessage { content, .. } => {
                     self.transcript.push(TranscriptEntry::User {
@@ -857,7 +933,8 @@ impl TuiState {
                             ..
                         }) = self.transcript.get_mut(idx)
                     {
-                        *slot = clip_tail(output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
+                        let cleaned = strip_ansi_escapes(output);
+                        *slot = clip_tail(&cleaned, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                         *status = if *is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -870,6 +947,10 @@ impl TuiState {
                     after_messages,
                     ..
                 } => {
+                    self.last_context_prompt_tokens = 0;
+                    self.request_context = None;
+                    self.estimated_context_chars = 0;
+                    self.context_compacted_since_request = true;
                     self.transcript.push(TranscriptEntry::System {
                         text: self.locale.compacted_msg(
                             *before_messages,
@@ -892,10 +973,26 @@ impl TuiState {
                     self.total_prompt_tokens += u64::from(*prompt_tokens);
                     self.total_completion_tokens += u64::from(*completion_tokens);
                     self.last_context_prompt_tokens = u64::from(*prompt_tokens);
+                    self.estimated_context_chars = 0;
+                    self.context_compacted_since_request = false;
+                }
+                SessionRecord::TurnMetrics { metrics, .. } => {
+                    if let Some(ctx) = metrics.context {
+                        let is_fresh_estimate = ctx.reported_prompt.is_none();
+                        if self.context_compacted_since_request && !is_fresh_estimate {
+                            continue;
+                        }
+                        if is_fresh_estimate {
+                            self.context_compacted_since_request = false;
+                        } else if let Some(p) = ctx.reported_prompt {
+                            self.last_context_prompt_tokens = u64::from(p);
+                        }
+                        self.request_context = Some(ctx);
+                    }
                 }
                 SessionRecord::TurnCancelled { .. } => {
                     self.transcript.push(TranscriptEntry::System {
-                        text: "Turn cancelled.".to_string(),
+                        text: self.locale.turn_cancelled().to_string(),
                     });
                 }
                 SessionRecord::Error { message, .. } => {
@@ -931,6 +1028,8 @@ impl TuiState {
             }
             AgentEvent::ReasoningDelta { delta, .. } => {
                 self.retry_notice = None;
+                self.estimated_context_chars =
+                    self.estimated_context_chars.saturating_add(delta.len());
                 if let Some(TranscriptEntry::Reasoning {
                     text,
                     streaming: true,
@@ -946,6 +1045,8 @@ impl TuiState {
             }
             AgentEvent::TextDelta { delta, .. } => {
                 self.retry_notice = None;
+                self.estimated_context_chars =
+                    self.estimated_context_chars.saturating_add(delta.len());
                 // Seal any active reasoning block when visible text begins.
                 if let Some(TranscriptEntry::Reasoning { streaming, .. }) =
                     self.transcript.last_mut()
@@ -1009,7 +1110,7 @@ impl TuiState {
                     && let Some(TranscriptEntry::ToolCall { output, .. }) =
                         self.transcript.get_mut(idx)
                 {
-                    output.push_str(&chunk);
+                    output.push_str(&strip_ansi_escapes(&chunk));
                     if output.len() > MAX_TOOL_OUTPUT_CHARS * 2 {
                         *output = clip_tail(output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                     }
@@ -1022,6 +1123,7 @@ impl TuiState {
                 is_error,
                 ..
             } => {
+                let cleaned = strip_ansi_escapes(&output);
                 if let Some(&idx) = self.tool_index_by_call.get(&call_id) {
                     if let Some(TranscriptEntry::ToolCall {
                         output: slot,
@@ -1031,7 +1133,7 @@ impl TuiState {
                         ..
                     }) = self.transcript.get_mut(idx)
                     {
-                        *slot = clip_tail(&output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
+                        *slot = clip_tail(&cleaned, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                         *status = if is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -1043,7 +1145,7 @@ impl TuiState {
                     self.transcript.push(TranscriptEntry::ToolCall {
                         name: tool_name,
                         args_summary: String::new(),
-                        output: clip_tail(&output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis),
+                        output: clip_tail(&cleaned, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis),
                         status: if is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -1062,10 +1164,13 @@ impl TuiState {
                 self.total_prompt_tokens += u64::from(prompt_tokens);
                 self.total_completion_tokens += u64::from(completion_tokens);
                 self.last_context_prompt_tokens = u64::from(prompt_tokens);
+                self.estimated_context_chars = 0;
+                self.context_compacted_since_request = false;
             }
             AgentEvent::TurnCompleted { .. } => {
                 self.finish_streaming_entries();
                 self.retry_notice = None;
+                self.estimated_context_chars = 0;
             }
             AgentEvent::TurnCancelled { .. } => {
                 self.finish_streaming_entries();
@@ -1100,6 +1205,10 @@ impl TuiState {
                 after_messages,
                 ..
             } => {
+                self.last_context_prompt_tokens = 0;
+                self.request_context = None;
+                self.estimated_context_chars = 0;
+                self.context_compacted_since_request = true;
                 self.transcript.push(TranscriptEntry::System {
                     text: self.locale.compacted_msg(
                         before_messages,
@@ -1122,11 +1231,11 @@ impl TuiState {
             }
             AgentEvent::SupplementApplied { content, .. } => {
                 self.transcript.push(TranscriptEntry::User {
-                    text: format!("[+steer] {content}"),
+                    text: format!("{} {content}", self.locale.steer_tag()),
                 });
             }
             AgentEvent::SupplementRejected { reason, .. } => {
-                self.flash(format!("Supplement rejected: {reason}"));
+                self.flash(self.locale.supplement_rejected_msg(&reason));
             }
             AgentEvent::TurnSnapshotUpdated {
                 files_changed,
@@ -1134,11 +1243,27 @@ impl TuiState {
                 deletions,
                 ..
             } => {
-                self.last_snapshot_summary = Some(format!(
-                    "{files_changed} file(s) +{insertions} -{deletions}"
+                self.last_snapshot_summary = Some(self.locale.snapshot_summary(
+                    files_changed,
+                    insertions,
+                    deletions,
                 ));
             }
-            AgentEvent::TurnMetrics { .. } | AgentEvent::GenerationPulse { .. } => {}
+            AgentEvent::TurnMetrics { ref metrics, .. } => {
+                self.session_metrics.observe_event(&event);
+                if let Some(ctx) = metrics.context {
+                    let is_fresh_estimate = ctx.reported_prompt.is_none();
+                    if !(self.context_compacted_since_request && !is_fresh_estimate) {
+                        if is_fresh_estimate {
+                            self.context_compacted_since_request = false;
+                        } else if let Some(p) = ctx.reported_prompt {
+                            self.last_context_prompt_tokens = u64::from(p);
+                        }
+                        self.request_context = Some(ctx);
+                    }
+                }
+            }
+            AgentEvent::GenerationPulse { .. } => {}
         }
     }
 
@@ -1272,6 +1397,9 @@ impl TuiState {
     }
 
     pub fn open_model_picker(&mut self) {
+        let saved_settings = quench_core::FileSettingsStore::default_location()
+            .ok()
+            .and_then(|s| s.load_settings().ok().flatten());
         let mut items = Vec::new();
         for profile in &self.profiles {
             let mut models_list = profile.available_models.clone();
@@ -1282,11 +1410,16 @@ impl TuiState {
                 let is_current = model == self.config.model
                     && profile.api_base.trim_end_matches('/')
                         == self.config.api_base.trim_end_matches('/');
+                let context_window = saved_settings
+                    .as_ref()
+                    .map(|s| s.resolved_model_context_window(profile, &model))
+                    .unwrap_or_else(|| quench_core::models::context_window_or(&model, 0));
                 items.push(ModelChoice {
                     profile_id: Some(profile.id.clone()),
                     profile_name: profile.name.clone(),
                     model,
                     is_current,
+                    context_window,
                 });
             }
         }
@@ -1296,6 +1429,7 @@ impl TuiState {
                 profile_name: "env".to_string(),
                 model: self.config.model.clone(),
                 is_current: true,
+                context_window: self.config.effective_context_window_tokens(),
             });
         }
         let selected = items.iter().position(|m| m.is_current).unwrap_or(0);
@@ -1439,6 +1573,109 @@ fn clip_tail(s: &str, max_chars: usize, ellipsis: &str) -> String {
     let skip = count - max_chars;
     let tail: String = s.chars().skip(skip).collect();
     format!("{ellipsis}(truncated)\n{tail}")
+}
+
+/// Returns `true` for an auto-generated placeholder session title in any supported locale.
+pub fn is_default_session_title(title: &str) -> bool {
+    matches!(title.trim(), "" | "New session" | "新会话" | "新會話")
+}
+
+/// Formats a token count compactly (`850`, `53.8k`, `124k`, `1M`, `1.2M`).
+pub fn format_short_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if n >= 1_000 {
+        let k = n as f64 / 1_000.0;
+        if k >= 100.0 || (k - k.round()).abs() < 0.05 {
+            format!("{}k", k.round() as u64)
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Formats a context occupancy fraction (`0%`, `<1%`, `12%`, `>99%`, `100%`).
+pub fn format_context_percent(ratio: f64) -> String {
+    let clamped = ratio.clamp(0.0, 1.0);
+    let pct = (clamped * 100.0).round() as u32;
+    match pct {
+        0 if clamped > 0.0 => "<1%".to_string(),
+        100 if clamped < 1.0 => ">99%".to_string(),
+        _ => format!("{pct}%"),
+    }
+}
+
+/// Strips ANSI CSI/OSC escape sequences (e.g. `\x1b[32;1m`, `\x1b[0m`, or orphaned `[32;1m`
+/// fragments left by non-TTY PowerShell output) so tool cards stay readable.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        // Some Windows shells emit bare `[32;1m` / `[0m` after ESC was stripped upstream.
+        if ch == '[' {
+            let mut look = chars.clone();
+            let mut digits = 0usize;
+            let mut valid = true;
+            let mut found_m = false;
+            for c in look.by_ref() {
+                if c.is_ascii_digit() {
+                    digits += 1;
+                } else if c == ';' && digits > 0 {
+                    // keep scanning SGR parameter list
+                } else if c == 'm' && digits > 0 && digits <= 8 {
+                    found_m = true;
+                    break;
+                } else {
+                    valid = false;
+                    break;
+                }
+                if digits > 12 {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && found_m {
+                chars = look;
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1679,5 +1916,131 @@ mod tests {
         // PageUp from bottom returns cleanly to top.
         let (sel_up, scr_up) = page_list_state(14, 5, 10, 15, false);
         assert_eq!((sel_up, scr_up), (4, 0));
+    }
+
+    #[test]
+    fn load_from_records_resets_previous_session_usage_and_handles_compaction() {
+        let mut state = test_state();
+        state.total_prompt_tokens = 2_659_318;
+        state.total_completion_tokens = 95_324;
+        state.last_context_prompt_tokens = 123_971;
+
+        let records = vec![
+            SessionRecord::UsageUpdated {
+                timestamp_ms: 1,
+                turn_id: 1,
+                prompt_tokens: 50_000,
+                completion_tokens: 1_000,
+            },
+            SessionRecord::Compacted {
+                timestamp_ms: 2,
+                turn_id: Some(1),
+                summary: "summary".to_string(),
+                kept_messages: Vec::new(),
+                before_messages: 20,
+                after_messages: 4,
+            },
+        ];
+        state.load_from_records(&records);
+        assert_eq!(state.total_prompt_tokens, 50_000);
+        assert_eq!(state.total_completion_tokens, 1_000);
+        assert_eq!(state.last_context_prompt_tokens, 0);
+        assert_eq!(state.context_tokens_used(), 0);
+    }
+
+    #[test]
+    fn strip_ansi_and_format_helpers_work_cleanly() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[32;1mName\x1b[0m  [32;1mLength[0m"),
+            "Name  Length"
+        );
+        assert_eq!(strip_ansi_escapes("arr[0] = items[1]"), "arr[0] = items[1]");
+        assert_eq!(format_short_tokens(1_000_000), "1M");
+        assert_eq!(format_short_tokens(123_971), "124k");
+        assert_eq!(format_context_percent(0.004), "<1%");
+        assert_eq!(format_context_percent(0.996), ">99%");
+        assert!(is_default_session_title("New session"));
+        assert!(is_default_session_title("新会话"));
+        assert!(is_default_session_title("新會話"));
+        assert!(!is_default_session_title("修复 bug"));
+    }
+
+    #[test]
+    fn turn_metrics_replay_restores_context_and_survives_stale_post_compact_snapshot() {
+        let mut state = test_state();
+        let mut m1 = quench_core::metrics::TurnMetrics::default();
+        m1.context = Some(quench_core::metrics::RequestContext {
+            request: 1,
+            system: 2_000,
+            conversation: 4_000,
+            tool_schemas: 6_000,
+            tool_calls: 0,
+            tool_results: 0,
+            reasoning: 0,
+            images: 0,
+            reported_prompt: Some(80_000),
+        });
+        let records = vec![
+            SessionRecord::TurnMetrics {
+                timestamp_ms: 1,
+                turn_id: 1,
+                metrics: m1.clone(),
+            },
+            SessionRecord::Compacted {
+                timestamp_ms: 2,
+                turn_id: Some(1),
+                summary: "sum".to_string(),
+                kept_messages: Vec::new(),
+                before_messages: 10,
+                after_messages: 2,
+            },
+            // Stale post-compaction checkpoint carrying old reported_prompt must not resurrect it.
+            SessionRecord::TurnMetrics {
+                timestamp_ms: 3,
+                turn_id: 1,
+                metrics: m1,
+            },
+        ];
+        state.load_from_records(&records[..1]);
+        assert_eq!(state.context_tokens_used(), 80_000);
+
+        state.load_from_records(&records);
+        assert_eq!(state.context_tokens_used(), 0);
+    }
+
+    #[test]
+    fn apply_app_settings_syncs_desktop_display_and_input_preferences() {
+        let mut state = test_state();
+        let settings = quench_core::AppSettings {
+            show_thinking: Some(false),
+            auto_collapse_thinking: Some(false),
+            show_context_usage: Some(false),
+            context_usage_remaining: Some(true),
+            enter_to_send: Some(false),
+            transcript_command_first: true,
+            language: Some("zh-TW".to_string()),
+            dialogue_display: quench_core::settings::DialogueDisplay {
+                tool_durations: false,
+                changed_files: false,
+                turn_stats: false,
+                expand_running: false,
+                follow_live_items: false,
+            },
+            ..Default::default()
+        };
+
+        state.apply_app_settings(&settings);
+        assert!(!state.show_thinking);
+        assert!(state.expand_reasoning);
+        assert!(!state.show_context_usage);
+        assert!(state.context_usage_remaining);
+        assert!(!state.enter_to_send);
+        assert!(state.transcript_command_first);
+        assert_eq!(state.locale, super::super::i18n::TuiLocale::ZhTw);
+        assert!(!state.dialogue_display.tool_durations);
+        assert!(!state.dialogue_display.changed_files);
+        assert!(!state.dialogue_display.turn_stats);
+        assert!(!state.dialogue_display.expand_running);
+        assert!(!state.dialogue_display.follow_live_items);
     }
 }

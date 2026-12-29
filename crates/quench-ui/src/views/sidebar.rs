@@ -371,6 +371,7 @@ pub struct SidebarActions {
     pub(crate) rename_project: ProjectRenameCallback,
     pub(crate) project_flags: ProjectFlagsCallback,
     pub(crate) remove_project: ProjectRenameCallback,
+    pub(crate) delete_workspace_sessions: ProjectMenuCallback,
     pub(crate) register_project: ProjectTaskCallback,
     pub(crate) updates: SidebarCallback,
     pub(crate) new_project_session: ProjectTaskCallback,
@@ -643,6 +644,7 @@ fn workspace_header(
     let ctx_actions = actions.clone();
     let session_count = group.sessions.len();
     let archived = project.is_some_and(|p| p.archived);
+    let workspace_missing = !workspace.is_dir();
     let icon_muted = tokens.text_secondary;
     let icon_accent = tokens.accent;
     let icon_danger = tokens.status_error;
@@ -676,11 +678,26 @@ fn workspace_header(
             .h(px(row_h))
             .px(px(if compact { 3. } else { 6. }))
             .accessibility_label(toggle_label)
-            .tooltip(SharedString::from(format!(
-                "{name} · {session_count} {}\n{}",
-                rail_label(locale, "sessions", "个会话", "個工作階段"),
-                workspace.display()
-            )))
+            .tooltip(SharedString::from(if workspace_missing {
+                format!(
+                    "{name} · {session_count} {} · {}\n{}\n{}",
+                    rail_label(locale, "sessions", "个会话", "個工作階段"),
+                    rail_label(locale, "Folder deleted", "目录已删除", "目錄已刪除"),
+                    workspace.display(),
+                    rail_label(
+                        locale,
+                        "View, export, or delete these sessions.",
+                        "仅可查看、导出或删除该工作区的会话。",
+                        "僅可檢視、匯出或刪除該工作區的會話。"
+                    )
+                )
+            } else {
+                format!(
+                    "{name} · {session_count} {}\n{}",
+                    rail_label(locale, "sessions", "个会话", "個工作階段"),
+                    workspace.display()
+                )
+            }))
             .child(
                 div()
                     .flex()
@@ -707,6 +724,8 @@ fn workspace_header(
                                 Icon::new(IconName::Archive)
                                     .size(px(13.))
                                     .text_color(tokens.text_muted)
+                            } else if workspace_missing {
+                                Icons::folder(14., tokens.status_error.opacity(0.75))
                             } else if compact && pinned_project {
                                 Icons::pin(12., tokens.accent)
                             } else {
@@ -733,9 +752,26 @@ fn workspace_header(
                             .whitespace_nowrap()
                             .text_size(tokens.ui_text(TEXT_UI_PX))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.text_primary)
+                            .text_color(if workspace_missing {
+                                tokens.text_secondary
+                            } else {
+                                tokens.text_primary
+                            })
                             .child(name),
                     )
+                    .when(!compact && workspace_missing, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(crate::theme::PILL_RADIUS))
+                                .bg(tokens.status_error.opacity(0.12))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.status_error)
+                                .child(rail_label(locale, "Missing", "已删除", "已刪除")),
+                        )
+                    })
                     .when(!compact && session_count > 0, |row| {
                         row.child(
                             div()
@@ -786,7 +822,7 @@ fn workspace_header(
                         .keyboard_focus_ring()
                     })
                 })
-                .child({
+                .when(!workspace_missing, |el| {
                     let create = actions.new_project_session.clone();
                     let target = workspace.to_owned();
                     let label = rail_label(
@@ -795,24 +831,26 @@ fn workspace_header(
                         "新建项目会话",
                         "新增專案會話",
                     );
-                    Button::new(SharedString::from(format!(
-                        "project-new:{}",
-                        workspace.display()
-                    )))
-                    .small()
-                    .ghost()
-                    .tab_stop(true)
-                    .size(px(22.))
-                    .rounded(px(6.))
-                    .icon(Icons::plus(13., tokens.text_secondary))
-                    .accessibility_label(label)
-                    .tooltip(label)
-                    .on_click(move |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        create(target.clone(), cx);
-                    })
-                    .keyboard_focus_ring()
+                    el.child(
+                        Button::new(SharedString::from(format!(
+                            "project-new:{}",
+                            workspace.display()
+                        )))
+                        .small()
+                        .ghost()
+                        .tab_stop(true)
+                        .size(px(22.))
+                        .rounded(px(6.))
+                        .icon(Icons::plus(13., tokens.text_secondary))
+                        .accessibility_label(label)
+                        .tooltip(label)
+                        .on_click(move |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            create(target.clone(), cx);
+                        })
+                        .keyboard_focus_ring(),
+                    )
                 }),
         )
         .context_menu(move |mut menu, _window, _cx| {
@@ -832,6 +870,7 @@ fn workspace_header(
                 .item(
                     PopupMenuItem::new(rail_label(locale, "New session", "新建会话", "新增會話"))
                         .icon(Icons::new_task(13., icon_muted))
+                        .disabled(workspace_missing)
                         .on_click(move |_, _, cx| new_chat(new_chat_ws.clone(), cx)),
                 )
                 .item(
@@ -842,6 +881,7 @@ fn workspace_header(
                         "新增 Worktree 會話",
                     ))
                     .icon(Icons::branch_plus(13., icon_muted))
+                    .disabled(workspace_missing)
                     .on_click(move |_, _, cx| new_wt(new_wt_ws.clone(), cx)),
                 )
                 .separator()
@@ -853,6 +893,7 @@ fn workspace_header(
                         "開啟資料夾",
                     ))
                     .icon(Icons::folder_open(13., icon_muted))
+                    .disabled(workspace_missing)
                     .on_click(move |_, _, cx| open_folder(open_folder_ws.clone(), cx)),
                 )
                 .item(
@@ -863,6 +904,7 @@ fn workspace_header(
                         "在編輯器中開啟",
                     ))
                     .icon(Icons::external_link(13., icon_muted))
+                    .disabled(workspace_missing)
                     .on_click(move |_, _, cx| open_editor(open_editor_ws.clone(), cx)),
                 )
                 .item(
@@ -873,6 +915,7 @@ fn workspace_header(
                         "在終端機中開啟",
                     ))
                     .icon(Icons::terminal(13., icon_muted))
+                    .disabled(workspace_missing)
                     .on_click(move |_, _, cx| open_term(open_term_ws.clone(), cx)),
                 )
                 .item(
@@ -973,6 +1016,20 @@ fn workspace_header(
                     .on_click(move |_, _, cx| register_cb(register_ws.clone(), cx)),
                 );
             }
+            let delete_ws_cb = ctx_actions.delete_workspace_sessions.clone();
+            let delete_ws_path = ctx_workspace.clone();
+            menu = menu.separator().item(
+                PopupMenuItem::new(rail_label(
+                    locale,
+                    "Delete all workspace sessions",
+                    "删除整个工作区的会话",
+                    "刪除整個工作區的會話",
+                ))
+                .icon(Icons::trash(13., icon_danger))
+                .on_click(move |_, window, cx| {
+                    delete_ws_cb(delete_ws_path.clone(), window, cx);
+                }),
+            );
             menu
         })
 }

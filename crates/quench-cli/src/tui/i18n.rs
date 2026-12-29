@@ -178,9 +178,24 @@ impl TuiLocale {
                 "檢視已發現的工作區與全域技能",
             ),
             "/cost" => self.pick(
-                "Show token & cost breakdown for this session",
-                "查看当前会话 token 与费用明细",
-                "檢視目前會話 token 與費用明細",
+                "Show context window, token & cost breakdown",
+                "查看上下文占用、token 与费用明细",
+                "檢視上下文佔用、token 與費用明細",
+            ),
+            "/context" => self.pick(
+                "Inspect current context window usage & breakdown",
+                "检查当前上下文窗口占用与组成明细",
+                "檢查目前上下文視窗佔用與組成明細",
+            ),
+            "/copy" => self.pick(
+                "Copy the latest assistant reply as Markdown",
+                "复制最新一条回复为 Markdown",
+                "複製最新一條回覆為 Markdown",
+            ),
+            "/settings" => self.pick(
+                "Show or reload settings synced from desktop UI",
+                "查看或重载与桌面端同步的设置",
+                "檢視或重載與桌面端同步的設定",
             ),
             "/update" => self.pick(
                 "Check, download, or apply Quench updates",
@@ -328,6 +343,14 @@ impl TuiLocale {
             Self::En => format!(" Message{sep}/ commands{sep}@ files "),
             Self::ZhCn => format!(" 输入消息{sep}/ 命令{sep}@ 文件 "),
             Self::ZhTw => format!(" 輸入訊息{sep}/ 指令{sep}@ 檔案 "),
+        }
+    }
+
+    pub fn composer_ctrl_send_title(self, sep: &str) -> String {
+        match self {
+            Self::En => format!(" Enter newline{sep}Alt+Enter send{sep}/ commands "),
+            Self::ZhCn => format!(" Enter 换行{sep}Alt+Enter 发送{sep}/ 命令 "),
+            Self::ZhTw => format!(" Enter 換行{sep}Alt+Enter 發送{sep}/ 指令 "),
         }
     }
 
@@ -597,7 +620,71 @@ impl TuiLocale {
     }
 
     pub fn cost_title(self) -> &'static str {
-        self.pick("Session Usage & Cost", "会话用量与费用", "會話用量與費用")
+        self.pick(
+            "Context & Session Usage",
+            "上下文与会话用量",
+            "上下文與會話用量",
+        )
+    }
+
+    pub fn settings_title(self) -> &'static str {
+        self.pick(
+            "Synced Settings (/settings reload)",
+            "同步设置（/settings reload 重载）",
+            "同步設定（/settings reload 重載）",
+        )
+    }
+
+    pub fn settings_reloaded(self) -> &'static str {
+        self.pick(
+            "Reloaded settings from desktop configuration",
+            "已从桌面端配置重新加载设置",
+            "已從桌面端設定重新載入設定",
+        )
+    }
+
+    pub fn settings_unavailable(self) -> &'static str {
+        self.pick(
+            "No saved desktop settings found",
+            "未找到已保存的桌面端设置",
+            "未找到已儲存的桌面端設定",
+        )
+    }
+
+    pub fn steer_tag(self) -> &'static str {
+        self.pick("[+steer]", "[+追问]", "[+追問]")
+    }
+
+    pub fn supplement_rejected_msg(self, reason: &str) -> String {
+        match self {
+            Self::En => format!("Supplement rejected: {reason}"),
+            Self::ZhCn => format!("追问未生效：{reason}"),
+            Self::ZhTw => format!("追問未生效：{reason}"),
+        }
+    }
+
+    pub fn snapshot_summary(self, files: usize, ins: usize, del: usize) -> String {
+        match self {
+            Self::En => format!("{files} file(s) +{ins} -{del}"),
+            Self::ZhCn => format!("{files} 个文件 +{ins} -{del}"),
+            Self::ZhTw => format!("{files} 個檔案 +{ins} -{del}"),
+        }
+    }
+
+    pub fn copied_last_reply(self) -> &'static str {
+        self.pick(
+            "Copied latest reply as Markdown",
+            "已复制最新回复（Markdown）",
+            "已複製最新回覆（Markdown）",
+        )
+    }
+
+    pub fn no_reply_to_copy(self) -> &'static str {
+        self.pick(
+            "No assistant reply to copy yet",
+            "暂无可复制的助手回复",
+            "暫無可複製的助理回覆",
+        )
     }
 
     pub fn unknown_pricing(self) -> &'static str {

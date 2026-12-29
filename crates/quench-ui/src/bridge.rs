@@ -490,6 +490,13 @@ pub enum BridgeCommand {
         /// Remove the worktree even when it has uncommitted changes.
         force_worktree: bool,
     },
+    /// Delete every session (including subagent and archived sessions) belonging to `workspace`.
+    DeleteWorkspaceSessions {
+        /// Target workspace path.
+        workspace: PathBuf,
+        /// Remove worktrees even when they have uncommitted changes.
+        force_worktree: bool,
+    },
     /// Archive or unarchive a session.
     SetSessionArchived {
         /// Target session.
@@ -4338,6 +4345,13 @@ impl Worker {
                 session_id,
                 force_worktree,
             } => self.delete_session(session_id, force_worktree).await,
+            BridgeCommand::DeleteWorkspaceSessions {
+                workspace,
+                force_worktree,
+            } => {
+                self.delete_workspace_sessions(workspace, force_worktree)
+                    .await
+            }
             BridgeCommand::SetSessionArchived {
                 session_id,
                 archived,
@@ -7245,29 +7259,37 @@ impl Worker {
         {
             let repo = meta.primary_workspace.clone();
             let path = worktree_path.clone();
-            match worktree_call(move || {
-                worktree::remove_worktree(&repo, &path, &branch, force_worktree)
-            })
-            .await
-            {
-                Ok(()) => {
-                    let repo = meta.primary_workspace.clone();
-                    let short_id = session_id.as_str().to_string();
-                    let _ = worktree_call(move || worktree::unregister_worktree(&repo, &short_id))
-                        .await;
+            if repo.is_dir() && path.is_dir() {
+                match worktree_call(move || {
+                    worktree::remove_worktree(&repo, &path, &branch, force_worktree)
+                })
+                .await
+                {
+                    Ok(()) => {
+                        let repo = meta.primary_workspace.clone();
+                        let short_id = session_id.as_str().to_string();
+                        let _ =
+                            worktree_call(move || worktree::unregister_worktree(&repo, &short_id))
+                                .await;
+                    }
+                    Err(CoreError::WorktreeDirty { path, status }) => {
+                        self.emit(BridgeEvent::DeleteNeedsForce {
+                            session_id,
+                            worktree_path: PathBuf::from(path),
+                            status,
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        self.report(Some(session_id), error.to_string());
+                        return;
+                    }
                 }
-                Err(CoreError::WorktreeDirty { path, status }) => {
-                    self.emit(BridgeEvent::DeleteNeedsForce {
-                        session_id,
-                        worktree_path: PathBuf::from(path),
-                        status,
-                    });
-                    return;
-                }
-                Err(error) => {
-                    self.report(Some(session_id), error.to_string());
-                    return;
-                }
+            } else if repo.is_dir() {
+                // Worktree folder was removed externally; prune stale registry entry only.
+                let short_id = session_id.as_str().to_string();
+                let _ =
+                    worktree_call(move || worktree::unregister_worktree(&repo, &short_id)).await;
             }
         }
 
@@ -7313,6 +7335,63 @@ impl Worker {
                 self.emit(BridgeEvent::SessionDeleted { session_id });
             }
             Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    /// Deletes every session (child subagents first, then top-level) belonging to `workspace`.
+    async fn delete_workspace_sessions(&mut self, workspace: PathBuf, force_worktree: bool) {
+        let store = self.store.clone();
+        let target_ws = workspace.clone();
+        let targets = match store_call(store, move |store| {
+            let ws_canon = std::fs::canonicalize(&target_ws).ok();
+            let same_path = |p: &Path| {
+                if p == target_ws {
+                    return true;
+                }
+                if let (Some(pc), Some(tc)) = (std::fs::canonicalize(p).ok(), ws_canon.as_deref()) {
+                    if pc == tc {
+                        return true;
+                    }
+                    #[cfg(windows)]
+                    {
+                        return pc
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&tc.to_string_lossy());
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&target_ws.to_string_lossy())
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            let mut matched: Vec<SessionMeta> = store
+                .list_sessions()?
+                .into_iter()
+                .filter(|m| same_path(&m.primary_workspace) || same_path(&m.workspace))
+                .collect();
+            // Delete child subagent transcripts before parent sessions.
+            matched.sort_by_key(|m| usize::from(m.parent_session_id.is_none()));
+            Ok(matched.into_iter().map(|m| m.id).collect::<Vec<_>>())
+        })
+        .await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                self.report(None, error.to_string());
+                return;
+            }
+        };
+
+        for session_id in targets {
+            self.delete_session(session_id, force_worktree).await;
+        }
+        if let Ok(stats) = store_call(self.store.clone(), |store| store.storage_stats()).await {
+            self.emit(BridgeEvent::StorageStatsLoaded { stats });
         }
     }
 
@@ -7478,6 +7557,12 @@ impl Worker {
         meta: &SessionMeta,
         records: &[SessionRecord],
     ) -> Result<(), CoreError> {
+        if !meta.workspace.is_dir() {
+            return Err(CoreError::Session(format!(
+                "Workspace folder no longer exists: {}. You can still view, export, or delete this session.",
+                meta.workspace.display()
+            )));
+        }
         let mut config = Self::config_for_session(&self.base, &self.model_settings, meta);
         config.custom_mode = Self::resolve_custom(meta)?;
         self.spawn_session_with_config(meta, records, config, None)
@@ -12194,5 +12279,114 @@ mod tests {
         }
         bridge2.shutdown();
         let _ = events.try_recv();
+    }
+
+    #[test]
+    fn delete_workspace_sessions_removes_only_matching_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+
+        let s_a = SessionMeta::new(SessionId::new("s-a1").unwrap(), "A1", &ws_a, "m");
+        let mut s_child = SessionMeta::new(SessionId::new("s-a-child").unwrap(), "C", &ws_a, "m");
+        s_child.parent_session_id = Some(s_a.id.clone());
+        let mut s_arch = SessionMeta::new(SessionId::new("s-a-arch").unwrap(), "Arch", &ws_a, "m");
+        s_arch.archived = true;
+        let s_b = SessionMeta::new(SessionId::new("s-b1").unwrap(), "B1", &ws_b, "m");
+
+        for m in [&s_a, &s_child, &s_arch, &s_b] {
+            store.save_meta(m).unwrap();
+        }
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(&ws_a),
+            store.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            None,
+        )
+        .unwrap();
+        bridge
+            .send(BridgeCommand::DeleteWorkspaceSessions {
+                workspace: ws_a,
+                force_worktree: false,
+            })
+            .unwrap();
+        match wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::StorageStatsLoaded { .. })
+        }) {
+            BridgeEvent::StorageStatsLoaded { stats } => {
+                assert_eq!(stats.session_count, 1);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let remaining = store.list_sessions().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, s_b.id);
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn deleted_workspace_folder_allows_delete_and_blocks_send_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone_repo = dir.path().join("deleted-repo");
+        let gone_wt = dir.path().join("deleted-wt");
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+
+        let mut meta =
+            SessionMeta::new(SessionId::new("s-gone").unwrap(), "Orphaned", &gone_wt, "m");
+        meta.primary_workspace = gone_repo.clone();
+        meta.worktree_path = Some(gone_wt.clone());
+        meta.worktree_branch = Some("quench/s-gone".into());
+        store.save_meta(&meta).unwrap();
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(dir.path()),
+            store.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Sending a message to a session whose workspace folder no longer exists reports a clear error.
+        bridge
+            .send(BridgeCommand::SendAgentCommand {
+                session_id: meta.id.clone(),
+                command: UserCommand::SendMessage {
+                    content: "hello".into(),
+                    images: Vec::new(),
+                },
+                resume: None,
+            })
+            .unwrap();
+        match wait_for(&mut events, |e| matches!(e, BridgeEvent::Error { .. })) {
+            BridgeEvent::Error { message, .. } => {
+                assert!(
+                    message.contains("no longer exists"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Deleting a session whose worktree and repo folders were already removed must still succeed.
+        bridge
+            .send(BridgeCommand::DeleteSession {
+                session_id: meta.id.clone(),
+                force_worktree: false,
+            })
+            .unwrap();
+        match wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionDeleted { .. })
+        }) {
+            BridgeEvent::SessionDeleted { session_id } => assert_eq!(session_id, meta.id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(store.load_meta(&meta.id).unwrap().is_none());
+        bridge.shutdown();
     }
 }

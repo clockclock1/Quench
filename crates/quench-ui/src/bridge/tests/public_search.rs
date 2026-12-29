@@ -694,10 +694,10 @@ fn chinese_mcp_lookup_preserves_auto_session_permissions_after_protocol_repair()
         b.shutdown();
         script.stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
-        // A persistently unknown tool exhausts both bounded repair attempts.
+        // A persistently unknown tool exhausts all bounded repair attempts.
         // No invalid batch is allowed to dispatch its valid-looking sibling.
         let expected_retries = if case == Scenario::UnknownRepair {
-            2
+            4
         } else {
             usize::from(script.repair)
         };

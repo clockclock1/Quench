@@ -600,6 +600,7 @@ fn noop_actions(input: Entity<InputState>) -> SidebarActions {
         rename_project: Rc::new(|_, _| {}),
         project_flags: Rc::new(|_, _, _, _| {}),
         remove_project: Rc::new(|_, _| {}),
+        delete_workspace_sessions: Rc::new(|_, _, _| {}),
         register_project: Rc::new(|_, _| {}),
         updates: Rc::new(|_, _| {}),
         new_project_session: Rc::new(|_, _| {}),

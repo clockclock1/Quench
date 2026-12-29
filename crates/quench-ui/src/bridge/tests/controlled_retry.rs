@@ -410,7 +410,8 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         let retries = match case {
             Case::Recovered => 3,
             Case::PartialArgs | Case::MatchedText | Case::Cancelled => 1,
-            Case::PartialText | Case::PartialReason | Case::UnsupportedField => 2,
+            Case::PartialText | Case::PartialReason => 2,
+            Case::UnsupportedField => 4,
             Case::Exhausted => 12,
             _ => 0,
         };
@@ -421,10 +422,10 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
                 (
                     turn,
                     (i + 1) as u32,
-                    if matches!(case, Case::PartialArgs | Case::UnsupportedField) {
-                        3
-                    } else {
-                        13
+                    match case {
+                        Case::PartialArgs => 3,
+                        Case::UnsupportedField => 5,
+                        _ => 13,
                     },
                     if case == Case::Exhausted && i > 0 {
                         0
@@ -597,7 +598,8 @@ fn exact_controlled_disconnect_retries_the_current_step_without_replaying_comple
         let expected = match case {
             Case::Recovered => 4,
             Case::PartialArgs | Case::MatchedText => 2,
-            Case::PartialText | Case::PartialReason | Case::UnsupportedField => 3,
+            Case::PartialText | Case::PartialReason => 3,
+            Case::UnsupportedField => 5,
             Case::Exhausted => 13,
             _ => 1,
         };

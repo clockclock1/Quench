@@ -78,6 +78,11 @@ struct PendingBudgetTrace {
 
 use crate::session::{SessionId, SessionRecord, SessionStore};
 
+/// Maximum retries for a known tool-schema correction before interrupting the turn.
+const MAX_TOOL_SCHEMA_CORRECTION_RETRIES: u32 = 4;
+/// Maximum retries for an ambiguous tool-name/ID text-only correction before interrupting.
+const MAX_TEXT_ONLY_CORRECTION_RETRIES: u32 = 3;
+
 /// Maximum number of new model steps used to recover consecutive unusable outputs.
 /// Unlike a transport replay, each strategy-changing retry counts against the turn budget.
 const MAX_EMPTY_RETRIES: usize = 4;
@@ -2717,6 +2722,16 @@ impl TurnRunner {
                         continue;
                     }
                     if llm_result.is_err() || !tool_calls.is_empty() {
+                        if !tool_calls.is_empty() && stream_retries < retry_limit {
+                            let notice = "Correction did not return a text-only answer; the tool batch was not run. Retrying for text only";
+                            if !self
+                                .retry_step(&mut stream_retries, retry_limit, notice.to_string())
+                                .await
+                            {
+                                return cancelled_checkpoint(true, replay.take());
+                            }
+                            continue;
+                        }
                         return interrupted(
                             replay.take().expect("text-only recovery checkpoint"),
                             true,
@@ -2877,11 +2892,17 @@ impl TurnRunner {
                             }
                             // The entire rejected response is uncommitted. Do not
                             // try to reproduce its visible text after changing instructions.
-                            // Known schema errors get two bounded fresh attempts;
+                            // Known schema errors get bounded fresh attempts;
                             // ambiguous tool names/IDs permit only a text explanation.
                             if first {
-                                retry_limit = retry_limit
-                                    .min(stream_retries + if problem.can_correct { 2 } else { 1 });
+                                retry_limit = retry_limit.min(
+                                    stream_retries
+                                        + if problem.can_correct {
+                                            MAX_TOOL_SCHEMA_CORRECTION_RETRIES
+                                        } else {
+                                            MAX_TEXT_ONLY_CORRECTION_RETRIES
+                                        },
+                                );
                             }
                             text_only_correction |= !problem.can_correct;
                             request_tool_correction(
@@ -2905,7 +2926,7 @@ impl TurnRunner {
                                 }
                             );
                             if !self
-                                .retry_step(&mut stream_retries, retry_limit, notice)
+                                .retry_step(&mut stream_retries, retry_limit, notice.to_string())
                                 .await
                             {
                                 return cancelled_checkpoint(true, replay.take());

@@ -526,6 +526,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                     lines.push(Line::default());
                 }
                 TranscriptEntry::Reasoning { text, streaming } => {
+                    if !state.show_thinking && !state.expand_reasoning {
+                        continue;
+                    }
                     let glyph = if *streaming {
                         state.spinner_glyph()
                     } else {
@@ -536,7 +539,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                     } else {
                         Modifier::ITALIC
                     };
-                    if !state.expand_reasoning {
+                    let show_expanded = state.expand_reasoning
+                        || (*streaming && state.dialogue_display.follow_live_items);
+                    if !show_expanded {
                         let chars = text.chars().count();
                         let preview = (*streaming)
                             .then(|| {
@@ -640,48 +645,81 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                         ToolCardStatus::Succeeded => (g.check, theme::OK),
                         ToolCardStatus::Failed => (g.cross, theme::ERR),
                     };
-                    let dur = elapsed_ms
-                        .map(|ms| {
-                            if ms >= 1000 {
-                                format!(" {:.1}s", ms as f64 / 1000.0)
-                            } else {
-                                format!(" {ms}ms")
-                            }
-                        })
-                        .unwrap_or_default();
+                    let dur = if state.dialogue_display.tool_durations {
+                        elapsed_ms
+                            .map(|ms| {
+                                if ms >= 1000 {
+                                    format!(" {:.1}s", ms as f64 / 1000.0)
+                                } else {
+                                    format!(" {ms}ms")
+                                }
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let args_budget = content_width
                         .saturating_sub(name.len() + dur.len() + 6)
                         .max(8);
-                    let header_spans = vec![
-                        Span::styled(
-                            format!(" {icon} "),
-                            Style::default().fg(color).bg(theme::BG_SURFACE),
-                        ),
-                        Span::styled(
-                            name.clone(),
-                            Style::default()
-                                .fg(theme::TEXT_PRIMARY)
-                                .bg(theme::BG_SURFACE)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" {}", g.clip(args_summary, args_budget)),
-                            Style::default()
-                                .fg(theme::TEXT_SECONDARY)
-                                .bg(theme::BG_SURFACE),
-                        ),
-                        Span::styled(
-                            format!("{dur} "),
-                            Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_SURFACE),
-                        ),
-                    ];
+                    let clipped_args = g.clip(args_summary, args_budget);
+                    let header_spans = if state.transcript_command_first && !clipped_args.is_empty()
+                    {
+                        vec![
+                            Span::styled(
+                                format!(" {icon} "),
+                                Style::default().fg(color).bg(theme::BG_SURFACE),
+                            ),
+                            Span::styled(
+                                clipped_args,
+                                Style::default()
+                                    .fg(theme::TEXT_PRIMARY)
+                                    .bg(theme::BG_SURFACE)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" ({name})"),
+                                Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_SURFACE),
+                            ),
+                            Span::styled(
+                                format!("{dur} "),
+                                Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_SURFACE),
+                            ),
+                        ]
+                    } else {
+                        vec![
+                            Span::styled(
+                                format!(" {icon} "),
+                                Style::default().fg(color).bg(theme::BG_SURFACE),
+                            ),
+                            Span::styled(
+                                name.clone(),
+                                Style::default()
+                                    .fg(theme::TEXT_PRIMARY)
+                                    .bg(theme::BG_SURFACE)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" {clipped_args}"),
+                                Style::default()
+                                    .fg(theme::TEXT_SECONDARY)
+                                    .bg(theme::BG_SURFACE),
+                            ),
+                            Span::styled(
+                                format!("{dur} "),
+                                Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_SURFACE),
+                            ),
+                        ]
+                    };
                     lines.push(pad_spans_to_width(
                         header_spans,
                         content_width.saturating_add(1),
                         theme::BG_SURFACE,
                     ));
                     if !output.trim().is_empty() {
-                        if state.expand_tool_output {
+                        let expand_this = state.expand_tool_output
+                            || (*status == ToolCardStatus::Running
+                                && state.dialogue_display.expand_running);
+                        if expand_this {
                             let line_prefix = format!("   {} ", g.vbar);
                             for raw in output.lines().take(24) {
                                 lines.push(Line::from(vec![
@@ -811,12 +849,26 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
             .locale
             .scroll_badge(g.scroll_up, state.scroll_from_bottom);
         let badge_w = (markdown::display_width(&label) as u16).min(area.width.saturating_sub(2));
+        let badge_x = area.x + area.width.saturating_sub(badge_w + 2);
         let badge_area = Rect {
-            x: area.x + area.width.saturating_sub(badge_w + 2),
+            x: badge_x,
             y: area.y,
             width: badge_w,
             height: 1,
         };
+        // Avoid bisecting a wide CJK character directly left of the badge on `conhost.exe`.
+        if badge_x > area.x
+            && let Some(prev) = frame.buffer_mut().cell_mut((badge_x - 1, area.y))
+            && markdown::display_width(prev.symbol()) >= 2
+        {
+            prev.set_symbol(" ");
+            prev.set_style(
+                Style::default()
+                    .fg(theme::TEXT_PRIMARY)
+                    .bg(theme::BG_CANVAS),
+            );
+        }
+        clear_surface(frame, badge_area, theme::BG_ACTIVE);
         frame.render_widget(
             Paragraph::new(label).style(
                 Style::default()
@@ -1093,6 +1145,8 @@ fn draw_composer(
 
     let title = if state.is_busy() {
         state.locale.composer_busy_title().to_string()
+    } else if !state.enter_to_send {
+        state.locale.composer_ctrl_send_title(g.sep)
     } else {
         state.locale.composer_idle_title(g.sep)
     };
@@ -1201,6 +1255,7 @@ fn draw_composer(
             .collect()
     };
 
+    clear_surface(frame, inner, theme::BG_DEEP);
     frame.render_widget(Paragraph::new(display_lines), inner);
 
     if state.modal.is_none() && state.approval.is_none() && state.context_menu.is_none() {
@@ -1350,33 +1405,71 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         left_spans.push(Span::styled(txt, Style::default().fg(theme::OK).bg(bar_bg)));
     }
 
-    let pct = (state.context_ratio() * 100.0).round() as u32;
-    let bar_cells = 8usize;
-    let filled = ((state.context_ratio() * bar_cells as f64).round() as usize).min(bar_cells);
-    let ctx_bar = format!(
-        "{}{}",
-        g.bar_fill.repeat(filled),
-        g.bar_empty.repeat(bar_cells - filled)
-    );
-    let ctx_color = if pct >= 85 {
-        theme::ERR
-    } else if pct >= 65 {
-        theme::WARN
-    } else {
-        theme::TEXT_SECONDARY
-    };
-    let ctx_txt = if g.ascii {
-        format!("{} [{ctx_bar}] {pct}%", state.locale.status_ctx())
-    } else {
-        format!("{} {ctx_bar} {pct}%", state.locale.status_ctx())
-    };
-    left_w += markdown::display_width(&ctx_txt);
-    left_spans.push(Span::styled(
-        ctx_txt,
-        Style::default().fg(ctx_color).bg(bar_bg),
-    ));
+    if state.show_context_usage {
+        let raw_ratio = state.context_ratio();
+        let display_ratio = if state.context_usage_remaining {
+            (1.0 - raw_ratio).clamp(0.0, 1.0)
+        } else {
+            raw_ratio.clamp(0.0, 1.0)
+        };
+        let used = state.context_tokens_used();
+        let window = state.config.effective_context_window_tokens();
+        let display_tokens = if state.context_usage_remaining {
+            u64::from(window).saturating_sub(used)
+        } else {
+            used
+        };
+        let pct_label = super::state::format_context_percent(display_ratio);
+        let pct_used = (raw_ratio * 100.0).round() as u32;
+        let bar_cells = 8usize;
+        let filled = ((display_ratio * bar_cells as f64).round() as usize).min(bar_cells);
+        let ctx_bar = format!(
+            "{}{}",
+            g.bar_fill.repeat(filled),
+            g.bar_empty.repeat(bar_cells - filled)
+        );
+        let ctx_color = if pct_used >= 85 {
+            theme::ERR
+        } else if pct_used >= 65 {
+            theme::WARN
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        let ctx_label = if state.context_usage_remaining {
+            state.locale.pick("rem", "剩余上下文", "剩餘上下文")
+        } else {
+            state.locale.status_ctx()
+        };
+        let counts = if used > 0 || window != quench_core::DEFAULT_CONTEXT_WINDOW_TOKENS {
+            format!(
+                " {}/{}",
+                super::state::format_short_tokens(display_tokens),
+                super::state::format_short_tokens(u64::from(window))
+            )
+        } else {
+            String::new()
+        };
+        let ctx_txt = if g.ascii {
+            if area.width >= 96 {
+                format!("{ctx_label} [{ctx_bar}] {pct_label}{counts}")
+            } else {
+                format!("{ctx_label} [{ctx_bar}] {pct_label}")
+            }
+        } else if area.width >= 96 {
+            format!("{ctx_label} {ctx_bar} {pct_label}{counts}")
+        } else {
+            format!("{ctx_label} {ctx_bar} {pct_label}")
+        };
+        left_w += markdown::display_width(&ctx_txt);
+        left_spans.push(Span::styled(
+            ctx_txt,
+            Style::default().fg(ctx_color).bg(bar_bg),
+        ));
+    }
 
-    if let Some(cost) = state.estimated_cost() {
+    if state.dialogue_display.turn_stats
+        && let Some(cost) = state.estimated_cost()
+    {
         let cost_txt = format!("{}{cost}", g.sep);
         left_w += markdown::display_width(&cost_txt);
         left_spans.push(Span::styled(
@@ -1394,7 +1487,9 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
             Style::default().fg(theme::INFO).bg(bar_bg),
         ));
     }
-    if let Some(snap) = &state.last_snapshot_summary {
+    if state.dialogue_display.changed_files
+        && let Some(snap) = &state.last_snapshot_summary
+    {
         let snap_txt = format!("{}{} {snap}", g.sep, g.delta);
         if left_w + markdown::display_width(&snap_txt) < area.width as usize {
             left_w += markdown::display_width(&snap_txt);
@@ -2027,6 +2122,7 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                     theme::BG_SURFACE
                 };
                 let model_clipped = g.clip(&item.model, 36.min(text_w.saturating_sub(10)));
+                let ctx_badge = super::state::format_short_tokens(u64::from(item.context_window));
                 let spans = vec![
                     Span::styled(
                         if item.is_current {
@@ -2048,7 +2144,7 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                             }),
                     ),
                     Span::styled(
-                        format!("  {}", item.profile_name),
+                        format!("  {}  [{ctx_badge}]", item.profile_name),
                         Style::default().fg(theme::TEXT_MUTED).bg(bg),
                     ),
                 ];
