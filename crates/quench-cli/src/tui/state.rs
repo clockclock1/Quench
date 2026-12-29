@@ -132,12 +132,33 @@ pub enum TranscriptEntry {
     },
 }
 
-/// Multi-line composer state with cursor & history navigation.
+/// Action entry inside the floating right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextAction {
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    CopyLastReply,
+}
+
+/// Floating right-click context menu anchored at terminal coordinates.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub col: u16,
+    pub row: u16,
+    pub selected: usize,
+    pub items: Vec<(ContextAction, bool)>,
+}
+
+/// Multi-line composer state with cursor, selection & history navigation.
 #[derive(Debug, Default)]
 pub struct ComposerState {
     pub text: String,
     /// UTF-8 byte offset within `text`.
     pub cursor: usize,
+    /// Selection anchor byte offset when a range is highlighted (`Ctrl+A`, `Shift+Arrow`, mouse drag).
+    pub selection_anchor: Option<usize>,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
     pub draft_before_history: String,
@@ -147,21 +168,67 @@ impl ComposerState {
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
+        self.selection_anchor = None;
         self.history_index = None;
     }
 
     pub fn set_text(&mut self, value: String) {
         self.cursor = value.len();
+        self.selection_anchor = None;
         self.text = value;
     }
 
+    pub fn selection_range(&self) -> Option<(usize, usize)> {
+        let anchor = self.selection_anchor?;
+        let a = anchor.min(self.text.len());
+        let b = self.cursor.min(self.text.len());
+        if a == b {
+            None
+        } else {
+            Some((a.min(b), a.max(b)))
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = self.selection_range()?;
+        self.text.get(start..end)
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+    }
+
+    pub fn select_all(&mut self) {
+        if self.text.is_empty() {
+            self.selection_anchor = None;
+            self.cursor = 0;
+        } else {
+            self.selection_anchor = Some(0);
+            self.cursor = self.text.len();
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        self.text.drain(start..end);
+        self.cursor = start;
+        self.selection_anchor = None;
+        self.history_index = None;
+        true
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        self.delete_selection();
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_index = None;
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.delete_selection();
         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
@@ -169,6 +236,9 @@ impl ComposerState {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -179,6 +249,9 @@ impl ComposerState {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor >= self.text.len() {
             return;
         }
@@ -513,6 +586,8 @@ pub struct TuiState {
     pub last_rendered_lines: usize,
     pub last_viewport_height: usize,
     pub last_popup_page: usize,
+    pub popup_scroll: usize,
+    pub picker_scroll: usize,
     pub modal_scroll: usize,
     pub last_modal_max_scroll: usize,
     pub last_modal_page: usize,
@@ -540,6 +615,11 @@ pub struct TuiState {
     pub update_notice: Option<String>,
     pub update_selected_action: usize,
     pub update_cancel: Option<tokio_util::sync::CancellationToken>,
+    pub context_menu: Option<ContextMenuState>,
+    pub last_composer_area: Option<ratatui::layout::Rect>,
+    pub last_composer_start_line: usize,
+    pub last_context_menu_area: Option<ratatui::layout::Rect>,
+    pub dragging_composer_selection: bool,
 }
 
 impl TuiState {
@@ -573,6 +653,8 @@ impl TuiState {
             last_rendered_lines: 0,
             last_viewport_height: 20,
             last_popup_page: 8,
+            popup_scroll: 0,
+            picker_scroll: 0,
             modal_scroll: 0,
             last_modal_max_scroll: 0,
             last_modal_page: 12,
@@ -600,7 +682,22 @@ impl TuiState {
             update_notice: None,
             update_selected_action: 0,
             update_cancel: None,
+            context_menu: None,
+            last_composer_area: None,
+            last_composer_start_line: 0,
+            last_context_menu_area: None,
+            dragging_composer_selection: false,
         }
+    }
+
+    /// Returns the latest non-empty assistant reply text in the transcript, if any.
+    pub fn last_assistant_text(&self) -> Option<&str> {
+        self.transcript.iter().rev().find_map(|entry| match entry {
+            TranscriptEntry::Assistant { text, .. } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
     }
 
     /// Returns the currently active button row for `ModalState::Update`.
@@ -1072,14 +1169,23 @@ impl TuiState {
                 .collect();
             if matches.is_empty() {
                 self.popup = None;
+                self.popup_scroll = 0;
             } else {
+                let len = matches.len();
                 let selected = match &self.popup {
-                    Some(CompletionPopup::Slash { selected, .. }) => {
-                        (*selected).min(matches.len() - 1)
+                    Some(CompletionPopup::Slash { selected, .. }) => (*selected).min(len - 1),
+                    _ => {
+                        self.popup_scroll = 0;
+                        0
                     }
-                    _ => 0,
                 };
                 self.popup = Some(CompletionPopup::Slash { matches, selected });
+                self.popup_scroll = clamp_scroll_to_selection(
+                    selected,
+                    self.popup_scroll,
+                    self.last_popup_page.max(1),
+                    len,
+                );
             }
             return;
         }
@@ -1090,23 +1196,33 @@ impl TuiState {
             let matches = quench_core::list_workspace_files(&self.workspace, &query, 12);
             if matches.is_empty() {
                 self.popup = None;
+                self.popup_scroll = 0;
             } else {
+                let len = matches.len();
                 let selected = match &self.popup {
-                    Some(CompletionPopup::Mention { selected, .. }) => {
-                        (*selected).min(matches.len() - 1)
+                    Some(CompletionPopup::Mention { selected, .. }) => (*selected).min(len - 1),
+                    _ => {
+                        self.popup_scroll = 0;
+                        0
                     }
-                    _ => 0,
                 };
                 self.popup = Some(CompletionPopup::Mention {
                     trigger_start: at_pos,
                     matches,
                     selected,
                 });
+                self.popup_scroll = clamp_scroll_to_selection(
+                    selected,
+                    self.popup_scroll,
+                    self.last_popup_page.max(1),
+                    len,
+                );
             }
             return;
         }
 
         self.popup = None;
+        self.popup_scroll = 0;
     }
 
     /// Accepts the currently highlighted popup item into the composer.
@@ -1228,6 +1344,55 @@ impl TuiState {
                 reason,
             });
         }
+    }
+}
+
+/// Keeps `scroll` within `[0, total - visible]` and ensures `selected` stays visible
+/// inside the viewport without snapping backward on small Up/Down steps.
+pub fn clamp_scroll_to_selection(
+    selected: usize,
+    scroll: usize,
+    visible: usize,
+    total: usize,
+) -> usize {
+    if total <= visible || visible == 0 {
+        return 0;
+    }
+    let max_offset = total - visible;
+    let mut next = scroll.min(max_offset);
+    let sel = selected.min(total - 1);
+    if sel < next {
+        next = sel;
+    } else if sel >= next + visible {
+        next = sel + 1 - visible;
+    }
+    next.min(max_offset)
+}
+
+/// Advances or retreats both `selected` and `scroll` by one full page (`visible` rows),
+/// matching standard pager / Codex CLI / OpenCode behavior.
+pub fn page_list_state(
+    selected: usize,
+    scroll: usize,
+    visible: usize,
+    total: usize,
+    forward: bool,
+) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let step = visible.max(1);
+    let max_offset = total.saturating_sub(visible);
+    if forward {
+        let next_sel = selected.saturating_add(step).min(total - 1);
+        let next_scroll = scroll.saturating_add(step).min(max_offset);
+        let clamped = clamp_scroll_to_selection(next_sel, next_scroll, visible, total);
+        (next_sel, clamped)
+    } else {
+        let next_sel = selected.saturating_sub(step);
+        let next_scroll = scroll.saturating_sub(step);
+        let clamped = clamp_scroll_to_selection(next_sel, next_scroll, visible, total);
+        (next_sel, clamped)
     }
 }
 
@@ -1464,5 +1629,55 @@ mod tests {
             }
             other => panic!("expected System, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn composer_selection_select_all_replace_and_delete() {
+        let mut c = ComposerState::default();
+        c.set_text("hello 你好".into());
+        c.select_all();
+        assert_eq!(c.selected_text(), Some("hello 你好"));
+
+        // Typing replaces selection cleanly.
+        c.insert_char('X');
+        assert_eq!(c.text, "X");
+        assert_eq!(c.selected_text(), None);
+        assert_eq!(c.cursor, 1);
+
+        // Selecting and deleting via backspace clears buffer.
+        c.insert_str(" world");
+        c.select_all();
+        c.backspace();
+        assert!(c.text.is_empty());
+        assert_eq!(c.cursor, 0);
+        assert_eq!(c.selection_anchor, None);
+
+        // UTF-8 safe partial selection replacement.
+        c.set_text("abc你好xyz".into());
+        c.selection_anchor = Some(3);
+        c.cursor = 9;
+        assert_eq!(c.selected_text(), Some("你好"));
+        c.insert_str("世界");
+        assert_eq!(c.text, "abc世界xyz");
+        assert_eq!(c.cursor, 9);
+    }
+
+    #[test]
+    fn page_list_state_advances_viewport_smoothly_and_never_snaps() {
+        // total=15, visible=10, starting at 5/15 (selected=4, scroll=0).
+        let (sel, scr) = page_list_state(4, 0, 10, 15, true);
+        assert_eq!((sel, scr), (14, 5));
+
+        // Moving Up from 11/15 (selected=10, scroll=5) to 10/15 (selected=9) keeps window at 5!
+        let kept = clamp_scroll_to_selection(9, 5, 10, 15);
+        assert_eq!(kept, 5);
+
+        // Moving Up from 6/15 (selected=5, scroll=5) to 5/15 (selected=4) shifts by 1 row!
+        let stepped = clamp_scroll_to_selection(4, 5, 10, 15);
+        assert_eq!(stepped, 4);
+
+        // PageUp from bottom returns cleanly to top.
+        let (sel_up, scr_up) = page_list_state(14, 5, 10, 15, false);
+        assert_eq!((sel_up, scr_up), (4, 0));
     }
 }

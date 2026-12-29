@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.31] - 2026-12-29
+
+### Added
+
+- Full **TUI clipboard, selection & right-click context menu** (`crates/quench-cli/src/tui/{clipboard.rs,state.rs,mod.rs,ui.rs,i18n.rs}`):
+  - Zero-dependency OS clipboard module (Win32 `OpenClipboard` / `CF_UNICODETEXT` on Windows; `pbcopy`/`pbpaste`, `wl-copy`/`wl-paste`, `xclip`/`xsel` on Unix).
+  - Composer range selection (`selection_anchor`), visual focus highlight, `Ctrl+A` select all, `Ctrl+C` copy selection (or smart cancel/double-press quit when unselected), `Ctrl+Shift+C`/`Ctrl+Insert` copy selection or latest reply, `Ctrl+X` cut, `Ctrl+V`/`Shift+Insert` paste across composer/picker filters/approval reason, `Shift+Arrow`/`Home`/`End` selection extension, and mouse left-click/drag selection.
+  - Localized floating right-click context menu anchored at cursor coordinates (`Copy`, `Cut`, `Paste`, `Select All`, `Copy Last Reply`) with keyboard & mouse support and updated `/help` shortcuts.
+
+### Changed
+
+- Overhaul **TUI list paging, scrollbars & anti-flicker rendering**:
+  - Replace unconditional 100ms redraws with a dirty-gated event loop, wrap modern-terminal draws in Synchronized Output (`DECSET 2026`), and skip `terminal.clear()` on resize outside legacy `conhost.exe` to eliminate text and cursor flicker.
+  - Add persistent `popup_scroll` / `picker_scroll` state with unified `clamp_scroll_to_selection()` and `page_list_state()` helpers so `PageUp`/`PageDown` advance both selection and viewport cleanly, `Up`/`Down` never snap back unexpectedly, and mouse wheel scrolls viewports smoothly across `/`, `@`, `ModelPicker`, and `SessionPicker`.
+  - Add crisp proportional right-edge scrollbars (`#`/`:` ASCII on `conhost.exe`, `┃`/`│` on Unicode terminals) across popups, pickers, `Help`, `Info`, `Update` notes, and `Approval` diffs.
+
+### Fixed
+
+- Fix **CJK truncation, `SessionPicker` column drift & `conhost.exe` popup right-edge artifacts**:
+  - Switch `Glyphs::clip()` from `chars().count()` to `unicode_width` display columns and pad `SessionPicker` titles by display width instead of `format!("{:<32}")`.
+  - Add `clear_surface()` (explicit `BG_SURFACE` fill instead of `Color::Reset` `Clear` alone) and `pad_spans_to_width()` so highlights span cleanly edge-to-edge and stale double-width CJK glyphs never bleed through on legacy `conhost.exe`.
+
+### 中文摘要
+
+- **TUI 剪贴板、选区与浮动右键菜单**：新增零依赖跨平台剪贴板模块，支持 `Ctrl+A` 全选、`Ctrl+C` 复制选区（无选区保留取消/双击退出）、`Ctrl+X` 剪切、`Ctrl+V`/`Shift+Insert` 粘贴、`Shift+方向键`/`Home`/`End` 选区扩展与鼠标拖选；右键在鼠标处弹出本地化菜单（`复制` / `剪切` / `粘贴` / `全选` / `复制最新回复`），同步更新 `/help` 快捷键说明。
+- **消除 TUI 文字与输入闪烁**：主循环改为脏标记按需重绘（空闲零重绘）；现代终端启用 `DECSET 2026` 同步输出帧并跳过缩放时的全屏 `clear()`。
+- **统一弹窗分页、滚动与右侧比例滚动条**：为 `/`、`@` 补全与 `ModelPicker`、`SessionPicker` 增加持久滚动偏移与统一 `page_list_state()`，`PgUp`/`PgDn` 同步翻页、方向键平滑跟随、鼠标滚轮滚动视口；全部弹窗与审批框补齐单列宽比例滚动条。
+- **修复中文截断溢出与右侧残影**：`Glyphs::clip()` 改为按终端显示列宽（`unicode_width`）截断，修复 `SessionPicker` 中文标题错位；新增 `clear_surface()` 与行尾 `BG_SURFACE`/`BG_ACTIVE` 背景补齐，彻底消除 `conhost.exe` 下弹窗右侧半格残影与不完整高亮条。
+
 ## [0.21.30] - 2026-12-29
 
 ### Changed

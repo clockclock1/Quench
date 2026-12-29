@@ -461,25 +461,28 @@ impl TuiLocale {
         self.pick("Keyboard shortcuts", "键盘快捷键", "鍵盤快捷鍵")
     }
 
-    pub fn help_shortcuts_rows(self) -> [&'static str; 4] {
+    pub fn help_shortcuts_rows(self) -> [&'static str; 5] {
         match self {
             Self::En => [
                 "  Enter         Send / accept   Alt+Enter  Newline   Tab  Complete",
                 "  Shift+Tab     Cycle perm      Ctrl+O     Tools     Ctrl+T  Thinking",
-                "  Ctrl+G        Checklist/Agent PgUp/PgDn  Scroll    Ctrl+C  Stop/Quit",
-                "  Home/End      Popup/Modal top & bottom             Ctrl+End Bottom",
+                "  Ctrl+G        Checklist/Agent PgUp/PgDn  Scroll    Ctrl+C  Copy/Stop/Quit",
+                "  Ctrl+A/X/V    Select/Cut/Paste           Right-click Menu  Ctrl+End Bottom",
+                "  Home/End      Popup/Modal top & bottom",
             ],
             Self::ZhCn => [
                 "  Enter      发送/确认      Alt+Enter  换行     Tab      补全",
                 "  Shift+Tab  切换权限       Ctrl+O     工具     Ctrl+T   思考",
-                "  Ctrl+G     清单/子代理    PgUp/PgDn  翻页     Ctrl+C   停止/退出",
-                "  Home/End   弹窗首尾       Ctrl+End   回到正文底部",
+                "  Ctrl+G     清单/子代理    PgUp/PgDn  翻页     Ctrl+C   复制/停止/退出",
+                "  Ctrl+A/X/V 全选/剪切/粘贴 右键菜单   复制/粘贴 Ctrl+End 回到正文底部",
+                "  Home/End   弹窗首尾",
             ],
             Self::ZhTw => [
                 "  Enter      發送/確認      Alt+Enter  換行     Tab      補全",
                 "  Shift+Tab  切換權限       Ctrl+O     工具     Ctrl+T   思考",
-                "  Ctrl+G     清單/子代理    PgUp/PgDn  翻頁     Ctrl+C   停止/結束",
-                "  Home/End   彈窗首尾       Ctrl+End   回到正文底部",
+                "  Ctrl+G     清單/子代理    PgUp/PgDn  翻頁     Ctrl+C   複製/停止/結束",
+                "  Ctrl+A/X/V 全選/剪下/貼上 右鍵選單   複製/貼上 Ctrl+End 回到正文底部",
+                "  Home/End   彈窗首尾",
             ],
         }
     }
@@ -976,6 +979,50 @@ impl TuiLocale {
                 format!("←/→/Tab 切換按鈕{sep}Enter 執行{sep}↑/↓/PgUp/PgDn 捲動說明{sep}Esc 關閉")
             }
         }
+    }
+
+    pub fn ctx_copy(self) -> &'static str {
+        self.pick("Copy", "复制", "複製")
+    }
+
+    pub fn ctx_cut(self) -> &'static str {
+        self.pick("Cut", "剪切", "剪下")
+    }
+
+    pub fn ctx_paste(self) -> &'static str {
+        self.pick("Paste", "粘贴", "貼上")
+    }
+
+    pub fn ctx_select_all(self) -> &'static str {
+        self.pick("Select All", "全选", "全選")
+    }
+
+    pub fn ctx_copy_last_reply(self) -> &'static str {
+        self.pick("Copy Last Reply", "复制最新回复", "複製最新回覆")
+    }
+
+    pub fn flash_copied(self) -> &'static str {
+        self.pick("Copied to clipboard", "已复制到剪贴板", "已複製到剪貼簿")
+    }
+
+    pub fn flash_cut(self) -> &'static str {
+        self.pick("Cut to clipboard", "已剪切到剪贴板", "已剪下到剪貼簿")
+    }
+
+    pub fn flash_clipboard_empty(self) -> &'static str {
+        self.pick("Clipboard is empty", "剪贴板为空", "剪貼簿為空")
+    }
+
+    pub fn flash_clipboard_error(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Clipboard error: {err}"),
+            Self::ZhCn => format!("剪贴板操作失败：{err}"),
+            Self::ZhTw => format!("剪貼簿操作失敗：{err}"),
+        }
+    }
+
+    pub fn flash_selected_all(self) -> &'static str {
+        self.pick("Selected all", "已全选", "已全選")
     }
 }
 

@@ -11,8 +11,8 @@ use quench_core::{AgentMode, ApprovalKind, PermissionMode, TodoStatus, WorkPhase
 use super::glyphs::Glyphs;
 use super::markdown;
 use super::state::{
-    ApprovalModal, CompletionPopup, ModalState, SLASH_COMMANDS, SidePanel, ToolCardStatus,
-    TranscriptEntry, TuiState,
+    ApprovalModal, CompletionPopup, ContextAction, ContextMenuState, ModalState, SLASH_COMMANDS,
+    SidePanel, ToolCardStatus, TranscriptEntry, TuiState,
 };
 use super::theme;
 
@@ -91,6 +91,13 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_modal(frame, area, &modal, state, g);
     }
 
+    // Floating right-click context menu anchored at cursor coordinates.
+    if let Some(menu) = state.context_menu.clone() {
+        draw_context_menu(frame, area, &menu, state, g);
+    } else {
+        state.last_context_menu_area = None;
+    }
+
     // Final safety net for legacy Windows `conhost.exe`: neutralize any East Asian Ambiguous
     // Width punctuation (`—`, `’`, `“`, `”`, `…`, `→`) emitted by models or tool outputs.
     if g.ascii {
@@ -98,9 +105,74 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
     }
 }
 
-fn composer_inner_width(total_width: u16) -> usize {
+pub(crate) fn composer_inner_width(total_width: u16) -> usize {
     // Border (2) + horizontal padding (2) + prompt (2).
     total_width.saturating_sub(6).max(8) as usize
+}
+
+/// Computes the byte offset inside `text` corresponding to visual `(rel_row, rel_col)`
+/// inside the wrapped composer viewport.
+pub fn composer_offset_from_visual(
+    text: &str,
+    inner_width: usize,
+    start_line: usize,
+    rel_row: usize,
+    rel_col: usize,
+) -> usize {
+    let limit = inner_width.max(8);
+    let target_row = start_line.saturating_add(rel_row);
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if row == target_row && col >= rel_col {
+            return idx;
+        }
+        if ch == '\n' {
+            if row == target_row {
+                return idx;
+            }
+            row += 1;
+            col = 0;
+            continue;
+        }
+        let w = markdown::display_width(&ch.to_string());
+        if col + w > limit && col > 0 {
+            if row == target_row {
+                return idx;
+            }
+            row += 1;
+            col = 0;
+        }
+        if row == target_row && col + w > rel_col {
+            return idx;
+        }
+        col += w;
+    }
+    text.len()
+}
+
+fn composer_wrapped_ranges(text: &str, inner_width: usize) -> Vec<(usize, usize)> {
+    let limit = inner_width.max(8);
+    let mut rows = Vec::new();
+    let mut line_start = 0usize;
+    let mut col = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            rows.push((line_start, idx));
+            line_start = idx + 1;
+            col = 0;
+            continue;
+        }
+        let w = markdown::display_width(&ch.to_string());
+        if col + w > limit && col > 0 {
+            rows.push((line_start, idx));
+            line_start = idx;
+            col = 0;
+        }
+        col += w;
+    }
+    rows.push((line_start, text.len()));
+    rows
 }
 
 fn composer_wrapped_lines(text: &str, inner_width: usize) -> Vec<String> {
@@ -789,7 +861,7 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
+fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
     let border_color = if state.approval.is_some() {
         theme::WARN
     } else if state.is_busy() {
@@ -821,14 +893,17 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let (cursor_line, cursor_col) =
         composer_cursor_visual(&state.composer.text, state.composer.cursor, inner_w);
     let max_lines = inner.height as usize;
-    let wrapped = composer_wrapped_lines(&state.composer.text, inner_w);
+    let ranges = composer_wrapped_ranges(&state.composer.text, inner_w);
     let start_line = if cursor_line >= max_lines {
         cursor_line + 1 - max_lines
     } else {
         0
     };
+    state.last_composer_area = Some(inner);
+    state.last_composer_start_line = start_line;
 
     let prompt_w = markdown::display_width(g.prompt);
+    let sel = state.composer.selection_range();
     let display_lines: Vec<Line<'static>> = if state.composer.text.is_empty() {
         let ph = g.clip(state.locale.composer_placeholder(), inner_w);
         vec![Line::from(vec![
@@ -842,18 +917,18 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
             Span::styled(ph, Style::default().fg(theme::TEXT_MUTED)),
         ])]
     } else {
-        wrapped
+        ranges
             .iter()
             .enumerate()
             .skip(start_line)
             .take(max_lines)
-            .map(|(i, text)| {
+            .map(|(i, &(r_start, r_end))| {
                 let prefix = if i == 0 {
                     g.prompt.to_string()
                 } else {
                     " ".repeat(prompt_w)
                 };
-                Line::from(vec![
+                let mut spans = vec![
                     Span::raw(" "),
                     Span::styled(
                         prefix,
@@ -861,21 +936,151 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
                             .fg(theme::ACCENT)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(text.clone(), Style::default().fg(theme::TEXT_PRIMARY)),
-                ])
+                ];
+                let slice = &state.composer.text[r_start..r_end];
+                if let Some((s_start, s_end)) = sel {
+                    let lo = s_start.max(r_start).min(r_end);
+                    let hi = s_end.max(r_start).min(r_end);
+                    if lo < hi {
+                        if r_start < lo {
+                            spans.push(Span::styled(
+                                state.composer.text[r_start..lo].to_string(),
+                                Style::default().fg(theme::TEXT_PRIMARY),
+                            ));
+                        }
+                        spans.push(Span::styled(
+                            state.composer.text[lo..hi].to_string(),
+                            Style::default()
+                                .fg(theme::BG_DEEP)
+                                .bg(theme::BORDER_FOCUS)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        if hi < r_end {
+                            spans.push(Span::styled(
+                                state.composer.text[hi..r_end].to_string(),
+                                Style::default().fg(theme::TEXT_PRIMARY),
+                            ));
+                        }
+                    } else {
+                        spans.push(Span::styled(
+                            slice.to_string(),
+                            Style::default().fg(theme::TEXT_PRIMARY),
+                        ));
+                    }
+                } else {
+                    spans.push(Span::styled(
+                        slice.to_string(),
+                        Style::default().fg(theme::TEXT_PRIMARY),
+                    ));
+                }
+                Line::from(spans)
             })
             .collect()
     };
 
     frame.render_widget(Paragraph::new(display_lines), inner);
 
-    if state.modal.is_none() && state.approval.is_none() {
+    if state.modal.is_none() && state.approval.is_none() && state.context_menu.is_none() {
         let visible_row = cursor_line.saturating_sub(start_line) as u16;
         let cx = inner.x
             + (1 + prompt_w + cursor_col).min(inner.width.saturating_sub(1) as usize) as u16;
         let cy = inner.y + visible_row.min(inner.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
+}
+
+fn draw_context_menu(
+    frame: &mut Frame,
+    full: Rect,
+    menu: &ContextMenuState,
+    state: &mut TuiState,
+    g: Glyphs,
+) {
+    let loc = state.locale;
+    let labels: Vec<(&str, &str, bool)> = menu
+        .items
+        .iter()
+        .map(|&(action, enabled)| match action {
+            ContextAction::Copy => (loc.ctx_copy(), "Ctrl+C", enabled),
+            ContextAction::Cut => (loc.ctx_cut(), "Ctrl+X", enabled),
+            ContextAction::Paste => (loc.ctx_paste(), "Ctrl+V", enabled),
+            ContextAction::SelectAll => (loc.ctx_select_all(), "Ctrl+A", enabled),
+            ContextAction::CopyLastReply => (loc.ctx_copy_last_reply(), "", enabled),
+        })
+        .collect();
+    if labels.is_empty() {
+        state.last_context_menu_area = None;
+        return;
+    }
+
+    let max_label_w = labels
+        .iter()
+        .map(|(l, s, _)| {
+            markdown::display_width(l)
+                + if s.is_empty() {
+                    0
+                } else {
+                    2 + markdown::display_width(s)
+                }
+        })
+        .max()
+        .unwrap_or(10);
+    let w = (max_label_w + 4).clamp(16, full.width.saturating_sub(2) as usize) as u16;
+    let h = (labels.len() + 2).min(full.height.saturating_sub(2) as usize) as u16;
+    let max_x = full.x + full.width.saturating_sub(w);
+    let max_y = full.y + full.height.saturating_sub(h);
+    let rect = Rect {
+        x: menu.col.clamp(full.x, max_x),
+        y: menu.row.clamp(full.y, max_y),
+        width: w,
+        height: h,
+    };
+    state.last_context_menu_area = Some(rect);
+    clear_surface(frame, rect, theme::BG_SURFACE);
+
+    let block = styled_block(String::new(), theme::BORDER_FOCUS, theme::BG_SURFACE, g);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let inner_w = inner.width as usize;
+    let lines: Vec<Line<'static>> = labels
+        .iter()
+        .enumerate()
+        .map(|(idx, &(label, shortcut, enabled))| {
+            let active = idx == menu.selected && enabled;
+            let bg = if active {
+                theme::BG_ACTIVE
+            } else {
+                theme::BG_SURFACE
+            };
+            let fg = if !enabled {
+                theme::TEXT_MUTED
+            } else if active {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            };
+            let lw = markdown::display_width(label);
+            let sw = markdown::display_width(shortcut);
+            let pad = inner_w.saturating_sub(lw + sw + 2);
+            Line::from(vec![
+                Span::styled(
+                    format!(" {label}"),
+                    Style::default().fg(fg).bg(bg).add_modifier(if active {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+                ),
+                Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                Span::styled(
+                    format!("{shortcut} "),
+                    Style::default().fg(theme::TEXT_MUTED).bg(bg),
+                ),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
@@ -986,6 +1191,85 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     );
 }
 
+/// Explicitly paints every cell of `area` with `bg` so legacy Windows `conhost.exe`
+/// never bleeds stale double-width CJK glyphs or `Color::Reset` gaps under overlays.
+fn clear_surface(frame: &mut Frame, area: Rect, bg: ratatui::style::Color) {
+    frame.render_widget(Clear, area);
+    let buf = frame.buffer_mut();
+    let style = Style::default().fg(theme::TEXT_PRIMARY).bg(bg);
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(" ");
+                cell.set_style(style);
+            }
+        }
+    }
+}
+
+/// Pads `spans` to exact `target_w` display columns using `bg` so highlights span
+/// smoothly edge-to-edge and never leave ragged trailing cells.
+fn pad_spans_to_width(
+    mut spans: Vec<Span<'static>>,
+    target_w: usize,
+    bg: ratatui::style::Color,
+) -> Line<'static> {
+    let used: usize = spans
+        .iter()
+        .map(|s| markdown::display_width(s.content.as_ref()))
+        .sum();
+    if used < target_w {
+        spans.push(Span::styled(
+            " ".repeat(target_w - used),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(spans)
+}
+
+/// Renders a crisp 1-column proportional scrollbar along the right edge of `area`.
+/// Uses strict 1-cell ASCII (`:`/`#`) on `conhost.exe` and clean bars (`│`/`┃`) on modern terminals.
+fn draw_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    total: usize,
+    visible: usize,
+    offset: usize,
+    bg: ratatui::style::Color,
+    g: Glyphs,
+) {
+    if total <= visible || visible == 0 || area.width == 0 || area.height == 0 {
+        return;
+    }
+    let track_h = area.height as usize;
+    let thumb_h = ((visible * track_h) / total).clamp(1, track_h);
+    let max_offset = total.saturating_sub(visible);
+    let max_thumb_top = track_h.saturating_sub(thumb_h);
+    let thumb_top = (offset.min(max_offset) * max_thumb_top + max_offset / 2)
+        .checked_div(max_offset)
+        .unwrap_or(0);
+    let track_ch = if g.ascii { ":" } else { "│" };
+    let thumb_ch = if g.ascii { "#" } else { "┃" };
+    let x = area.x + area.width - 1;
+    let buf = frame.buffer_mut();
+    for i in 0..track_h {
+        let y = area.y + i as u16;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            let in_thumb = i >= thumb_top && i < thumb_top + thumb_h;
+            cell.set_symbol(if in_thumb { thumb_ch } else { track_ch });
+            cell.set_style(
+                Style::default()
+                    .fg(if in_thumb {
+                        theme::BORDER_FOCUS
+                    } else {
+                        theme::BORDER
+                    })
+                    .bg(bg),
+            );
+        }
+    }
+}
+
 fn draw_popup(
     frame: &mut Frame,
     composer_area: Rect,
@@ -1028,11 +1312,9 @@ fn draw_popup(
     if h < 3 {
         return;
     }
-    let start = if selected >= visible {
-        (selected + 1 - visible).min(total.saturating_sub(visible))
-    } else {
-        0
-    };
+    let start =
+        super::state::clamp_scroll_to_selection(selected, state.popup_scroll, visible, total);
+    state.popup_scroll = start;
     let has_above = start > 0;
     let has_below = start + visible < total;
 
@@ -1043,7 +1325,7 @@ fn draw_popup(
         width: w,
         height: h,
     };
-    frame.render_widget(Clear, area);
+    clear_surface(frame, area, theme::BG_SURFACE);
     let is_mention = matches!(popup, CompletionPopup::Mention { .. });
     let name_col = if is_mention {
         inner_name_width(w, 16).clamp(24, 52)
@@ -1080,6 +1362,13 @@ fn draw_popup(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let show_bar = total > visible && inner.width > 6;
+    let text_w = (inner.width as usize).saturating_sub(if show_bar { 2 } else { 0 });
+    let text_area = Rect {
+        width: text_w as u16,
+        ..inner
+    };
+
     let lines: Vec<Line<'static>> = all_items
         .into_iter()
         .enumerate()
@@ -1092,14 +1381,17 @@ fn draw_popup(
             } else {
                 theme::BG_SURFACE
             };
-            let desc_budget = (inner.width as usize).saturating_sub(name_col + 4);
-            Line::from(vec![
+            let clipped_name = g.clip(&name, name_col);
+            let name_pad = name_col.saturating_sub(markdown::display_width(&clipped_name));
+            let mark_w = markdown::display_width(if active { g.active_mark } else { "  " });
+            let desc_budget = text_w.saturating_sub(mark_w + name_col + 2);
+            let spans = vec![
                 Span::styled(
                     if active { g.active_mark } else { "  " },
                     Style::default().fg(theme::ACCENT).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<width$}  ", g.clip(&name, name_col), width = name_col),
+                    format!("{clipped_name}{}  ", " ".repeat(name_pad)),
                     Style::default()
                         .fg(if active {
                             theme::TEXT_PRIMARY
@@ -1117,10 +1409,14 @@ fn draw_popup(
                     g.clip(&desc, desc_budget),
                     Style::default().fg(theme::TEXT_SECONDARY).bg(bg),
                 ),
-            ])
+            ];
+            pad_spans_to_width(spans, text_w, bg)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), text_area);
+    if show_bar {
+        draw_scrollbar(frame, inner, total, visible, start, theme::BG_SURFACE, g);
+    }
 }
 
 fn draw_approval_modal(
@@ -1133,7 +1429,7 @@ fn draw_approval_modal(
     let w = full.width.saturating_sub(6).clamp(40, 96);
     let h = full.height.saturating_sub(4).clamp(12, 28);
     let area = centered_rect(full, w, h);
-    frame.render_widget(Clear, area);
+    clear_surface(frame, area, theme::BG_SURFACE);
 
     let loc = state.locale;
     let raw_title = match &approval.request.kind {
@@ -1235,6 +1531,17 @@ fn draw_approval_modal(
         Paragraph::new(slice).style(Style::default().bg(theme::BG_DEEP)),
         sections[0],
     );
+    if max_scroll > 0 {
+        draw_scrollbar(
+            frame,
+            sections[0],
+            total_lines,
+            view_h,
+            scroll,
+            theme::BG_DEEP,
+            g,
+        );
+    }
 
     let sep_w = sections[1].width as usize;
     let sep_text = if max_scroll > 0 {
@@ -1312,7 +1619,7 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
         _ => full.height.saturating_sub(4).clamp(10, 22),
     };
     let area = centered_rect(full, w, h);
-    frame.render_widget(Clear, area);
+    clear_surface(frame, area, theme::BG_SURFACE);
 
     let loc = state.locale;
     match modal {
@@ -1380,6 +1687,9 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(Paragraph::new(lines[scroll..end].to_vec()), inner);
+            if max_scroll > 0 {
+                draw_scrollbar(frame, inner, total, inner_h, scroll, theme::BG_SURFACE, g);
+            }
         }
         ModalState::ModelPicker {
             items,
@@ -1424,9 +1734,15 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
-            let start = selected
-                .saturating_sub(max_rows.saturating_sub(1))
-                .min(filtered.len().saturating_sub(max_rows));
+            let start = super::state::clamp_scroll_to_selection(
+                *selected,
+                state.picker_scroll,
+                max_rows,
+                filtered.len(),
+            );
+            state.picker_scroll = start;
+            let show_bar = filtered.len() > max_rows && inner.width > 8;
+            let text_w = (inner.width as usize).saturating_sub(if show_bar { 2 } else { 0 });
             for (pos, (_, item)) in filtered.iter().enumerate().skip(start).take(max_rows) {
                 let active = pos == *selected;
                 let bg = if active {
@@ -1434,7 +1750,8 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 } else {
                     theme::BG_SURFACE
                 };
-                lines.push(Line::from(vec![
+                let model_clipped = g.clip(&item.model, 36.min(text_w.saturating_sub(10)));
+                let spans = vec![
                     Span::styled(
                         if item.is_current {
                             format!(" {} ", g.dot_ready)
@@ -1444,7 +1761,7 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                         Style::default().fg(theme::OK).bg(bg),
                     ),
                     Span::styled(
-                        g.clip(&item.model, 36),
+                        model_clipped,
                         Style::default()
                             .fg(theme::TEXT_PRIMARY)
                             .bg(bg)
@@ -1458,7 +1775,8 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                         format!("  {}", item.profile_name),
                         Style::default().fg(theme::TEXT_MUTED).bg(bg),
                     ),
-                ]));
+                ];
+                lines.push(pad_spans_to_width(spans, text_w, bg));
             }
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -1467,6 +1785,23 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 )));
             }
             frame.render_widget(Paragraph::new(lines), inner);
+            if show_bar {
+                let bar_area = Rect {
+                    x: inner.x,
+                    y: inner.y + 2,
+                    width: inner.width,
+                    height: inner.height.saturating_sub(2),
+                };
+                draw_scrollbar(
+                    frame,
+                    bar_area,
+                    filtered.len(),
+                    max_rows,
+                    start,
+                    theme::BG_SURFACE,
+                    g,
+                );
+            }
         }
         ModalState::SessionPicker {
             items,
@@ -1510,9 +1845,16 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
-            let start = selected
-                .saturating_sub(max_rows.saturating_sub(1))
-                .min(filtered.len().saturating_sub(max_rows));
+            let start = super::state::clamp_scroll_to_selection(
+                *selected,
+                state.picker_scroll,
+                max_rows,
+                filtered.len(),
+            );
+            state.picker_scroll = start;
+            let show_bar = filtered.len() > max_rows && inner.width > 8;
+            let text_w = (inner.width as usize).saturating_sub(if show_bar { 2 } else { 0 });
+            let title_col = 30usize.min(text_w.saturating_sub(20)).max(12);
             for (pos, item) in filtered.iter().enumerate().skip(start).take(max_rows) {
                 let active = pos == *selected;
                 let bg = if active {
@@ -1520,20 +1862,25 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 } else {
                     theme::BG_SURFACE
                 };
-                lines.push(Line::from(vec![
+                let title_clipped = g.clip(&item.title, title_col);
+                let title_pad = title_col.saturating_sub(markdown::display_width(&title_clipped));
+                let meta_budget = text_w.saturating_sub(title_col + 4);
+                let meta_txt = g.clip(
+                    &format!("{}{}{}", item.id.as_str(), g.sep, item.model),
+                    meta_budget,
+                );
+                let spans = vec![
                     Span::styled(
                         if active { g.active_mark } else { "  " },
                         Style::default().fg(theme::ACCENT).bg(bg),
                     ),
                     Span::styled(
-                        format!("{:<32}", g.clip(&item.title, 31)),
+                        format!("{title_clipped}{}  ", " ".repeat(title_pad)),
                         Style::default().fg(theme::TEXT_PRIMARY).bg(bg),
                     ),
-                    Span::styled(
-                        format!("  {}{}{}", item.id.as_str(), g.sep, item.model),
-                        Style::default().fg(theme::TEXT_MUTED).bg(bg),
-                    ),
-                ]));
+                    Span::styled(meta_txt, Style::default().fg(theme::TEXT_MUTED).bg(bg)),
+                ];
+                lines.push(pad_spans_to_width(spans, text_w, bg));
             }
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -1542,6 +1889,23 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 )));
             }
             frame.render_widget(Paragraph::new(lines), inner);
+            if show_bar {
+                let bar_area = Rect {
+                    x: inner.x,
+                    y: inner.y + 2,
+                    width: inner.width,
+                    height: inner.height.saturating_sub(2),
+                };
+                draw_scrollbar(
+                    frame,
+                    bar_area,
+                    filtered.len(),
+                    max_rows,
+                    start,
+                    theme::BG_SURFACE,
+                    g,
+                );
+            }
         }
         ModalState::Info { title, lines } => {
             let inner_w = w.saturating_sub(2) as usize;
@@ -1582,6 +1946,9 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut Tui
                 Paragraph::new(content[scroll..end].to_vec()).alignment(Alignment::Left),
                 inner,
             );
+            if max_scroll > 0 {
+                draw_scrollbar(frame, inner, total, inner_h, scroll, theme::BG_SURFACE, g);
+            }
         }
         ModalState::Update => {
             draw_update_modal(frame, area, state, g);
@@ -1821,6 +2188,17 @@ fn draw_update_modal(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Gly
             Paragraph::new(wrapped[scroll..end].to_vec()).alignment(Alignment::Left),
             notes_area,
         );
+        if max_scroll > 0 {
+            draw_scrollbar(
+                frame,
+                notes_area,
+                total,
+                view_h,
+                scroll,
+                theme::BG_SURFACE,
+                g,
+            );
+        }
     }
 
     // Action button row.
@@ -2162,5 +2540,49 @@ mod tests {
         assert!(text.contains("v9.9.9"));
         assert!(text.contains("50%"));
         assert!(text.contains("取 消 下 载"));
+    }
+
+    #[test]
+    fn context_menu_and_selection_highlight_render_cleanly() {
+        let mut state = sample_state(Glyphs::ascii());
+        state.locale = super::super::i18n::TuiLocale::ZhCn;
+        state.composer.set_text("你好世界".into());
+        state.composer.select_all();
+        state.context_menu = Some(ContextMenuState {
+            col: 12,
+            row: 8,
+            selected: 0,
+            items: vec![
+                (ContextAction::Copy, true),
+                (ContextAction::Cut, true),
+                (ContextAction::Paste, true),
+                (ContextAction::SelectAll, true),
+            ],
+        });
+
+        let backend = TestBackend::new(90, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(state.last_composer_area.is_some());
+        assert!(state.last_context_menu_area.is_some());
+        for expected in [
+            "复 制", "剪 切", "粘 贴", "全 选", "Ctrl+C", "Ctrl+V", "Ctrl+A",
+        ] {
+            assert!(
+                text.contains(expected),
+                "expected context menu item {expected:?} in frame"
+            );
+        }
+        // Selected composer cell must use focus highlight background.
+        let area = state.last_composer_area.unwrap();
+        let cell = &terminal.backend().buffer()[(area.x + 3, area.y)];
+        assert_eq!(cell.bg, theme::BORDER_FOCUS);
     }
 }

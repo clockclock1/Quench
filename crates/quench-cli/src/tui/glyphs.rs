@@ -145,21 +145,43 @@ impl Glyphs {
         self.spinner[tick % self.spinner.len()]
     }
 
-    /// Clips `text` to at most `max` characters using this terminal's ellipsis string.
+    /// Clips `text` to at most `max` terminal display columns using this terminal's ellipsis string.
     pub fn clip(self, text: &str, max: usize) -> String {
+        use unicode_width::UnicodeWidthChar;
         if max == 0 {
             return String::new();
         }
-        let count = text.chars().count();
-        if count <= max {
+        let total_w: usize = text.chars().map(|c| c.width().unwrap_or(0)).sum();
+        if total_w <= max {
             return text.to_string();
         }
-        let ell_len = self.ellipsis.chars().count();
-        if max <= ell_len {
-            return text.chars().take(max).collect();
+        let ell_w: usize = self.ellipsis.chars().map(|c| c.width().unwrap_or(0)).sum();
+        if max <= ell_w {
+            let mut out = String::new();
+            let mut used = 0usize;
+            for ch in text.chars() {
+                let w = ch.width().unwrap_or(0);
+                if used + w > max {
+                    break;
+                }
+                out.push(ch);
+                used += w;
+            }
+            return out;
         }
-        let head: String = text.chars().take(max - ell_len).collect();
-        format!("{head}{}", self.ellipsis)
+        let budget = max - ell_w;
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let w = ch.width().unwrap_or(0);
+            if used + w > budget {
+                break;
+            }
+            out.push(ch);
+            used += w;
+        }
+        out.push_str(self.ellipsis);
+        out
     }
 }
 
@@ -301,6 +323,9 @@ mod tests {
         assert_eq!(Glyphs::ascii().clip("abcdef", 5), "ab...");
         assert_eq!(Glyphs::unicode().clip("abcdef", 5), "abcd…");
         assert_eq!(Glyphs::ascii().clip("abc", 5), "abc");
+        // CJK wide chars take 2 columns each; must never overflow `max` display columns.
+        assert_eq!(Glyphs::ascii().clip("你好世界测试", 7), "你好...");
+        assert_eq!(Glyphs::unicode().clip("你好世界测试", 7), "你好世…");
     }
 
     #[test]

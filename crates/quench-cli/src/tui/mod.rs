@@ -1,5 +1,6 @@
 //! Interactive full-screen TUI runner for `quench-cli`.
 
+pub mod clipboard;
 pub mod glyphs;
 pub mod i18n;
 pub mod markdown;
@@ -7,7 +8,7 @@ pub mod state;
 pub mod theme;
 pub mod ui;
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -35,7 +37,8 @@ use quench_core::{
 };
 
 use self::state::{
-    CompletionPopup, ModalState, SidePanel, TranscriptEntry, TuiState, UpdateAction, UpdatePhase,
+    CompletionPopup, ContextAction, ContextMenuState, ModalState, SidePanel, TranscriptEntry,
+    TuiState, UpdateAction, UpdatePhase,
 };
 
 /// Options passed from CLI argument parsing into the interactive TUI.
@@ -513,9 +516,27 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut dirty = true;
+    let mut had_flash = state.active_flash().is_some();
+
     let result = loop {
-        if let Err(err) = terminal.draw(|f| ui::draw(f, &mut state)) {
-            break Err(err.into());
+        if dirty {
+            // Synchronized Output (DECSET 2026) prevents partial-frame tearing/flicker on
+            // modern terminals; skip on legacy Windows `conhost.exe` (`g.ascii`).
+            let sync = !state.glyphs.ascii;
+            if sync {
+                let _ = io::stdout().write_all(b"\x1b[?2026h");
+            }
+            let draw_res = terminal.draw(|f| ui::draw(f, &mut state));
+            if sync {
+                let _ = io::stdout().write_all(b"\x1b[?2026l");
+                let _ = io::stdout().flush();
+            }
+            if let Err(err) = draw_res {
+                break Err(err.into());
+            }
+            dirty = false;
+            had_flash = state.active_flash().is_some();
         }
         if state.should_quit {
             break Ok(());
@@ -526,10 +547,12 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
             maybe_agent = runtime.event_rx.recv() => {
                 let Some(ev) = maybe_agent else { break Ok(()) };
                 state.apply_event(ev);
+                dirty = true;
             }
             maybe_bg = bg_rx.recv() => {
                 if let Some(ev) = maybe_bg {
                     apply_bg_event(ev, &mut state);
+                    dirty = true;
                 }
             }
             maybe_term = term_events.next() => {
@@ -540,6 +563,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                             runtime.shutdown().await;
                             runtime = next_rt;
                         }
+                        dirty = true;
                     }
                     Event::Paste(text) => {
                         if let Some(approval) = &mut state.approval {
@@ -559,16 +583,32 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                             state.composer.insert_str(&text);
                             state.refresh_popup();
                         }
+                        dirty = true;
                     }
-                    Event::Mouse(mouse) => handle_mouse(mouse, &mut state),
+                    Event::Mouse(mouse) => {
+                        if handle_mouse(mouse, &mut state) {
+                            dirty = true;
+                        }
+                    }
                     Event::Resize(_, _) => {
-                        let _ = terminal.clear();
+                        // Avoid full-screen black flash on modern terminals; only clear on legacy conhost.
+                        if state.glyphs.ascii {
+                            let _ = terminal.clear();
+                        }
+                        dirty = true;
                     }
                     _ => {}
                 }
             }
             _ = tick.tick() => {
-                state.spinner_tick = state.spinner_tick.wrapping_add(1);
+                let flash_now = state.active_flash().is_some();
+                if state.is_busy() || state.update_busy {
+                    state.spinner_tick = state.spinner_tick.wrapping_add(1);
+                    dirty = true;
+                } else if had_flash && !flash_now {
+                    dirty = true;
+                }
+                had_flash = flash_now;
             }
         }
     };
@@ -612,9 +652,175 @@ fn load_or_create_session(
     (SessionId::generate(), "New session".to_string(), Vec::new())
 }
 
-fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) {
+fn build_context_menu(state: &TuiState, col: u16, row: u16) -> ContextMenuState {
+    let has_sel = state.composer.selected_text().is_some();
+    let has_text = !state.composer.text.is_empty();
+    let has_reply = state.last_assistant_text().is_some();
+    let mut items = vec![
+        (ContextAction::Copy, has_sel || has_reply),
+        (ContextAction::Cut, has_sel),
+        (ContextAction::Paste, true),
+        (ContextAction::SelectAll, has_text),
+    ];
+    if has_sel && has_reply {
+        items.push((ContextAction::CopyLastReply, true));
+    }
+    let selected = items.iter().position(|&(_, en)| en).unwrap_or(0);
+    ContextMenuState {
+        col,
+        row,
+        selected,
+        items,
+    }
+}
+
+fn copy_text_with_feedback(text: &str, state: &mut TuiState, is_cut: bool) {
+    match clipboard::write_text(text) {
+        Ok(()) => {
+            if is_cut {
+                state.flash(state.locale.flash_cut());
+            } else {
+                state.flash(state.locale.flash_copied());
+            }
+        }
+        Err(err) => {
+            state.flash(state.locale.flash_clipboard_error(&err));
+        }
+    }
+}
+
+fn paste_from_clipboard(state: &mut TuiState) {
+    let Some(text) = clipboard::read_text() else {
+        state.flash(state.locale.flash_clipboard_empty());
+        return;
+    };
+    if let Some(approval) = &mut state.approval {
+        if approval.typing_reason {
+            approval.reason.push_str(&text.replace('\n', " "));
+        }
+    } else if let Some(modal) = &mut state.modal {
+        match modal {
+            ModalState::ModelPicker {
+                filter, selected, ..
+            }
+            | ModalState::SessionPicker {
+                filter, selected, ..
+            } => {
+                filter.push_str(&text.replace('\n', " "));
+                *selected = 0;
+            }
+            _ => {}
+        }
+    } else {
+        state.composer.insert_str(&text);
+        state.refresh_popup();
+    }
+}
+
+fn execute_context_action(action: ContextAction, state: &mut TuiState) {
+    match action {
+        ContextAction::Copy => {
+            if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
+                copy_text_with_feedback(&sel, state, false);
+            } else if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+                copy_text_with_feedback(&reply, state, false);
+            }
+        }
+        ContextAction::Cut => {
+            if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
+                state.composer.delete_selection();
+                state.refresh_popup();
+                copy_text_with_feedback(&sel, state, true);
+            }
+        }
+        ContextAction::Paste => paste_from_clipboard(state),
+        ContextAction::SelectAll => {
+            state.composer.select_all();
+            if state.composer.selected_text().is_some() {
+                state.flash(state.locale.flash_selected_all());
+            }
+        }
+        ContextAction::CopyLastReply => {
+            if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+                copy_text_with_feedback(&reply, state, false);
+            }
+        }
+    }
+}
+
+fn composer_byte_at_mouse(state: &TuiState, col: u16, row: u16) -> Option<usize> {
+    let area = state.last_composer_area?;
+    if col < area.x || col >= area.x + area.width || row < area.y || row >= area.y + area.height {
+        return None;
+    }
+    let inner_w = ui::composer_inner_width(area.width + 2);
+    let prompt_w = markdown::display_width(state.glyphs.prompt);
+    let rel_row = (row - area.y) as usize;
+    let rel_col = (col - area.x).saturating_sub((1 + prompt_w) as u16) as usize;
+    Some(ui::composer_offset_from_visual(
+        &state.composer.text,
+        inner_w,
+        state.last_composer_start_line,
+        rel_row,
+        rel_col,
+    ))
+}
+
+fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> bool {
     match mouse.kind {
+        MouseEventKind::Down(MouseButton::Right) => {
+            state.dragging_composer_selection = false;
+            state.context_menu = Some(build_context_menu(state, mouse.column, mouse.row));
+            true
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(menu) = state.context_menu.take() {
+                if let Some(rect) = state.last_context_menu_area
+                    && mouse.column > rect.x
+                    && mouse.column + 1 < rect.x + rect.width
+                    && mouse.row > rect.y
+                    && mouse.row + 1 < rect.y + rect.height
+                {
+                    let idx = (mouse.row - rect.y - 1) as usize;
+                    if let Some(&(action, true)) = menu.items.get(idx) {
+                        execute_context_action(action, state);
+                    }
+                }
+                return true;
+            }
+            if state.modal.is_none()
+                && state.approval.is_none()
+                && let Some(pos) = composer_byte_at_mouse(state, mouse.column, mouse.row)
+            {
+                state.composer.cursor = pos;
+                state.composer.selection_anchor = Some(pos);
+                state.dragging_composer_selection = true;
+                return true;
+            }
+            false
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.dragging_composer_selection
+                && let Some(pos) = composer_byte_at_mouse(state, mouse.column, mouse.row)
+                && state.composer.cursor != pos
+            {
+                state.composer.cursor = pos;
+                return true;
+            }
+            false
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if state.dragging_composer_selection {
+                state.dragging_composer_selection = false;
+                if state.composer.selection_range().is_none() {
+                    state.composer.clear_selection();
+                }
+                return true;
+            }
+            false
+        }
         MouseEventKind::ScrollUp => {
+            state.context_menu = None;
             if let Some(approval) = &mut state.approval {
                 approval.diff_scroll = approval.diff_scroll.saturating_sub(3);
             } else if let Some(modal) = &mut state.modal {
@@ -644,12 +850,14 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) {
                     }
                 }
             } else if let Some(popup) = &mut state.popup {
-                move_popup_selection(popup, -1, false);
+                scroll_popup_viewport(popup, &mut state.popup_scroll, state.last_popup_page, -1);
             } else {
                 state.scroll_up(3);
             }
+            true
         }
         MouseEventKind::ScrollDown => {
+            state.context_menu = None;
             if let Some(approval) = &mut state.approval {
                 let next = approval.diff_scroll.saturating_add(3);
                 approval.diff_scroll = next.min(state.last_approval_max_scroll);
@@ -681,16 +889,23 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) {
                     }
                 }
             } else if let Some(popup) = &mut state.popup {
-                move_popup_selection(popup, 1, false);
+                scroll_popup_viewport(popup, &mut state.popup_scroll, state.last_popup_page, 1);
             } else {
                 state.scroll_down(3);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
-fn move_popup_selection(popup: &mut CompletionPopup, delta: isize, wrap: bool) {
+fn move_popup_selection(
+    popup: &mut CompletionPopup,
+    popup_scroll: &mut usize,
+    visible: usize,
+    delta: isize,
+    wrap: bool,
+) {
     let (len, selected) = match popup {
         CompletionPopup::Slash {
             matches, selected, ..
@@ -701,6 +916,7 @@ fn move_popup_selection(popup: &mut CompletionPopup, delta: isize, wrap: bool) {
     };
     if len == 0 {
         *selected = 0;
+        *popup_scroll = 0;
         return;
     }
     if wrap {
@@ -710,6 +926,40 @@ fn move_popup_selection(popup: &mut CompletionPopup, delta: isize, wrap: bool) {
         *selected = selected.saturating_sub(delta.unsigned_abs());
     } else {
         *selected = (*selected + delta as usize).min(len - 1);
+    }
+    *popup_scroll = state::clamp_scroll_to_selection(*selected, *popup_scroll, visible.max(1), len);
+}
+
+fn scroll_popup_viewport(
+    popup: &mut CompletionPopup,
+    popup_scroll: &mut usize,
+    visible: usize,
+    delta: isize,
+) {
+    let (len, selected) = match popup {
+        CompletionPopup::Slash {
+            matches, selected, ..
+        } => (matches.len(), selected),
+        CompletionPopup::Mention {
+            matches, selected, ..
+        } => (matches.len(), selected),
+    };
+    if len == 0 || visible == 0 {
+        *popup_scroll = 0;
+        *selected = 0;
+        return;
+    }
+    let max_offset = len.saturating_sub(visible);
+    if delta < 0 {
+        *popup_scroll = popup_scroll.saturating_sub(delta.unsigned_abs());
+    } else {
+        *popup_scroll = (*popup_scroll + delta as usize).min(max_offset);
+    }
+    // Keep selection inside the visible window as the wheel scrolls (Codex / OpenCode style).
+    if *selected < *popup_scroll {
+        *selected = *popup_scroll;
+    } else if *selected >= *popup_scroll + visible {
+        *selected = (*popup_scroll + visible - 1).min(len - 1);
     }
 }
 
@@ -745,16 +995,102 @@ async fn handle_key(
     store: Option<&Arc<dyn SessionStore>>,
     bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>,
 ) -> Option<RuntimeHandle> {
+    // 0. Floating right-click context menu navigation.
+    if let Some(mut menu) = state.context_menu.take() {
+        let len = menu.items.len();
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Up => {
+                if len > 0 {
+                    for _ in 0..len {
+                        menu.selected = (menu.selected + len - 1) % len;
+                        if menu.items[menu.selected].1 {
+                            break;
+                        }
+                    }
+                }
+                state.context_menu = Some(menu);
+                return None;
+            }
+            KeyCode::Down => {
+                if len > 0 {
+                    for _ in 0..len {
+                        menu.selected = (menu.selected + 1) % len;
+                        if menu.items[menu.selected].1 {
+                            break;
+                        }
+                    }
+                }
+                state.context_menu = Some(menu);
+                return None;
+            }
+            KeyCode::Enter => {
+                if let Some(&(action, true)) = menu.items.get(menu.selected) {
+                    execute_context_action(action, state);
+                }
+                return None;
+            }
+            _ => {
+                // Any other keypress dismisses the context menu and continues normally.
+            }
+        }
+    }
+
     // 1. Approval modal has highest priority.
     if state.approval.is_some() {
+        if (key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('v' | 'V')))
+            || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
+        {
+            paste_from_clipboard(state);
+            return None;
+        }
         handle_approval_key(key, state, command_tx);
         return None;
     }
 
-    // 2. Global Ctrl+C handling: cancel active turn, or double-press to quit.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    // 1b. Universal clipboard shortcuts (Ctrl+V / Shift+Insert, Ctrl+Shift+C / Ctrl+Insert, Ctrl+X).
+    if (key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('v' | 'V')))
+        || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
+    {
+        paste_from_clipboard(state);
+        return None;
+    }
+    if (key
+        .modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        && matches!(key.code, KeyCode::Char('c' | 'C')))
+        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Insert)
+    {
+        if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
+            copy_text_with_feedback(&sel, state, false);
+        } else if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+            copy_text_with_feedback(&reply, state, false);
+        }
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('x' | 'X'))
+        && state.modal.is_none()
+        && let Some(sel) = state.composer.selected_text().map(str::to_owned)
+    {
+        state.composer.delete_selection();
+        state.refresh_popup();
+        copy_text_with_feedback(&sel, state, true);
+        return None;
+    }
+
+    // 2. Global Ctrl+C handling: copy selected composer text first; otherwise cancel active turn or double-press to quit.
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'C'))
+    {
         if state.modal.is_some() {
             state.modal = None;
+            return None;
+        }
+        if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
+            copy_text_with_feedback(&sel, state, false);
+            state.last_ctrl_c = None;
             return None;
         }
         if state.is_busy() {
@@ -831,8 +1167,11 @@ async fn handle_key(
                 state.refresh_popup();
                 return None;
             }
-            KeyCode::Char('a') => {
-                state.composer.move_home();
+            KeyCode::Char('a' | 'A') => {
+                state.composer.select_all();
+                if state.composer.selected_text().is_some() {
+                    state.flash(state.locale.flash_selected_all());
+                }
                 return None;
             }
             KeyCode::Char('e') => {
@@ -853,34 +1192,69 @@ async fn handle_key(
 
     // 5. Active completion popover navigation (before transcript scrolling so PgUp/PgDn page the list).
     if let Some(popup) = &mut state.popup {
-        let page = state.last_popup_page.saturating_sub(1).max(1) as isize;
+        let visible = state.last_popup_page.max(1);
         match key.code {
             KeyCode::Esc => {
                 state.popup = None;
+                state.popup_scroll = 0;
                 return None;
             }
             KeyCode::Up => {
-                move_popup_selection(popup, -1, true);
+                move_popup_selection(popup, &mut state.popup_scroll, visible, -1, true);
                 return None;
             }
             KeyCode::Down => {
-                move_popup_selection(popup, 1, true);
+                move_popup_selection(popup, &mut state.popup_scroll, visible, 1, true);
                 return None;
             }
             KeyCode::PageUp => {
-                move_popup_selection(popup, -page, false);
+                let (len, selected) = match popup {
+                    CompletionPopup::Slash {
+                        matches, selected, ..
+                    } => (matches.len(), selected),
+                    CompletionPopup::Mention {
+                        matches, selected, ..
+                    } => (matches.len(), selected),
+                };
+                let (next_sel, next_scroll) =
+                    state::page_list_state(*selected, state.popup_scroll, visible, len, false);
+                *selected = next_sel;
+                state.popup_scroll = next_scroll;
                 return None;
             }
             KeyCode::PageDown => {
-                move_popup_selection(popup, page, false);
+                let (len, selected) = match popup {
+                    CompletionPopup::Slash {
+                        matches, selected, ..
+                    } => (matches.len(), selected),
+                    CompletionPopup::Mention {
+                        matches, selected, ..
+                    } => (matches.len(), selected),
+                };
+                let (next_sel, next_scroll) =
+                    state::page_list_state(*selected, state.popup_scroll, visible, len, true);
+                *selected = next_sel;
+                state.popup_scroll = next_scroll;
                 return None;
             }
             KeyCode::Home => {
-                move_popup_selection(popup, isize::MIN / 4, false);
+                move_popup_selection(
+                    popup,
+                    &mut state.popup_scroll,
+                    visible,
+                    isize::MIN / 4,
+                    false,
+                );
                 return None;
             }
             KeyCode::End => {
-                move_popup_selection(popup, isize::MAX / 4, false);
+                move_popup_selection(
+                    popup,
+                    &mut state.popup_scroll,
+                    visible,
+                    isize::MAX / 4,
+                    false,
+                );
                 return None;
             }
             KeyCode::Tab => {
@@ -986,27 +1360,66 @@ async fn handle_key(
             state.composer.delete();
             state.refresh_popup();
         }
-        KeyCode::Left => {
+        KeyCode::Left if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if state.composer.selection_anchor.is_none() {
+                state.composer.selection_anchor = Some(state.composer.cursor);
+            }
             state.composer.move_left();
             state.refresh_popup();
         }
-        KeyCode::Right => {
+        KeyCode::Right if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if state.composer.selection_anchor.is_none() {
+                state.composer.selection_anchor = Some(state.composer.cursor);
+            }
             state.composer.move_right();
             state.refresh_popup();
         }
+        KeyCode::Home if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if state.composer.selection_anchor.is_none() {
+                state.composer.selection_anchor = Some(state.composer.cursor);
+            }
+            state.composer.move_home();
+        }
+        KeyCode::End if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            if state.composer.selection_anchor.is_none() {
+                state.composer.selection_anchor = Some(state.composer.cursor);
+            }
+            state.composer.move_end();
+        }
+        KeyCode::Left => {
+            if let Some((start, _)) = state.composer.selection_range() {
+                state.composer.cursor = start;
+                state.composer.clear_selection();
+            } else {
+                state.composer.move_left();
+            }
+            state.refresh_popup();
+        }
+        KeyCode::Right => {
+            if let Some((_, end)) = state.composer.selection_range() {
+                state.composer.cursor = end;
+                state.composer.clear_selection();
+            } else {
+                state.composer.move_right();
+            }
+            state.refresh_popup();
+        }
         KeyCode::Up => {
+            state.composer.clear_selection();
             if !state.composer.move_up_line() {
                 state.composer.history_prev();
                 state.refresh_popup();
             }
         }
         KeyCode::Down => {
+            state.composer.clear_selection();
             if !state.composer.move_down_line() {
                 state.composer.history_next();
                 state.refresh_popup();
             }
         }
         KeyCode::Home => {
+            state.composer.clear_selection();
             if state.composer.text.is_empty() {
                 state.scroll_to_top();
             } else {
@@ -1014,6 +1427,7 @@ async fn handle_key(
             }
         }
         KeyCode::End => {
+            state.composer.clear_selection();
             if state.composer.text.is_empty() {
                 state.scroll_to_bottom();
             } else {
@@ -1309,48 +1723,68 @@ fn handle_modal_key(
                 })
                 .map(|(i, _)| i)
                 .collect();
-            let page = state.last_modal_page.max(4);
+            let page = state.last_modal_page.max(1);
+            let total = filtered_indices.len();
             match key.code {
                 KeyCode::Esc => {
                     state.modal_scroll = 0;
+                    state.picker_scroll = 0;
                     return None;
                 }
                 KeyCode::Up => {
-                    if !filtered_indices.is_empty() {
-                        *selected =
-                            (*selected + filtered_indices.len() - 1) % filtered_indices.len();
+                    if total > 0 {
+                        *selected = (*selected + total - 1) % total;
+                        state.picker_scroll = state::clamp_scroll_to_selection(
+                            *selected,
+                            state.picker_scroll,
+                            page,
+                            total,
+                        );
                     }
                     state.modal = Some(modal);
                 }
                 KeyCode::Down => {
-                    if !filtered_indices.is_empty() {
-                        *selected = (*selected + 1) % filtered_indices.len();
+                    if total > 0 {
+                        *selected = (*selected + 1) % total;
+                        state.picker_scroll = state::clamp_scroll_to_selection(
+                            *selected,
+                            state.picker_scroll,
+                            page,
+                            total,
+                        );
                     }
                     state.modal = Some(modal);
                 }
                 KeyCode::PageUp => {
-                    *selected = selected.saturating_sub(page);
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, false);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
                     state.modal = Some(modal);
                 }
                 KeyCode::PageDown => {
-                    if !filtered_indices.is_empty() {
-                        *selected = (*selected + page).min(filtered_indices.len() - 1);
-                    }
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, true);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
                     state.modal = Some(modal);
                 }
                 KeyCode::Home => {
                     *selected = 0;
+                    state.picker_scroll = 0;
                     state.modal = Some(modal);
                 }
                 KeyCode::End => {
-                    if !filtered_indices.is_empty() {
-                        *selected = filtered_indices.len() - 1;
+                    if total > 0 {
+                        *selected = total - 1;
+                        state.picker_scroll = total.saturating_sub(page);
                     }
                     state.modal = Some(modal);
                 }
                 KeyCode::Backspace => {
                     filter.pop();
                     *selected = 0;
+                    state.picker_scroll = 0;
                     state.modal = Some(modal);
                 }
                 KeyCode::Enter => {
@@ -1359,11 +1793,13 @@ fn handle_modal_key(
                         apply_model_choice(choice, state, command_tx);
                     }
                     state.modal_scroll = 0;
+                    state.picker_scroll = 0;
                     return None;
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     filter.push(ch);
                     *selected = 0;
+                    state.picker_scroll = 0;
                     state.modal = Some(modal);
                 }
                 _ => state.modal = Some(modal),
@@ -1385,42 +1821,61 @@ fn handle_modal_key(
                 })
                 .map(|(i, _)| i)
                 .collect();
-            let page = state.last_modal_page.max(4);
+            let page = state.last_modal_page.max(1);
+            let total = filtered_indices.len();
             match key.code {
                 KeyCode::Esc => {
                     state.modal_scroll = 0;
+                    state.picker_scroll = 0;
                     return None;
                 }
                 KeyCode::Up => {
-                    if !filtered_indices.is_empty() {
-                        *selected =
-                            (*selected + filtered_indices.len() - 1) % filtered_indices.len();
+                    if total > 0 {
+                        *selected = (*selected + total - 1) % total;
+                        state.picker_scroll = state::clamp_scroll_to_selection(
+                            *selected,
+                            state.picker_scroll,
+                            page,
+                            total,
+                        );
                     }
                     state.modal = Some(modal);
                 }
                 KeyCode::Down => {
-                    if !filtered_indices.is_empty() {
-                        *selected = (*selected + 1) % filtered_indices.len();
+                    if total > 0 {
+                        *selected = (*selected + 1) % total;
+                        state.picker_scroll = state::clamp_scroll_to_selection(
+                            *selected,
+                            state.picker_scroll,
+                            page,
+                            total,
+                        );
                     }
                     state.modal = Some(modal);
                 }
                 KeyCode::PageUp => {
-                    *selected = selected.saturating_sub(page);
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, false);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
                     state.modal = Some(modal);
                 }
                 KeyCode::PageDown => {
-                    if !filtered_indices.is_empty() {
-                        *selected = (*selected + page).min(filtered_indices.len() - 1);
-                    }
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, true);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
                     state.modal = Some(modal);
                 }
                 KeyCode::Home => {
                     *selected = 0;
+                    state.picker_scroll = 0;
                     state.modal = Some(modal);
                 }
                 KeyCode::End => {
-                    if !filtered_indices.is_empty() {
-                        *selected = filtered_indices.len() - 1;
+                    if total > 0 {
+                        *selected = total - 1;
+                        state.picker_scroll = total.saturating_sub(page);
                     }
                     state.modal = Some(modal);
                 }
