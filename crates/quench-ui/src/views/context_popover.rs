@@ -290,7 +290,11 @@ pub fn render(
         .pb(px(12.))
         .pr(px(12.))
         .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
             if let Some(cb) = &close_bg {
                 cb(window, cx);
             }

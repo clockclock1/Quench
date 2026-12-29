@@ -1,0 +1,411 @@
+//! Terminal Markdown and unified-diff renderer with CJK-aware line wrapping.
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
+
+use super::theme;
+
+/// Renders a Markdown document into styled Ratatui lines wrapped to `max_width` columns.
+pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
+    let width = max_width.max(8);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut in_code = false;
+    let mut code_lang = String::new();
+
+    for raw in source.split('\n') {
+        let line = raw.trim_end_matches('\r');
+        let trimmed = line.trim_start();
+
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if !in_code {
+                in_code = true;
+                code_lang = rest.trim().to_string();
+                let header = if code_lang.is_empty() {
+                    "─── code ".to_string()
+                } else {
+                    format!("─── {} ", code_lang)
+                };
+                let fill = "─".repeat(width.saturating_sub(display_width(&header)).min(80));
+                lines.push(Line::from(Span::styled(
+                    format!("{header}{fill}"),
+                    Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_DEEP),
+                )));
+            } else {
+                in_code = false;
+                code_lang.clear();
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(width.min(80)),
+                    Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
+                )));
+            }
+            continue;
+        }
+
+        if in_code {
+            let code_style = Style::default().fg(theme::TEXT_PRIMARY).bg(theme::BG_DEEP);
+            let wrapped = wrap_plain_spans(
+                vec![Span::styled(format!(" {line}"), code_style)],
+                width,
+                " ",
+                code_style,
+            );
+            lines.extend(wrapped);
+            continue;
+        }
+
+        // Horizontal rule.
+        if is_horizontal_rule(trimmed) {
+            lines.push(Line::from(Span::styled(
+                "─".repeat(width.min(72)),
+                Style::default().fg(theme::BORDER),
+            )));
+            continue;
+        }
+
+        // Headings.
+        if let Some((level, body)) = parse_heading(trimmed) {
+            let color = match level {
+                1 => theme::ACCENT,
+                2 => theme::INFO,
+                _ => theme::TEXT_PRIMARY,
+            };
+            let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
+            let prefix = match level {
+                1 => "▌ ",
+                2 => "▍ ",
+                _ => "· ",
+            };
+            let mut spans = vec![Span::styled(prefix.to_string(), style)];
+            spans.extend(parse_inline(body, style));
+            lines.extend(wrap_plain_spans(spans, width, "  ", style));
+            continue;
+        }
+
+        // Blockquotes.
+        if let Some(body) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| trimmed.strip_prefix('>'))
+        {
+            let base = Style::default()
+                .fg(theme::TEXT_SECONDARY)
+                .add_modifier(Modifier::ITALIC);
+            let mut spans = vec![Span::styled(
+                "│ ".to_string(),
+                Style::default().fg(theme::BORDER_FOCUS),
+            )];
+            spans.extend(parse_inline(body.trim_start(), base));
+            lines.extend(wrap_plain_spans(spans, width, "│ ", base));
+            continue;
+        }
+
+        // Pipe tables (lightweight readable alignment).
+        if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
+            let is_sep = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+            let style = if is_sep {
+                Style::default().fg(theme::BORDER)
+            } else {
+                Style::default().fg(theme::TEXT_PRIMARY)
+            };
+            let spans = if is_sep {
+                vec![Span::styled(
+                    "─".repeat(width.min(trimmed.chars().count())),
+                    style,
+                )]
+            } else {
+                parse_inline(trimmed, style)
+            };
+            lines.extend(wrap_plain_spans(spans, width, "", style));
+            continue;
+        }
+
+        // Bullet / numbered lists.
+        if let Some((indent, bullet, body)) = parse_list_item(line) {
+            let base = Style::default().fg(theme::TEXT_PRIMARY);
+            let mut spans = vec![
+                Span::raw(indent.to_string()),
+                Span::styled(
+                    bullet.clone(),
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            spans.extend(parse_inline(body, base));
+            let cont = " ".repeat(display_width(indent) + display_width(&bullet));
+            lines.extend(wrap_plain_spans(spans, width, &cont, base));
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            lines.push(Line::default());
+            continue;
+        }
+
+        let base = Style::default().fg(theme::TEXT_PRIMARY);
+        let spans = parse_inline(line, base);
+        lines.extend(wrap_plain_spans(spans, width, "", base));
+    }
+
+    if in_code {
+        lines.push(Line::from(Span::styled(
+            "─".repeat(width.min(80)),
+            Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
+        )));
+    }
+    lines
+}
+
+/// Renders a unified diff into colorized Ratatui lines.
+pub fn render_diff(unified_diff: &str) -> Vec<Line<'static>> {
+    let body = unified_diff.trim_end_matches('\n');
+    if body.trim().is_empty() {
+        return vec![Line::from(Span::styled(
+            "  (no changes)",
+            Style::default().fg(theme::TEXT_MUTED),
+        ))];
+    }
+    body.split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            if line.starts_with("+++") || line.starts_with("---") {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default()
+                        .fg(theme::TEXT_SECONDARY)
+                        .add_modifier(Modifier::BOLD),
+                ))
+            } else if line.starts_with("@@") {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::INFO),
+                ))
+            } else if line.starts_with('+') {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::OK).bg(theme::BG_DIFF_ADD),
+                ))
+            } else if line.starts_with('-') {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::ERR).bg(theme::BG_DIFF_DEL),
+                ))
+            } else if line.starts_with("diff ") || line.starts_with("index ") {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::TEXT_SECONDARY),
+                ))
+            }
+        })
+        .collect()
+}
+
+/// Returns the terminal cell display width of a string (CJK = 2 cells).
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(|ch| ch.width().unwrap_or(0)).sum()
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    let mut count = 0usize;
+    let mut marker = None;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            if let Some(m) = marker {
+                if m != ch {
+                    return false;
+                }
+            } else {
+                marker = Some(ch);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed.get(hashes..)?;
+    rest.strip_prefix(' ').map(|body| (hashes, body))
+}
+
+fn parse_list_item(line: &str) -> Option<(&str, String, &str)> {
+    let leading = line.len() - line.trim_start().len();
+    let indent = &line[..leading];
+    let trimmed = &line[leading..];
+    if let Some(body) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        return Some((indent, "• ".to_string(), body));
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 4 {
+        let rest = &trimmed[digits..];
+        if let Some(body) = rest.strip_prefix(". ") {
+            return Some((indent, format!("{}. ", &trimmed[..digits]), body));
+        }
+    }
+    None
+}
+
+fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut chars = text.chars().peekable();
+    let mut bold = false;
+    let mut italic = false;
+
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, bold: bool, italic: bool| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut style = base;
+        if bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if italic {
+            style = style.add_modifier(Modifier::ITALIC);
+        }
+        spans.push(Span::styled(std::mem::take(buf), style));
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            flush(&mut buf, &mut spans, bold, italic);
+            let mut code = String::new();
+            let mut closed = false;
+            for next in chars.by_ref() {
+                if next == '`' {
+                    closed = true;
+                    break;
+                }
+                code.push(next);
+            }
+            if closed {
+                spans.push(Span::styled(
+                    code,
+                    Style::default().fg(theme::INFO).bg(theme::BG_DEEP),
+                ));
+            } else {
+                buf.push('`');
+                buf.push_str(&code);
+            }
+            continue;
+        }
+        if ch == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            flush(&mut buf, &mut spans, bold, italic);
+            bold = !bold;
+            continue;
+        }
+        if ch == '*' && chars.peek().is_some_and(|c| !c.is_whitespace() || italic) {
+            flush(&mut buf, &mut spans, bold, italic);
+            italic = !italic;
+            continue;
+        }
+        buf.push(ch);
+    }
+    flush(&mut buf, &mut spans, bold, italic);
+    spans
+}
+
+/// Wraps styled spans into lines fitting within `max_width` terminal cells.
+pub fn wrap_plain_spans(
+    spans: Vec<Span<'static>>,
+    max_width: usize,
+    continuation_indent: &str,
+    cont_style: Style,
+) -> Vec<Line<'static>> {
+    let limit = max_width.max(8);
+    let cont_width = display_width(continuation_indent).min(limit.saturating_sub(2));
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut col = 0usize;
+
+    for span in spans {
+        let style = span.style;
+        let mut chunk = String::new();
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(0);
+            if col + w > limit && col > 0 {
+                if !chunk.is_empty() {
+                    current.push(Span::styled(std::mem::take(&mut chunk), style));
+                }
+                out.push(Line::from(std::mem::take(&mut current)));
+                if cont_width > 0 {
+                    current.push(Span::styled(continuation_indent.to_string(), cont_style));
+                    col = cont_width;
+                } else {
+                    col = 0;
+                }
+            }
+            chunk.push(ch);
+            col += w;
+        }
+        if !chunk.is_empty() {
+            current.push(Span::styled(chunk, style));
+        }
+    }
+    if !current.is_empty() || out.is_empty() {
+        out.push(Line::from(current));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_headings_code_blocks_lists_and_inline_styles() {
+        let md = "# Title\n\nHello **world** with `code`.\n\n- item 1\n- item 2\n\n```rust\nfn main() {}\n```";
+        let lines = render_markdown(md, 60);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(text.iter().any(|l| l.contains("Title")));
+        assert!(
+            text.iter()
+                .any(|l| l.contains("world") && l.contains("code"))
+        );
+        assert!(text.iter().any(|l| l.contains("• item 1")));
+        assert!(text.iter().any(|l| l.contains("─── rust")));
+        assert!(text.iter().any(|l| l.contains("fn main() {}")));
+    }
+
+    #[test]
+    fn renders_cjk_wrapping_by_display_width() {
+        let lines = render_markdown("中文宽度测试文本需要正确折行显示", 10);
+        assert!(lines.len() >= 3);
+        for line in &lines {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(display_width(&text) <= 10, "overflowed line: {text}");
+        }
+    }
+
+    #[test]
+    fn renders_diff_colors() {
+        let lines = render_diff("--- a.rs\n+++ b.rs\n@@ -1 +1 @@\n-old\n+new\n ctx");
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme::TEXT_SECONDARY));
+        assert_eq!(lines[2].spans[0].style.fg, Some(theme::INFO));
+        assert_eq!(lines[3].spans[0].style.fg, Some(theme::ERR));
+        assert_eq!(lines[4].spans[0].style.fg, Some(theme::OK));
+        assert_eq!(lines[5].spans[0].style.fg, Some(theme::TEXT_SECONDARY));
+    }
+}

@@ -2398,6 +2398,15 @@ fn render_capsule(
     let mode_popover = (mode_menu_open && !selections_locked).then(|| {
         let mut menu = div()
             .id("composer-mode-popover")
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_click(|_, _, cx| cx.stop_propagation())
             .w(px(picker_width))
             .max_h(px(menu_height))
             .overflow_y_scroll()
@@ -2489,6 +2498,13 @@ fn render_capsule(
         let mut menu = div()
             .id("composer-permission-popover")
             .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation()
+            })
             .w(px(picker_width))
             .max_h(px(menu_height))
             .overflow_y_scroll()
@@ -2579,6 +2595,15 @@ fn render_capsule(
         let mut menu = div()
             .id("composer-model-popover")
             .debug_selector(|| "composer-model-sheet".into())
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_mouse_down(gpui_kit::MouseButton::Middle, |_, _, cx| {
+                cx.stop_propagation()
+            })
+            .on_click(|_, _, cx| cx.stop_propagation())
             .max_h(px(menu_height.max(126.)))
             .overflow_y_scroll()
             .flex()

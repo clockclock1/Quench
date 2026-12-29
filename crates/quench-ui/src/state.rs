@@ -9995,24 +9995,18 @@ impl WorkbenchState {
                 self.settings = settings;
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::SettingsSaved { settings } => {
+            BridgeEvent::SettingsSaved { mut settings } => {
+                // Saving unrelated settings (theme, model, search, voice, etc.) must never
+                // reopen a closed right dock or overwrite live per-session pane layout.
+                settings.session_drawer_layouts =
+                    std::mem::take(&mut self.settings.session_drawer_layouts);
+                if self.drawer_width_ratio.is_some() {
+                    settings.drawer_width_ratio = self.settings.drawer_width_ratio;
+                }
                 self.settings = settings;
                 self.settings_onboarding = self.settings.needs_onboarding();
                 self.apply_settings_preferences();
                 self.apply_settings_budget();
-                self.drawer_width_ratio = self
-                    .settings
-                    .drawer_width_ratio
-                    .filter(|r| r.is_finite())
-                    .map(|r| r.clamp(0.15, 0.85));
-                if let Some(active) = self.active_session_id.clone()
-                    && self
-                        .settings
-                        .session_drawer_layouts
-                        .contains_key(active.as_str())
-                {
-                    self.restore_session_drawer_tab(&active);
-                }
                 WorkbenchEffect::REPAINT
             }
             BridgeEvent::ConnectionTestFinished {
@@ -17886,6 +17880,32 @@ mod conversation_presentation_tests {
         wb.select_session(&b.id);
         assert_eq!(wb.preview_tabs, vec!["src/b.rs"]);
         assert_eq!(wb.preview_path.as_deref(), Some("src/b.rs"));
+    }
+
+    #[test]
+    fn settings_saved_never_reopens_a_closed_right_drawer() {
+        let mut wb = WorkbenchState::new(PathBuf::from("/tmp/ws"), "m");
+        let a = SessionMeta::new(SessionId::from("sa"), "A", "/tmp/ws", "m");
+        wb.sessions = vec![a.clone()];
+        wb.select_session(&a.id);
+
+        // Record an open drawer snapshot in stale settings (simulating an older form payload).
+        wb.open_drawer(WorkDrawerTab::Files);
+        wb.record_active_session_drawer_layout(1280.);
+        let stale_settings = wb.settings.clone();
+        assert!(stale_settings.session_drawer_layouts["sa"].open);
+
+        // User closes the drawer live.
+        wb.close_drawer();
+        wb.record_active_session_drawer_layout(1280.);
+        assert!(!wb.drawer_open);
+
+        // Unrelated SettingsSaved returns the stale payload where open=true.
+        wb.apply_bridge_event(BridgeEvent::SettingsSaved {
+            settings: stale_settings,
+        });
+        assert!(!wb.drawer_open, "SettingsSaved must not reopen right dock");
+        assert!(!wb.settings.session_drawer_layouts["sa"].open);
     }
 
     #[test]

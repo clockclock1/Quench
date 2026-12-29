@@ -517,8 +517,10 @@ fn render_text_context_menu(
         .border_color(tokens.border)
         .shadow(tokens.shadow_popover())
         .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation());
 
     let copy_key_hint = if cfg!(target_os = "macos") {
@@ -638,6 +640,10 @@ fn render_text_context_menu(
                                 .w(vp.width)
                                 .h(vp.height)
                                 .occlude()
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_key_down(move |event, window, cx| {
                                     if event.keystroke.key == "escape" {
                                         close_esc.update(cx, |s, _| s.open = None);

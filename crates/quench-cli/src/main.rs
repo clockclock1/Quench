@@ -1,10 +1,13 @@
-//! Quench terminal shell: streaming REPL, ANSI diffs, `[y/n]` approvals and `Ctrl+C` cancellation.
+//! Quench terminal shell: full-screen interactive TUI (default on TTY), `--print` one-shot mode,
+//! and plain ANSI streaming REPL fallback.
 
 mod manage;
 mod render;
+mod tui;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -12,45 +15,84 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use quench_core::{
-    AgentConfig, AgentEvent, AgentRuntime, AgentState, ApprovalDecision, ENV_API_BASE, ENV_API_KEY,
-    ENV_MODEL, UserCommand,
+    AgentConfig, AgentEvent, AgentMode, AgentRuntime, AgentState, ApprovalDecision, ENV_API_BASE,
+    ENV_API_KEY, ENV_MODEL, FileSessionStore, FileSettingsStore, PermissionMode, ProviderProfile,
+    SessionId, SessionStore, SettingsStore, UserCommand,
 };
 use quench_tools::{OutputStream, WorkspaceRoot};
 
 use crate::render::{BOLD, DIM, RED, RESET, YELLOW};
 
 const HELP: &str = "\
-Quench — a minimal terminal coding agent (Milestone 1)
+Quench — interactive coding agent TUI & terminal shell
 
 USAGE:
-    quench [--workspace <DIR>] [--max-steps <N>]
+    quench [OPTIONS]
+    quench -p <PROMPT> [OPTIONS]
     quench --guide | skills roots | skills list
     quench prefs keys | prefs get KEY | prefs propose KEY VALUE | prefs models | prefs show
 
 OPTIONS:
-    -w, --workspace <DIR>   Workspace root every tool call is sandboxed to (default: cwd)
-        --max-steps <N>     Tool-loop budget per turn (default: 20)
-    -h, --help              Print this help
-    -V, --version           Print the version
+    -w, --workspace <DIR>       Workspace root every tool call is sandboxed to (default: cwd)
+    -m, --model <MODEL>         Override model name for this run
+    -p, --print <PROMPT>        Run one non-interactive turn, print answer, and exit
+    -c, --continue              Resume the latest saved session in this workspace
+    -r, --resume <SESSION_ID>   Resume a saved session by id
+        --mode <MODE>           agent | plan | goal (default from settings)
+        --permission <POLICY>   ask | accept-edits | auto (default from settings)
+        --max-steps <N>         Tool-loop budget per turn
+        --repl, --no-tui        Use the plain ANSI streaming REPL instead of full-screen TUI
+    -h, --help                  Print this help
+    -V, --version               Print the version
 
-ENVIRONMENT:
-    QUENCH_API_BASE         OpenAI-compatible base URL (default: https://api.openai.com/v1)
-    QUENCH_API_KEY          API key (required before the first request)
-    QUENCH_MODEL            Model name (default: gpt-4o-mini)
-    RUST_LOG                Log filter (default: warn)
+CONFIGURATION:
+    Automatically reuses Quench desktop multi-provider settings when available.
+    Environment variables override saved values when set:
+        QUENCH_API_BASE         OpenAI-compatible base URL
+        QUENCH_API_KEY          API key
+        QUENCH_MODEL            Model name
+        RUST_LOG                Log filter (default: warn)
 
-REPL:
-    Type a message and press Enter. Tool calls that touch disk or run commands ask for
-    approval: `y` approves, `n` (or anything else) rejects — extra text becomes the rejection
-    reason. `Ctrl+C` cancels the running turn, `/quit` exits.
+TUI SHORTCUTS:
+    /  commands · @  files · Enter send · Alt+Enter newline · Shift+Tab permission
+    Ctrl+O tool output · Ctrl+T thinking · Ctrl+G checklist/agents · Ctrl+C cancel/exit
 ";
 
 #[derive(Debug, Default)]
 struct Args {
     workspace: Option<PathBuf>,
+    model: Option<String>,
+    print_prompt: Option<String>,
+    continue_latest: bool,
+    resume: Option<String>,
+    mode: Option<AgentMode>,
+    permission: Option<PermissionMode>,
     max_steps: Option<usize>,
+    no_tui: bool,
     help: bool,
     version: bool,
+}
+
+fn parse_mode(value: &str) -> Result<AgentMode> {
+    match value.to_ascii_lowercase().as_str() {
+        "agent" => Ok(AgentMode::Agent),
+        "plan" => Ok(AgentMode::Plan),
+        "goal" => Ok(AgentMode::Goal),
+        other => Err(anyhow!(
+            "unknown `--mode` value `{other}`; expected agent, plan, or goal"
+        )),
+    }
+}
+
+fn parse_permission(value: &str) -> Result<PermissionMode> {
+    match value.to_ascii_lowercase().as_str() {
+        "ask" => Ok(PermissionMode::Ask),
+        "accept-edits" | "edits" => Ok(PermissionMode::AcceptEdits),
+        "auto" => Ok(PermissionMode::Auto),
+        other => Err(anyhow!(
+            "unknown `--permission` value `{other}`; expected ask, accept-edits, or auto"
+        )),
+    }
 }
 
 fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args> {
@@ -60,11 +102,43 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args> {
         match arg.as_str() {
             "-h" | "--help" => args.help = true,
             "-V" | "--version" => args.version = true,
+            "-c" | "--continue" => args.continue_latest = true,
+            "--no-tui" | "--repl" => args.no_tui = true,
             "-w" | "--workspace" => {
                 let value = argv
                     .next()
                     .ok_or_else(|| anyhow!("`{arg}` expects a directory"))?;
                 args.workspace = Some(PathBuf::from(value));
+            }
+            "-m" | "--model" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow!("`{arg}` expects a model name"))?;
+                args.model = Some(value);
+            }
+            "-p" | "--print" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow!("`{arg}` expects a prompt"))?;
+                args.print_prompt = Some(value);
+            }
+            "-r" | "--resume" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow!("`{arg}` expects a session id"))?;
+                args.resume = Some(value);
+            }
+            "--mode" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow!("`{arg}` expects agent|plan|goal"))?;
+                args.mode = Some(parse_mode(&value)?);
+            }
+            "--permission" => {
+                let value = argv
+                    .next()
+                    .ok_or_else(|| anyhow!("`{arg}` expects ask|accept-edits|auto"))?;
+                args.permission = Some(parse_permission(&value)?);
             }
             "--max-steps" => {
                 let value = argv
@@ -78,6 +152,21 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args> {
             other if other.starts_with("--workspace=") => {
                 args.workspace = Some(PathBuf::from(&other["--workspace=".len()..]));
             }
+            other if other.starts_with("--model=") => {
+                args.model = Some(other["--model=".len()..].to_string());
+            }
+            other if other.starts_with("--print=") => {
+                args.print_prompt = Some(other["--print=".len()..].to_string());
+            }
+            other if other.starts_with("--resume=") => {
+                args.resume = Some(other["--resume=".len()..].to_string());
+            }
+            other if other.starts_with("--mode=") => {
+                args.mode = Some(parse_mode(&other["--mode=".len()..])?);
+            }
+            other if other.starts_with("--permission=") => {
+                args.permission = Some(parse_permission(&other["--permission=".len()..])?);
+            }
             other if other.starts_with("--max-steps=") => {
                 let value = &other["--max-steps=".len()..];
                 let steps = value
@@ -89,6 +178,107 @@ fn parse_args(argv: impl Iterator<Item = String>) -> Result<Args> {
         }
     }
     Ok(args)
+}
+
+fn build_config(
+    workspace: &std::path::Path,
+    args: &Args,
+    warn_on_web_policy: bool,
+) -> (AgentConfig, Vec<ProviderProfile>) {
+    let mut profiles = Vec::new();
+    let mut config = AgentConfig::from_env_in(workspace);
+
+    if let Ok(store) = FileSettingsStore::default_location() {
+        if let Ok(Some(saved)) = store.load_settings() {
+            profiles = saved.profiles.clone();
+            let mut from_saved = saved.to_agent_config(workspace);
+            // Environment variables always override saved desktop values when explicitly set.
+            if std::env::var_os(ENV_API_BASE).is_some() {
+                from_saved = from_saved.with_api_base(config.api_base.clone());
+            }
+            if std::env::var_os(ENV_API_KEY).is_some() {
+                from_saved = from_saved.with_api_key(config.api_key.clone());
+            }
+            if std::env::var_os(ENV_MODEL).is_some() {
+                from_saved = from_saved.with_model(config.model.clone());
+            }
+            config = from_saved;
+        } else if store.apply_cli_web_preferences(&mut config).is_err() {
+            for name in ["web_search", "web_fetch"] {
+                config
+                    .tool_permissions
+                    .insert(name.into(), quench_core::ToolPermission::Deny);
+            }
+            if warn_on_web_policy {
+                eprintln!(
+                    "Warning: could not read saved web permissions; web tools are disabled for this session."
+                );
+            }
+        }
+    }
+
+    if let Some(model) = &args.model {
+        config = config.with_model(model.clone());
+    }
+    if let Some(mode) = args.mode {
+        config = config.with_agent_mode(mode);
+    }
+    if let Some(permission) = args.permission {
+        config = config.with_permission_mode(permission);
+    }
+    if let Some(steps) = args.max_steps {
+        config = config.with_max_steps(steps);
+    }
+    (config, profiles)
+}
+
+async fn run_print_mode(config: AgentConfig, prompt: String) -> Result<()> {
+    let (command_tx, mut events, runtime_task) = AgentRuntime::spawn(config)?;
+    command_tx
+        .send(UserCommand::SendMessage {
+            content: prompt,
+            images: Vec::new(),
+        })
+        .context("failed to submit prompt")?;
+
+    let mut had_error = false;
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::TextDelta { delta, .. } => {
+                print!("{delta}");
+                flush_stdout();
+            }
+            AgentEvent::ApprovalPending { request } => {
+                let _ = command_tx.send(UserCommand::RespondApproval {
+                    call_id: request.call_id,
+                    decision: ApprovalDecision::Reject {
+                        reason: Some(
+                            "non-interactive --print mode cannot prompt for approval; re-run with --permission auto or accept-edits"
+                                .to_string(),
+                        ),
+                    },
+                });
+            }
+            AgentEvent::Error { message, .. } => {
+                eprintln!("error: {message}");
+                had_error = true;
+            }
+            AgentEvent::TurnCompleted { .. } | AgentEvent::TurnCancelled { .. } => {
+                println!();
+                break;
+            }
+            AgentEvent::StateChanged {
+                state: AgentState::Idle,
+            } => break,
+            _ => {}
+        }
+    }
+    let _ = command_tx.send(UserCommand::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(3), runtime_task).await;
+    if had_error {
+        anyhow::bail!("turn finished with error");
+    }
+    Ok(())
 }
 
 fn init_tracing() {
@@ -150,34 +340,45 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let workspace = match args.workspace {
-        Some(path) => path,
+    let workspace = match &args.workspace {
+        Some(path) => path.clone(),
         None => std::env::current_dir().context("cannot read the current directory")?,
     };
-    let mut config = AgentConfig::from_env_in(&workspace);
-    if quench_core::FileSettingsStore::default_location()
-        .and_then(|store| store.apply_cli_web_preferences(&mut config))
-        .is_err()
-    {
-        // Do not treat unreadable/corrupt saved policy as network consent.
-        for name in ["web_search", "web_fetch"] {
-            config
-                .tool_permissions
-                .insert(name.into(), quench_core::ToolPermission::Deny);
-        }
-        eprintln!(
-            "Warning: could not read saved web permissions; web tools are disabled for this session."
-        );
-    }
-    if let Some(steps) = args.max_steps {
-        config = config.with_max_steps(steps);
-    }
-    let workspace_root = WorkspaceRoot::new(&config.workspace).with_context(|| {
+    let workspace_root = WorkspaceRoot::new(&workspace).with_context(|| {
         format!(
             "`{}` cannot be used as a workspace root",
-            config.workspace.display()
+            workspace.display()
         )
     })?;
+
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let use_tui = args.print_prompt.is_none() && !args.no_tui && is_tty;
+    let (config, profiles) = build_config(workspace_root.root(), &args, !use_tui);
+
+    if let Some(prompt) = args.print_prompt {
+        return run_print_mode(config, prompt).await;
+    }
+
+    if use_tui {
+        let resume_session_id = args
+            .resume
+            .as_deref()
+            .map(SessionId::new)
+            .transpose()
+            .context("invalid `--resume` session id")?;
+        let session_store = FileSessionStore::default_location()
+            .ok()
+            .map(|s| Arc::new(s) as Arc<dyn SessionStore>);
+        return tui::run(tui::TuiLaunchOptions {
+            workspace: workspace_root.root().to_path_buf(),
+            config,
+            profiles,
+            session_store,
+            resume_session_id,
+            continue_latest: args.continue_latest,
+        })
+        .await;
+    }
 
     let steps_label = match config.effective_step_limit() {
         Some(limit) => limit.to_string(),
@@ -302,7 +503,7 @@ async fn main() -> Result<()> {
                     AgentEvent::ModelInterrupted { .. } => {
                         println!("{DIM}Model step interrupted. Previous tool results are retained; send a follow-up to continue.{RESET}");
                     }
-            AgentEvent::WorkUpdated { .. } | AgentEvent::GenerationPulse { .. } => {}
+                    AgentEvent::WorkUpdated { .. } | AgentEvent::GenerationPulse { .. } => {}
                     AgentEvent::TodosUpdated { items, .. } => {
                         let done = items
                             .iter()
@@ -430,13 +631,25 @@ mod tests {
     #[test]
     fn parses_equals_form_and_flags() {
         let args = parse_args(
-            ["--workspace=demo", "--max-steps=0", "--help"]
-                .into_iter()
-                .map(str::to_string),
+            [
+                "--workspace=demo",
+                "--max-steps=0",
+                "--model=gpt-5",
+                "--permission=auto",
+                "--mode=plan",
+                "-c",
+                "--help",
+            ]
+            .into_iter()
+            .map(str::to_string),
         )
         .expect("args parse");
         assert_eq!(args.workspace, Some(PathBuf::from("demo")));
         assert_eq!(args.max_steps, Some(1));
+        assert_eq!(args.model.as_deref(), Some("gpt-5"));
+        assert_eq!(args.permission, Some(PermissionMode::Auto));
+        assert_eq!(args.mode, Some(AgentMode::Plan));
+        assert!(args.continue_latest);
         assert!(args.help);
     }
 

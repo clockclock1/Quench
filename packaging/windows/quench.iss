@@ -139,9 +139,11 @@ Name: "contextmenu"; Description: "{cm:AddFolderContextMenu}"
 ; HKA writes HKCU for per-user installs (no UAC) and HKLM for per-machine installs.
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenInQuenchMenu}"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\quench-ui.exe"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench"; ValueType: string; ValueName: "Position"; ValueData: "Top"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\Quench\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quench-ui.exe"" ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench"; ValueType: string; ValueName: ""; ValueData: "{cm:OpenInQuenchMenu}"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\quench-ui.exe"",0"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench"; ValueType: string; ValueName: "Position"; ValueData: "Top"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\Quench\command"; ValueType: string; ValueName: ""; ValueData: """{app}\quench-ui.exe"" ""%V"""; Tasks: contextmenu
 
 [Files]

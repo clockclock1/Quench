@@ -145,6 +145,9 @@ pub fn render(
         .absolute()
         .inset_0()
         .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .flex()
         .items_start()
         .justify_center()
@@ -152,6 +155,7 @@ pub fn render(
         .pb(px(16.0))
         .px(px(16.0))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
             if let Some(cb) = &close_scrim {
                 cb(window, cx);
             }

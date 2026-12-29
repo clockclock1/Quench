@@ -1,0 +1,1355 @@
+//! Pure-data state machine for the Quench interactive TUI.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use quench_core::{
+    AgentConfig, AgentEvent, AgentMode, AgentState, ApprovalKind, ApprovalRequest, PermissionMode,
+    ProviderProfile, SessionId, SessionMeta, SessionRecord, ThinkingLevel, TodoItem, TodoStatus,
+    WorkSnapshot, models,
+};
+
+/// Maximum buffered live output characters kept per tool card.
+const MAX_TOOL_OUTPUT_CHARS: usize = 8_000;
+/// Maximum input history entries remembered across turns.
+const MAX_HISTORY: usize = 200;
+
+/// Built-in slash commands exposed in the `/` completion popover.
+#[derive(Debug, Clone, Copy)]
+pub struct SlashCommand {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+}
+
+pub const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "/help",
+        args: "",
+        description: "Show keyboard shortcuts and commands",
+    },
+    SlashCommand {
+        name: "/model",
+        args: "[name]",
+        description: "Switch provider / model interactively",
+    },
+    SlashCommand {
+        name: "/resume",
+        args: "[id]",
+        description: "Resume a saved session in this workspace",
+    },
+    SlashCommand {
+        name: "/new",
+        args: "",
+        description: "Start a fresh persisted session",
+    },
+    SlashCommand {
+        name: "/compact",
+        args: "",
+        description: "Compact conversation history into summary",
+    },
+    SlashCommand {
+        name: "/mode",
+        args: "[agent|plan|goal]",
+        description: "Switch operating mode",
+    },
+    SlashCommand {
+        name: "/permission",
+        args: "[ask|accept-edits|auto]",
+        description: "Switch approval policy",
+    },
+    SlashCommand {
+        name: "/thinking",
+        args: "[off|low|medium|high|max]",
+        description: "Adjust reasoning effort level",
+    },
+    SlashCommand {
+        name: "/todos",
+        args: "",
+        description: "Toggle live checklist panel",
+    },
+    SlashCommand {
+        name: "/agents",
+        args: "",
+        description: "Toggle subagent runs panel",
+    },
+    SlashCommand {
+        name: "/skills",
+        args: "",
+        description: "List discovered workspace & user skills",
+    },
+    SlashCommand {
+        name: "/cost",
+        args: "",
+        description: "Show token & cost breakdown for this session",
+    },
+    SlashCommand {
+        name: "/clear",
+        args: "",
+        description: "Clear the viewport transcript (history kept)",
+    },
+    SlashCommand {
+        name: "/quit",
+        args: "",
+        description: "Exit Quench",
+    },
+];
+
+/// Status of one tool call card in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCardStatus {
+    Running,
+    AwaitingApproval,
+    Succeeded,
+    Failed,
+}
+
+/// One entry in the scrollable conversation transcript.
+#[derive(Debug, Clone)]
+pub enum TranscriptEntry {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+        streaming: bool,
+    },
+    Reasoning {
+        text: String,
+        streaming: bool,
+    },
+    ToolCall {
+        name: String,
+        args_summary: String,
+        output: String,
+        status: ToolCardStatus,
+        started_at: Instant,
+        elapsed_ms: Option<u64>,
+    },
+    DiffNotice {
+        tool_name: String,
+        path: String,
+        additions: usize,
+        deletions: usize,
+        approved: bool,
+        reason: Option<String>,
+    },
+    System {
+        text: String,
+    },
+    Error {
+        text: String,
+    },
+}
+
+/// Multi-line composer state with cursor & history navigation.
+#[derive(Debug, Default)]
+pub struct ComposerState {
+    pub text: String,
+    /// UTF-8 byte offset within `text`.
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub draft_before_history: String,
+}
+
+impl ComposerState {
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.history_index = None;
+    }
+
+    pub fn set_text(&mut self, value: String) {
+        self.cursor = value.len();
+        self.text = value;
+    }
+
+    pub fn insert_char(&mut self, ch: char) {
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+        self.history_index = None;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.text.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
+        self.history_index = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = prev_char_boundary(&self.text, self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.history_index = None;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = next_char_boundary(&self.text, self.cursor);
+        self.text.drain(self.cursor..next);
+        self.history_index = None;
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut pos = self.cursor;
+        while pos > 0 {
+            let prev = prev_char_boundary(&self.text, pos);
+            let ch = self.text[prev..pos].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            pos = prev;
+        }
+        while pos > 0 {
+            let prev = prev_char_boundary(&self.text, pos);
+            let ch = self.text[prev..pos].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            pos = prev;
+        }
+        self.text.drain(pos..self.cursor);
+        self.cursor = pos;
+        self.history_index = None;
+    }
+
+    pub fn kill_to_start(&mut self) {
+        let line_start = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        if line_start < self.cursor {
+            self.text.drain(line_start..self.cursor);
+            self.cursor = line_start;
+        } else if self.cursor > 0 {
+            self.backspace();
+        }
+    }
+
+    pub fn kill_to_end(&mut self) {
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |i| self.cursor + i);
+        if line_end > self.cursor {
+            self.text.drain(self.cursor..line_end);
+        } else if self.cursor < self.text.len() {
+            self.delete();
+        }
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = prev_char_boundary(&self.text, self.cursor);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = next_char_boundary(&self.text, self.cursor);
+        }
+    }
+
+    pub fn move_word_left(&mut self) {
+        let mut pos = self.cursor;
+        while pos > 0 {
+            let prev = prev_char_boundary(&self.text, pos);
+            let ch = self.text[prev..pos].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            pos = prev;
+        }
+        while pos > 0 {
+            let prev = prev_char_boundary(&self.text, pos);
+            let ch = self.text[prev..pos].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            pos = prev;
+        }
+        self.cursor = pos;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let mut pos = self.cursor;
+        while pos < self.text.len() {
+            let next = next_char_boundary(&self.text, pos);
+            let ch = self.text[pos..next].chars().next().unwrap_or(' ');
+            if ch.is_whitespace() {
+                break;
+            }
+            pos = next;
+        }
+        while pos < self.text.len() {
+            let next = next_char_boundary(&self.text, pos);
+            let ch = self.text[pos..next].chars().next().unwrap_or(' ');
+            if !ch.is_whitespace() {
+                break;
+            }
+            pos = next;
+        }
+        self.cursor = pos;
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = self.text[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |i| self.cursor + i);
+    }
+
+    /// Returns `(line_index, col_chars)` for cursor rendering.
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let before = &self.text[..self.cursor];
+        let line = before.bytes().filter(|&b| b == b'\n').count();
+        let col_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col = super::markdown::display_width(&before[col_start..]);
+        (line, col)
+    }
+
+    /// Moves cursor up one logical line; returns `false` if already on the first line.
+    pub fn move_up_line(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let Some(prev_nl) = before.rfind('\n') else {
+            return false;
+        };
+        let col_chars = before[prev_nl + 1..].chars().count();
+        let prev_line_start = before[..prev_nl].rfind('\n').map_or(0, |i| i + 1);
+        let target = before[prev_line_start..prev_nl]
+            .char_indices()
+            .nth(col_chars)
+            .map_or(prev_nl, |(off, _)| prev_line_start + off);
+        self.cursor = target;
+        true
+    }
+
+    /// Moves cursor down one logical line; returns `false` if already on the last line.
+    pub fn move_down_line(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let cur_line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col_chars = before[cur_line_start..].chars().count();
+        let Some(rel_nl) = self.text[self.cursor..].find('\n') else {
+            return false;
+        };
+        let next_start = self.cursor + rel_nl + 1;
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map_or(self.text.len(), |i| next_start + i);
+        let target = self.text[next_start..next_end]
+            .char_indices()
+            .nth(col_chars)
+            .map_or(next_end, |(off, _)| next_start + off);
+        self.cursor = target;
+        true
+    }
+
+    pub fn push_history(&mut self, value: &str) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().is_some_and(|last| last == trimmed) {
+            return;
+        }
+        self.history.push(trimmed.to_string());
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match self.history_index {
+            None => {
+                self.draft_before_history = self.text.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_index = Some(next);
+        self.set_text(self.history[next].clone());
+    }
+
+    pub fn history_next(&mut self) {
+        let Some(current) = self.history_index else {
+            return;
+        };
+        if current + 1 >= self.history.len() {
+            self.history_index = None;
+            let draft = std::mem::take(&mut self.draft_before_history);
+            self.set_text(draft);
+        } else {
+            let next = current + 1;
+            self.history_index = Some(next);
+            self.set_text(self.history[next].clone());
+        }
+    }
+}
+
+fn prev_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = pos.saturating_sub(1);
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+fn next_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = (pos + 1).min(s.len());
+    while p < s.len() && !s.is_char_boundary(p) {
+        p += 1;
+    }
+    p
+}
+
+/// Active completion popover anchored above the composer.
+#[derive(Debug, Clone)]
+pub enum CompletionPopup {
+    Slash {
+        matches: Vec<usize>,
+        selected: usize,
+    },
+    Mention {
+        /// Byte offset of the `@` trigger in composer text.
+        trigger_start: usize,
+        matches: Vec<String>,
+        selected: usize,
+    },
+}
+
+/// One selectable model entry across saved profiles or current config.
+#[derive(Debug, Clone)]
+pub struct ModelChoice {
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub model: String,
+    pub is_current: bool,
+}
+
+/// Interactive overlay modal.
+#[derive(Debug, Clone)]
+pub enum ModalState {
+    Help,
+    ModelPicker {
+        items: Vec<ModelChoice>,
+        filter: String,
+        selected: usize,
+    },
+    SessionPicker {
+        items: Vec<SessionMeta>,
+        filter: String,
+        selected: usize,
+    },
+    Info {
+        title: String,
+        lines: Vec<String>,
+    },
+}
+
+/// Active approval modal state for a pending tool/diff request.
+#[derive(Debug, Clone)]
+pub struct ApprovalModal {
+    pub request: ApprovalRequest,
+    /// 0=Approve, 1=Approve for session, 2=Reject, 3=Reject with reason.
+    pub selected: usize,
+    pub typing_reason: bool,
+    pub reason: String,
+    pub diff_scroll: usize,
+}
+
+/// Which optional side/drawer panel is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidePanel {
+    None,
+    Todos,
+    Agents,
+}
+
+/// Top-level TUI application state.
+pub struct TuiState {
+    pub workspace: PathBuf,
+    pub config: AgentConfig,
+    pub profiles: Vec<ProviderProfile>,
+    pub session_id: SessionId,
+    pub session_title: String,
+    pub agent_state: AgentState,
+    pub transcript: Vec<TranscriptEntry>,
+    pub composer: ComposerState,
+    pub popup: Option<CompletionPopup>,
+    pub modal: Option<ModalState>,
+    pub approval: Option<ApprovalModal>,
+    pub side_panel: SidePanel,
+    pub expand_reasoning: bool,
+    pub expand_tool_output: bool,
+    pub todos: Vec<TodoItem>,
+    pub work_runs: HashMap<SessionId, WorkSnapshot>,
+    pub scroll_from_bottom: usize,
+    pub last_rendered_lines: usize,
+    pub last_viewport_height: usize,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub last_context_prompt_tokens: u64,
+    pub turn_started_at: Option<Instant>,
+    pub retry_notice: Option<String>,
+    pub last_ctrl_c: Option<Instant>,
+    pub spinner_tick: usize,
+    pub tool_index_by_call: HashMap<String, usize>,
+    pub should_quit: bool,
+    pub status_flash: Option<(String, Instant)>,
+    pub last_snapshot_summary: Option<String>,
+}
+
+impl TuiState {
+    pub fn new(
+        workspace: PathBuf,
+        config: AgentConfig,
+        profiles: Vec<ProviderProfile>,
+        session_id: SessionId,
+        session_title: String,
+    ) -> Self {
+        Self {
+            workspace,
+            config,
+            profiles,
+            session_id,
+            session_title,
+            agent_state: AgentState::Idle,
+            transcript: Vec::new(),
+            composer: ComposerState::default(),
+            popup: None,
+            modal: None,
+            approval: None,
+            side_panel: SidePanel::None,
+            expand_reasoning: true,
+            expand_tool_output: false,
+            todos: Vec::new(),
+            work_runs: HashMap::new(),
+            scroll_from_bottom: 0,
+            last_rendered_lines: 0,
+            last_viewport_height: 20,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            last_context_prompt_tokens: 0,
+            turn_started_at: None,
+            retry_notice: None,
+            last_ctrl_c: None,
+            spinner_tick: 0,
+            tool_index_by_call: HashMap::new(),
+            should_quit: false,
+            status_flash: None,
+            last_snapshot_summary: None,
+        }
+    }
+
+    pub fn flash(&mut self, msg: impl Into<String>) {
+        self.status_flash = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn active_flash(&self) -> Option<&str> {
+        let (msg, at) = self.status_flash.as_ref()?;
+        (at.elapsed() < Duration::from_secs(4)).then_some(msg.as_str())
+    }
+
+    pub fn spinner_glyph(&self) -> &'static str {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        FRAMES[self.spinner_tick % FRAMES.len()]
+    }
+
+    pub fn is_busy(&self) -> bool {
+        !matches!(self.agent_state, AgentState::Idle)
+    }
+
+    pub fn context_ratio(&self) -> f64 {
+        let window = self.config.effective_context_window_tokens();
+        if window == 0 {
+            return 0.0;
+        }
+        (self.last_context_prompt_tokens as f64 / f64::from(window)).clamp(0.0, 1.0)
+    }
+
+    pub fn estimated_cost(&self) -> Option<String> {
+        let usd = models::estimate_cost_usd(
+            &self.config.model,
+            self.total_prompt_tokens,
+            self.total_completion_tokens,
+        )?;
+        Some(models::format_cost_usd(usd))
+    }
+
+    pub fn todo_counts(&self) -> (usize, usize) {
+        let done = self
+            .todos
+            .iter()
+            .filter(|i| i.status == TodoStatus::Completed)
+            .count();
+        (done, self.todos.len())
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        let max_scroll = self
+            .last_rendered_lines
+            .saturating_sub(self.last_viewport_height);
+        self.scroll_from_bottom = (self.scroll_from_bottom + lines).min(max_scroll);
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll_from_bottom = self.scroll_from_bottom.saturating_sub(lines);
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_from_bottom = 0;
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_from_bottom = self
+            .last_rendered_lines
+            .saturating_sub(self.last_viewport_height);
+    }
+
+    /// Replays persisted [`SessionRecord`]s into visible transcript entries.
+    pub fn load_from_records(&mut self, records: &[SessionRecord]) {
+        self.transcript.clear();
+        self.tool_index_by_call.clear();
+        self.todos.clear();
+        self.work_runs.clear();
+        for record in records {
+            match record {
+                SessionRecord::UserMessage { content, .. } => {
+                    self.transcript.push(TranscriptEntry::User {
+                        text: content.clone(),
+                    });
+                }
+                SessionRecord::Supplement { content, .. } => {
+                    self.transcript.push(TranscriptEntry::User {
+                        text: format!("[+supplement] {content}"),
+                    });
+                }
+                SessionRecord::AssistantMessage {
+                    content,
+                    reasoning_content,
+                    ..
+                } => {
+                    if let Some(r) = reasoning_content
+                        && !r.trim().is_empty()
+                    {
+                        self.transcript.push(TranscriptEntry::Reasoning {
+                            text: r.clone(),
+                            streaming: false,
+                        });
+                    }
+                    if !content.trim().is_empty() {
+                        self.transcript.push(TranscriptEntry::Assistant {
+                            text: content.clone(),
+                            streaming: false,
+                        });
+                    }
+                }
+                SessionRecord::ToolCallRequested {
+                    call_id,
+                    tool_name,
+                    arguments,
+                    ..
+                } => {
+                    let idx = self.transcript.len();
+                    self.transcript.push(TranscriptEntry::ToolCall {
+                        name: tool_name.clone(),
+                        args_summary: summarize_args(arguments),
+                        output: String::new(),
+                        status: ToolCardStatus::Running,
+                        started_at: Instant::now(),
+                        elapsed_ms: None,
+                    });
+                    self.tool_index_by_call.insert(call_id.clone(), idx);
+                }
+                SessionRecord::ToolCallFinished {
+                    call_id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    if let Some(&idx) = self.tool_index_by_call.get(call_id)
+                        && let Some(TranscriptEntry::ToolCall {
+                            output: slot,
+                            status,
+                            ..
+                        }) = self.transcript.get_mut(idx)
+                    {
+                        *slot = clip_tail(output, MAX_TOOL_OUTPUT_CHARS);
+                        *status = if *is_error {
+                            ToolCardStatus::Failed
+                        } else {
+                            ToolCardStatus::Succeeded
+                        };
+                    }
+                }
+                SessionRecord::Compacted {
+                    before_messages,
+                    after_messages,
+                    ..
+                } => {
+                    self.transcript.push(TranscriptEntry::System {
+                        text: format!(
+                            "Context compacted: {before_messages} → {after_messages} messages"
+                        ),
+                    });
+                }
+                SessionRecord::TodosUpdated { items, .. } => {
+                    self.todos = items.clone();
+                }
+                SessionRecord::WorkUpdated { job, .. } => {
+                    self.work_runs.insert(job.id.clone(), job.clone());
+                }
+                SessionRecord::UsageUpdated {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    self.total_prompt_tokens += u64::from(*prompt_tokens);
+                    self.total_completion_tokens += u64::from(*completion_tokens);
+                    self.last_context_prompt_tokens = u64::from(*prompt_tokens);
+                }
+                SessionRecord::TurnCancelled { .. } => {
+                    self.transcript.push(TranscriptEntry::System {
+                        text: "Turn cancelled.".to_string(),
+                    });
+                }
+                SessionRecord::Error { message, .. } => {
+                    self.transcript.push(TranscriptEntry::Error {
+                        text: message.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        self.scroll_to_bottom();
+    }
+
+    /// Applies an [`AgentEvent`] from the runtime to the TUI state.
+    pub fn apply_event(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::StateChanged { state } => {
+                self.agent_state = state;
+                match state {
+                    AgentState::Idle => {
+                        self.turn_started_at = None;
+                        self.retry_notice = None;
+                        self.finish_streaming_entries();
+                        if self.approval.is_some() {
+                            self.approval = None;
+                        }
+                    }
+                    AgentState::Thinking if self.turn_started_at.is_none() => {
+                        self.turn_started_at = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+            AgentEvent::ReasoningDelta { delta, .. } => {
+                self.retry_notice = None;
+                if let Some(TranscriptEntry::Reasoning {
+                    text,
+                    streaming: true,
+                }) = self.transcript.last_mut()
+                {
+                    text.push_str(&delta);
+                } else {
+                    self.transcript.push(TranscriptEntry::Reasoning {
+                        text: delta,
+                        streaming: true,
+                    });
+                }
+            }
+            AgentEvent::TextDelta { delta, .. } => {
+                self.retry_notice = None;
+                // Seal any active reasoning block when visible text begins.
+                if let Some(TranscriptEntry::Reasoning { streaming, .. }) =
+                    self.transcript.last_mut()
+                {
+                    *streaming = false;
+                }
+                if let Some(TranscriptEntry::Assistant {
+                    text,
+                    streaming: true,
+                }) = self.transcript.last_mut()
+                {
+                    text.push_str(&delta);
+                } else {
+                    self.transcript.push(TranscriptEntry::Assistant {
+                        text: delta,
+                        streaming: true,
+                    });
+                }
+            }
+            AgentEvent::ToolCallRequested {
+                call_id,
+                tool_name,
+                arguments,
+                ..
+            } => {
+                self.finish_streaming_entries();
+                let idx = self.transcript.len();
+                self.transcript.push(TranscriptEntry::ToolCall {
+                    name: tool_name,
+                    args_summary: summarize_args(&arguments),
+                    output: String::new(),
+                    status: ToolCardStatus::Running,
+                    started_at: Instant::now(),
+                    elapsed_ms: None,
+                });
+                self.tool_index_by_call.insert(call_id, idx);
+            }
+            AgentEvent::ApprovalPending { request } => {
+                if let Some(&idx) = self.tool_index_by_call.get(&request.call_id)
+                    && let Some(TranscriptEntry::ToolCall { status, .. }) =
+                        self.transcript.get_mut(idx)
+                {
+                    *status = ToolCardStatus::AwaitingApproval;
+                }
+                self.approval = Some(ApprovalModal {
+                    request,
+                    selected: 0,
+                    typing_reason: false,
+                    reason: String::new(),
+                    diff_scroll: 0,
+                });
+            }
+            AgentEvent::CommandOutput {
+                call_id,
+                stream: _,
+                chunk,
+                ..
+            } => {
+                if let Some(&idx) = self.tool_index_by_call.get(&call_id)
+                    && let Some(TranscriptEntry::ToolCall { output, .. }) =
+                        self.transcript.get_mut(idx)
+                {
+                    output.push_str(&chunk);
+                    if output.len() > MAX_TOOL_OUTPUT_CHARS * 2 {
+                        *output = clip_tail(output, MAX_TOOL_OUTPUT_CHARS);
+                    }
+                }
+            }
+            AgentEvent::ToolCallFinished {
+                call_id,
+                tool_name,
+                output,
+                is_error,
+                ..
+            } => {
+                if let Some(&idx) = self.tool_index_by_call.get(&call_id) {
+                    if let Some(TranscriptEntry::ToolCall {
+                        output: slot,
+                        status,
+                        started_at,
+                        elapsed_ms,
+                        ..
+                    }) = self.transcript.get_mut(idx)
+                    {
+                        *slot = clip_tail(&output, MAX_TOOL_OUTPUT_CHARS);
+                        *status = if is_error {
+                            ToolCardStatus::Failed
+                        } else {
+                            ToolCardStatus::Succeeded
+                        };
+                        *elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
+                    }
+                } else {
+                    self.transcript.push(TranscriptEntry::ToolCall {
+                        name: tool_name,
+                        args_summary: String::new(),
+                        output: clip_tail(&output, MAX_TOOL_OUTPUT_CHARS),
+                        status: if is_error {
+                            ToolCardStatus::Failed
+                        } else {
+                            ToolCardStatus::Succeeded
+                        },
+                        started_at: Instant::now(),
+                        elapsed_ms: Some(0),
+                    });
+                }
+            }
+            AgentEvent::UsageUpdated {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                self.total_prompt_tokens += u64::from(prompt_tokens);
+                self.total_completion_tokens += u64::from(completion_tokens);
+                self.last_context_prompt_tokens = u64::from(prompt_tokens);
+            }
+            AgentEvent::TurnCompleted { .. } => {
+                self.finish_streaming_entries();
+                self.retry_notice = None;
+            }
+            AgentEvent::TurnCancelled { .. } => {
+                self.finish_streaming_entries();
+                self.approval = None;
+                self.retry_notice = None;
+                self.transcript.push(TranscriptEntry::System {
+                    text: "Turn cancelled.".to_string(),
+                });
+            }
+            AgentEvent::Error { message, .. } => {
+                self.finish_streaming_entries();
+                self.retry_notice = None;
+                self.transcript
+                    .push(TranscriptEntry::Error { text: message });
+            }
+            AgentEvent::Retrying {
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+                ..
+            } => {
+                self.retry_notice = Some(format!(
+                    "retrying {attempt}/{} in {delay_ms}ms: {reason}",
+                    max_attempts.saturating_sub(1)
+                ));
+            }
+            AgentEvent::ContextCompacted {
+                before_messages,
+                after_messages,
+                ..
+            } => {
+                self.transcript.push(TranscriptEntry::System {
+                    text: format!(
+                        "Compacted conversation: {before_messages} → {after_messages} messages"
+                    ),
+                });
+            }
+            AgentEvent::ModelInterrupted { .. } => {
+                self.finish_streaming_entries();
+                self.transcript.push(TranscriptEntry::System {
+                    text: "Model step interrupted; previous tool results preserved. Send a follow-up to continue."
+                        .to_string(),
+                });
+            }
+            AgentEvent::TodosUpdated { items, .. } => {
+                self.todos = items;
+            }
+            AgentEvent::WorkUpdated { job, .. } => {
+                self.work_runs.insert(job.id.clone(), job);
+            }
+            AgentEvent::SupplementApplied { content, .. } => {
+                self.transcript.push(TranscriptEntry::User {
+                    text: format!("[+steer] {content}"),
+                });
+            }
+            AgentEvent::SupplementRejected { reason, .. } => {
+                self.flash(format!("Supplement rejected: {reason}"));
+            }
+            AgentEvent::TurnSnapshotUpdated {
+                files_changed,
+                insertions,
+                deletions,
+                ..
+            } => {
+                self.last_snapshot_summary = Some(format!(
+                    "{files_changed} file(s) +{insertions} -{deletions}"
+                ));
+            }
+            AgentEvent::TurnMetrics { .. } | AgentEvent::GenerationPulse { .. } => {}
+        }
+    }
+
+    fn finish_streaming_entries(&mut self) {
+        for entry in &mut self.transcript {
+            match entry {
+                TranscriptEntry::Assistant { streaming, .. }
+                | TranscriptEntry::Reasoning { streaming, .. } => *streaming = false,
+                _ => {}
+            }
+        }
+    }
+
+    /// Recomputes the `/` or `@` completion popup based on current composer text & cursor.
+    pub fn refresh_popup(&mut self) {
+        let before = &self.composer.text[..self.composer.cursor];
+        // Slash command completion only at start of the whole message.
+        if before.starts_with('/')
+            && !before.contains(char::is_whitespace)
+            && !before.contains('\n')
+        {
+            let query = before.to_lowercase();
+            let matches: Vec<usize> = SLASH_COMMANDS
+                .iter()
+                .enumerate()
+                .filter(|(_, cmd)| cmd.name.starts_with(&query) || cmd.name.contains(&query[1..]))
+                .map(|(i, _)| i)
+                .collect();
+            if matches.is_empty() {
+                self.popup = None;
+            } else {
+                let selected = match &self.popup {
+                    Some(CompletionPopup::Slash { selected, .. }) => {
+                        (*selected).min(matches.len() - 1)
+                    }
+                    _ => 0,
+                };
+                self.popup = Some(CompletionPopup::Slash { matches, selected });
+            }
+            return;
+        }
+
+        // `@` file mention completion anywhere after start or whitespace.
+        if let Some(at_pos) = find_active_mention(before) {
+            let query = before[at_pos + 1..].to_string();
+            let matches = quench_core::list_workspace_files(&self.workspace, &query, 12);
+            if matches.is_empty() {
+                self.popup = None;
+            } else {
+                let selected = match &self.popup {
+                    Some(CompletionPopup::Mention { selected, .. }) => {
+                        (*selected).min(matches.len() - 1)
+                    }
+                    _ => 0,
+                };
+                self.popup = Some(CompletionPopup::Mention {
+                    trigger_start: at_pos,
+                    matches,
+                    selected,
+                });
+            }
+            return;
+        }
+
+        self.popup = None;
+    }
+
+    /// Accepts the currently highlighted popup item into the composer.
+    /// Returns `true` if a popup item was applied.
+    pub fn accept_popup(&mut self) -> bool {
+        let Some(popup) = self.popup.take() else {
+            return false;
+        };
+        match popup {
+            CompletionPopup::Slash {
+                matches, selected, ..
+            } => {
+                let Some(&idx) = matches.get(selected) else {
+                    return false;
+                };
+                let cmd = SLASH_COMMANDS[idx];
+                let insert = if cmd.args.is_empty() {
+                    cmd.name.to_string()
+                } else {
+                    format!("{} ", cmd.name)
+                };
+                self.composer.set_text(insert);
+                true
+            }
+            CompletionPopup::Mention {
+                trigger_start,
+                matches,
+                selected,
+                ..
+            } => {
+                let Some(path) = matches.get(selected) else {
+                    return false;
+                };
+                let after = self.composer.text[self.composer.cursor..].to_string();
+                let prefix = self.composer.text[..trigger_start].to_string();
+                let replacement = if path.contains(' ') {
+                    format!("@\"{path}\" ")
+                } else {
+                    format!("@{path} ")
+                };
+                let new_cursor = prefix.len() + replacement.len();
+                self.composer.text = format!("{prefix}{replacement}{after}");
+                self.composer.cursor = new_cursor;
+                true
+            }
+        }
+    }
+
+    pub fn open_model_picker(&mut self) {
+        let mut items = Vec::new();
+        for profile in &self.profiles {
+            let mut models_list = profile.available_models.clone();
+            if !profile.model.is_empty() && !models_list.contains(&profile.model) {
+                models_list.insert(0, profile.model.clone());
+            }
+            for model in models_list {
+                let is_current = model == self.config.model
+                    && profile.api_base.trim_end_matches('/')
+                        == self.config.api_base.trim_end_matches('/');
+                items.push(ModelChoice {
+                    profile_id: Some(profile.id.clone()),
+                    profile_name: profile.name.clone(),
+                    model,
+                    is_current,
+                });
+            }
+        }
+        if items.is_empty() {
+            items.push(ModelChoice {
+                profile_id: None,
+                profile_name: "env".to_string(),
+                model: self.config.model.clone(),
+                is_current: true,
+            });
+        }
+        let selected = items.iter().position(|m| m.is_current).unwrap_or(0);
+        self.modal = Some(ModalState::ModelPicker {
+            items,
+            filter: String::new(),
+            selected,
+        });
+    }
+
+    pub fn cycle_permission_mode(&mut self) -> PermissionMode {
+        let next = match self.config.permission_mode {
+            PermissionMode::Ask => PermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits => PermissionMode::Auto,
+            PermissionMode::Auto => PermissionMode::Ask,
+        };
+        self.config.permission_mode = next;
+        next
+    }
+
+    pub fn cycle_agent_mode(&mut self) -> AgentMode {
+        let next = match self.config.agent_mode {
+            AgentMode::Agent => AgentMode::Plan,
+            AgentMode::Plan => AgentMode::Goal,
+            AgentMode::Goal => AgentMode::Agent,
+        };
+        self.config.agent_mode = next;
+        next
+    }
+
+    pub fn record_approval_outcome(
+        &mut self,
+        request: &ApprovalRequest,
+        approved: bool,
+        reason: Option<String>,
+    ) {
+        if let ApprovalKind::Diff { tool_name, preview } = &request.kind {
+            self.transcript.push(TranscriptEntry::DiffNotice {
+                tool_name: tool_name.clone(),
+                path: preview.display_path.clone(),
+                additions: preview.additions,
+                deletions: preview.deletions,
+                approved,
+                reason,
+            });
+        }
+    }
+}
+
+/// Human label for [`AgentMode`].
+pub fn agent_mode_label(mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Agent => "AGENT",
+        AgentMode::Plan => "PLAN",
+        AgentMode::Goal => "GOAL",
+    }
+}
+
+/// Human label for [`PermissionMode`].
+pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Ask => "ASK",
+        PermissionMode::AcceptEdits => "EDITS",
+        PermissionMode::Auto => "AUTO",
+    }
+}
+
+/// Human label for [`ThinkingLevel`].
+pub fn thinking_level_label(level: ThinkingLevel) -> &'static str {
+    level.as_str()
+}
+
+fn find_active_mention(before_cursor: &str) -> Option<usize> {
+    let at = before_cursor.rfind('@')?;
+    if at > 0 {
+        let prev = before_cursor[..at].chars().next_back()?;
+        if !prev.is_whitespace() && !matches!(prev, '(' | '[' | '{' | ',' | ';') {
+            return None;
+        }
+    }
+    let query = &before_cursor[at + 1..];
+    if query.contains(char::is_whitespace) || query.contains('\n') {
+        return None;
+    }
+    Some(at)
+}
+
+fn summarize_args(args: &serde_json::Value) -> String {
+    if let Some(obj) = args.as_object() {
+        for key in ["path", "file_path", "command", "query", "pattern", "url"] {
+            if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
+                return clip_one_line(val, 80);
+            }
+        }
+    }
+    clip_one_line(&args.to_string(), 80)
+}
+
+fn clip_one_line(s: &str, max_chars: usize) -> String {
+    let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+    let head: String = compact.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
+fn clip_tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…(truncated)\n{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> TuiState {
+        let tmp = std::env::temp_dir();
+        TuiState::new(
+            tmp.clone(),
+            AgentConfig::new(tmp),
+            Vec::new(),
+            SessionId::generate(),
+            "test".to_string(),
+        )
+    }
+
+    #[test]
+    fn composer_supports_multiline_cursor_and_history() {
+        let mut c = ComposerState::default();
+        c.insert_str("line one");
+        c.insert_char('\n');
+        c.insert_str("line two");
+        assert_eq!(c.cursor_line_col(), (1, 8));
+        assert!(c.move_up_line());
+        assert_eq!(c.cursor_line_col(), (0, 8));
+        assert!(!c.move_up_line());
+        assert!(c.move_down_line());
+        assert_eq!(c.cursor_line_col(), (1, 8));
+        c.delete_word_back();
+        assert_eq!(c.text, "line one\nline ");
+        c.push_history("first prompt");
+        c.push_history("second prompt");
+        c.clear();
+        c.history_prev();
+        assert_eq!(c.text, "second prompt");
+        c.history_prev();
+        assert_eq!(c.text, "first prompt");
+        c.history_next();
+        assert_eq!(c.text, "second prompt");
+        c.history_next();
+        assert!(c.text.is_empty());
+    }
+
+    #[test]
+    fn slash_popup_filters_and_accepts() {
+        let mut state = test_state();
+        state.composer.set_text("/mod".to_string());
+        state.refresh_popup();
+        match &state.popup {
+            Some(CompletionPopup::Slash { matches, .. }) => {
+                assert!(matches.iter().any(|&i| SLASH_COMMANDS[i].name == "/model"));
+            }
+            other => panic!("expected slash popup, got {other:?}"),
+        }
+        assert!(state.accept_popup());
+        assert_eq!(state.composer.text, "/model ");
+        assert!(state.popup.is_none());
+    }
+
+    #[test]
+    fn mention_popup_finds_workspace_files_and_replaces_trigger() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello_tui.rs"), "fn main() {}").unwrap();
+        let mut state = TuiState::new(
+            tmp.path().to_path_buf(),
+            AgentConfig::new(tmp.path()),
+            Vec::new(),
+            SessionId::generate(),
+            "test".to_string(),
+        );
+        state.composer.set_text("check @hello".to_string());
+        state.refresh_popup();
+        assert!(matches!(state.popup, Some(CompletionPopup::Mention { .. })));
+        assert!(state.accept_popup());
+        assert_eq!(state.composer.text, "check @hello_tui.rs ");
+    }
+
+    #[test]
+    fn events_stream_reasoning_text_tools_and_usage() {
+        let mut state = test_state();
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Thinking,
+        });
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "think ".into(),
+        });
+        state.apply_event(AgentEvent::ReasoningDelta {
+            turn_id: 1,
+            delta: "more".into(),
+        });
+        state.apply_event(AgentEvent::TextDelta {
+            turn_id: 1,
+            delta: "hi".into(),
+        });
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 1,
+            call_id: "c1".into(),
+            tool_name: "read_file".into(),
+            arguments: serde_json::json!({"path": "Cargo.toml"}),
+        });
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 1,
+            call_id: "c1".into(),
+            tool_name: "read_file".into(),
+            output: "[workspace]".into(),
+            is_error: false,
+        });
+        state.apply_event(AgentEvent::UsageUpdated {
+            turn_id: 1,
+            prompt_tokens: 100,
+            completion_tokens: 25,
+        });
+        state.apply_event(AgentEvent::StateChanged {
+            state: AgentState::Idle,
+        });
+
+        assert_eq!(state.transcript.len(), 3);
+        assert_eq!(state.total_prompt_tokens, 100);
+        assert_eq!(state.total_completion_tokens, 25);
+        assert!(!state.is_busy());
+    }
+
+    #[test]
+    fn permission_and_mode_cycle_round_trip() {
+        let mut state = test_state();
+        assert_eq!(state.config.permission_mode, PermissionMode::Ask);
+        assert_eq!(state.cycle_permission_mode(), PermissionMode::AcceptEdits);
+        assert_eq!(state.cycle_permission_mode(), PermissionMode::Auto);
+        assert_eq!(state.cycle_permission_mode(), PermissionMode::Ask);
+        assert_eq!(state.cycle_agent_mode(), AgentMode::Plan);
+        assert_eq!(state.cycle_agent_mode(), AgentMode::Goal);
+        assert_eq!(state.cycle_agent_mode(), AgentMode::Agent);
+    }
+}

@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.26] - 2026-12-29
+
+### Added
+
+- Add a full-screen interactive **Terminal UI (TUI)** to `quench-cli` powered by `ratatui 0.30.2`, `crossterm 0.29` (`event-stream`), and `unicode-width 0.2`:
+  - Tempered Steel dark palette, scrollable transcript with Markdown rendering, syntax-colored unified diffs, collapsible reasoning blocks & tool cards, and CJK double-width-aware wrapping.
+  - Multi-line composer with cursor/word navigation, bracketed paste, input history, floating `/` slash command and `@` workspace file completion popovers (`quench_core::list_workspace_files`).
+  - Interactive modals: scrollable **Diff Approval** (`y`/`s`/`n`/`r` + inline rejection reason), **Model/Provider picker**, **Session Resume picker**, and **Help**.
+  - Live optional **Checklist (`Todos`) / Subagents** side panel (`Ctrl+G`), context usage gauge, estimated cost readout, and `TerminalGuard` + panic hook terminal restoration.
+  - Automatically reuses Quench desktop `FileSettingsStore` multi-provider settings (with env var overrides), adds `-m/--model`, `-p/--print` non-interactive mode, `-c/--continue`, `-r/--resume`, `--mode`, `--permission`, and `--repl`/`--no-tui` fallback while keeping `--guide`, `skills`, and `prefs` untouched.
+
+### Changed
+
+- Set `Position = "Top"` on both `Software\Classes\Directory\shell\Quench` and `Software\Classes\Directory\Background\shell\Quench` in `packaging/windows/quench.iss` so **Open in Quench** sits in the top developer-tool group of the Windows Explorer folder context menu.
+
+### Fixed
+
+- Stop the **right dock from unexpectedly reopening** when saving unrelated Settings:
+  - Preserve live `session_drawer_layouts` and `drawer_width_ratio` in `BridgeEvent::SettingsSaved` instead of calling `restore_session_drawer_tab`.
+  - Persist auto-collapse visibility via `save_drawer_visibility_change` when closing the last tool or browser tab (`close_browser_tab`, `DockTab::Tool`).
+  - Preserve the latest disk `session_drawer_layouts` and `drawer_width_ratio` inside `bridge::save_settings` to prevent stale-form disk races.
+- Fix **mouse, scroll, and native WebView2 bleed-through** across overlays, modals, popovers, and context menus:
+  - Hide the native Win32 WebView2 browser child while `exit_confirmation.pending` is active.
+  - Add `.occlude()` to `composer-mode-popover` and `composer-model-popover`.
+  - Block `on_scroll`, right-click, middle-click, and click bubbling consistently across `overlay-pane-scrim`, `composer-permission-backdrop`, `file-link-context-menu`, `image-lightbox-overlay`, `exit-confirm-overlay`, `settings-overlay`, `mcp-editor-overlay`, `provider-setup-overlay`/`dialog`, `scheduled-create-overlay`/`sheet`, `search-modal-overlay`, `shortcuts-overlay`, `rewind-modal-overlay`, `context-popover-backdrop`, composer popovers, and `timeline-text-context-menu`.
+
+### 中文摘要
+
+- **命令行完整交互式 TUI（Claude Code / Pi 风格）**：基于 `ratatui 0.30.2` + `crossterm 0.29` 重构 `quench-cli`，支持淬钢配色、Markdown/Diff 渲染与 CJK 精确折行、多行输入与历史回溯、`/` 与 `@` 补全弹窗、可滚动 Diff 审批弹窗、模型/Provider 与会话切换器、Todo/子代理侧栏、上下文与费用状态栏；默认自动复用桌面端多 Provider 配置，新增 `-p/--print`、`-c/--continue`、`-r/--resume`、`-m/--model`、`--mode`、`--permission`、`--repl`，保留 `--guide`/`skills`/`prefs`。
+- **Windows 文件夹右键菜单置顶**：在安装脚本 `quench.iss` 中为目录与目录背景的 `Quench` 菜单项添加 `Position = "Top"`，与其他编程工具同组排在顶部。
+- **修复右侧边栏改设置后自动弹出**：`SettingsSaved` 保留实时布局状态不再覆盖 `drawer_open`；关闭最后一个工具/浏览器标签页时立即持久化收起状态；后台 `save_settings` 落盘前保留磁盘最新布局，消除竞态。
+- **修复全量弹窗/浮层/原生浏览器鼠标与滚轮穿透**：退出确认弹窗时隐藏原生 WebView2；为输入框模式与模型弹窗补齐 `.occlude()`；统一为全部遮罩、弹窗、气泡与右键菜单补齐滚轮、右键、中键及左键事件拦截。
+
 ## [0.21.25] - 2026-12-29
 
 ### Changed

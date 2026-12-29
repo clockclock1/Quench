@@ -1,6 +1,6 @@
 [package]
 name = "quench-cli"
-description = "Minimal interactive terminal shell for Quench"
+description = "Interactive TUI and terminal shell for Quench"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,12 +12,16 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
 quench-core.workspace = true
 quench-tools.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
-serde_json.workspace = true

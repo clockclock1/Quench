@@ -8060,8 +8060,18 @@ impl Worker {
             }
         }
         let store = self.settings_store.clone();
-        let to_save = settings.clone();
-        match settings_call(store, move |store| store.save_settings(&to_save)).await {
+        let mut to_save = settings.clone();
+        match settings_call(store, move |store| {
+            // Preserve the latest persisted pane layout written by `SaveLayout` so an
+            // unrelated settings save never reopens a closed right dock after restart.
+            if let Some(current) = store.load_settings()? {
+                to_save.session_drawer_layouts = current.session_drawer_layouts;
+                to_save.drawer_width_ratio = current.drawer_width_ratio;
+            }
+            store.save_settings(&to_save)
+        })
+        .await
+        {
             Ok(()) => {
                 self.apply_settings_to_base(&settings);
                 let sessions: Vec<(SessionId, PathBuf)> = self

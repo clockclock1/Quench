@@ -9385,10 +9385,12 @@ impl QuenchApp {
 
     /// Close the native page, then reveal its mixed-strip neighbor, not a phantom blank tab.
     fn close_browser_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.workbench.drawer_open;
         let was_foreground = self.workbench.active_dock_tab() == Some(DockTab::Page(tab_id));
         let Some(outcome) = self.workbench.close_browser_tab(tab_id) else {
             return;
         };
+        self.save_drawer_visibility_change(was_open, cx);
         if let Some(sid) = self.workbench.active_session_id.as_ref() {
             self.browser_input_drafts.remove(&(sid.clone(), tab_id));
         }
@@ -9658,7 +9660,8 @@ impl QuenchApp {
             // browser never overlaps it; keep that neighboring pane alive and visible.
             && !(self.layout.overlay && self.workbench.context_inspector_open)
             && self.workbench.pending_rewind.is_none()
-            && self.workbench.lightbox_image.is_none();
+            && self.workbench.lightbox_image.is_none()
+            && !self.exit_confirmation.pending;
         let viewport = window.viewport_size();
         let rect = showing
             .then(|| {
@@ -12919,8 +12922,10 @@ impl QuenchApp {
                         match entry {
                             DockTab::Page(id) => app.close_browser_tab(id, w, cx),
                             DockTab::Tool(tab) => {
+                                let was_open = app.workbench.drawer_open;
                                 let active = app.workbench.active_dock_tab();
                                 if app.workbench.close_drawer_tab(tab) {
+                                    app.save_drawer_visibility_change(was_open, cx);
                                     if app.workbench.active_dock_tab() != active {
                                         app.show_neighbor_after_close(w, cx);
                                     }
@@ -15685,7 +15690,11 @@ impl Render for QuenchApp {
                 .when(target_layout.overlay, |scrim| {
                     scrim
                         .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
+                            cx.stop_propagation();
                             let _ = dismiss.update(cx, |app, cx| {
                                 if app.workbench.drawer_open {
                                     app.workbench.close_drawer();
@@ -15912,12 +15921,23 @@ impl Render for QuenchApp {
             || self.workbench.model_menu_open)
             .then(|| {
                 let close = weak.clone();
+                let close_r = weak.clone();
                 gpui_kit::deferred(
                     div()
                         .id("composer-permission-backdrop")
                         .absolute()
                         .inset_0()
                         .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = close_r.update(cx, |app, cx| {
+                                app.workbench.close_all_composer_popovers();
+                                app.restore_composer_focus(window, cx);
+                                cx.notify();
+                            });
+                        })
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = close.update(cx, |app, cx| {
@@ -15988,8 +16008,10 @@ impl Render for QuenchApp {
                 .border_color(tokens.border)
                 .shadow(tokens.shadow_popover())
                 .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -16198,6 +16220,10 @@ impl Render for QuenchApp {
                                     .w(vp.width)
                                     .h(vp.height)
                                     .occlude()
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                         cx.stop_propagation();
                                         let _ = close_bg.update(cx, |app, cx| {
@@ -16405,11 +16431,15 @@ impl Render for QuenchApp {
                     .absolute()
                     .inset_0()
                     .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
                     .justify_center()
                     .p(px(24.0))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
                         let _ = close_scrim.update(cx, |app, cx| {
                             app.workbench.lightbox_image = None;
                             app.restore_composer_focus(window, cx);
@@ -16542,11 +16572,15 @@ impl Render for QuenchApp {
                     .absolute()
                     .inset_0()
                     .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
                     .justify_center()
                     .p(px(24.0))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
                         let _ = cancel_scrim.update(cx, |app, cx| {
                             let _ = app.exit_confirmation.answer(Some(0));
                             app.restore_composer_focus(window, cx);
