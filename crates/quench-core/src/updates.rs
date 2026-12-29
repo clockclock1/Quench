@@ -15,7 +15,8 @@ mod cache;
 mod installed;
 #[cfg(windows)]
 pub use installed::{
-    ArmedUpdate, CommitReadyUpdate, PreparedUpdate, confirm_installed_update_after_relaunch,
+    ArmedUpdate, CommitReadyUpdate, PreparedUpdate, RelaunchTarget,
+    confirm_installed_update_after_relaunch,
 };
 mod transfer;
 #[cfg(test)]
@@ -798,6 +799,95 @@ pub fn install_requires_elevation() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Returns `true` when a sibling `quench.exe` (CLI/TUI) from the same registered
+/// Windows Inno Setup installation directory is currently running or holds a file lock.
+pub fn sibling_cli_in_use() -> bool {
+    #[cfg(windows)]
+    {
+        installed::sibling_cli_in_use()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the running `quench.exe` belongs to a registered non-portable
+/// Windows Inno Setup installation (co-located with `quench-ui.exe`).
+pub fn cli_in_registered_install() -> bool {
+    #[cfg(windows)]
+    {
+        installed::cli_in_registered_install()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when the running `quench.exe` lives in a per-machine (`HKLM`)
+/// registered Windows Inno Setup installation that requires UAC elevation to update.
+pub fn cli_requires_elevation() -> bool {
+    #[cfg(windows)]
+    {
+        installed::cli_requires_elevation()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when a sibling `quench-ui.exe` (desktop) from the same registered
+/// Windows Inno Setup installation directory is currently running or holds a file lock.
+pub fn sibling_ui_in_use() -> bool {
+    #[cfg(windows)]
+    {
+        installed::sibling_ui_in_use()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Arms and commits a silent two-phase Windows Setup handoff for the running `quench.exe`.
+/// Caller must exit promptly after `Ok(())` so Setup can replace both `quench.exe` and
+/// `quench-ui.exe` and relaunch according to `relaunch`.
+#[cfg(windows)]
+pub fn launch_cli_silent_update(
+    update: &DownloadedUpdate,
+    relaunch: RelaunchTarget,
+) -> Result<(), CoreError> {
+    installed::prepare_cli(update, relaunch)?.start()?.commit()
+}
+
+/// Verifies a cached package and opens the interactive installer (Windows `.exe`/`.msi`)
+/// without silent `/QUENCHWAITPID` flags, or reveals the file in the OS file manager on
+/// other platforms. Safe to call from the CLI/TUI before exiting to release file locks.
+pub fn launch_interactive_installer(update: &DownloadedUpdate) -> Result<(), CoreError> {
+    let _pin = verify_cached_update(update)?;
+    #[cfg(windows)]
+    {
+        let ext = update
+            .file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if ext.eq_ignore_ascii_case("exe") {
+            return std::process::Command::new(&update.file_path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| update_error(format!("failed to start installer: {e}")));
+        }
+        reveal_downloaded_update(update)
+    }
+    #[cfg(not(windows))]
+    {
+        reveal_downloaded_update(update)
     }
 }
 

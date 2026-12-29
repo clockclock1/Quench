@@ -1,6 +1,7 @@
 //! Interactive full-screen TUI runner for `quench-cli`.
 
 pub mod glyphs;
+pub mod i18n;
 pub mod markdown;
 pub mod state;
 pub mod theme;
@@ -28,13 +29,13 @@ use tokio::task::JoinHandle;
 
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, ApprovalDecision, Conversation, CoreError,
-    FileSessionStore, PermissionMode, ProviderProfile, SessionId, SessionMeta, SessionPersistence,
-    SessionStore, SkillSet, ThinkingLevel, UserCommand, rebuild_conversation,
+    DEFAULT_RELEASE_REPO, DownloadedUpdate, FileSessionStore, FileSettingsStore, PermissionMode,
+    ProviderProfile, ReleaseInfo, SessionId, SessionMeta, SessionPersistence, SessionStore,
+    SettingsStore, SkillSet, ThinkingLevel, UserCommand, rebuild_conversation, updates,
 };
 
 use self::state::{
-    CompletionPopup, ModalState, SidePanel, TranscriptEntry, TuiState, agent_mode_label,
-    permission_mode_label,
+    CompletionPopup, ModalState, SidePanel, TranscriptEntry, TuiState, UpdateAction, UpdatePhase,
 };
 
 /// Options passed from CLI argument parsing into the interactive TUI.
@@ -42,6 +43,7 @@ pub struct TuiLaunchOptions {
     pub workspace: PathBuf,
     pub config: AgentConfig,
     pub profiles: Vec<ProviderProfile>,
+    pub language: Option<String>,
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub resume_session_id: Option<SessionId>,
     pub continue_latest: bool,
@@ -115,6 +117,321 @@ impl RuntimeHandle {
     }
 }
 
+enum TuiUpdateEvent {
+    CheckFinished {
+        interactive: bool,
+        result: Result<(ReleaseInfo, Option<DownloadedUpdate>, u64), String>,
+    },
+    DownloadProgress {
+        asset: String,
+        received: u64,
+        total: u64,
+    },
+    DownloadFinished {
+        asset: String,
+        result: Result<DownloadedUpdate, String>,
+    },
+}
+
+fn load_saved_proxy() -> Option<quench_core::NetworkProxyConfig> {
+    FileSettingsStore::default_location()
+        .ok()
+        .and_then(|s| s.load_settings().ok().flatten())
+        .map(|saved| saved.proxy)
+}
+
+fn update_cache_dir() -> Result<PathBuf, String> {
+    let dir = quench_core::paths::data_root()
+        .map_err(|e| e.to_string())?
+        .join("updates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn spawn_update_check(bg_tx: mpsc::UnboundedSender<TuiUpdateEvent>, interactive: bool) {
+    tokio::spawn(async move {
+        let result = async {
+            let proxy = load_saved_proxy();
+            let release = updates::check_latest_release(
+                DEFAULT_RELEASE_REPO,
+                env!("CARGO_PKG_VERSION"),
+                proxy.as_ref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let mut cached = None;
+            let mut partial = 0u64;
+            if release.has_update
+                && let Some(asset) =
+                    updates::pick_platform_asset(&release.assets, std::env::consts::OS)
+                && let Ok(dir) = update_cache_dir()
+                && let Ok(status) =
+                    updates::inspect_cached_release(asset, &dir, proxy.as_ref()).await
+            {
+                match status {
+                    updates::CachedDownload::Verified { package, .. } => cached = Some(package),
+                    updates::CachedDownload::Partial { received } => partial = received,
+                    updates::CachedDownload::Missing => {}
+                }
+            }
+            Ok((release, cached, partial))
+        }
+        .await;
+        let _ = bg_tx.send(TuiUpdateEvent::CheckFinished {
+            interactive,
+            result,
+        });
+    });
+}
+
+fn spawn_update_download(
+    bg_tx: mpsc::UnboundedSender<TuiUpdateEvent>,
+    asset: quench_core::ReleaseAsset,
+    cancel: tokio_util::sync::CancellationToken,
+) {
+    let asset_name = asset.name.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let proxy = load_saved_proxy();
+            let dir = update_cache_dir()?;
+            let progress_tx = bg_tx.clone();
+            let progress_name = asset_name.clone();
+            updates::download_and_verify_release_with_progress(
+                &asset,
+                &dir,
+                proxy.as_ref(),
+                &cancel,
+                move |received, total| {
+                    let _ = progress_tx.send(TuiUpdateEvent::DownloadProgress {
+                        asset: progress_name.clone(),
+                        received,
+                        total,
+                    });
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        .await;
+        let _ = bg_tx.send(TuiUpdateEvent::DownloadFinished {
+            asset: asset_name,
+            result,
+        });
+    });
+}
+
+fn apply_bg_event(ev: TuiUpdateEvent, state: &mut TuiState) {
+    let loc = state.locale;
+    match ev {
+        TuiUpdateEvent::CheckFinished {
+            interactive,
+            result,
+        } => {
+            state.update_busy = false;
+            match result {
+                Ok((release, cached, partial)) => {
+                    if release.has_update {
+                        state.available_update_tag = Some(release.tag_name.clone());
+                    } else {
+                        state.available_update_tag = None;
+                    }
+                    let has_update = release.has_update;
+                    let tag = release.tag_name.clone();
+                    state.latest_release = Some(release);
+                    state.staged_update = cached;
+                    state.update_partial_bytes = partial;
+                    state.update_error = None;
+                    state.update_phase = UpdatePhase::Idle;
+                    state.update_selected_action = 0;
+                    state.update_notice = (cfg!(windows)
+                        && updates::cli_in_registered_install()
+                        && updates::sibling_ui_in_use())
+                    .then(|| loc.update_desktop_running_warning().to_string());
+                    if !interactive {
+                        if has_update && state.active_flash().is_none() {
+                            state.flash(loc.update_available_flash(&tag));
+                        }
+                        return;
+                    }
+                    if !has_update {
+                        state.flash(loc.update_up_to_date(env!("CARGO_PKG_VERSION")));
+                    }
+                }
+                Err(err) => {
+                    if interactive {
+                        state.update_phase = UpdatePhase::Failed;
+                        state.update_error = Some(err.clone());
+                        state.flash(loc.update_failed(&err));
+                    } else {
+                        state.update_phase = UpdatePhase::Idle;
+                    }
+                }
+            }
+        }
+        TuiUpdateEvent::DownloadProgress {
+            asset,
+            received,
+            total,
+        } => {
+            state.update_progress = Some((received, total));
+            let pct = (total > 0).then(|| ((received.saturating_mul(100)) / total).min(100) as u32);
+            state.flash(loc.update_downloading(&asset, pct, state.glyphs.ellipsis));
+        }
+        TuiUpdateEvent::DownloadFinished { asset, result } => {
+            state.update_busy = false;
+            let was_cancelled = state
+                .update_cancel
+                .take()
+                .is_some_and(|tok| tok.is_cancelled());
+            match result {
+                Ok(pkg) => {
+                    let path = pkg.file_path.display().to_string();
+                    state.staged_update = Some(pkg);
+                    state.update_partial_bytes = 0;
+                    state.update_progress = None;
+                    state.update_error = None;
+                    state.update_phase = UpdatePhase::Idle;
+                    state.update_selected_action = 0;
+                    state.update_notice = (cfg!(windows)
+                        && updates::cli_in_registered_install()
+                        && updates::sibling_ui_in_use())
+                    .then(|| loc.update_desktop_running_warning().to_string());
+                    state.flash(loc.update_verified_flash(&asset));
+                    state.transcript.push(TranscriptEntry::System {
+                        text: format!("{} ({path})", loc.update_verified_flash(&asset)),
+                    });
+                }
+                Err(_) if was_cancelled => {
+                    state.update_phase = UpdatePhase::Idle;
+                    state.update_error = None;
+                    if let Some((rec, _)) = state.update_progress.take() {
+                        state.update_partial_bytes = state.update_partial_bytes.max(rec);
+                    }
+                    state.flash(loc.update_cancelled_flash());
+                }
+                Err(err) => {
+                    state.update_phase = UpdatePhase::Failed;
+                    state.update_error = Some(err.clone());
+                    if let Some((rec, _)) = state.update_progress.take() {
+                        state.update_partial_bytes = state.update_partial_bytes.max(rec);
+                    }
+                    state.flash(loc.update_failed(&err));
+                }
+            }
+        }
+    }
+}
+
+fn start_update_check(state: &mut TuiState, bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>) {
+    if state.update_busy {
+        state.flash(state.locale.update_busy());
+        return;
+    }
+    state.update_busy = true;
+    state.update_phase = UpdatePhase::Checking;
+    state.update_error = None;
+    state.update_selected_action = 0;
+    state.flash(state.locale.update_checking(state.glyphs.ellipsis));
+    spawn_update_check(bg_tx.clone(), true);
+}
+
+fn start_update_download(state: &mut TuiState, bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>) {
+    let loc = state.locale;
+    if state.update_busy {
+        state.flash(loc.update_busy());
+        return;
+    }
+    let Some(release) = state.latest_release.clone() else {
+        start_update_check(state, bg_tx);
+        return;
+    };
+    if !release.has_update {
+        state.flash(loc.update_up_to_date(env!("CARGO_PKG_VERSION")));
+        return;
+    }
+    let Some(asset) = updates::pick_platform_asset(&release.assets, std::env::consts::OS).cloned()
+    else {
+        state.update_phase = UpdatePhase::Failed;
+        state.update_error = Some(loc.update_no_asset().to_string());
+        state.flash(loc.update_no_asset());
+        return;
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    state.update_cancel = Some(cancel.clone());
+    state.update_busy = true;
+    state.update_phase = UpdatePhase::Downloading;
+    state.update_error = None;
+    state.update_progress = Some((state.update_partial_bytes, asset.size_bytes));
+    state.update_selected_action = 0;
+    state.flash(loc.update_downloading(&asset.name, Some(0), state.glyphs.ellipsis));
+    spawn_update_download(bg_tx.clone(), asset, cancel);
+}
+
+fn apply_staged_update(state: &mut TuiState) {
+    let loc = state.locale;
+    let Some(pkg) = state.staged_update.clone() else {
+        state.flash(loc.update_need_download());
+        return;
+    };
+    #[cfg(windows)]
+    if updates::cli_in_registered_install() {
+        if updates::sibling_ui_in_use() {
+            let msg = loc.update_desktop_running_warning().to_string();
+            state.update_notice = Some(msg.clone());
+            state.update_error = Some(msg.clone());
+            state.flash(msg);
+            return;
+        }
+        match updates::launch_cli_silent_update(&pkg, updates::RelaunchTarget::Cli) {
+            Ok(()) => {
+                let msg = loc.update_silent_handoff_notice(state.glyphs.ellipsis);
+                state
+                    .transcript
+                    .push(TranscriptEntry::System { text: msg.clone() });
+                state.flash(msg);
+                state.should_quit = true;
+                return;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                state.update_phase = UpdatePhase::Failed;
+                state.update_error = Some(msg.clone());
+                state.flash(loc.update_failed(&msg));
+                return;
+            }
+        }
+    }
+    match updates::launch_interactive_installer(&pkg) {
+        Ok(()) => {
+            let is_win_exe = cfg!(windows)
+                && pkg
+                    .file_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            if is_win_exe {
+                state.transcript.push(TranscriptEntry::System {
+                    text: loc.update_applying_notice().to_string(),
+                });
+                state.flash(loc.update_applying_notice());
+                state.should_quit = true;
+            } else {
+                let msg = loc.update_revealed_notice(&pkg.file_path.display().to_string());
+                state
+                    .transcript
+                    .push(TranscriptEntry::System { text: msg.clone() });
+                state.flash(msg);
+            }
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            state.update_phase = UpdatePhase::Failed;
+            state.update_error = Some(msg.clone());
+            state.flash(loc.update_failed(&msg));
+        }
+    }
+}
+
 /// Runs the interactive full-screen Quench TUI.
 pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let store = opts.session_store.or_else(|| {
@@ -138,14 +455,13 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
         session_id.clone(),
         session_title,
     );
+    state.locale = i18n::TuiLocale::detect(opts.language.as_deref());
     if !records.is_empty() {
         state.load_from_records(&records);
         state.transcript.push(TranscriptEntry::System {
-            text: format!(
-                "Resumed session {} ({} records)",
-                session_id.as_str(),
-                records.len()
-            ),
+            text: state
+                .locale
+                .resumed_session(session_id.as_str(), records.len()),
         });
     }
 
@@ -175,6 +491,24 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
     terminal.clear()?;
 
+    #[cfg(windows)]
+    if updates::cli_in_registered_install()
+        && let (Ok(dir), Ok(exe)) = (update_cache_dir(), std::env::current_exe())
+    {
+        tokio::task::spawn_blocking(move || {
+            let _ = updates::confirm_installed_update_after_relaunch(
+                &dir,
+                env!("CARGO_PKG_VERSION"),
+                &exe,
+            );
+        });
+    }
+
+    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<TuiUpdateEvent>();
+    if std::env::var_os("QUENCH_NO_UPDATE_CHECK").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        spawn_update_check(bg_tx.clone(), false);
+    }
+
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -193,11 +527,16 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                 let Some(ev) = maybe_agent else { break Ok(()) };
                 state.apply_event(ev);
             }
+            maybe_bg = bg_rx.recv() => {
+                if let Some(ev) = maybe_bg {
+                    apply_bg_event(ev, &mut state);
+                }
+            }
             maybe_term = term_events.next() => {
                 let Some(Ok(ev)) = maybe_term else { continue };
                 match ev {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        if let Some(next_rt) = handle_key(key, &mut state, &runtime.command_tx, store.as_ref()).await {
+                        if let Some(next_rt) = handle_key(key, &mut state, &runtime.command_tx, store.as_ref(), &bg_tx).await {
                             runtime.shutdown().await;
                             runtime = next_rt;
                         }
@@ -278,13 +617,71 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) {
         MouseEventKind::ScrollUp => {
             if let Some(approval) = &mut state.approval {
                 approval.diff_scroll = approval.diff_scroll.saturating_sub(3);
+            } else if let Some(modal) = &mut state.modal {
+                match modal {
+                    ModalState::Help | ModalState::Info { .. } | ModalState::Update => {
+                        state.modal_scroll = state.modal_scroll.saturating_sub(3);
+                    }
+                    ModalState::ModelPicker {
+                        items,
+                        filter,
+                        selected,
+                    } => {
+                        let len = filtered_model_count(items, filter);
+                        if len > 0 {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                    ModalState::SessionPicker {
+                        items,
+                        filter,
+                        selected,
+                    } => {
+                        let len = filtered_session_count(items, filter);
+                        if len > 0 {
+                            *selected = selected.saturating_sub(1);
+                        }
+                    }
+                }
+            } else if let Some(popup) = &mut state.popup {
+                move_popup_selection(popup, -1, false);
             } else {
                 state.scroll_up(3);
             }
         }
         MouseEventKind::ScrollDown => {
             if let Some(approval) = &mut state.approval {
-                approval.diff_scroll = approval.diff_scroll.saturating_add(3);
+                let next = approval.diff_scroll.saturating_add(3);
+                approval.diff_scroll = next.min(state.last_approval_max_scroll);
+            } else if let Some(modal) = &mut state.modal {
+                match modal {
+                    ModalState::Help | ModalState::Info { .. } | ModalState::Update => {
+                        let next = state.modal_scroll.saturating_add(3);
+                        state.modal_scroll = next.min(state.last_modal_max_scroll);
+                    }
+                    ModalState::ModelPicker {
+                        items,
+                        filter,
+                        selected,
+                    } => {
+                        let len = filtered_model_count(items, filter);
+                        if len > 0 {
+                            *selected = (*selected + 1).min(len - 1);
+                        }
+                    }
+                    ModalState::SessionPicker {
+                        items,
+                        filter,
+                        selected,
+                    } => {
+                        let len = filtered_session_count(items, filter);
+                        if len > 0 {
+                            *selected = (*selected + 1).min(len - 1);
+                        }
+                    }
+                }
+            } else if let Some(popup) = &mut state.popup {
+                move_popup_selection(popup, 1, false);
             } else {
                 state.scroll_down(3);
             }
@@ -293,12 +690,60 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) {
     }
 }
 
+fn move_popup_selection(popup: &mut CompletionPopup, delta: isize, wrap: bool) {
+    let (len, selected) = match popup {
+        CompletionPopup::Slash {
+            matches, selected, ..
+        } => (matches.len(), selected),
+        CompletionPopup::Mention {
+            matches, selected, ..
+        } => (matches.len(), selected),
+    };
+    if len == 0 {
+        *selected = 0;
+        return;
+    }
+    if wrap {
+        let len_i = len as isize;
+        *selected = ((*selected as isize + delta).rem_euclid(len_i)) as usize;
+    } else if delta < 0 {
+        *selected = selected.saturating_sub(delta.unsigned_abs());
+    } else {
+        *selected = (*selected + delta as usize).min(len - 1);
+    }
+}
+
+fn filtered_model_count(items: &[state::ModelChoice], filter: &str) -> usize {
+    let q = filter.to_lowercase();
+    items
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.model.to_lowercase().contains(&q)
+                || m.profile_name.to_lowercase().contains(&q)
+        })
+        .count()
+}
+
+fn filtered_session_count(items: &[SessionMeta], filter: &str) -> usize {
+    let q = filter.to_lowercase();
+    items
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.title.to_lowercase().contains(&q)
+                || s.id.as_str().to_lowercase().contains(&q)
+        })
+        .count()
+}
+
 /// Returns `Some(new_runtime)` when a command replaces the active session/runtime.
 async fn handle_key(
     key: KeyEvent,
     state: &mut TuiState,
     command_tx: &mpsc::UnboundedSender<UserCommand>,
     store: Option<&Arc<dyn SessionStore>>,
+    bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>,
 ) -> Option<RuntimeHandle> {
     // 1. Approval modal has highest priority.
     if state.approval.is_some() {
@@ -314,7 +759,7 @@ async fn handle_key(
         }
         if state.is_busy() {
             let _ = command_tx.send(UserCommand::CancelCurrentTurn);
-            state.flash(format!("Cancelling current turn{}", state.glyphs.ellipsis));
+            state.flash(state.locale.esc_cancelling(state.glyphs.ellipsis));
             state.last_ctrl_c = None;
             return None;
         }
@@ -325,14 +770,14 @@ async fn handle_key(
             state.should_quit = true;
         } else {
             state.last_ctrl_c = Some(Instant::now());
-            state.flash("Press Ctrl+C again to exit");
+            state.flash(state.locale.ctrl_c_exit());
         }
         return None;
     }
 
     // 3. Active overlay modal (Help / ModelPicker / SessionPicker / Info).
     if state.modal.is_some() {
-        return handle_modal_key(key, state, command_tx, store);
+        return handle_modal_key(key, state, command_tx, store, bg_tx);
     }
 
     // 4. Global TUI toggles.
@@ -340,9 +785,10 @@ async fn handle_key(
         let next = state.cycle_permission_mode();
         let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
         state.flash(format!(
-            "Permission mode {} {}",
+            "{} {} {}",
+            state.locale.pick("Permission mode", "权限模式", "權限模式"),
             state.glyphs.arrow,
-            permission_mode_label(next)
+            state.locale.permission_mode(next)
         ));
         return None;
     }
@@ -350,20 +796,12 @@ async fn handle_key(
         match key.code {
             KeyCode::Char('o') => {
                 state.expand_tool_output = !state.expand_tool_output;
-                state.flash(if state.expand_tool_output {
-                    "Tool outputs: expanded"
-                } else {
-                    "Tool outputs: compact"
-                });
+                state.flash(state.locale.tool_output_toggle(state.expand_tool_output));
                 return None;
             }
             KeyCode::Char('t') => {
                 state.expand_reasoning = !state.expand_reasoning;
-                state.flash(if state.expand_reasoning {
-                    "Thinking blocks: expanded"
-                } else {
-                    "Thinking blocks: collapsed"
-                });
+                state.flash(state.locale.thinking_toggle(state.expand_reasoning));
                 return None;
             }
             KeyCode::Char('g') => {
@@ -413,62 +851,36 @@ async fn handle_key(
         }
     }
 
-    // 5. Scroll keys.
-    match key.code {
-        KeyCode::PageUp => {
-            state.scroll_up(state.last_viewport_height.saturating_sub(2).max(5));
-            return None;
-        }
-        KeyCode::PageDown => {
-            state.scroll_down(state.last_viewport_height.saturating_sub(2).max(5));
-            return None;
-        }
-        _ => {}
-    }
-
-    // 6. Active completion popover navigation.
+    // 5. Active completion popover navigation (before transcript scrolling so PgUp/PgDn page the list).
     if let Some(popup) = &mut state.popup {
+        let page = state.last_popup_page.saturating_sub(1).max(1) as isize;
         match key.code {
             KeyCode::Esc => {
                 state.popup = None;
                 return None;
             }
             KeyCode::Up => {
-                match popup {
-                    CompletionPopup::Slash {
-                        matches, selected, ..
-                    } => {
-                        if !matches.is_empty() {
-                            *selected = (*selected + matches.len() - 1) % matches.len();
-                        }
-                    }
-                    CompletionPopup::Mention {
-                        matches, selected, ..
-                    } => {
-                        if !matches.is_empty() {
-                            *selected = (*selected + matches.len() - 1) % matches.len();
-                        }
-                    }
-                }
+                move_popup_selection(popup, -1, true);
                 return None;
             }
             KeyCode::Down => {
-                match popup {
-                    CompletionPopup::Slash {
-                        matches, selected, ..
-                    } => {
-                        if !matches.is_empty() {
-                            *selected = (*selected + 1) % matches.len();
-                        }
-                    }
-                    CompletionPopup::Mention {
-                        matches, selected, ..
-                    } => {
-                        if !matches.is_empty() {
-                            *selected = (*selected + 1) % matches.len();
-                        }
-                    }
-                }
+                move_popup_selection(popup, 1, true);
+                return None;
+            }
+            KeyCode::PageUp => {
+                move_popup_selection(popup, -page, false);
+                return None;
+            }
+            KeyCode::PageDown => {
+                move_popup_selection(popup, page, false);
+                return None;
+            }
+            KeyCode::Home => {
+                move_popup_selection(popup, isize::MIN / 4, false);
+                return None;
+            }
+            KeyCode::End => {
+                move_popup_selection(popup, isize::MAX / 4, false);
                 return None;
             }
             KeyCode::Tab => {
@@ -497,6 +909,30 @@ async fn handle_key(
         }
     }
 
+    // 6. Transcript scroll keys.
+    match key.code {
+        KeyCode::PageUp => {
+            state.scroll_up(state.last_viewport_height.saturating_sub(2).max(5));
+            return None;
+        }
+        KeyCode::PageDown => {
+            state.scroll_down(state.last_viewport_height.saturating_sub(2).max(5));
+            return None;
+        }
+        KeyCode::Home if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.scroll_to_top();
+            return None;
+        }
+        KeyCode::End
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                || (state.composer.text.is_empty() && state.scroll_from_bottom > 0) =>
+        {
+            state.scroll_to_bottom();
+            return None;
+        }
+        _ => {}
+    }
+
     // 7. Composer editing & submission.
     match key.code {
         KeyCode::Enter
@@ -516,7 +952,7 @@ async fn handle_key(
             state.popup = None;
             state.scroll_to_bottom();
             if let Some(rest) = text.strip_prefix('/') {
-                return execute_slash_command(rest, state, command_tx, store);
+                return execute_slash_command(rest, state, command_tx, store, bg_tx);
             }
             if state.session_title == "New session" {
                 let title: String = text
@@ -587,7 +1023,7 @@ async fn handle_key(
         KeyCode::Esc => {
             if state.is_busy() {
                 let _ = command_tx.send(UserCommand::CancelCurrentTurn);
-                state.flash(format!("Cancelling current turn{}", state.glyphs.ellipsis));
+                state.flash(state.locale.esc_cancelling(state.glyphs.ellipsis));
             }
         }
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -647,11 +1083,24 @@ fn handle_approval_key(
             state.approval = Some(approval);
         }
         KeyCode::PageUp => {
-            approval.diff_scroll = approval.diff_scroll.saturating_sub(6);
+            let page = state.last_approval_page.max(4);
+            approval.diff_scroll = approval.diff_scroll.saturating_sub(page);
             state.approval = Some(approval);
         }
         KeyCode::PageDown => {
-            approval.diff_scroll = approval.diff_scroll.saturating_add(6);
+            let page = state.last_approval_page.max(4);
+            approval.diff_scroll = approval
+                .diff_scroll
+                .saturating_add(page)
+                .min(state.last_approval_max_scroll);
+            state.approval = Some(approval);
+        }
+        KeyCode::Home => {
+            approval.diff_scroll = 0;
+            state.approval = Some(approval);
+        }
+        KeyCode::End => {
+            approval.diff_scroll = state.last_approval_max_scroll;
             state.approval = Some(approval);
         }
         KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -715,14 +1164,134 @@ fn handle_modal_key(
     state: &mut TuiState,
     command_tx: &mpsc::UnboundedSender<UserCommand>,
     store: Option<&Arc<dyn SessionStore>>,
+    bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>,
 ) -> Option<RuntimeHandle> {
     let mut modal = state.modal.take()?;
     match &mut modal {
-        ModalState::Help | ModalState::Info { .. } => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                return None;
+        ModalState::Update => {
+            let page = state.last_modal_page.max(3);
+            let actions = state.update_actions();
+            let count = actions.len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    state.modal_scroll = 0;
+                    return None;
+                }
+                KeyCode::Left | KeyCode::BackTab => {
+                    if count > 0 {
+                        state.update_selected_action =
+                            (state.update_selected_action + count - 1) % count;
+                    }
+                    state.modal = Some(modal);
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    if count > 0 {
+                        state.update_selected_action = (state.update_selected_action + 1) % count;
+                    }
+                    state.modal = Some(modal);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.modal_scroll = state.modal_scroll.saturating_sub(1);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.modal_scroll = state
+                        .modal_scroll
+                        .saturating_add(1)
+                        .min(state.last_modal_max_scroll);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageUp => {
+                    state.modal_scroll = state.modal_scroll.saturating_sub(page);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageDown => {
+                    state.modal_scroll = state
+                        .modal_scroll
+                        .saturating_add(page)
+                        .min(state.last_modal_max_scroll);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Home => {
+                    state.modal_scroll = 0;
+                    state.modal = Some(modal);
+                }
+                KeyCode::End => {
+                    state.modal_scroll = state.last_modal_max_scroll;
+                    state.modal = Some(modal);
+                }
+                KeyCode::Enter => {
+                    let action = actions
+                        .get(state.update_selected_action)
+                        .copied()
+                        .unwrap_or(UpdateAction::Close);
+                    match action {
+                        UpdateAction::Close => {
+                            state.modal_scroll = 0;
+                            return None;
+                        }
+                        UpdateAction::Check => {
+                            state.modal = Some(modal);
+                            start_update_check(state, bg_tx);
+                        }
+                        UpdateAction::Download => {
+                            state.modal = Some(modal);
+                            start_update_download(state, bg_tx);
+                        }
+                        UpdateAction::CancelDownload => {
+                            if let Some(tok) = &state.update_cancel {
+                                tok.cancel();
+                            }
+                            state.modal = Some(modal);
+                        }
+                        UpdateAction::Apply => {
+                            state.modal = Some(modal);
+                            apply_staged_update(state);
+                        }
+                    }
+                }
+                _ => state.modal = Some(modal),
             }
-            state.modal = Some(modal);
+        }
+        ModalState::Help | ModalState::Info { .. } => {
+            let page = state.last_modal_page.max(4);
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                    state.modal_scroll = 0;
+                    return None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.modal_scroll = state.modal_scroll.saturating_sub(1);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.modal_scroll = state
+                        .modal_scroll
+                        .saturating_add(1)
+                        .min(state.last_modal_max_scroll);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageUp => {
+                    state.modal_scroll = state.modal_scroll.saturating_sub(page);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageDown => {
+                    state.modal_scroll = state
+                        .modal_scroll
+                        .saturating_add(page)
+                        .min(state.last_modal_max_scroll);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Home => {
+                    state.modal_scroll = 0;
+                    state.modal = Some(modal);
+                }
+                KeyCode::End => {
+                    state.modal_scroll = state.last_modal_max_scroll;
+                    state.modal = Some(modal);
+                }
+                _ => state.modal = Some(modal),
+            }
         }
         ModalState::ModelPicker {
             items,
@@ -740,8 +1309,12 @@ fn handle_modal_key(
                 })
                 .map(|(i, _)| i)
                 .collect();
+            let page = state.last_modal_page.max(4);
             match key.code {
-                KeyCode::Esc => return None,
+                KeyCode::Esc => {
+                    state.modal_scroll = 0;
+                    return None;
+                }
                 KeyCode::Up => {
                     if !filtered_indices.is_empty() {
                         *selected =
@@ -755,6 +1328,26 @@ fn handle_modal_key(
                     }
                     state.modal = Some(modal);
                 }
+                KeyCode::PageUp => {
+                    *selected = selected.saturating_sub(page);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageDown => {
+                    if !filtered_indices.is_empty() {
+                        *selected = (*selected + page).min(filtered_indices.len() - 1);
+                    }
+                    state.modal = Some(modal);
+                }
+                KeyCode::Home => {
+                    *selected = 0;
+                    state.modal = Some(modal);
+                }
+                KeyCode::End => {
+                    if !filtered_indices.is_empty() {
+                        *selected = filtered_indices.len() - 1;
+                    }
+                    state.modal = Some(modal);
+                }
                 KeyCode::Backspace => {
                     filter.pop();
                     *selected = 0;
@@ -765,6 +1358,7 @@ fn handle_modal_key(
                         let choice = &items[idx];
                         apply_model_choice(choice, state, command_tx);
                     }
+                    state.modal_scroll = 0;
                     return None;
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -791,8 +1385,12 @@ fn handle_modal_key(
                 })
                 .map(|(i, _)| i)
                 .collect();
+            let page = state.last_modal_page.max(4);
             match key.code {
-                KeyCode::Esc => return None,
+                KeyCode::Esc => {
+                    state.modal_scroll = 0;
+                    return None;
+                }
                 KeyCode::Up => {
                     if !filtered_indices.is_empty() {
                         *selected =
@@ -806,6 +1404,26 @@ fn handle_modal_key(
                     }
                     state.modal = Some(modal);
                 }
+                KeyCode::PageUp => {
+                    *selected = selected.saturating_sub(page);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageDown => {
+                    if !filtered_indices.is_empty() {
+                        *selected = (*selected + page).min(filtered_indices.len() - 1);
+                    }
+                    state.modal = Some(modal);
+                }
+                KeyCode::Home => {
+                    *selected = 0;
+                    state.modal = Some(modal);
+                }
+                KeyCode::End => {
+                    if !filtered_indices.is_empty() {
+                        *selected = filtered_indices.len() - 1;
+                    }
+                    state.modal = Some(modal);
+                }
                 KeyCode::Backspace => {
                     filter.pop();
                     *selected = 0;
@@ -814,8 +1432,10 @@ fn handle_modal_key(
                 KeyCode::Enter => {
                     if let Some(&idx) = filtered_indices.get(*selected) {
                         let target = items[idx].clone();
+                        state.modal_scroll = 0;
                         return switch_session(target, state, store);
                     }
+                    state.modal_scroll = 0;
                     return None;
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -860,8 +1480,10 @@ fn apply_model_choice(
         });
     }
     state.flash(format!(
-        "Model {} {}",
-        state.glyphs.arrow, state.config.model
+        "{} {} {}",
+        state.locale.pick("Model", "模型", "模型"),
+        state.glyphs.arrow,
+        state.config.model
     ));
 }
 
@@ -885,11 +1507,9 @@ fn switch_session(
     state.session_title = target.title;
     state.load_from_records(&records);
     state.transcript.push(TranscriptEntry::System {
-        text: format!(
-            "Switched to session {} ({} records)",
-            target.id.as_str(),
-            records.len()
-        ),
+        text: state
+            .locale
+            .switched_session(target.id.as_str(), records.len()),
     });
     Some(rt)
 }
@@ -899,6 +1519,7 @@ fn execute_slash_command(
     state: &mut TuiState,
     command_tx: &mpsc::UnboundedSender<UserCommand>,
     store: Option<&Arc<dyn SessionStore>>,
+    bg_tx: &mpsc::UnboundedSender<TuiUpdateEvent>,
 ) -> Option<RuntimeHandle> {
     let mut parts = raw.split_whitespace();
     let cmd = parts.next().unwrap_or("").to_lowercase();
@@ -909,18 +1530,19 @@ fn execute_slash_command(
             state.should_quit = true;
         }
         "help" | "?" => {
+            state.modal_scroll = 0;
             state.modal = Some(ModalState::Help);
         }
         "clear" => {
             state.transcript.clear();
             state.tool_index_by_call.clear();
             state.scroll_to_bottom();
-            state.flash("Viewport cleared (session history preserved)");
+            state.flash(state.locale.viewport_cleared());
         }
         "compact" => {
             let _ = command_tx.send(UserCommand::CompactConversation);
             state.transcript.push(TranscriptEntry::System {
-                text: format!("Compacting conversation history{}", state.glyphs.ellipsis),
+                text: state.locale.compacting_notice(state.glyphs.ellipsis),
             });
         }
         "model" => {
@@ -931,7 +1553,11 @@ fn execute_slash_command(
                 let _ = command_tx.send(UserCommand::UpdateConfig {
                     config: state.config.clone(),
                 });
-                state.flash(format!("Model {} {arg}", state.glyphs.arrow));
+                state.flash(format!(
+                    "{} {} {arg}",
+                    state.locale.pick("Model", "模型", "模型"),
+                    state.glyphs.arrow
+                ));
             }
         }
         "mode" => {
@@ -941,7 +1567,7 @@ fn execute_slash_command(
                 "plan" => AgentMode::Plan,
                 "goal" => AgentMode::Goal,
                 other => {
-                    state.flash(format!("Unknown mode `{other}` (use agent|plan|goal)"));
+                    state.flash(state.locale.unknown_mode(other));
                     return None;
                 }
             };
@@ -950,9 +1576,10 @@ fn execute_slash_command(
                 config: state.config.clone(),
             });
             state.flash(format!(
-                "Mode {} {}",
+                "{} {} {}",
+                state.locale.pick("Mode", "模式", "模式"),
                 state.glyphs.arrow,
-                agent_mode_label(next)
+                state.locale.agent_mode(next)
             ));
         }
         "permission" | "perm" => {
@@ -962,35 +1589,35 @@ fn execute_slash_command(
                 "accept-edits" | "edits" => PermissionMode::AcceptEdits,
                 "auto" => PermissionMode::Auto,
                 other => {
-                    state.flash(format!(
-                        "Unknown permission `{other}` (use ask|accept-edits|auto)"
-                    ));
+                    state.flash(state.locale.unknown_permission(other));
                     return None;
                 }
             };
             state.config.permission_mode = next;
             let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
             state.flash(format!(
-                "Permission {} {}",
+                "{} {} {}",
+                state.locale.pick("Permission", "权限", "權限"),
                 state.glyphs.arrow,
-                permission_mode_label(next)
+                state.locale.permission_mode(next)
             ));
         }
         "thinking" | "think" => {
             let next = match arg.to_lowercase().as_str() {
                 "" => {
-                    state.flash(format!(
-                        "Current thinking: {}",
-                        state.config.effective_thinking_level().as_str()
-                    ));
+                    state.flash(
+                        state.locale.current_thinking(
+                            state
+                                .locale
+                                .thinking_level(state.config.effective_thinking_level()),
+                        ),
+                    );
                     return None;
                 }
                 other => match ThinkingLevel::parse_id(other) {
                     Some(level) => level,
                     None => {
-                        state.flash(format!(
-                            "Unknown thinking level `{other}` (off|minimal|low|medium|high|xhigh|max)"
-                        ));
+                        state.flash(state.locale.unknown_thinking(other));
                         return None;
                     }
                 },
@@ -999,7 +1626,12 @@ fn execute_slash_command(
             let _ = command_tx.send(UserCommand::UpdateConfig {
                 config: state.config.clone(),
             });
-            state.flash(format!("Thinking {} {}", state.glyphs.arrow, next.as_str()));
+            state.flash(format!(
+                "{} {} {}",
+                state.locale.pick("Thinking", "思考", "思考"),
+                state.glyphs.arrow,
+                state.locale.thinking_level(next)
+            ));
         }
         "todos" => {
             state.side_panel = if state.side_panel == SidePanel::Todos {
@@ -1033,10 +1665,11 @@ fn execute_slash_command(
                 .collect();
             rows.sort();
             if rows.is_empty() {
-                rows.push("No skills discovered in this workspace or user home.".to_string());
+                rows.push(state.locale.no_skills().to_string());
             }
+            state.modal_scroll = 0;
             state.modal = Some(ModalState::Info {
-                title: "Skills".to_string(),
+                title: state.locale.skills_title().to_string(),
                 lines: rows,
             });
         }
@@ -1045,27 +1678,80 @@ fn execute_slash_command(
             let pct = (state.context_ratio() * 100.0).round() as u32;
             let cost = state
                 .estimated_cost()
-                .unwrap_or_else(|| "unknown pricing".to_string());
+                .unwrap_or_else(|| state.locale.unknown_pricing().to_string());
+            let loc = state.locale;
+            state.modal_scroll = 0;
             state.modal = Some(ModalState::Info {
-                title: "Session Usage & Cost".to_string(),
+                title: loc.cost_title().to_string(),
                 lines: vec![
-                    format!("Model: {}", state.config.model),
-                    format!("Prompt tokens: {}", state.total_prompt_tokens),
-                    format!("Completion tokens: {}", state.total_completion_tokens),
                     format!(
-                        "Last context: {} / {} ({pct}%)",
-                        state.last_context_prompt_tokens, window
+                        "{}: {}",
+                        loc.pick("Model", "模型", "模型"),
+                        state.config.model
                     ),
-                    format!("Estimated cost: {cost}"),
+                    format!(
+                        "{}: {}",
+                        loc.pick("Prompt tokens", "提示词 token", "提示詞 token"),
+                        state.total_prompt_tokens
+                    ),
+                    format!(
+                        "{}: {}",
+                        loc.pick("Completion tokens", "补全 token", "補全 token"),
+                        state.total_completion_tokens
+                    ),
+                    format!(
+                        "{}: {} / {} ({pct}%)",
+                        loc.pick("Last context", "最近上下文", "最近上下文"),
+                        state.last_context_prompt_tokens,
+                        window
+                    ),
+                    format!(
+                        "{}: {cost}",
+                        loc.pick("Estimated cost", "预估费用", "預估費用")
+                    ),
                 ],
             });
         }
+        "update" => {
+            let sub = arg.trim().to_ascii_lowercase();
+            let loc = state.locale;
+            state.modal_scroll = 0;
+            state.update_selected_action = 0;
+            state.update_notice = (cfg!(windows)
+                && updates::cli_in_registered_install()
+                && updates::sibling_ui_in_use())
+            .then(|| loc.update_desktop_running_warning().to_string());
+            match sub.as_str() {
+                "" => {
+                    state.modal = Some(ModalState::Update);
+                    if state.latest_release.is_none() && !state.update_busy {
+                        start_update_check(state, bg_tx);
+                    }
+                }
+                "check" => {
+                    state.modal = Some(ModalState::Update);
+                    start_update_check(state, bg_tx);
+                }
+                "download" => {
+                    state.modal = Some(ModalState::Update);
+                    start_update_download(state, bg_tx);
+                }
+                "apply" | "install" => {
+                    state.modal = Some(ModalState::Update);
+                    apply_staged_update(state);
+                }
+                _ => {
+                    state.flash(loc.update_usage());
+                }
+            }
+        }
         "new" => {
             let id = SessionId::generate();
+            let new_title = state.locale.new_session_title().to_string();
             if let Some(s) = store {
                 let meta = SessionMeta::new(
                     id.clone(),
-                    "New session",
+                    &new_title,
                     &state.workspace,
                     state.config.model.clone(),
                 );
@@ -1079,7 +1765,7 @@ fn execute_slash_command(
             );
             if let Ok(rt) = rt {
                 state.session_id = id;
-                state.session_title = "New session".to_string();
+                state.session_title = new_title;
                 state.transcript.clear();
                 state.tool_index_by_call.clear();
                 state.todos.clear();
@@ -1088,14 +1774,14 @@ fn execute_slash_command(
                 state.total_completion_tokens = 0;
                 state.last_context_prompt_tokens = 0;
                 state.scroll_to_bottom();
-                state.flash("Started new session");
+                state.flash(state.locale.started_new_session());
                 return Some(rt);
             }
-            state.flash("Failed to start new session");
+            state.flash(state.locale.failed_new_session());
         }
         "resume" => {
             let Some(s) = store else {
-                state.flash("Session store unavailable");
+                state.flash(state.locale.session_store_unavailable());
                 return None;
             };
             let sessions = s.list_sessions().unwrap_or_default();
@@ -1107,6 +1793,7 @@ fn execute_slash_command(
             {
                 return switch_session(meta, state, store);
             }
+            state.modal_scroll = 0;
             state.modal = Some(ModalState::SessionPicker {
                 items: sessions,
                 filter: arg,
@@ -1114,10 +1801,7 @@ fn execute_slash_command(
             });
         }
         other => {
-            state.flash(format!(
-                "Unknown command `/{other}` {} try /help",
-                state.glyphs.dash
-            ));
+            state.flash(state.locale.unknown_command(other, state.glyphs.dash));
         }
     }
     None

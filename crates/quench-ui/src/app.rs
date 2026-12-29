@@ -7969,8 +7969,7 @@ impl QuenchApp {
                 .is_some_and(|(a, p)| a == asset && p == package)
     }
 
-    #[cfg(windows)]
-    fn deferred_exit_blockers(&self, cx: &App) -> Vec<&'static str> {
+    fn deferred_exit_ui_blockers(&self, cx: &App) -> Vec<&'static str> {
         let locale = self.workbench.locale;
         let pick = |zh: &'static str, tw: &'static str, en: &'static str| match locale {
             Locale::ZhCn => zh,
@@ -7988,10 +7987,18 @@ impl QuenchApp {
             out.push(pick("运行中任务", "執行中工作", "active task"));
         }
         if self.workbench.terminal_sessions.iter().any(|t| t.running) {
-            out.push(pick("打开的终端", "開啟的終端機", "open terminal"));
+            out.push(pick(
+                "打开的终端（空闲也需先关闭）",
+                "開啟的終端機（閒置也需先關閉）",
+                "open terminal",
+            ));
         }
-        if !self.textarea.read(cx).value().is_empty()
-            || self.workbench.draft_texts.values().any(|d| !d.is_empty())
+        if !self.textarea.read(cx).value().trim().is_empty()
+            || self
+                .workbench
+                .draft_texts
+                .values()
+                .any(|d| !d.trim().is_empty())
         {
             out.push(pick(
                 "未发送草稿（含其他会话）",
@@ -8041,6 +8048,20 @@ impl QuenchApp {
         out
     }
 
+    #[cfg(windows)]
+    fn deferred_exit_blockers(&self, cx: &App) -> Vec<&'static str> {
+        let mut out = self.deferred_exit_ui_blockers(cx);
+        if quench_core::updates::sibling_cli_in_use() {
+            let locale = self.workbench.locale;
+            out.push(match locale {
+                Locale::ZhCn => "运行中的命令行/TUI (quench.exe)",
+                Locale::ZhTw => "執行中的命令列/TUI (quench.exe)",
+                _ => "running CLI/TUI (quench.exe)",
+            });
+        }
+        out
+    }
+
     fn deferred_exit_busy(&self, cx: &App) -> bool {
         self.install_would_interrupt()
             || self.workbench.checking_updates
@@ -8059,7 +8080,7 @@ impl QuenchApp {
             || self.composer_model_save.is_some()
             || (self.workbench.settings_open
                 && (self.workbench.provider_editor_open || self.catalog_editor.is_some()))
-            || !self.textarea.read(cx).value().is_empty()
+            || !self.textarea.read(cx).value().trim().is_empty()
             || self.workbench.update_has_unsent_work()
             || !self.pending_images.is_empty()
             || self.image_drafts.values().any(|v| !v.is_empty())
@@ -13510,7 +13531,23 @@ impl QuenchApp {
                     relocate_destination: self.relocate_destination.as_deref(),
                     update_download_feedback: self.workbench.update_download_feedback.as_ref(),
                     update_install_failed: self.workbench.update_install_failed,
-                    update_handoff_status: self.update_handoff_status(),
+                    update_handoff_status: self.update_handoff_status().or_else(|| {
+                        if self.workbench.staged_update.is_some() {
+                            let blockers = self.deferred_exit_ui_blockers(cx);
+                            if !blockers.is_empty() {
+                                return Some(match self.workbench.locale {
+                                    Locale::ZhCn => {
+                                        format!("当前阻塞项：{}", blockers.join("、"))
+                                    }
+                                    Locale::ZhTw => {
+                                        format!("目前阻擋項：{}", blockers.join("、"))
+                                    }
+                                    _ => format!("Currently blocking: {}", blockers.join(", ")),
+                                });
+                            }
+                        }
+                        None
+                    }),
                     update_work_busy: self.deferred_exit_busy(cx),
                     update_queued: self.requested_update.is_some()
                         || self.deferred_update.is_some(),

@@ -22,16 +22,37 @@ impl QuenchApp {
     fn update_handoff_status_at(&self, now: Instant) -> Option<String> {
         if let Some(attempt) = &self.update_attempt {
             if attempt.phase == Phase::Idle && attempt.is_forced() {
-                let label = match self.workbench.locale {
-                    Locale::ZhCn => "正在强制关闭任务与终端并准备更新…",
-                    Locale::ZhTw => "正在強制關閉工作與終端機並準備更新…",
-                    _ => "Force-closing active tasks and terminals to update…",
+                let label = if !self.last_update_blockers.is_empty() {
+                    match self.workbench.locale {
+                        Locale::ZhCn => "强制更新等待关闭外部程序…",
+                        Locale::ZhTw => "強制更新等待關閉外部程式…",
+                        _ => "Force update waiting for external process…",
+                    }
+                } else {
+                    match self.workbench.locale {
+                        Locale::ZhCn => "正在强制关闭任务与终端并准备更新…",
+                        Locale::ZhTw => "正在強制關閉工作與終端機並準備更新…",
+                        _ => "Force-closing active tasks and terminals to update…",
+                    }
                 };
-                return Some(format!(
+                let mut text = format!(
                     "{label} · {} / {} s",
                     attempt.elapsed(now).as_secs(),
                     attempt.phase.budget().as_secs()
-                ));
+                );
+                if !self.last_update_blockers.is_empty() {
+                    let sep = match self.workbench.locale {
+                        Locale::ZhCn => {
+                            format!("（阻塞项：{}）", self.last_update_blockers.join("、"))
+                        }
+                        Locale::ZhTw => {
+                            format!("（阻擋項：{}）", self.last_update_blockers.join("、"))
+                        }
+                        _ => format!(" (blocking: {})", self.last_update_blockers.join(", ")),
+                    };
+                    text.push_str(&sep);
+                }
+                return Some(text);
             }
             let key = match attempt.phase {
                 Phase::Verify => TextKey::UpdateStageVerify,
@@ -333,6 +354,16 @@ impl QuenchApp {
                     }
                     let forced = app.handoff_is_forced(&flag);
                     if forced {
+                        // Never exit into an Inno Setup sharing violation or silently kill
+                        // an external user terminal session running `quench.exe`.
+                        if quench_core::updates::sibling_cli_in_use() {
+                            app.last_update_blockers = vec![match app.workbench.locale {
+                                Locale::ZhCn => "运行中的命令行/TUI (quench.exe)",
+                                Locale::ZhTw => "執行中的命令列/TUI (quench.exe)",
+                                _ => "running CLI/TUI (quench.exe)",
+                            }];
+                            return Some(None);
+                        }
                         app.last_update_blockers.clear();
                         return Some(app.bridge.as_ref()?.request_force_update_exit_guard());
                     }
@@ -428,6 +459,16 @@ impl QuenchApp {
                     let msg = t(app.workbench.locale, TextKey::UpdateSaveFailed).to_owned();
                     app.update_handoff_notice = Some(msg.clone());
                     app.update_launch_failure(msg, cx);
+                    app.open_settings_at(SettingsTab::Info, window, cx);
+                    return;
+                }
+                if quench_core::updates::sibling_cli_in_use() {
+                    let msg = match app.workbench.locale {
+                        Locale::ZhCn => "检测到 Quench 命令行/TUI（quench.exe）仍在运行，请先退出后再安装更新。",
+                        Locale::ZhTw => "偵測到 Quench 命令列/TUI（quench.exe）仍在執行，請先結束後再安裝更新。",
+                        _ => "Quench CLI/TUI (quench.exe) is still running from this install folder. Close it before installing the update.",
+                    };
+                    app.update_launch_failure(msg.into(), cx);
                     app.open_settings_at(SettingsTab::Info, window, cx);
                     return;
                 }

@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.29] - 2026-12-29
+
+### Added
+
+- Full **TUI system-language localization** (`crates/quench-cli/src/tui/i18n.rs`): `TuiLocale` (`En`, `ZhCn`, `ZhTw`) auto-detects `QUENCH_LANG` env -> saved desktop `settings.language` -> OS locale (`GetUserDefaultLocaleName` on Windows, `LC_ALL`/`LC_MESSAGES`/`LANG` on Unix) -> `En` fallback, covering headers, welcome tips, slash commands, status bar, modals, approval dialogs, and flash notices.
+- Full **TUI/CLI updater parity** matching desktop updates:
+  - Interactive **`/update` modal** (`ModalState::Update` with `[check|download|apply]` shortcuts, live download progress bar compatible with ASCII `conhost.exe`, cancel & resume via shared `<data_root>/updates/` cache and proxy config, scrollable release notes, header `↑ vX.Y.Z` badge, and silent background check opt-out via `QUENCH_NO_UPDATE_CHECK=1`).
+  - **`quench update [check|download|apply]`** CLI management subcommand in `crates/quench-cli/src/manage.rs`.
+  - **Windows silent in-place update for CLI/TUI**: add optional `/QUENCHRELAUNCH=ui|cli|none` to `packaging/windows/quench.iss`, `RelaunchTarget` / `launch_cli_silent_update()` in `quench-core`, and post-relaunch receipt cleanup in `quench-cli`.
+  - **Symmetric sibling-process guards**: `sibling_cli_in_use()` prevents desktop silent updates from exiting into a locked `quench.exe` (even under force update), and `sibling_ui_in_use()` prevents CLI/TUI silent updates from exiting into a locked `quench-ui.exe` (using sharing probes plus `CreateToolhelp32Snapshot` / `QueryFullProcessImageNameW` fallback for `Program Files` per-machine installs).
+
+### Changed
+
+- Overhaul **TUI paging & scrolling** across `crates/quench-cli/src/tui/{state.rs,mod.rs,ui.rs}`: replace the hardcoded `.take(8)` cap on `/` and `@` popups with dynamic 10-row windowing and `X/Y ^/v` counters, route `PageUp`/`PageDown`/`Home`/`End` and mouse wheel cleanly across popups and all modals (`Help`, `Info`, `Update`, `ModelPicker`, `SessionPicker`, `Approval`), clamp scroll offsets to wrapped content, and add `Ctrl+Home`/`Ctrl+End` transcript jumps.
+
+### Fixed
+
+- Fix **false-positive update blockers & opaque busy messaging** in `quench-ui`:
+  - Split `deferred_exit_ui_blockers()` (pure in-memory, zero OS snapshot overhead) and display exact blocking items directly on the Settings -> About & Updates card (e.g. open idle terminal, hidden drafts, pending saves).
+  - Ignore whitespace-only drafts (`trim().is_empty()`) in `textarea`, `draft_texts`, and `update_has_unsent_work()`.
+  - Clear `pending_execution_saves` on authoritative `BridgeEvent::SessionExecutionSaved` when `execution_revision >= *previous`, preventing stuck busy states while keeping `SessionUpdated` strict (`>`).
+
+### 中文摘要
+
+- **TUI 全局系统语言自适应**：新增 `TuiLocale`（简体中文 / 繁体中文 / 英文），按 `QUENCH_LANG` → 桌面端 `settings.language` → 系统语言 → 英文回退自动切换，覆盖顶栏、欢迎页、斜杠命令、弹窗、审批框与状态栏。
+- **TUI 翻页与弹窗滚动全面优化**：`/` 与 `@` 补全列表改为动态窗口滚动并显示 `X/Y ^/v` 页码提示，补齐全部弹窗与审批框的 `PgUp`/`PgDn`/`Home`/`End` 与鼠标滚轮翻页，增加 `Ctrl+Home`/`Ctrl+End` 回到正文首尾。
+- **TUI/CLI 与桌面端对齐的完整更新方式**：新增交互式 `/update` 面板（版本/体积/更新方式展示、实时进度条、取消与断点续传、滚动更新说明、顶栏更新角标）与 `quench update [check|download|apply]` 子命令，共享桌面端代理配置与下载校验缓存；Windows 注册安装支持通过 `/QUENCHRELAUNCH=ui|cli|none` 双阶段静默原地更新并自动重启 TUI。
+- **双向进程占用保护**：新增 `sibling_cli_in_use()` 与 `sibling_ui_in_use()`，桌面端更新拦截运行中的 `quench.exe`，TUI/CLI 更新拦截运行中的 `quench-ui.exe`（含托盘驻留），支持 `HKCU` 共享探测与 `Program Files` 进程快照精准匹配。
+- **修复更新占用误拦与提示不透明**：在「设置 → 关于与更新」直接展示具体阻塞项（零主线程快照开销）；纯空白字符草稿不再误拦更新；修复同版本号 `SessionExecutionSaved` 未清理 `pending_execution_saves` 导致的忙碌卡死风险。
+
 ## [0.21.28] - 2026-12-29
 
 ### Changed

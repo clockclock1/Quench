@@ -177,7 +177,7 @@ impl ArmedUpdate {
         check_cancelled(cancelled)?;
         self.ensure_commit_lease()?;
         let p = &self.prepared;
-        if current_scope(&p.executable) != Some(p.scope) {
+        if expected_scope(&p.executable, p.relaunch) != Some(p.scope) {
             return Err(update_error("install scope changed before commit"));
         }
         self.record_for_commit(cancelled)
@@ -288,11 +288,16 @@ fn start_for_pid(
     };
     // Scope and absolute install directory come from the running application and
     // registry, not from externally supplied command-line parameters or cache receipt.
-    let extra = [
+    let mut extra = vec![
         path_argument("/DIR=", &prepared.directory),
         path_argument("/QUENCHTARGET=", &prepared.directory),
         OsString::from(format!("/QUENCHREADY={base}")),
     ];
+    match prepared.relaunch {
+        RelaunchTarget::Ui => {}
+        RelaunchTarget::Cli => extra.push(OsString::from("/QUENCHRELAUNCH=cli")),
+        RelaunchTarget::None => extra.push(OsString::from("/QUENCHRELAUNCH=none")),
+    }
     check_cancelled(cancelled)?;
     tracing::info!(
         "update: launching verified Setup; awaiting readiness (or Windows authorization)"
@@ -464,6 +469,7 @@ fn main(){
             package: pkg.clone(),
             executable: directory.join("quench-ui.exe"),
             scope: Scope::User,
+            relaunch: RelaunchTarget::Ui,
             directory: directory.clone(),
             cache: cache.clone(),
             _package_pin: verify_cached_update(&pkg).unwrap(),

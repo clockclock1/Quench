@@ -6,13 +6,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
-use quench_core::{AgentMode, AgentState, ApprovalKind, PermissionMode, TodoStatus, WorkPhase};
+use quench_core::{AgentMode, ApprovalKind, PermissionMode, TodoStatus, WorkPhase};
 
 use super::glyphs::Glyphs;
 use super::markdown;
 use super::state::{
     ApprovalModal, CompletionPopup, ModalState, SLASH_COMMANDS, SidePanel, ToolCardStatus,
-    TranscriptEntry, TuiState, agent_mode_label, permission_mode_label, thinking_level_label,
+    TranscriptEntry, TuiState,
 };
 use super::theme;
 
@@ -81,14 +81,14 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
         && state.approval.is_none()
         && let Some(popup) = state.popup.clone()
     {
-        draw_popup(frame, root[2], &popup, g);
+        draw_popup(frame, root[2], &popup, state, g);
     }
 
     // Interactive overlays.
     if let Some(approval) = state.approval.clone() {
-        draw_approval_modal(frame, area, &approval, g);
+        draw_approval_modal(frame, area, &approval, state, g);
     } else if let Some(modal) = state.modal.clone() {
-        draw_modal(frame, area, &modal, g);
+        draw_modal(frame, area, &modal, state, g);
     }
 
     // Final safety net for legacy Windows `conhost.exe`: neutralize any East Asian Ambiguous
@@ -197,18 +197,27 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         PermissionMode::Auto => theme::ACCENT,
     };
 
+    let loc = state.locale;
     let brand = format!(" QUENCH {} ", env!("CARGO_PKG_VERSION"));
-    let mode_badge = format!(" {} ", agent_mode_label(state.config.agent_mode));
-    let perm_badge = format!(" {} ", permission_mode_label(state.config.permission_mode));
+    let mode_badge = format!(" {} ", loc.agent_mode(state.config.agent_mode));
+    let perm_badge = format!(" {} ", loc.permission_mode(state.config.permission_mode));
     let think_badge = (state.config.effective_thinking_level() != quench_core::ThinkingLevel::Off)
         .then(|| {
             format!(
-                " think:{} ",
-                thinking_level_label(state.config.effective_thinking_level())
+                " {}:{} ",
+                loc.pick("think", "思考", "思考"),
+                loc.thinking_level(state.config.effective_thinking_level())
             )
         });
 
-    let right_fixed_w = markdown::display_width(&mode_badge)
+    let update_badge = state.available_update_tag.as_ref().map(|tag| {
+        let arrow = if g.ascii { "^" } else { "↑" };
+        format!(" {arrow} {tag} ")
+    });
+    let right_fixed_w = update_badge
+        .as_ref()
+        .map_or(0, |b| markdown::display_width(b) + 1)
+        + markdown::display_width(&mode_badge)
         + 1
         + markdown::display_width(&perm_badge)
         + think_badge
@@ -248,7 +257,10 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     }
 
     let title_room = left_budget.saturating_sub(used + markdown::display_width(g.sep) + 1);
-    if title_room >= 8 && state.session_title != "New session" {
+    if title_room >= 8
+        && state.session_title != "New session"
+        && state.session_title != loc.new_session_title()
+    {
         let title_txt = g.clip(&state.session_title, title_room.min(26));
         used += markdown::display_width(g.sep) + markdown::display_width(&title_txt);
         left_spans.push(Span::styled(g.sep, Style::default().fg(theme::TEXT_MUTED)));
@@ -263,6 +275,16 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         left_spans.push(Span::raw(" ".repeat(pad)));
     }
 
+    if let Some(badge) = update_badge {
+        left_spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme::BG_DEEP)
+                .bg(theme::WARN)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left_spans.push(Span::raw(" "));
+    }
     left_spans.push(Span::styled(
         mode_badge,
         Style::default()
@@ -338,11 +360,20 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                         let chars = text.chars().count();
                         let label = if *streaming {
                             format!(
-                                " {glyph} Thinking{} ({chars} chars{}Ctrl+T)",
-                                g.ellipsis, g.sep
+                                " {glyph} {}{} ({chars} {}{}Ctrl+T)",
+                                state.locale.thinking_hdr(),
+                                g.ellipsis,
+                                state.locale.chars_label(),
+                                g.sep
                             )
                         } else {
-                            format!(" {} Thought ({chars} chars{}Ctrl+T)", g.thought, g.sep)
+                            format!(
+                                " {} {} ({chars} {}{}Ctrl+T)",
+                                g.thought,
+                                state.locale.thought_hdr(),
+                                state.locale.chars_label(),
+                                g.sep
+                            )
                         };
                         lines.push(Line::from(Span::styled(
                             label,
@@ -353,9 +384,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                         continue;
                     }
                     let hdr = if *streaming {
-                        format!(" {glyph} Thinking")
+                        format!(" {glyph} {}", state.locale.thinking_hdr())
                     } else {
-                        format!(" {} Thought", g.thought)
+                        format!(" {} {}", g.thought, state.locale.thought_hdr())
                     };
                     lines.push(Line::from(Span::styled(
                         hdr,
@@ -471,9 +502,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                             if output.lines().count() > 24 {
                                 lines.push(Line::from(Span::styled(
                                     format!(
-                                        "{line_prefix}{} ({} more lines)",
+                                        "{line_prefix}{} {}",
                                         g.ellipsis,
-                                        output.lines().count() - 24
+                                        state.locale.more_lines(output.lines().count() - 24)
                                     ),
                                     Style::default().fg(theme::TEXT_MUTED),
                                 )));
@@ -500,9 +531,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                     reason,
                 } => {
                     let (badge, color) = if *approved {
-                        (format!("{} applied", g.check), theme::OK)
+                        (format!("{} {}", g.check, state.locale.applied()), theme::OK)
                     } else {
-                        (format!("{} rejected", g.cross), theme::ERR)
+                        (
+                            format!("{} {}", g.cross, state.locale.rejected()),
+                            theme::ERR,
+                        )
                     };
                     let mut spans = vec![
                         Span::styled(format!(" {badge} "), Style::default().fg(color)),
@@ -538,7 +572,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                 TranscriptEntry::Error { text } => {
                     lines.push(Line::from(vec![
                         Span::styled(
-                            format!(" {} error: ", g.cross),
+                            format!(" {} {}: ", g.cross, state.locale.error_prefix()),
                             Style::default().fg(theme::ERR).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(text.clone(), Style::default().fg(theme::ERR)),
@@ -572,7 +606,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
 
     // Subtle scroll indicator when scrolled above bottom.
     if state.scroll_from_bottom > 0 && area.width > 18 {
-        let label = format!(" {} {} lines (End) ", g.scroll_up, state.scroll_from_bottom);
+        let label = state
+            .locale
+            .scroll_badge(g.scroll_up, state.scroll_from_bottom);
         let badge_w = (markdown::display_width(&label) as u16).min(area.width);
         let badge_area = Rect {
             x: area.x + area.width.saturating_sub(badge_w + 1),
@@ -592,6 +628,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
 }
 
 fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>> {
+    let loc = state.locale;
     let mut lines = Vec::new();
     lines.push(Line::default());
     lines.push(Line::from(vec![
@@ -608,13 +645,16 @@ fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            " - Coding Agent TUI",
+            loc.coding_agent_subtitle(),
             Style::default().fg(theme::TEXT_SECONDARY),
         ),
     ]));
     lines.push(Line::default());
     lines.push(Line::from(vec![
-        Span::styled("    Workspace  ", Style::default().fg(theme::TEXT_MUTED)),
+        Span::styled(
+            format!("    {}", loc.label_workspace()),
+            Style::default().fg(theme::TEXT_MUTED),
+        ),
         Span::styled(
             g.clip(
                 &state.workspace.display().to_string(),
@@ -624,14 +664,20 @@ fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("    Model      ", Style::default().fg(theme::TEXT_MUTED)),
+        Span::styled(
+            format!("    {}", loc.label_model()),
+            Style::default().fg(theme::TEXT_MUTED),
+        ),
         Span::styled(
             g.clip(&state.config.model, width.saturating_sub(16)),
             Style::default().fg(theme::BORDER_FOCUS),
         ),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("    Session    ", Style::default().fg(theme::TEXT_MUTED)),
+        Span::styled(
+            format!("    {}", loc.label_session()),
+            Style::default().fg(theme::TEXT_MUTED),
+        ),
         Span::styled(
             state.session_id.as_str().to_string(),
             Style::default().fg(theme::TEXT_SECONDARY),
@@ -640,18 +686,12 @@ fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>
     if state.config.api_key.trim().is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            format!(
-                "    {} No API key configured. Run /model or set QUENCH_API_KEY.",
-                g.warn
-            ),
+            format!("    {} {}", g.warn, loc.no_api_key_hint()),
             Style::default().fg(theme::WARN),
         )));
     }
     lines.push(Line::default());
-    let tips_text = format!(
-        "    Tips: / commands{}@ files{}Shift+Tab perm{}Ctrl+G todos{}/help",
-        g.sep, g.sep, g.sep, g.sep
-    );
+    let tips_text = loc.welcome_tips(g.sep);
     let tips_style = Style::default().fg(theme::TEXT_MUTED);
     lines.extend(markdown::wrap_plain_spans(
         vec![Span::styled(tips_text, tips_style)],
@@ -664,12 +704,13 @@ fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>
 }
 
 fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
+    let loc = state.locale;
     let title = match state.side_panel {
         SidePanel::Todos => {
             let (done, total) = state.todo_counts();
-            format!(" Checklist ({done}/{total}) ")
+            loc.checklist_title(done, total)
         }
-        SidePanel::Agents => format!(" Subagents ({}) ", state.work_runs.len()),
+        SidePanel::Agents => loc.subagents_title(state.work_runs.len()),
         SidePanel::None => return,
     };
 
@@ -682,7 +723,7 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         SidePanel::Todos => {
             if state.todos.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "No checklist items yet.",
+                    loc.no_todos(),
                     Style::default().fg(theme::TEXT_MUTED),
                 )));
             } else {
@@ -711,7 +752,7 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         SidePanel::Agents => {
             if state.work_runs.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "No subagent runs yet.",
+                    loc.no_subagents(),
                     Style::default().fg(theme::TEXT_MUTED),
                 )));
             } else {
@@ -726,17 +767,17 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
                         _ => theme::TEXT_MUTED,
                     };
                     lines.push(Line::from(vec![
-                        Span::styled(format!("- {:?} ", run.phase), Style::default().fg(color)),
+                        Span::styled(
+                            format!("- {} ", loc.work_phase(run.phase)),
+                            Style::default().fg(color),
+                        ),
                         Span::styled(
                             g.clip(&run.title, inner.width.saturating_sub(12) as usize),
                             Style::default().fg(theme::TEXT_PRIMARY),
                         ),
                     ]));
                     lines.push(Line::from(Span::styled(
-                        format!(
-                            "  steps {} / tools {}",
-                            run.details.steps, run.details.tool_calls
-                        ),
+                        loc.steps_tools(run.details.steps, run.details.tool_calls),
                         Style::default().fg(theme::TEXT_MUTED),
                     )));
                 }
@@ -762,9 +803,9 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     };
 
     let title = if state.is_busy() {
-        " Queue follow-up (Ctrl+C stop) ".to_string()
+        state.locale.composer_busy_title().to_string()
     } else {
-        format!(" Message{}/ commands{}@ files ", g.sep, g.sep)
+        state.locale.composer_idle_title(g.sep)
     };
 
     let block = styled_block(title, border_color, theme::BG_DEEP, g);
@@ -789,7 +830,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
 
     let prompt_w = markdown::display_width(g.prompt);
     let display_lines: Vec<Line<'static>> = if state.composer.text.is_empty() {
-        let ph = g.clip("Ask Quench to inspect, edit, or run tests", inner_w);
+        let ph = g.clip(state.locale.composer_placeholder(), inner_w);
         vec![Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -846,13 +887,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         left_w += markdown::display_width(&txt);
         left_spans.push(Span::styled(txt, Style::default().fg(theme::WARN)));
     } else if state.is_busy() {
-        let label = match state.agent_state {
-            AgentState::Thinking => "thinking",
-            AgentState::AwaitingApproval => "approval",
-            AgentState::ExecutingTool => "tool",
-            AgentState::Cancelling => "stopping",
-            AgentState::Idle => "idle",
-        };
+        let label = state.locale.agent_state(state.agent_state);
         let elapsed = state
             .turn_started_at
             .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f64()))
@@ -866,7 +901,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
-        let txt = format!(" {} ready ", g.dot_ready);
+        let txt = format!(" {} {} ", g.dot_ready, state.locale.status_ready());
         left_w += markdown::display_width(&txt);
         left_spans.push(Span::styled(txt, Style::default().fg(theme::OK)));
     }
@@ -887,9 +922,9 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         theme::TEXT_SECONDARY
     };
     let ctx_txt = if g.ascii {
-        format!("ctx [{ctx_bar}] {pct}%")
+        format!("{} [{ctx_bar}] {pct}%", state.locale.status_ctx())
     } else {
-        format!("ctx {ctx_bar} {pct}%")
+        format!("{} {ctx_bar} {pct}%", state.locale.status_ctx())
     };
     left_w += markdown::display_width(&ctx_txt);
     left_spans.push(Span::styled(ctx_txt, Style::default().fg(ctx_color)));
@@ -905,7 +940,7 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
 
     let (done, total) = state.todo_counts();
     if total > 0 {
-        let todo_txt = format!("{}todos {done}/{total}", g.sep);
+        let todo_txt = format!("{}{} {done}/{total}", g.sep, state.locale.status_todos());
         left_w += markdown::display_width(&todo_txt);
         left_spans.push(Span::styled(todo_txt, Style::default().fg(theme::INFO)));
     }
@@ -921,11 +956,8 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     }
 
     let full_hints = [
-        format!(
-            "Shift+Tab perm{}Ctrl+O tools{}Ctrl+T think{}Ctrl+C stop ",
-            g.sep, g.sep, g.sep
-        ),
-        format!("Shift+Tab perm{}Ctrl+C stop ", g.sep),
+        state.locale.status_hints_full(g.sep),
+        state.locale.status_hints_compact(g.sep),
         "/help ".to_string(),
     ];
     let room = (area.width as usize).saturating_sub(left_w + 2);
@@ -954,11 +986,17 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     );
 }
 
-fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup, g: Glyphs) {
-    let items: Vec<(String, String)> = match popup {
+fn draw_popup(
+    frame: &mut Frame,
+    composer_area: Rect,
+    popup: &CompletionPopup,
+    state: &mut TuiState,
+    g: Glyphs,
+) {
+    let loc = state.locale;
+    let all_items: Vec<(String, String)> = match popup {
         CompletionPopup::Slash { matches, .. } => matches
             .iter()
-            .take(8)
             .map(|&i| {
                 let c = SLASH_COMMANDS[i];
                 let name = if c.args.is_empty() {
@@ -966,27 +1004,38 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup, g
                 } else {
                     format!("{} {}", c.name, c.args)
                 };
-                (name, c.description.to_string())
+                (name, loc.slash_description(c.name).to_string())
             })
             .collect(),
         CompletionPopup::Mention { matches, .. } => matches
             .iter()
-            .take(8)
-            .map(|p| (format!("@{p}"), "workspace file".to_string()))
+            .map(|p| (format!("@{p}"), loc.popup_workspace_file().to_string()))
             .collect(),
     };
-    if items.is_empty() {
+    let total = all_items.len();
+    if total == 0 {
         return;
     }
     let selected = match popup {
         CompletionPopup::Slash { selected, .. } | CompletionPopup::Mention { selected, .. } => {
-            *selected
+            (*selected).min(total - 1)
         }
     };
-    let h = (items.len() as u16 + 2).min(composer_area.y);
+    let max_visible = (composer_area.y.saturating_sub(2) as usize).clamp(1, 10);
+    let visible = total.min(max_visible);
+    state.last_popup_page = visible;
+    let h = (visible as u16 + 2).min(composer_area.y);
     if h < 3 {
         return;
     }
+    let start = if selected >= visible {
+        (selected + 1 - visible).min(total.saturating_sub(visible))
+    } else {
+        0
+    };
+    let has_above = start > 0;
+    let has_below = start + visible < total;
+
     let w = composer_area.width.min(78);
     let area = Rect {
         x: composer_area.x,
@@ -1001,19 +1050,43 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup, g
     } else {
         26
     };
-    let title = match popup {
-        CompletionPopup::Slash { .. } => " Commands (Tab/Enter pick) ".to_string(),
-        CompletionPopup::Mention { .. } => " Files (Tab/Enter insert) ".to_string(),
+    let base_title = match popup {
+        CompletionPopup::Slash { .. } => loc.popup_commands(),
+        CompletionPopup::Mention { .. } => loc.popup_files(),
     };
-    let block = styled_block(title, theme::BORDER_FOCUS, theme::BG_SURFACE, g);
+    let title = if total > visible {
+        let more_hint = match (has_above, has_below) {
+            (true, true) => " ^/v",
+            (true, false) => " ^",
+            (false, true) => " v",
+            (false, false) => "",
+        };
+        format!(
+            " {base_title} {}/{total}{more_hint} (PgUp/PgDn{}Tab/Enter) ",
+            selected + 1,
+            g.sep
+        )
+    } else if is_mention {
+        format!(" {base_title} ({}) ", loc.popup_insert())
+    } else {
+        format!(" {base_title} ({}) ", loc.popup_pick())
+    };
+    let block = styled_block(
+        g.clip(&title, w.saturating_sub(2) as usize),
+        theme::BORDER_FOCUS,
+        theme::BG_SURFACE,
+        g,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let lines: Vec<Line<'static>> = items
+    let lines: Vec<Line<'static>> = all_items
         .into_iter()
         .enumerate()
-        .map(|(i, (name, desc))| {
-            let active = i == selected;
+        .skip(start)
+        .take(visible)
+        .map(|(abs_i, (name, desc))| {
+            let active = abs_i == selected;
             let bg = if active {
                 theme::BG_ACTIVE
             } else {
@@ -1050,22 +1123,39 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup, g
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal, g: Glyphs) {
+fn draw_approval_modal(
+    frame: &mut Frame,
+    full: Rect,
+    approval: &ApprovalModal,
+    state: &mut TuiState,
+    g: Glyphs,
+) {
     let w = full.width.saturating_sub(6).clamp(40, 96);
     let h = full.height.saturating_sub(4).clamp(12, 28);
     let area = centered_rect(full, w, h);
     frame.render_widget(Clear, area);
 
+    let loc = state.locale;
     let raw_title = match &approval.request.kind {
         ApprovalKind::Diff { tool_name, preview } => format!(
-            " Approval{}{tool_name}{}{} (+{} -{}) ",
-            g.sep, g.sep, preview.display_path, preview.additions, preview.deletions
+            " {}{}{tool_name}{}{} (+{} -{}) ",
+            loc.approval_word(),
+            g.sep,
+            g.sep,
+            preview.display_path,
+            preview.additions,
+            preview.deletions
         ),
         ApprovalKind::ToolExecution { tool_name, .. } => {
-            format!(" Approval{}{tool_name} ", g.sep)
+            format!(" {}{}{tool_name} ", loc.approval_word(), g.sep)
         }
         ApprovalKind::RecoveredToolBatch { .. } => {
-            format!(" Approval{}Recovered tool proposals ", g.sep)
+            format!(
+                " {}{}{}",
+                loc.approval_word(),
+                g.sep,
+                loc.approval_recovered()
+            )
         }
     };
     let title = g.clip(&raw_title, w.saturating_sub(4) as usize);
@@ -1131,28 +1221,46 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal, 
     };
 
     let view_h = sections[0].height as usize;
-    let max_scroll = body_lines.len().saturating_sub(view_h);
+    let total_lines = body_lines.len();
+    let max_scroll = total_lines.saturating_sub(view_h);
+    state.last_approval_max_scroll = max_scroll;
+    state.last_approval_page = view_h.saturating_sub(1).max(4);
     let scroll = approval.diff_scroll.min(max_scroll);
-    let slice = body_lines[scroll..(scroll + view_h).min(body_lines.len())].to_vec();
+    if let Some(live_approval) = &mut state.approval {
+        live_approval.diff_scroll = scroll;
+    }
+    let slice_end = (scroll + view_h).min(total_lines);
+    let slice = body_lines[scroll..slice_end].to_vec();
     frame.render_widget(
         Paragraph::new(slice).style(Style::default().bg(theme::BG_DEEP)),
         sections[0],
     );
 
+    let sep_w = sections[1].width as usize;
+    let sep_text = if max_scroll > 0 {
+        let label = loc.approval_lines(scroll + 1, slice_end, total_lines);
+        let label_w = markdown::display_width(&label);
+        if label_w < sep_w {
+            format!("{label}{}", g.rule.repeat(sep_w - label_w))
+        } else {
+            g.clip(&label, sep_w)
+        }
+    } else {
+        g.rule.repeat(sep_w)
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            g.rule.repeat(sections[1].width as usize),
-            Style::default().fg(theme::BORDER),
+            sep_text,
+            Style::default().fg(if max_scroll > 0 {
+                theme::TEXT_MUTED
+            } else {
+                theme::BORDER
+            }),
         ))),
         sections[1],
     );
 
-    let options = [
-        "[y] Approve once",
-        "[s] Approve for session",
-        "[n] Reject",
-        "[r] Reject with reason",
-    ];
+    let options = loc.approval_options();
     let mut opt_lines: Vec<Line<'static>> = options
         .iter()
         .enumerate()
@@ -1186,7 +1294,7 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal, 
         .collect();
     if approval.typing_reason {
         opt_lines.push(Line::from(vec![
-            Span::styled(" Reason: ", Style::default().fg(theme::WARN)),
+            Span::styled(loc.approval_reason(), Style::default().fg(theme::WARN)),
             Span::styled(
                 format!("{}{}", approval.reason, g.stream_cursor),
                 Style::default().fg(theme::TEXT_PRIMARY),
@@ -1196,55 +1304,45 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal, 
     frame.render_widget(Paragraph::new(opt_lines), sections[2]);
 }
 
-fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
+fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, state: &mut TuiState, g: Glyphs) {
     let w = full.width.saturating_sub(4).clamp(36, 86);
     let h = match modal {
         ModalState::Help => full.height.saturating_sub(3).clamp(12, 29),
+        ModalState::Update => full.height.saturating_sub(4).clamp(14, 24),
         _ => full.height.saturating_sub(4).clamp(10, 22),
     };
     let area = centered_rect(full, w, h);
     frame.render_widget(Clear, area);
 
+    let loc = state.locale;
     match modal {
         ModalState::Help => {
-            let block = styled_block(
-                format!(" Quench TUI{}Help (Esc close) ", g.sep),
-                theme::BORDER_FOCUS,
-                theme::BG_SURFACE,
-                g,
-            );
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    "Keyboard shortcuts",
-                    Style::default()
-                        .fg(theme::ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from("  Enter         Send / accept   Alt+Enter  Newline   Tab  Complete"),
-                Line::from("  Shift+Tab     Cycle perm      Ctrl+O     Tools     Ctrl+T  Thinking"),
-                Line::from(
-                    "  Ctrl+G        Checklist/Agent PgUp/PgDn  Scroll    Ctrl+C  Stop/Quit",
-                ),
-                Line::default(),
-                Line::from(Span::styled(
-                    "Slash commands",
-                    Style::default()
-                        .fg(theme::INFO)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ];
-            let cmd_col = 36usize
-                .min((inner.width as usize).saturating_sub(18))
-                .max(20);
+            let inner_w = w.saturating_sub(2) as usize;
+            let inner_h = h.saturating_sub(2) as usize;
+            let mut lines = vec![Line::from(Span::styled(
+                loc.help_shortcuts_hdr(),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ))];
+            for row in loc.help_shortcuts_rows() {
+                lines.push(Line::from(row));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                loc.help_commands_hdr(),
+                Style::default()
+                    .fg(theme::INFO)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            let cmd_col = 36usize.min(inner_w.saturating_sub(18)).max(20);
             for cmd in SLASH_COMMANDS {
                 let full_cmd = if cmd.args.is_empty() {
                     cmd.name.to_string()
                 } else {
                     format!("{} {}", cmd.name, cmd.args)
                 };
-                lines.push(Line::from(vec![
+                let spans = vec![
                     Span::styled(
                         format!(
                             "  {:<width$}  ",
@@ -1253,24 +1351,41 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
                         ),
                         Style::default().fg(theme::TEXT_PRIMARY),
                     ),
-                    Span::styled(cmd.description, Style::default().fg(theme::TEXT_SECONDARY)),
-                ]));
+                    Span::styled(
+                        loc.slash_description(cmd.name),
+                        Style::default().fg(theme::TEXT_SECONDARY),
+                    ),
+                ];
+                lines.extend(markdown::wrap_plain_spans(
+                    spans,
+                    inner_w,
+                    "  ",
+                    Style::default().fg(theme::TEXT_SECONDARY),
+                ));
             }
-            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-        }
-        ModalState::ModelPicker {
-            items,
-            filter,
-            selected,
-        } => {
+            let total = lines.len();
+            let max_scroll = total.saturating_sub(inner_h);
+            state.last_modal_max_scroll = max_scroll;
+            state.last_modal_page = inner_h.saturating_sub(1).max(4);
+            let scroll = state.modal_scroll.min(max_scroll);
+            state.modal_scroll = scroll;
+            let end = (scroll + inner_h).min(total);
+            let title = loc.help_title(g.sep, (max_scroll > 0).then_some((scroll + 1, end, total)));
             let block = styled_block(
-                format!(" Switch Model / Provider (Enter select{}Esc close) ", g.sep),
+                g.clip(&title, w.saturating_sub(2) as usize),
                 theme::BORDER_FOCUS,
                 theme::BG_SURFACE,
                 g,
             );
             let inner = block.inner(area);
             frame.render_widget(block, area);
+            frame.render_widget(Paragraph::new(lines[scroll..end].to_vec()), inner);
+        }
+        ModalState::ModelPicker {
+            items,
+            filter,
+            selected,
+        } => {
             let q = filter.to_lowercase();
             let filtered: Vec<_> = items
                 .iter()
@@ -1281,8 +1396,25 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
                         || m.profile_name.to_lowercase().contains(&q)
                 })
                 .collect();
+            let inner_h = h.saturating_sub(2) as usize;
+            let max_rows = inner_h.saturating_sub(2).max(1);
+            state.last_modal_page = max_rows;
+            state.last_modal_max_scroll = filtered.len().saturating_sub(max_rows);
+            let title = loc.model_picker_title(
+                g.sep,
+                (!filtered.is_empty())
+                    .then(|| ((*selected).min(filtered.len() - 1) + 1, filtered.len())),
+            );
+            let block = styled_block(
+                g.clip(&title, w.saturating_sub(2) as usize),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
             let mut lines = vec![Line::from(vec![
-                Span::styled(" Filter: ", Style::default().fg(theme::TEXT_MUTED)),
+                Span::styled(loc.filter_label(), Style::default().fg(theme::TEXT_MUTED)),
                 Span::styled(
                     format!("{filter}{}", g.stream_cursor),
                     Style::default().fg(theme::INFO),
@@ -1292,8 +1424,9 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
                 g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
-            let max_rows = inner.height.saturating_sub(2) as usize;
-            let start = selected.saturating_sub(max_rows.saturating_sub(1));
+            let start = selected
+                .saturating_sub(max_rows.saturating_sub(1))
+                .min(filtered.len().saturating_sub(max_rows));
             for (pos, (_, item)) in filtered.iter().enumerate().skip(start).take(max_rows) {
                 let active = pos == *selected;
                 let bg = if active {
@@ -1329,7 +1462,7 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
             }
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  No matching models.",
+                    loc.no_matching_models(),
                     Style::default().fg(theme::TEXT_MUTED),
                 )));
             }
@@ -1340,14 +1473,6 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
             filter,
             selected,
         } => {
-            let block = styled_block(
-                format!(" Resume Session (Enter open{}Esc close) ", g.sep),
-                theme::BORDER_FOCUS,
-                theme::BG_SURFACE,
-                g,
-            );
-            let inner = block.inner(area);
-            frame.render_widget(block, area);
             let q = filter.to_lowercase();
             let filtered: Vec<_> = items
                 .iter()
@@ -1357,8 +1482,25 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
                         || s.id.as_str().to_lowercase().contains(&q)
                 })
                 .collect();
+            let inner_h = h.saturating_sub(2) as usize;
+            let max_rows = inner_h.saturating_sub(2).max(1);
+            state.last_modal_page = max_rows;
+            state.last_modal_max_scroll = filtered.len().saturating_sub(max_rows);
+            let title = loc.session_picker_title(
+                g.sep,
+                (!filtered.is_empty())
+                    .then(|| ((*selected).min(filtered.len() - 1) + 1, filtered.len())),
+            );
+            let block = styled_block(
+                g.clip(&title, w.saturating_sub(2) as usize),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
             let mut lines = vec![Line::from(vec![
-                Span::styled(" Filter: ", Style::default().fg(theme::TEXT_MUTED)),
+                Span::styled(loc.filter_label(), Style::default().fg(theme::TEXT_MUTED)),
                 Span::styled(
                     format!("{filter}{}", g.stream_cursor),
                     Style::default().fg(theme::INFO),
@@ -1368,8 +1510,9 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
                 g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
-            let max_rows = inner.height.saturating_sub(2) as usize;
-            let start = selected.saturating_sub(max_rows.saturating_sub(1));
+            let start = selected
+                .saturating_sub(max_rows.saturating_sub(1))
+                .min(filtered.len().saturating_sub(max_rows));
             for (pos, item) in filtered.iter().enumerate().skip(start).take(max_rows) {
                 let active = pos == *selected;
                 let bg = if active {
@@ -1394,33 +1537,338 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
             }
             if filtered.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  No matching saved sessions.",
+                    loc.no_matching_sessions(),
                     Style::default().fg(theme::TEXT_MUTED),
                 )));
             }
             frame.render_widget(Paragraph::new(lines), inner);
         }
         ModalState::Info { title, lines } => {
+            let inner_w = w.saturating_sub(2) as usize;
+            let inner_h = h.saturating_sub(2) as usize;
+            let base_style = Style::default().fg(theme::TEXT_PRIMARY);
+            let content: Vec<Line<'static>> = lines
+                .iter()
+                .flat_map(|l| {
+                    markdown::wrap_plain_spans(
+                        vec![Span::styled(l.clone(), base_style)],
+                        inner_w,
+                        "  ",
+                        base_style,
+                    )
+                })
+                .collect();
+            let total = content.len();
+            let max_scroll = total.saturating_sub(inner_h);
+            state.last_modal_max_scroll = max_scroll;
+            state.last_modal_page = inner_h.saturating_sub(1).max(4);
+            let scroll = state.modal_scroll.min(max_scroll);
+            state.modal_scroll = scroll;
+            let end = (scroll + inner_h).min(total);
+            let hdr = loc.info_title(
+                title,
+                g.sep,
+                (max_scroll > 0).then_some((scroll + 1, end, total)),
+            );
             let block = styled_block(
-                format!(" {title} (Esc close) "),
+                g.clip(&hdr, w.saturating_sub(2) as usize),
                 theme::BORDER_FOCUS,
                 theme::BG_SURFACE,
                 g,
             );
             let inner = block.inner(area);
             frame.render_widget(block, area);
-            let content: Vec<Line<'static>> = lines
-                .iter()
-                .map(|l| Line::from(Span::raw(l.clone())))
-                .collect();
             frame.render_widget(
-                Paragraph::new(content)
-                    .wrap(Wrap { trim: false })
-                    .alignment(Alignment::Left),
+                Paragraph::new(content[scroll..end].to_vec()).alignment(Alignment::Left),
                 inner,
             );
         }
+        ModalState::Update => {
+            draw_update_modal(frame, area, state, g);
+        }
     }
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn draw_update_modal(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
+    use super::state::{UpdateAction, UpdatePhase};
+    let loc = state.locale;
+    let hdr = format!(
+        " {} {} {} ",
+        loc.update_title(),
+        g.sep.trim(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let block = styled_block(
+        g.clip(&hdr, area.width.saturating_sub(2) as usize),
+        theme::BORDER_FOCUS,
+        theme::BG_SURFACE,
+        g,
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height < 6 || inner.width < 20 {
+        return;
+    }
+
+    let inner_w = inner.width as usize;
+    let silent_supported = cfg!(windows) && quench_core::updates::cli_in_registered_install();
+    let requires_uac = silent_supported && quench_core::updates::cli_requires_elevation();
+    let current = env!("CARGO_PKG_VERSION");
+
+    // Top summary section.
+    let mut header_lines: Vec<Line<'static>> = Vec::new();
+    match &state.latest_release {
+        Some(rel) if rel.has_update => {
+            header_lines.push(Line::from(vec![
+                Span::styled(
+                    format!("{}: ", loc.pick("Version", "版本", "版本")),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
+                Span::styled(
+                    current.to_string(),
+                    Style::default().fg(theme::TEXT_SECONDARY),
+                ),
+                Span::styled(
+                    format!(" {} ", g.arrow),
+                    Style::default().fg(theme::TEXT_MUTED),
+                ),
+                Span::styled(
+                    rel.tag_name.clone(),
+                    Style::default()
+                        .fg(theme::ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if let Some(asset) =
+                quench_core::updates::pick_platform_asset(&rel.assets, std::env::consts::OS)
+            {
+                let info = format!(
+                    "{}: {} ({})",
+                    loc.pick("Package", "安装包", "安裝包"),
+                    asset.name,
+                    format_bytes_human(asset.size_bytes)
+                );
+                header_lines.push(Line::from(Span::styled(
+                    g.clip(&info, inner_w),
+                    Style::default().fg(theme::TEXT_SECONDARY),
+                )));
+            }
+            let mode_text = if silent_supported {
+                loc.update_mode_silent(requires_uac)
+            } else {
+                loc.update_mode_manual()
+            };
+            header_lines.push(Line::from(Span::styled(
+                g.clip(
+                    &format!("{}: {mode_text}", loc.pick("Mode", "方式", "方式")),
+                    inner_w,
+                ),
+                Style::default().fg(theme::INFO),
+            )));
+        }
+        Some(_rel) => {
+            header_lines.push(Line::from(Span::styled(
+                g.clip(&loc.update_up_to_date(current), inner_w),
+                Style::default()
+                    .fg(theme::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        None if state.update_phase == UpdatePhase::Checking => {
+            header_lines.push(Line::from(Span::styled(
+                loc.update_checking(g.ellipsis),
+                Style::default().fg(theme::INFO),
+            )));
+        }
+        None => {
+            header_lines.push(Line::from(Span::styled(
+                g.clip(
+                    &format!(
+                        "{}: {current}",
+                        loc.pick("Current version", "当前版本", "目前版本")
+                    ),
+                    inner_w,
+                ),
+                Style::default().fg(theme::TEXT_PRIMARY),
+            )));
+        }
+    }
+
+    // Live progress / verified cache / warning / error line.
+    if state.update_phase == UpdatePhase::Downloading {
+        let (received, total) = state.update_progress.unwrap_or((0, 0));
+        let ratio = if total > 0 {
+            (received as f64 / total as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_w = inner_w.saturating_sub(28).clamp(8, 32);
+        let filled = (ratio * bar_w as f64).round() as usize;
+        let bar: String =
+            g.bar_fill.repeat(filled) + &g.bar_empty.repeat(bar_w.saturating_sub(filled));
+        let pct = (ratio * 100.0).round() as u32;
+        let detail = if total > 0 {
+            format!(
+                " {pct:>3}% {} / {}",
+                format_bytes_human(received),
+                format_bytes_human(total)
+            )
+        } else {
+            format!(" {}", format_bytes_human(received))
+        };
+        header_lines.push(Line::from(vec![
+            Span::styled("[", Style::default().fg(theme::TEXT_MUTED)),
+            Span::styled(bar, Style::default().fg(theme::ACCENT)),
+            Span::styled("]", Style::default().fg(theme::TEXT_MUTED)),
+            Span::styled(detail, Style::default().fg(theme::TEXT_PRIMARY)),
+        ]));
+    } else if let Some(pkg) = &state.staged_update {
+        let ready = format!(
+            "{}: {}",
+            loc.pick("Ready", "已校验", "已校驗"),
+            pkg.file_path.display()
+        );
+        header_lines.push(Line::from(Span::styled(
+            g.clip(&ready, inner_w),
+            Style::default().fg(theme::ACCENT),
+        )));
+    } else if state.update_partial_bytes > 0 {
+        let partial = format!(
+            "{}: {}",
+            loc.pick("Cached partial", "已缓存分片", "已快取分片"),
+            format_bytes_human(state.update_partial_bytes)
+        );
+        header_lines.push(Line::from(Span::styled(
+            g.clip(&partial, inner_w),
+            Style::default().fg(theme::WARN),
+        )));
+    }
+
+    if let Some(err) = &state.update_error {
+        header_lines.push(Line::from(Span::styled(
+            g.clip(err, inner_w),
+            Style::default().fg(theme::ERR),
+        )));
+    } else if let Some(notice) = &state.update_notice {
+        header_lines.push(Line::from(Span::styled(
+            g.clip(notice, inner_w),
+            Style::default().fg(theme::WARN),
+        )));
+    }
+
+    header_lines.push(Line::from(Span::styled(
+        g.rule.repeat(inner_w),
+        Style::default().fg(theme::BORDER),
+    )));
+
+    // Reserve bottom 2 lines for action buttons + key hint.
+    let footer_h = 2u16;
+    let header_h = (header_lines.len() as u16).min(inner.height.saturating_sub(footer_h + 1));
+    let notes_h = inner.height.saturating_sub(header_h + footer_h);
+
+    let header_area = Rect::new(inner.x, inner.y, inner.width, header_h);
+    let notes_area = Rect::new(inner.x, inner.y + header_h, inner.width, notes_h);
+    let footer_area = Rect::new(inner.x, inner.y + header_h + notes_h, inner.width, footer_h);
+
+    frame.render_widget(Paragraph::new(header_lines), header_area);
+
+    // Scrollable release notes body.
+    if notes_h > 0 {
+        let base_style = Style::default().fg(theme::TEXT_SECONDARY);
+        let mut raw_notes: Vec<String> = Vec::new();
+        if let Some(rel) = &state.latest_release
+            && !rel.body.trim().is_empty()
+        {
+            raw_notes.push(
+                loc.pick("Release notes:", "更新说明：", "更新說明：")
+                    .to_string(),
+            );
+            raw_notes.extend(rel.body.lines().map(str::to_string));
+        }
+        let wrapped: Vec<Line<'static>> = raw_notes
+            .iter()
+            .flat_map(|l| {
+                markdown::wrap_plain_spans(
+                    vec![Span::styled(l.clone(), base_style)],
+                    inner_w,
+                    "",
+                    base_style,
+                )
+            })
+            .collect();
+        let total = wrapped.len();
+        let view_h = notes_h as usize;
+        let max_scroll = total.saturating_sub(view_h);
+        state.last_modal_max_scroll = max_scroll;
+        state.last_modal_page = view_h.saturating_sub(1).max(3);
+        let scroll = state.modal_scroll.min(max_scroll);
+        state.modal_scroll = scroll;
+        let end = (scroll + view_h).min(total);
+        frame.render_widget(
+            Paragraph::new(wrapped[scroll..end].to_vec()).alignment(Alignment::Left),
+            notes_area,
+        );
+    }
+
+    // Action button row.
+    let actions = state.update_actions();
+    let selected = state
+        .update_selected_action
+        .min(actions.len().saturating_sub(1));
+    state.update_selected_action = selected;
+    let recheck = state.latest_release.is_some();
+    let resume = state.update_partial_bytes > 0;
+    let retry = state.update_phase == UpdatePhase::Failed;
+
+    let mut btn_spans: Vec<Span<'static>> = Vec::new();
+    for (idx, act) in actions.iter().enumerate() {
+        if idx > 0 {
+            btn_spans.push(Span::raw("  "));
+        }
+        let label = match act {
+            UpdateAction::Check => loc.update_btn_check(recheck),
+            UpdateAction::Download => loc.update_btn_download(resume, retry),
+            UpdateAction::CancelDownload => loc.update_btn_cancel(),
+            UpdateAction::Apply => loc.update_btn_apply(silent_supported),
+            UpdateAction::Close => loc.update_btn_close(),
+        };
+        let is_sel = idx == selected;
+        let style = if is_sel {
+            Style::default()
+                .fg(theme::BG_DEEP)
+                .bg(if *act == UpdateAction::Apply {
+                    theme::ACCENT
+                } else {
+                    theme::BORDER_FOCUS
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(theme::TEXT_PRIMARY)
+                .bg(theme::BG_ACTIVE)
+        };
+        btn_spans.push(Span::styled(format!(" {label} "), style));
+    }
+
+    let hint = g.clip(&loc.update_modal_footer_hint(g.sep, g.ascii), inner_w);
+    let footer_lines = vec![
+        Line::from(btn_spans),
+        Line::from(Span::styled(hint, Style::default().fg(theme::TEXT_MUTED))),
+    ];
+    frame.render_widget(Paragraph::new(footer_lines), footer_area);
 }
 
 fn inner_name_width(popup_w: u16, desc_min: usize) -> usize {
@@ -1456,6 +1904,7 @@ mod tests {
             "demo session".to_string(),
         );
         s.glyphs = glyphs;
+        s.locale = super::super::i18n::TuiLocale::En;
         s
     }
 
@@ -1562,5 +2011,156 @@ mod tests {
             joined.contains(tail_marker),
             "expected wrapped approval modal to reveal command tail `{tail_marker}`"
         );
+    }
+
+    #[test]
+    fn slash_command_popup_windows_past_eighth_item() {
+        let mut state = sample_state(Glyphs::ascii());
+        state.composer.set_text("/".into());
+        state.refresh_popup();
+        if let Some(CompletionPopup::Slash {
+            matches, selected, ..
+        }) = &mut state.popup
+        {
+            assert!(matches.len() > 10, "expected > 10 slash commands");
+            *selected = matches.len() - 1;
+        } else {
+            panic!("expected Slash completion popup");
+        }
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let joined: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            joined.contains("/quit"),
+            "expected scrolled command popup to display /quit"
+        );
+        let expected_counter = format!("{}/{}", SLASH_COMMANDS.len(), SLASH_COMMANDS.len());
+        assert!(
+            joined.contains(&expected_counter),
+            "expected popup counter {expected_counter}"
+        );
+    }
+
+    #[test]
+    fn info_modal_scrolls_and_clamps_to_bottom() {
+        let mut state = sample_state(Glyphs::ascii());
+        state.modal = Some(ModalState::Info {
+            title: "Skills".into(),
+            lines: (1..=40).map(|i| format!("SKILL_ROW_{i:02}")).collect(),
+        });
+
+        let backend = TestBackend::new(80, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let top_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(top_text.contains("SKILL_ROW_01"));
+        assert!(!top_text.contains("SKILL_ROW_40"));
+        assert!(state.last_modal_max_scroll > 0);
+
+        state.modal_scroll = usize::MAX;
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let bot_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(bot_text.contains("SKILL_ROW_40"));
+        assert_eq!(state.modal_scroll, state.last_modal_max_scroll);
+    }
+
+    #[test]
+    fn zh_cn_renders_localized_chrome_and_commands() {
+        let mut state = sample_state(Glyphs::ascii());
+        state.locale = super::super::i18n::TuiLocale::ZhCn;
+        state.composer.set_text("/".into());
+        state.refresh_popup();
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for expected in ["智 能 体", "询 问", "就 绪", "命 令"] {
+            assert!(
+                rendered.contains(expected),
+                "expected localized ZhCn label {expected:?} in frame: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn header_renders_available_update_badge() {
+        for (glyphs, expected) in [
+            (Glyphs::unicode(), "↑ v9.9.9"),
+            (Glyphs::ascii(), "^ v9.9.9"),
+        ] {
+            let mut state = sample_state(glyphs);
+            state.available_update_tag = Some("v9.9.9".into());
+            let backend = TestBackend::new(100, 10);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal.draw(|f| draw(f, &mut state)).unwrap();
+            let row0: String = (0..100)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol().to_string())
+                .collect();
+            assert!(
+                row0.contains(expected),
+                "expected update badge {expected:?} in header: {row0:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_modal_renders_progress_and_actions() {
+        use super::super::state::UpdatePhase;
+        let mut state = sample_state(Glyphs::ascii());
+        state.locale = super::super::i18n::TuiLocale::ZhCn;
+        state.modal = Some(ModalState::Update);
+        state.update_phase = UpdatePhase::Downloading;
+        state.update_progress = Some((50, 100));
+        state.latest_release = Some(quench_core::ReleaseInfo {
+            verified_metadata: true,
+            tag_name: "v9.9.9".into(),
+            name: "v9.9.9".into(),
+            body: "Line 1\nLine 2".into(),
+            html_url: "https://example.invalid".into(),
+            published_at: "2026-12-29T00:00:00Z".into(),
+            has_update: true,
+            assets: Vec::new(),
+        });
+
+        let backend = TestBackend::new(90, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("v9.9.9"));
+        assert!(text.contains("50%"));
+        assert!(text.contains("取 消 下 载"));
     }
 }

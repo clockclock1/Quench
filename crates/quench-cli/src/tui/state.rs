@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentState, ApprovalKind, ApprovalRequest, PermissionMode,
-    ProviderProfile, SessionId, SessionMeta, SessionRecord, ThinkingLevel, TodoItem, TodoStatus,
-    WorkSnapshot, models,
+    ProviderProfile, SessionId, SessionMeta, SessionRecord, TodoItem, TodoStatus, WorkSnapshot,
+    models,
 };
 
 /// Maximum buffered live output characters kept per tool card.
@@ -20,79 +20,68 @@ const MAX_HISTORY: usize = 200;
 pub struct SlashCommand {
     pub name: &'static str,
     pub args: &'static str,
-    pub description: &'static str,
 }
 
 pub const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/help",
         args: "",
-        description: "Show keyboard shortcuts and commands",
     },
     SlashCommand {
         name: "/model",
         args: "[name]",
-        description: "Switch provider / model interactively",
     },
     SlashCommand {
         name: "/resume",
         args: "[id]",
-        description: "Resume a saved session in this workspace",
     },
     SlashCommand {
         name: "/new",
         args: "",
-        description: "Start a fresh persisted session",
     },
     SlashCommand {
         name: "/compact",
         args: "",
-        description: "Compact conversation history into summary",
     },
     SlashCommand {
         name: "/mode",
         args: "[agent|plan|goal]",
-        description: "Switch operating mode",
     },
     SlashCommand {
         name: "/permission",
         args: "[ask|accept-edits|auto]",
-        description: "Switch approval policy",
     },
     SlashCommand {
         name: "/thinking",
         args: "[off|low|medium|high|max]",
-        description: "Adjust reasoning effort level",
     },
     SlashCommand {
         name: "/todos",
         args: "",
-        description: "Toggle live checklist panel",
     },
     SlashCommand {
         name: "/agents",
         args: "",
-        description: "Toggle subagent runs panel",
     },
     SlashCommand {
         name: "/skills",
         args: "",
-        description: "List discovered workspace & user skills",
     },
     SlashCommand {
         name: "/cost",
         args: "",
-        description: "Show token & cost breakdown for this session",
+    },
+    SlashCommand {
+        name: "/update",
+        args: "[check|download|apply]",
     },
     SlashCommand {
         name: "/clear",
         args: "",
-        description: "Clear the viewport transcript (history kept)",
     },
     SlashCommand {
         name: "/quit",
         args: "",
-        description: "Exit Quench",
     },
 ];
 
@@ -441,6 +430,25 @@ pub struct ModelChoice {
     pub is_current: bool,
 }
 
+/// Selectable action buttons inside the interactive `/update` modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAction {
+    Check,
+    Download,
+    CancelDownload,
+    Apply,
+    Close,
+}
+
+/// Current lifecycle phase of the TUI updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    Downloading,
+    Failed,
+}
+
 /// Interactive overlay modal.
 #[derive(Debug, Clone)]
 pub enum ModalState {
@@ -459,6 +467,7 @@ pub enum ModalState {
         title: String,
         lines: Vec<String>,
     },
+    Update,
 }
 
 /// Active approval modal state for a pending tool/diff request.
@@ -483,6 +492,7 @@ pub enum SidePanel {
 /// Top-level TUI application state.
 pub struct TuiState {
     pub glyphs: super::glyphs::Glyphs,
+    pub locale: super::i18n::TuiLocale,
     pub workspace: PathBuf,
     pub config: AgentConfig,
     pub profiles: Vec<ProviderProfile>,
@@ -502,6 +512,12 @@ pub struct TuiState {
     pub scroll_from_bottom: usize,
     pub last_rendered_lines: usize,
     pub last_viewport_height: usize,
+    pub last_popup_page: usize,
+    pub modal_scroll: usize,
+    pub last_modal_max_scroll: usize,
+    pub last_modal_page: usize,
+    pub last_approval_max_scroll: usize,
+    pub last_approval_page: usize,
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub last_context_prompt_tokens: u64,
@@ -513,6 +529,17 @@ pub struct TuiState {
     pub should_quit: bool,
     pub status_flash: Option<(String, Instant)>,
     pub last_snapshot_summary: Option<String>,
+    pub available_update_tag: Option<String>,
+    pub latest_release: Option<quench_core::ReleaseInfo>,
+    pub staged_update: Option<quench_core::DownloadedUpdate>,
+    pub update_busy: bool,
+    pub update_phase: UpdatePhase,
+    pub update_progress: Option<(u64, u64)>,
+    pub update_partial_bytes: u64,
+    pub update_error: Option<String>,
+    pub update_notice: Option<String>,
+    pub update_selected_action: usize,
+    pub update_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl TuiState {
@@ -525,6 +552,7 @@ impl TuiState {
     ) -> Self {
         Self {
             glyphs: super::glyphs::Glyphs::detect(),
+            locale: super::i18n::TuiLocale::detect(None),
             workspace,
             config,
             profiles,
@@ -544,6 +572,12 @@ impl TuiState {
             scroll_from_bottom: 0,
             last_rendered_lines: 0,
             last_viewport_height: 20,
+            last_popup_page: 8,
+            modal_scroll: 0,
+            last_modal_max_scroll: 0,
+            last_modal_page: 12,
+            last_approval_max_scroll: 0,
+            last_approval_page: 6,
             total_prompt_tokens: 0,
             total_completion_tokens: 0,
             last_context_prompt_tokens: 0,
@@ -555,6 +589,42 @@ impl TuiState {
             should_quit: false,
             status_flash: None,
             last_snapshot_summary: None,
+            available_update_tag: None,
+            latest_release: None,
+            staged_update: None,
+            update_busy: false,
+            update_phase: UpdatePhase::Idle,
+            update_progress: None,
+            update_partial_bytes: 0,
+            update_error: None,
+            update_notice: None,
+            update_selected_action: 0,
+            update_cancel: None,
+        }
+    }
+
+    /// Returns the currently active button row for `ModalState::Update`.
+    pub fn update_actions(&self) -> Vec<UpdateAction> {
+        match self.update_phase {
+            UpdatePhase::Checking => vec![UpdateAction::Close],
+            UpdatePhase::Downloading => vec![UpdateAction::CancelDownload, UpdateAction::Close],
+            UpdatePhase::Idle | UpdatePhase::Failed => {
+                if self.staged_update.is_some() {
+                    vec![
+                        UpdateAction::Apply,
+                        UpdateAction::Check,
+                        UpdateAction::Close,
+                    ]
+                } else if self.latest_release.as_ref().is_some_and(|r| r.has_update) {
+                    vec![
+                        UpdateAction::Download,
+                        UpdateAction::Check,
+                        UpdateAction::Close,
+                    ]
+                } else {
+                    vec![UpdateAction::Check, UpdateAction::Close]
+                }
+            }
         }
     }
 
@@ -637,7 +707,7 @@ impl TuiState {
                 }
                 SessionRecord::Supplement { content, .. } => {
                     self.transcript.push(TranscriptEntry::User {
-                        text: format!("[+supplement] {content}"),
+                        text: format!("{} {content}", self.locale.supplement_tag()),
                     });
                 }
                 SessionRecord::AssistantMessage {
@@ -704,9 +774,10 @@ impl TuiState {
                     ..
                 } => {
                     self.transcript.push(TranscriptEntry::System {
-                        text: format!(
-                            "Context compacted: {before_messages} {} {after_messages} messages",
-                            self.glyphs.arrow
+                        text: self.locale.compacted_msg(
+                            *before_messages,
+                            *after_messages,
+                            self.glyphs.arrow,
                         ),
                     });
                 }
@@ -822,6 +893,7 @@ impl TuiState {
                 {
                     *status = ToolCardStatus::AwaitingApproval;
                 }
+                self.last_approval_max_scroll = 0;
                 self.approval = Some(ApprovalModal {
                     request,
                     selected: 0,
@@ -903,7 +975,7 @@ impl TuiState {
                 self.approval = None;
                 self.retry_notice = None;
                 self.transcript.push(TranscriptEntry::System {
-                    text: "Turn cancelled.".to_string(),
+                    text: self.locale.turn_cancelled().to_string(),
                 });
             }
             AgentEvent::Error { message, .. } => {
@@ -919,9 +991,11 @@ impl TuiState {
                 reason,
                 ..
             } => {
-                self.retry_notice = Some(format!(
-                    "retrying {attempt}/{} in {delay_ms}ms: {reason}",
-                    max_attempts.saturating_sub(1)
+                self.retry_notice = Some(self.locale.label_retrying(
+                    attempt,
+                    max_attempts.saturating_sub(1),
+                    delay_ms,
+                    &reason,
                 ));
             }
             AgentEvent::ContextCompacted {
@@ -930,17 +1004,17 @@ impl TuiState {
                 ..
             } => {
                 self.transcript.push(TranscriptEntry::System {
-                    text: format!(
-                        "Compacted conversation: {before_messages} {} {after_messages} messages",
-                        self.glyphs.arrow
+                    text: self.locale.compacted_msg(
+                        before_messages,
+                        after_messages,
+                        self.glyphs.arrow,
                     ),
                 });
             }
             AgentEvent::ModelInterrupted { .. } => {
                 self.finish_streaming_entries();
                 self.transcript.push(TranscriptEntry::System {
-                    text: "Model step interrupted; previous tool results preserved. Send a follow-up to continue."
-                        .to_string(),
+                    text: self.locale.model_interrupted().to_string(),
                 });
             }
             AgentEvent::TodosUpdated { items, .. } => {
@@ -1109,6 +1183,8 @@ impl TuiState {
             });
         }
         let selected = items.iter().position(|m| m.is_current).unwrap_or(0);
+        self.modal_scroll = 0;
+        self.last_modal_max_scroll = 0;
         self.modal = Some(ModalState::ModelPicker {
             items,
             filter: String::new(),
@@ -1153,29 +1229,6 @@ impl TuiState {
             });
         }
     }
-}
-
-/// Human label for [`AgentMode`].
-pub fn agent_mode_label(mode: AgentMode) -> &'static str {
-    match mode {
-        AgentMode::Agent => "AGENT",
-        AgentMode::Plan => "PLAN",
-        AgentMode::Goal => "GOAL",
-    }
-}
-
-/// Human label for [`PermissionMode`].
-pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::Ask => "ASK",
-        PermissionMode::AcceptEdits => "EDITS",
-        PermissionMode::Auto => "AUTO",
-    }
-}
-
-/// Human label for [`ThinkingLevel`].
-pub fn thinking_level_label(level: ThinkingLevel) -> &'static str {
-    level.as_str()
 }
 
 fn find_active_mention(before_cursor: &str) -> Option<usize> {
@@ -1361,6 +1414,7 @@ mod tests {
     fn ascii_mode_never_leaks_unicode_ellipsis_or_arrow() {
         let mut state = test_state();
         state.glyphs = super::super::glyphs::Glyphs::ascii();
+        state.locale = super::super::i18n::TuiLocale::En;
 
         let long_cmd = "python -c \"import calc; assert calc.add(2, 3) == 5 and calc.add(-1, 1) == 0 and calc.add(10, 20) == 30\"";
         state.apply_event(AgentEvent::ToolCallRequested {

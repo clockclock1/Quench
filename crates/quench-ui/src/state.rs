@@ -6291,7 +6291,9 @@ impl WorkbenchState {
 
     /// These live inputs are not restored by the installed app's automatic restart.
     pub(crate) fn update_has_unsent_work(&self) -> bool {
-        self.draft_texts.values().any(|draft| !draft.is_empty())
+        self.draft_texts
+            .values()
+            .any(|draft| !draft.trim().is_empty())
             || self.update_has_pending_attachments_or_queue()
             || self.update_has_pending_saves()
     }
@@ -9605,6 +9607,7 @@ impl WorkbenchState {
 
     /// Reduces one bridge event, keeping background sessions out of the active timeline.
     pub fn apply_bridge_event(&mut self, event: BridgeEvent) -> WorkbenchEffect {
+        let is_exec_saved = matches!(&event, BridgeEvent::SessionExecutionSaved { .. });
         if let BridgeEvent::SessionExecutionSaved { meta } = &event
             && self.queue_waited_for_execution_save(meta)
         {
@@ -9885,7 +9888,10 @@ impl WorkbenchState {
                 if self
                     .pending_execution_saves
                     .get(&id)
-                    .is_some_and(|previous| meta.execution_revision > *previous)
+                    .is_some_and(|previous| {
+                        meta.execution_revision > *previous
+                            || (is_exec_saved && meta.execution_revision >= *previous)
+                    })
                 {
                     self.cancel_execution_save(&id);
                 }
@@ -18167,6 +18173,39 @@ mod conversation_presentation_tests {
         let r3 = instant.turn_presentation[&3];
         assert_eq!(r3.elapsed_ms, Some(0));
         assert_eq!(r3.completed_at_ms, Some(5_000));
+    }
+
+    #[test]
+    fn whitespace_only_drafts_do_not_block_updates() {
+        let mut w = WorkbenchState::new(".", "mock");
+        let id = SessionId::new("s-whitespace-draft").unwrap();
+        w.draft_texts.insert(id.clone(), "   \n\t ".into());
+        assert!(!w.update_has_unsent_work());
+        w.draft_texts.insert(id, "hello".into());
+        assert!(w.update_has_unsent_work());
+    }
+
+    #[test]
+    fn session_execution_saved_with_same_revision_clears_pending_save() {
+        let mut w = WorkbenchState::new(".", "mock");
+        let mut meta = SessionMeta::new(
+            SessionId::new("s-exec-rev").unwrap(),
+            "Rev check",
+            PathBuf::from("."),
+            "mock",
+        );
+        meta.execution_revision = 3;
+        w.upsert_meta(meta.clone());
+        w.pending_execution_saves.insert(meta.id.clone(), 3);
+        assert!(w.update_has_pending_saves());
+
+        // An unrelated `SessionUpdated` at the same revision must NOT clear an in-flight save.
+        w.apply_bridge_event(BridgeEvent::SessionUpdated { meta: meta.clone() });
+        assert!(w.update_has_pending_saves());
+
+        // An authoritative `SessionExecutionSaved` at the same revision clears it cleanly.
+        w.apply_bridge_event(BridgeEvent::SessionExecutionSaved { meta });
+        assert!(!w.update_has_pending_saves());
     }
 }
 

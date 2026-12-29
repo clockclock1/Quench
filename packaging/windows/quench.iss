@@ -507,11 +507,17 @@ procedure DeinitializeSetup;
 var
   Code: Integer;
   CanLaunch: Boolean;
-  Name: string;
+  Name, TargetExe, RelaunchMode: string;
 begin
   if not OriginExited or not UpdateCommitted or RestartAttempted then Exit;
   RestartAttempted := True;
-  Name := ExpandConstant('{app}\quench-ui.exe');
+  RelaunchMode := Lowercase(ExpandConstant('{param:QUENCHRELAUNCH|ui}'));
+  if RelaunchMode = 'none' then Exit;
+  if RelaunchMode = 'cli' then
+    TargetExe := 'quench.exe'
+  else
+    TargetExe := 'quench-ui.exe';
+  Name := ExpandConstant('{app}\') + TargetExe;
   CanLaunch := False;
   try
     if InstallSucceeded then
@@ -527,7 +533,7 @@ begin
     MsgBox(CustomMessage('UpdateRecoveryFailed'), mbError, MB_OK);
     Exit;
   end;
-  Code := ProbeUpdateTarget('quench-ui.exe');
+  Code := ProbeUpdateTarget(TargetExe);
   if Code <> 0 then begin
     Log('Quench already running or restart target inaccessible; no second launch');
     if not IsSharingFailure(Code) then

@@ -29,7 +29,7 @@ Quench — interactive coding agent TUI & terminal shell
 USAGE:
     quench [OPTIONS]
     quench -p <PROMPT> [OPTIONS]
-    quench --guide | skills roots | skills list
+    quench --guide | skills roots | skills list | update [check|download|apply]
     quench prefs keys | prefs get KEY | prefs propose KEY VALUE | prefs models | prefs show
 
 OPTIONS:
@@ -184,13 +184,15 @@ fn build_config(
     workspace: &std::path::Path,
     args: &Args,
     warn_on_web_policy: bool,
-) -> (AgentConfig, Vec<ProviderProfile>) {
+) -> (AgentConfig, Vec<ProviderProfile>, Option<String>) {
     let mut profiles = Vec::new();
+    let mut language = None;
     let mut config = AgentConfig::from_env_in(workspace);
 
     if let Ok(store) = FileSettingsStore::default_location() {
         if let Ok(Some(saved)) = store.load_settings() {
             profiles = saved.profiles.clone();
+            language = saved.language.clone();
             let mut from_saved = saved.to_agent_config(workspace);
             // Environment variables always override saved desktop values when explicitly set.
             if std::env::var_os(ENV_API_BASE).is_some() {
@@ -229,7 +231,7 @@ fn build_config(
     if let Some(steps) = args.max_steps {
         config = config.with_max_steps(steps);
     }
-    (config, profiles)
+    (config, profiles, language)
 }
 
 async fn run_print_mode(config: AgentConfig, prompt: String) -> Result<()> {
@@ -353,7 +355,7 @@ async fn main() -> Result<()> {
 
     let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let use_tui = args.print_prompt.is_none() && !args.no_tui && is_tty;
-    let (config, profiles) = build_config(workspace_root.root(), &args, !use_tui);
+    let (config, profiles, language) = build_config(workspace_root.root(), &args, !use_tui);
 
     if let Some(prompt) = args.print_prompt {
         return run_print_mode(config, prompt).await;
@@ -373,6 +375,7 @@ async fn main() -> Result<()> {
             workspace: workspace_root.root().to_path_buf(),
             config,
             profiles,
+            language,
             session_store,
             resume_session_id,
             continue_latest: args.continue_latest,
