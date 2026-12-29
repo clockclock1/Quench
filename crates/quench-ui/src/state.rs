@@ -5860,6 +5860,9 @@ pub struct WorkbenchState {
     pub radial_menu_open: bool,
     /// Sorted workspace relative file paths for the Files tab directory tree.
     pub workspace_tree_files: Vec<String>,
+    /// Shared read-only snapshot synced with `workspace_tree_files` so per-frame
+    /// timeline renders never clone thousands of path strings.
+    workspace_tree_files_shared: std::sync::Arc<[String]>,
     /// Active right-click context menu for an artifact hyperlink in the timeline.
     pub file_link_menu: Option<FileLinkContextMenu>,
     /// Total connected MCP tools across healthy servers.
@@ -6143,6 +6146,7 @@ impl WorkbenchState {
             session_preview_tabs: HashMap::new(),
             radial_menu_open: false,
             workspace_tree_files: Vec::new(),
+            workspace_tree_files_shared: std::sync::Arc::from([]),
             file_link_menu: None,
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
@@ -8204,6 +8208,7 @@ impl WorkbenchState {
         self.lightbox_image = None;
         self.file_revision = self.file_revision.wrapping_add(1);
         self.workspace_tree_files.clear();
+        self.workspace_tree_files_shared = std::sync::Arc::from([]);
         self.workspace_git_status = None;
         self.file_manager_status = None;
         self.review_selected_file = None;
@@ -8820,6 +8825,7 @@ impl WorkbenchState {
         if changed {
             self.close_preview();
             self.workspace_tree_files.clear();
+            self.workspace_tree_files_shared = std::sync::Arc::from([]);
             self.collapsed_tree_dirs.clear();
         }
         changed
@@ -9315,6 +9321,17 @@ impl WorkbenchState {
         self.states.values().any(AppState::is_busy)
             || self.background_tasks.iter().any(|task| task.running)
             || !self.owned_scheduled_sessions.is_empty()
+    }
+
+    /// Returns an O(1) shared snapshot of `workspace_tree_files` for rendering.
+    pub(crate) fn workspace_tree_files_arc(&self) -> std::sync::Arc<[String]> {
+        if self.workspace_tree_files.is_empty() {
+            return std::sync::Arc::from([]);
+        }
+        if self.workspace_tree_files_shared.len() == self.workspace_tree_files.len() {
+            return self.workspace_tree_files_shared.clone();
+        }
+        std::sync::Arc::from(self.workspace_tree_files.as_slice())
     }
 
     /// Capacity of the model actually used by this session (or the selected default on welcome).
@@ -10314,6 +10331,7 @@ impl WorkbenchState {
             }
             BridgeEvent::WorkspaceTreeLoaded { workspace, files } => {
                 if workspace == self.active_workspace_path() {
+                    self.workspace_tree_files_shared = std::sync::Arc::from(files.as_slice());
                     self.workspace_tree_files = files;
                     WorkbenchEffect::REPAINT
                 } else {

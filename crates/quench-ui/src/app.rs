@@ -15215,7 +15215,7 @@ impl Render for QuenchApp {
                     });
                 },
                 self.workbench.active_workspace_path(),
-                self.workbench.workspace_tree_files.clone(),
+                self.workbench.workspace_tree_files_arc(),
                 move |rel_path: String, line: Option<u32>, _window: &mut Window, cx: &mut App| {
                     let _ = open_artifact_link.update(cx, |app, cx| {
                         app.open_artifact_in_right_drawer(&rel_path, line, cx);

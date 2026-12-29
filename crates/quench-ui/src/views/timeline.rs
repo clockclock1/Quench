@@ -849,6 +849,25 @@ fn split_path_and_line(raw: &str) -> (&str, Option<u32>) {
     (s, None)
 }
 
+struct ArtifactIndexCache {
+    workspace_root: std::path::PathBuf,
+    tree_files: Arc<[String]>,
+    touched_len: usize,
+    touched_hash: u64,
+    index: Arc<ArtifactLinkIndex>,
+}
+
+fn touched_files_fingerprint(touched: &[crate::state::TouchedFile]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    touched.len().hash(&mut hasher);
+    for entry in touched {
+        entry.path.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 #[derive(Default)]
 struct ArtifactLinkIndex {
     workspace_prefix_lower: String,
@@ -858,6 +877,62 @@ struct ArtifactLinkIndex {
 }
 
 impl ArtifactLinkIndex {
+    fn build_from_touched(
+        workspace_root: &Path,
+        touched_files: &[crate::state::TouchedFile],
+        tree_files: &[String],
+    ) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut index = Self::default();
+        let ws = normalize_slashes(&workspace_root.to_string_lossy())
+            .trim_end_matches('/')
+            .to_string();
+        if !ws.is_empty() {
+            index.workspace_prefix_lower = format!("{}/", ws.to_ascii_lowercase());
+        }
+
+        let mut hasher = DefaultHasher::new();
+        index.workspace_prefix_lower.hash(&mut hasher);
+
+        let mut register = |raw: &str, preferred: bool| {
+            let norm = normalize_slashes(raw);
+            if norm.is_empty() || norm.ends_with('/') {
+                return;
+            }
+            let key = norm.to_ascii_lowercase();
+            key.hash(&mut hasher);
+            index.exact.entry(key).or_insert_with(|| norm.clone());
+            if let Some(base) = norm.rsplit('/').next().filter(|b| !b.is_empty()) {
+                let base_key = base.to_ascii_lowercase();
+                if preferred {
+                    index.basenames.insert(base_key, Some(norm));
+                } else {
+                    match index.basenames.get(&base_key) {
+                        None => {
+                            index.basenames.insert(base_key, Some(norm));
+                        }
+                        Some(Some(existing)) if existing.eq_ignore_ascii_case(&norm) => {}
+                        Some(_) => {
+                            index.basenames.insert(base_key, None);
+                        }
+                    }
+                }
+            }
+        };
+
+        for path in tree_files {
+            register(path, false);
+        }
+        for entry in touched_files {
+            register(&entry.path, true);
+        }
+        index.fingerprint = hasher.finish();
+        index
+    }
+
+    #[cfg(test)]
     fn build(workspace_root: &Path, touched_files: &[String], tree_files: &[String]) -> Self {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -1978,7 +2053,7 @@ pub(crate) fn render(
     embed_transcript_links: bool,
     open_embedded_link: impl Fn(String, &mut Window, &mut App) + Send + Sync + 'static,
     workspace_root: std::path::PathBuf,
-    workspace_tree_files: Vec<String>,
+    workspace_tree_files: Arc<[String]>,
     on_open_file_link: impl Fn(String, Option<u32>, &mut Window, &mut App) + Send + Sync + 'static,
     on_file_link_context: impl Fn(String, Option<u32>, Point<Pixels>, &mut Window, &mut App)
     + Send
@@ -2016,16 +2091,40 @@ pub(crate) fn render(
     let on_failure: FailureFn = std::rc::Rc::new(on_failure);
     let open_embedded_link =
         embed_transcript_links.then(|| Arc::new(open_embedded_link) as OpenLinkFn);
-    let touched_paths: Vec<String> = snapshot
-        .touched_files()
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    let artifact_index = Arc::new(ArtifactLinkIndex::build(
-        &workspace_root,
-        &touched_paths,
-        &workspace_tree_files,
-    ));
+    let touched = snapshot.touched_files();
+    let touched_len = touched.len();
+    let touched_hash = touched_files_fingerprint(touched);
+    let artifact_cache = window
+        .use_keyed_state("timeline-artifact-index", cx, |_, _| {
+            Rc::new(RefCell::new(None::<ArtifactIndexCache>))
+        })
+        .read(cx)
+        .clone();
+    let artifact_index = {
+        let mut slot = artifact_cache.borrow_mut();
+        if let Some(cached) = slot.as_ref()
+            && cached.touched_len == touched_len
+            && cached.touched_hash == touched_hash
+            && Arc::ptr_eq(&cached.tree_files, &workspace_tree_files)
+            && cached.workspace_root == workspace_root
+        {
+            cached.index.clone()
+        } else {
+            let built = Arc::new(ArtifactLinkIndex::build_from_touched(
+                &workspace_root,
+                touched,
+                &workspace_tree_files,
+            ));
+            *slot = Some(ArtifactIndexCache {
+                workspace_root,
+                tree_files: workspace_tree_files,
+                touched_len,
+                touched_hash,
+                index: built.clone(),
+            });
+            built
+        }
+    };
     let on_open_file_link: OpenFileLinkFn = Arc::new(on_open_file_link);
     let on_file_link_context: FileLinkContextFn = Arc::new(on_file_link_context);
     let blocks = snapshot.blocks();
@@ -3492,10 +3591,14 @@ fn fit_measured_tail_excerpt(
     window: &mut Window,
 ) -> String {
     use std::cell::RefCell;
-    type ExcerptCacheEntry = ((u64, u64, u64, i32, Locale), String);
+    type ExcerptCacheKey = (u64, u64, u64, i32, Locale);
+    #[derive(Default)]
+    struct ExcerptCache {
+        map: HashMap<ExcerptCacheKey, String>,
+        order: VecDeque<ExcerptCacheKey>,
+    }
     thread_local! {
-        static EXCERPT_CACHE: RefCell<Vec<ExcerptCacheEntry>> =
-            const { RefCell::new(Vec::new()) };
+        static EXCERPT_CACHE: RefCell<ExcerptCache> = RefCell::new(ExcerptCache::default());
     }
     let (tail, head_truncated) = reasoning_tail_window(text, 512);
     let width_bucket = (available / 8.0).round() as i32;
@@ -3506,13 +3609,7 @@ fn fit_measured_tail_excerpt(
         width_bucket,
         locale,
     );
-    let cached = EXCERPT_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .iter()
-            .find(|(k, _)| *k == cache_key)
-            .map(|(_, v)| v.clone())
-    });
+    let cached = EXCERPT_CACHE.with(|cache| cache.borrow().map.get(&cache_key).cloned());
     if let Some(hit) = cached {
         return hit;
     }
@@ -3551,11 +3648,14 @@ fn fit_measured_tail_excerpt(
         }
     }
     EXCERPT_CACHE.with(|cache| {
-        let mut entries = cache.borrow_mut();
-        if entries.len() >= 128 {
-            entries.remove(0);
+        let mut store = cache.borrow_mut();
+        while store.order.len() >= 128 {
+            if let Some(old) = store.order.pop_front() {
+                store.map.remove(&old);
+            }
         }
-        entries.push((cache_key, fitted.clone()));
+        store.order.push_back(cache_key);
+        store.map.insert(cache_key, fitted.clone());
     });
     fitted
 }

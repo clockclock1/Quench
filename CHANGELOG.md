@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.30] - 2026-12-29
+
+### Changed
+
+- Eliminate **per-frame UI render bottlenecks** in `quench-ui` for low-end hardware, large session counts, and long session histories:
+  - Cache `Arc<ArtifactLinkIndex>` inside `timeline::render()` via `window.use_keyed_state("timeline-artifact-index", ...)` and maintain a shared `Arc<[String]>` snapshot (`workspace_tree_files_arc()`) in `WorkbenchState`, removing per-frame full-repo path string cloning, lowercasing, hashing, and dual-`HashMap` rebuilds (`O(1)` pointer/refcount hit).
+  - Cache sorted `sidebar::rail_projects()` indices inside `window.use_keyed_state("sidebar-rail-groups", ...)` keyed on a zero-allocation data signature (`projects` + `sessions` metadata, active session, filter, archived toggle), and guard `SeenSessions` with `last_len` / `last_sig` to skip full session scans and `HashSet` clones when unchanged.
+  - Upgrade `EXCERPT_CACHE` in `crates/quench-ui/src/views/timeline.rs` from linear `Vec::iter().find()` + `remove(0)` to `O(1)` `HashMap` + `VecDeque` eviction.
+  - Add regression test `cached_rail_projects_reuses_sorted_groups_and_invalidates_on_change` covering 20 projects x 500 sessions.
+
+### 中文摘要
+
+- **消除 `quench-ui` 每帧核心热路径开销**（面向低配机、多会话与长会话历史场景）：
+  - 在 `WorkbenchState` 中维护 `workspace_tree_files_shared: Arc<[String]>` 并于 `timeline::render()` 缓存 `Arc<ArtifactLinkIndex>`，消除每帧整仓文件路径字符串克隆、小写化、哈希及双 `HashMap` 重建（命中为 `O(1)` 指针比较与引用计数递增）。
+  - 在侧边栏新增 `SidebarGroupCache` 缓存已排序的项目/会话索引分组，并为 `SeenSessions` 增加长度与首尾指纹守卫，数据未变更时跳过全量遍历、排序与 `HashSet` 分配。
+  - 将 `timeline.rs` 中的 `EXCERPT_CACHE` 升级为 `HashMap` + `VecDeque`，实现 `O(1)` 查找与淘汰；新增 20 项目 × 500 会话缓存命中与失效回归测试。
+
 ## [0.21.29] - 2026-12-29
 
 ### Added

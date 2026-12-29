@@ -122,6 +122,121 @@ struct RailProject<'a> {
     sessions: Vec<&'a SessionMeta>,
 }
 
+#[derive(Clone)]
+struct CachedRailGroup {
+    workspace: std::path::PathBuf,
+    project_idx: Option<usize>,
+    session_indices: Vec<usize>,
+}
+
+struct SidebarGroupCache {
+    projects_len: usize,
+    sessions_len: usize,
+    data_sig: u64,
+    active: Option<SessionId>,
+    filter: String,
+    show_archived: bool,
+    groups: Vec<CachedRailGroup>,
+}
+
+fn sidebar_data_signature(projects: &[ProjectRecord], sessions: &[SessionMeta]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    projects.len().hash(&mut hasher);
+    for p in projects {
+        p.path.hash(&mut hasher);
+        p.name.hash(&mut hasher);
+        p.archived.hash(&mut hasher);
+        p.pinned.hash(&mut hasher);
+    }
+    sessions.len().hash(&mut hasher);
+    for s in sessions {
+        s.id.as_str().hash(&mut hasher);
+        s.primary_workspace.hash(&mut hasher);
+        s.archived.hash(&mut hasher);
+        s.pinned.hash(&mut hasher);
+        s.last_sent_at_ms().hash(&mut hasher);
+        crate::state::is_main_conversation(s).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn cached_rail_projects<'a>(
+    cache: &'a mut Option<SidebarGroupCache>,
+    projects: &'a [ProjectRecord],
+    sessions: &'a [SessionMeta],
+    active: Option<&SessionId>,
+    filter: &str,
+    show_archived: bool,
+) -> Vec<RailProject<'a>> {
+    let data_sig = sidebar_data_signature(projects, sessions);
+    let hit = cache.as_ref().is_some_and(|c| {
+        c.projects_len == projects.len()
+            && c.sessions_len == sessions.len()
+            && c.data_sig == data_sig
+            && c.active.as_ref() == active
+            && c.show_archived == show_archived
+            && c.filter == filter
+    });
+    if !hit {
+        let project_pos: std::collections::HashMap<&Path, usize> = projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.path.as_path(), i))
+            .collect();
+        let session_pos: std::collections::HashMap<&str, usize> = sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.id.as_str(), i))
+            .collect();
+        let built = rail_projects(projects, sessions, active, filter, show_archived);
+        let stored: Vec<CachedRailGroup> = built
+            .into_iter()
+            .map(|g| CachedRailGroup {
+                workspace: g.workspace.to_path_buf(),
+                project_idx: g
+                    .record
+                    .and_then(|r| project_pos.get(r.path.as_path()).copied()),
+                session_indices: g
+                    .sessions
+                    .into_iter()
+                    .filter_map(|s| session_pos.get(s.id.as_str()).copied())
+                    .collect(),
+            })
+            .collect();
+        *cache = Some(SidebarGroupCache {
+            projects_len: projects.len(),
+            sessions_len: sessions.len(),
+            data_sig,
+            active: active.cloned(),
+            filter: filter.to_owned(),
+            show_archived,
+            groups: stored,
+        });
+    }
+    cache
+        .as_ref()
+        .map(|c| {
+            c.groups
+                .iter()
+                .map(|g| RailProject {
+                    workspace: g
+                        .project_idx
+                        .and_then(|i| projects.get(i))
+                        .map_or(g.workspace.as_path(), |r| r.path.as_path()),
+                    record: g.project_idx.and_then(|i| projects.get(i)),
+                    sessions: g
+                        .session_indices
+                        .iter()
+                        .filter_map(|&i| sessions.get(i))
+                        .collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn rail_projects<'a>(
     projects: &'a [ProjectRecord],
     sessions: &'a [SessionMeta],
@@ -1311,7 +1426,15 @@ pub fn render(
     let renaming = workbench.renaming_session.clone();
     let menu_session = workbench.session_menu.clone();
     let dirty = workbench.dirty_delete_prompt.clone();
-    let groups = rail_projects(
+    let group_cache = window
+        .use_keyed_state("sidebar-rail-groups", cx, |_, _| {
+            std::rc::Rc::new(std::cell::RefCell::new(None::<SidebarGroupCache>))
+        })
+        .read(cx)
+        .clone();
+    let mut group_cache_guard = group_cache.borrow_mut();
+    let groups = cached_rail_projects(
+        &mut group_cache_guard,
         &workbench.projects,
         &workbench.sessions,
         active.as_ref(),
@@ -1339,31 +1462,56 @@ pub fn render(
     #[derive(Default)]
     struct SeenSessions {
         initialized: bool,
+        last_len: usize,
+        last_sig: u64,
         seen: std::collections::HashSet<SessionId>,
         fresh: std::collections::HashMap<SessionId, std::time::Instant>,
     }
     let seen_state = window.use_keyed_state("sidebar-seen-sessions", cx, |_, _| {
         std::rc::Rc::new(std::cell::RefCell::new(SeenSessions::default()))
     });
+    let sessions_sig = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        workbench.sessions.len().hash(&mut h);
+        if let Some(first) = workbench.sessions.first() {
+            first.id.as_str().hash(&mut h);
+        }
+        if let Some(last) = workbench.sessions.last() {
+            last.id.as_str().hash(&mut h);
+        }
+        h.finish()
+    };
     let fresh_session_ids: std::collections::HashSet<SessionId> = {
         let now = std::time::Instant::now();
         let mut tracker = seen_state.read(cx).borrow_mut();
-        tracker.fresh.retain(|_, at| {
-            now.saturating_duration_since(*at) < std::time::Duration::from_millis(1500)
-        });
+        if !tracker.fresh.is_empty() {
+            tracker.fresh.retain(|_, at| {
+                now.saturating_duration_since(*at) < std::time::Duration::from_millis(1500)
+            });
+        }
         if !tracker.initialized {
             tracker.initialized = true;
+            tracker.last_len = workbench.sessions.len();
+            tracker.last_sig = sessions_sig;
             for meta in &workbench.sessions {
                 tracker.seen.insert(meta.id.clone());
             }
-        } else {
+        } else if tracker.last_len != workbench.sessions.len() || tracker.last_sig != sessions_sig {
+            tracker.last_len = workbench.sessions.len();
+            tracker.last_sig = sessions_sig;
             for meta in &workbench.sessions {
                 if tracker.seen.insert(meta.id.clone()) {
                     tracker.fresh.insert(meta.id.clone(), now);
                 }
             }
         }
-        tracker.fresh.keys().cloned().collect()
+        if tracker.fresh.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            tracker.fresh.keys().cloned().collect()
+        }
     };
     let reduce_motion = cx.reduce_motion();
 
@@ -3581,5 +3729,52 @@ mod tests {
         assert_eq!(groups[0].sessions[0].id.as_str(), "s-pinned");
         assert_eq!(groups[0].sessions[1].id.as_str(), "s-newer");
         assert_eq!(groups[1].workspace, Path::new("labs/recent"));
+    }
+
+    #[test]
+    fn cached_rail_projects_reuses_sorted_groups_and_invalidates_on_change() {
+        let projects: Vec<ProjectRecord> = (0..20)
+            .map(|i| ProjectRecord::new(format!("p{i}"), format!("Project {i}"), format!("ws/{i}")))
+            .collect();
+        let mut sessions: Vec<SessionMeta> = (0..500)
+            .map(|i| {
+                fixture_session(
+                    &format!("s-{i:04}"),
+                    &format!("ws/{}", i % 20),
+                    &format!("Chat {i}"),
+                    i as u64,
+                    false,
+                )
+            })
+            .collect();
+        let mut cache = None;
+        let first = cached_rail_projects(&mut cache, &projects, &sessions, None, "", false);
+        assert_eq!(first.len(), 20);
+        let first_top = first[0].sessions[0].id.clone();
+
+        // Warm hit produces identical ordering without rebuilding.
+        let second = cached_rail_projects(&mut cache, &projects, &sessions, None, "", false);
+        assert_eq!(second.len(), 20);
+        assert_eq!(second[0].sessions[0].id, first_top);
+
+        // Filter change invalidates cleanly.
+        let filtered =
+            cached_rail_projects(&mut cache, &projects, &sessions, None, "Project 7", false);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].workspace, Path::new("ws/7"));
+
+        // Pinning a session invalidates even when counts stay identical.
+        sessions[0].pinned = true;
+        let pinned_first = cached_rail_projects(&mut cache, &projects, &sessions, None, "", false);
+        assert!(
+            pinned_first
+                .iter()
+                .find(|g| g.workspace == Path::new("ws/0"))
+                .unwrap()
+                .sessions[0]
+                .id
+                .as_str()
+                == "s-0000"
+        );
     }
 }
