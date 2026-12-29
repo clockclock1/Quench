@@ -5,6 +5,7 @@ use std::rc::Rc;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, InteractiveElement as _, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
@@ -194,7 +195,14 @@ pub(super) fn about_hero(locale: Locale, tokens: &ThemeTokens) -> impl IntoEleme
                                 .id("about-build-version")
                                 .px(px(6.))
                                 .rounded(px(5.))
-                                .bg(tokens.accent_tint)
+                                .bg(if tokens.is_steel() {
+                                    tokens.surface_deep
+                                } else {
+                                    tokens.accent_tint
+                                })
+                                .when(tokens.is_steel(), |el| {
+                                    el.border_1().border_color(tokens.border)
+                                })
                                 .text_size(tokens.ui_text(TEXT_SMALL_PX))
                                 .text_color(tokens.text_secondary),
                         ),

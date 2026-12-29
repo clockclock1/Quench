@@ -2172,15 +2172,36 @@ fn render_review_tab(
                 .h(px(26.))
                 .px(px(8.))
                 .rounded(px(6.))
+                .relative()
+                .overflow_hidden()
                 .text_color(if !extras.review_show_snapshots {
-                    tokens.accent
+                    if tokens.is_steel() {
+                        tokens.text_primary
+                    } else {
+                        tokens.accent
+                    }
                 } else {
                     tokens.text_secondary
                 })
                 .bg(if !extras.review_show_snapshots {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
                 } else {
                     tokens.inset_control_surface()
+                })
+                .when(!extras.review_show_snapshots && tokens.is_steel(), |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(2.))
+                            .bg(tokens.accent),
+                    )
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &git_cb {
@@ -2201,15 +2222,36 @@ fn render_review_tab(
                 .h(px(26.))
                 .px(px(8.))
                 .rounded(px(6.))
+                .relative()
+                .overflow_hidden()
                 .text_color(if extras.review_show_snapshots {
-                    tokens.accent
+                    if tokens.is_steel() {
+                        tokens.text_primary
+                    } else {
+                        tokens.accent
+                    }
                 } else {
                     tokens.text_secondary
                 })
                 .bg(if extras.review_show_snapshots {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
                 } else {
                     tokens.inset_control_surface()
+                })
+                .when(extras.review_show_snapshots && tokens.is_steel(), |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(2.))
+                            .bg(tokens.accent),
+                    )
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &snap_cb {

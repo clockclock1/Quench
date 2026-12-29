@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.23] - 2026-12-29
+
+### Added
+
+- Auto-detect **image generation** and **video generation** models across all configured provider profiles (`is_image_gen_model`, `is_video_gen_model`, `detect_image_gen_models`, `detect_video_gen_models`, `resolve_image_gen_target`, `resolve_video_gen_target`), automatically registering `generate_image` and the new `generate_video` tool (`VideoGenConfig`, OpenAI-compatible `/videos/generations` with immediate URL/Base64 download and async job polling) on top-level sessions whenever a compatible model is detected or explicitly pinned.
+- Upgrade **Settings → Behavior** with dedicated **Image generation** and **Video generation** cards displaying live auto-detection status, independent provider+model dropdown selectors (**Auto-detect (recommended)** plus detected `[Image]` / `[Video]` tags pinned first), and resolution/quality/duration fields.
+
+### Changed
+
+- Upgrade the **theme and UI style switching animation** to a VSync-driven **`window.request_animation_frame()`** **400ms cubic ease-out** crossfade, eliminating per-frame `Theme::change` churn (now only invoked when light/dark polarity actually changes).
+- Default sidebar per-project visible sessions (`AppSettings::recent_session_page_size()`) from `10` to **`5`**, and turn the toggle button into a clean one-click **`Show N more` / `Show less`** expand-all and collapse-back control.
+
+### Fixed
+
+- Complete second-pass **Tempered Steel v5** visual alignment across all 16 Settings pages, welcome screen, right dock Review tab, and sidebar menus: neutral page-heading icon boxes, solid orange `DEFAULT` provider badge with neutral monogram box, unified proxy segmented track with `2px` bottom orange indicator bars, neutral About version pill, 56×56 welcome brand mark with 12px starter cards, neutral `Git` / `Turn snapshots` review switcher with `2px` bottom orange bar, left-aligned sidebar project menu items, and localized Chinese strings for storage summary and project memory placeholder.
+- Avoid false-positive video model matches on `imagen-3*` (`gen-3` token boundary) and `wanx2.1-t2i-*` (`t2i` exclusion).
+
+### 中文摘要
+
+- **生图 / 生成视频模型自动识别与配置**：自动扫描全部已添加服务下的国内外主流生图与视频模型，检测到或手动指定后自动挂载 `generate_image` / 新增 `generate_video` 工具；在 **设置 → 行为** 中新增独立的状态提示、下拉选择（默认自动识别，识别项置顶标注 `[生图]` / `[视频]`）以及尺寸/质量/分辨率/时长配置。
+- **主题切换动画升级**：改为显示器 VSync 驱动的 **400ms ease-out** 平滑过渡，仅在明暗极性切换时调用 `Theme::change`，消除逐帧重置卡顿。
+- **左侧栏项目会话默认折叠至 5 条**：超出 5 个时自动折叠并显示「展开其余 N 个会话」，一键展开全部后变为「收起会话」可随时再次折叠。
+- **第二轮淬钢风格全页面精修**：统一 16 个设置子页标题图标块、模型页热橙「默认」徽章与中性首字母块、代理与审阅页底部 2px 热橙指示条滑轨、关于页版本号胶囊、欢迎页 56px 品牌标与卡片、侧边栏项目菜单左对齐，并补齐遗漏中文文案及修复 `imagen-3`/`wanx2.1-t2i` 误判边界。
+
 ## [0.21.22] - 2026-12-29
 
 ### Added

@@ -7503,6 +7503,28 @@ impl Worker {
             config.computer_use,
             quench_core::cua_driver_source() != quench_core::CuaDriverSource::Missing,
         );
+        // Auto-register image/video generation tools when a compatible model is detected
+        // across configured providers or explicitly pinned in Settings.
+        if meta.parent_session_id.is_none() && scheduled.is_none() {
+            if let Some((img_profile, img_cfg)) =
+                quench_core::resolve_image_gen_target(&self.model_settings)
+            {
+                tools.register(std::sync::Arc::new(quench_core::GenerateImageTool::new(
+                    img_profile,
+                    Some(self.model_settings.proxy.clone()),
+                    img_cfg,
+                )));
+            }
+            if let Some((vid_profile, vid_cfg)) =
+                quench_core::resolve_video_gen_target(&self.model_settings)
+            {
+                tools.register(std::sync::Arc::new(quench_core::GenerateVideoTool::new(
+                    vid_profile,
+                    Some(self.model_settings.proxy.clone()),
+                    vid_cfg,
+                )));
+            }
+        }
         // A sub-agent gets the same tool set minus `task` itself; nesting past
         // `AgentConfig::max_subagent_depth` re-arms `task` for the child instead.
         let subagent_tools = tools.clone();

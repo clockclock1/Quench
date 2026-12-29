@@ -616,6 +616,12 @@ pub struct SettingsInputs {
     pub image_gen_size: Entity<InputState>,
     /// Dedicated image generation quality preset.
     pub image_gen_quality: Entity<InputState>,
+    /// Dedicated video generation model name (`""` = auto-detect).
+    pub video_gen_model: Entity<InputState>,
+    /// Dedicated video generation resolution (e.g. `1280x720`).
+    pub video_gen_size: Entity<InputState>,
+    /// Dedicated video generation duration in seconds (optional).
+    pub video_gen_duration: Entity<InputState>,
     /// Remote speech-to-text model name.
     pub voice_stt_model: Entity<InputState>,
     /// Voice language hint (`zh`, `en`, ...).
@@ -863,8 +869,11 @@ impl SettingsInputs {
             }),
             global_instructions: cx.new(|cx| TextareaState::new(window, cx)),
             project_memory: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Persistent project facts, conventions, commands...")
+                TextareaState::new(window, cx).placeholder(if locale == Locale::ZhCn {
+                    "项目长期约定、事实与常用命令…"
+                } else {
+                    "Persistent project facts, conventions, commands..."
+                })
             }),
             mode_name: cx.new(|cx| InputState::new(window, cx).placeholder("Security Auditor")),
             mode_desc: cx
@@ -901,10 +910,15 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).placeholder("https://... or API key")),
             tool_budget_max: cx.new(|cx| InputState::new(window, cx).placeholder("18")),
             model_idle_timeout: cx.new(|cx| InputState::new(window, cx).placeholder("300")),
-            image_gen_model: cx.new(|cx| InputState::new(window, cx).placeholder("gpt-image-1")),
+            image_gen_model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("auto (e.g. gpt-image-1)")),
             image_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1024x1024")),
             image_gen_quality: cx
                 .new(|cx| InputState::new(window, cx).placeholder("standard / hd")),
+            video_gen_model: cx
+                .new(|cx| InputState::new(window, cx).placeholder("auto (e.g. kling-v2 / sora-2)")),
+            video_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1280x720")),
+            video_gen_duration: cx.new(|cx| InputState::new(window, cx).placeholder("5")),
             voice_stt_model: cx.new(|cx| InputState::new(window, cx).placeholder("whisper-1")),
             voice_language: cx.new(|cx| InputState::new(window, cx).placeholder("zh / en")),
             voice_local_bin: cx.new(|cx| InputState::new(window, cx).placeholder("whisper-cli")),
@@ -1010,6 +1024,14 @@ impl SettingsInputs {
             window,
             cx,
         );
+        set(&self.video_gen_model, &settings.video_gen.model, window, cx);
+        set(&self.video_gen_size, &settings.video_gen.size, window, cx);
+        let dur = settings
+            .video_gen
+            .duration_secs
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        set(&self.video_gen_duration, &dur, window, cx);
         set(&self.voice_stt_model, &settings.voice.stt_model, window, cx);
         set(&self.voice_language, &settings.voice.language, window, cx);
         set(
@@ -1040,15 +1062,29 @@ impl SettingsInputs {
         {
             settings.tool_budget.max_direct_tools = max_tools;
         }
-        let img_model = read(&self.image_gen_model, cx).trim().to_string();
-        if !img_model.is_empty() {
-            settings.image_gen.model = img_model;
+        settings.image_gen.model = read(&self.image_gen_model, cx).trim().to_string();
+        if settings.image_gen.model.is_empty() {
+            settings.image_gen.profile_id = None;
         }
         let img_size = read(&self.image_gen_size, cx).trim().to_string();
         if !img_size.is_empty() {
             settings.image_gen.size = img_size;
         }
         settings.image_gen.quality = read(&self.image_gen_quality, cx).trim().to_string();
+
+        settings.video_gen.model = read(&self.video_gen_model, cx).trim().to_string();
+        if settings.video_gen.model.is_empty() {
+            settings.video_gen.profile_id = None;
+        }
+        let vid_size = read(&self.video_gen_size, cx).trim().to_string();
+        if !vid_size.is_empty() {
+            settings.video_gen.size = vid_size;
+        }
+        let dur_raw = read(&self.video_gen_duration, cx).trim().to_string();
+        settings.video_gen.duration_secs = dur_raw
+            .parse::<u32>()
+            .ok()
+            .filter(|&s| (1..=60).contains(&s));
 
         let stt = read(&self.voice_stt_model, cx).trim().to_string();
         if !stt.is_empty() {
@@ -1213,6 +1249,7 @@ type BuiltinRoleHandler = Rc<dyn Fn(&'static str, bool, &mut Window, &mut App)>;
 type PageSizeHandler = Rc<dyn Fn(u8, &mut Window, &mut App)>;
 type PreferenceHandler = Rc<dyn Fn(Preference, bool, &mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type MediaTargetHandler = Rc<dyn Fn(Option<String>, String, &mut Window, &mut App)>;
 type TemplateHandler = Rc<dyn Fn(ProviderProfile, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
 type UiStyleHandler = Rc<dyn Fn(UiStyle, &mut Window, &mut App)>;
@@ -1546,8 +1583,12 @@ pub struct SettingsActions {
     pub voice_test_busy: bool,
     pub voice_test_result: Option<Result<(), String>>,
     pub test_voice: Option<Handler>,
-    /// Saves AI & Capabilities form fields (web search arg, tool budget, image gen, voice).
+    /// Saves AI & Capabilities form fields (web search arg, tool budget, image/video gen, voice).
     pub save_ai_settings: Option<Handler>,
+    /// Pins `(profile_id, model)` for image generation (`None, ""` = auto-detect).
+    pub set_image_gen_target: Option<MediaTargetHandler>,
+    /// Pins `(profile_id, model)` for video generation (`None, ""` = auto-detect).
+    pub set_video_gen_target: Option<MediaTargetHandler>,
     /// Toggles close-to-tray behavior.
     pub set_close_to_tray: Option<BoolHandler>,
     /// Toggles keep-awake while busy.
@@ -1744,13 +1785,29 @@ fn settings_page_heading(
                 .flex_none()
                 .size(tokens.ui_text(34.))
                 .rounded(px(9.))
-                .bg(tokens.accent_tint)
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.accent_tint
+                })
                 .border_1()
-                .border_color(tokens.accent.opacity(0.18))
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.accent.opacity(0.18)
+                })
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(tab_icon(tab, 17., tokens.accent)),
+                .child(tab_icon(
+                    tab,
+                    17.,
+                    if tokens.is_steel() {
+                        tokens.text_secondary
+                    } else {
+                        tokens.accent
+                    },
+                )),
         )
         .child(
             div()
@@ -4275,10 +4332,27 @@ fn model_advanced_token_field(
                 .min_w(px(38.))
                 .px(px(8.))
                 .rounded(px(7.))
+                .relative()
+                .overflow_hidden()
                 .bg(if selected {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
                 } else {
                     tokens.inset_control_surface()
+                })
+                .when(selected && tokens.is_steel(), |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(2.))
+                            .bg(tokens.accent),
+                    )
                 })
                 .label(label)
                 .accessibility_label(SharedString::from(format!("{caption} · {label}")))
@@ -7025,7 +7099,11 @@ fn render_network_tab(
     let mode = settings.proxy.mode();
     let proxy_save_actions = actions.clone();
     let zh = super::settings_system::zh(locale);
-    let mut routing_controls = div().flex().items_center().gap(px(4.));
+    let mut routing_controls = if tokens.is_steel() {
+        super::settings_controls::segment_track(tokens)
+    } else {
+        div().flex().items_center().gap(px(4.))
+    };
     for (key, name, candidate) in [
         (
             "system",
@@ -9983,10 +10061,17 @@ fn render_storage_cleanup(
             } else {
                 format!("{:.1} KB", s.total_bytes as f64 / 1024.0)
             };
-            format!(
-                "{} sessions ({} archived) · {size}",
-                s.session_count, s.archived_count
-            )
+            if locale == Locale::ZhCn {
+                format!(
+                    "{} 个会话（{} 个已归档）· {size}",
+                    s.session_count, s.archived_count
+                )
+            } else {
+                format!(
+                    "{} sessions ({} archived) · {size}",
+                    s.session_count, s.archived_count
+                )
+            }
         }
         None => "—".to_string(),
     };
@@ -10624,6 +10709,8 @@ pub(crate) fn tool_choice_chip(
     use gpui_kit::component::Selectable as _;
 
     Button::new(id)
+        .relative()
+        .overflow_hidden()
         .small()
         .outline()
         .selected(selected)
@@ -10631,16 +10718,27 @@ pub(crate) fn tool_choice_chip(
         .label(label)
         .h(px(tokens.form_control_height()))
         .px(px(12.))
-        .rounded(px(PILL_RADIUS))
+        .rounded(px(if tokens.is_steel() { 7. } else { PILL_RADIUS }))
         .bg(if selected {
             tokens.active
         } else {
             tokens.surface_deep
         })
-        .border_color(if selected {
+        .border_color(if selected && !tokens.is_steel() {
             tokens.accent
         } else {
             tokens.border
+        })
+        .when(selected && tokens.is_steel(), |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(tokens.accent),
+            )
         })
         .on_click(move |_, window, cx| on_click(window, cx))
 }

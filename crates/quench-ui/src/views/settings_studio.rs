@@ -489,12 +489,23 @@ fn service_overview_row(
                             .justify_center()
                             .rounded(px(7.))
                             .bg(if active {
-                                tokens.accent_tint
+                                if tokens.is_steel() {
+                                    tokens.active
+                                } else {
+                                    tokens.accent_tint
+                                }
                             } else {
                                 tokens.tile_deep
                             })
+                            .when(tokens.is_steel() && active, |el| {
+                                el.border_1().border_color(tokens.border)
+                            })
                             .text_color(if active {
-                                tokens.accent
+                                if tokens.is_steel() {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.accent
+                                }
                             } else {
                                 tokens.text_secondary
                             })
@@ -529,10 +540,26 @@ fn service_overview_row(
                                     .children(active.then(|| {
                                         div()
                                             .flex_none()
-                                            .rounded(px(PILL_RADIUS))
+                                            .rounded(px(if tokens.is_steel() {
+                                                6.
+                                            } else {
+                                                PILL_RADIUS
+                                            }))
                                             .px(px(6.))
-                                            .bg(tokens.tile_deep)
-                                            .text_color(tokens.text_secondary)
+                                            .py(px(if tokens.is_steel() { 1. } else { 0. }))
+                                            .bg(if tokens.is_steel() {
+                                                tokens.accent
+                                            } else {
+                                                tokens.tile_deep
+                                            })
+                                            .text_color(if tokens.is_steel() {
+                                                tokens.accent_fg
+                                            } else {
+                                                tokens.text_secondary
+                                            })
+                                            .when(tokens.is_steel(), |el| {
+                                                el.font_weight(gpui_kit::FontWeight::BOLD)
+                                            })
                                             .text_size(tokens.ui_text(10.5))
                                             .child(t(locale, TextKey::DefaultBadge))
                                     })),
@@ -1328,20 +1355,174 @@ pub fn render_ai_tab(
                 ),
         );
 
-    // 4. Image Generation (`ImageGenConfig`)
+    // 4. Image Generation (`ImageGenConfig`) — auto-detection + explicit picker
+    let detected_images = quench_core::detect_image_gen_models(settings);
+    let resolved_image = quench_core::resolve_image_gen_target(settings);
+    let img_auto =
+        settings.image_gen.profile_id.is_none() && settings.image_gen.model.trim().is_empty();
+    let img_status = match (&resolved_image, img_auto) {
+        (Some((prof, cfg)), true) => match locale {
+            Locale::ZhCn => format!("自动识别并启用：{} · {}", prof.name, cfg.model),
+            Locale::ZhTw => format!("自動辨識並啟用：{} · {}", prof.name, cfg.model),
+            _ => format!("Auto-detected & active: {} · {}", prof.name, cfg.model),
+        },
+        (Some((prof, cfg)), false) => match locale {
+            Locale::ZhCn => format!("已手动指定：{} · {}", prof.name, cfg.model),
+            Locale::ZhTw => format!("已手動指定：{} · {}", prof.name, cfg.model),
+            _ => format!("Manually selected: {} · {}", prof.name, cfg.model),
+        },
+        (None, _) => match locale {
+            Locale::ZhCn => "未在已添加服务中检测到生图模型（可先添加或手动填写）".to_string(),
+            Locale::ZhTw => "未在已新增服務中偵測到生圖模型（可先新增或手動填寫）".to_string(),
+            _ => "No image model detected yet (add a provider or enter a model ID manually)"
+                .to_string(),
+        },
+    };
+    let img_picker_label = if img_auto {
+        match locale {
+            Locale::ZhCn => "自动识别（推荐）".to_string(),
+            Locale::ZhTw => "自動辨識（推薦）".to_string(),
+            _ => "Auto-detect (recommended)".to_string(),
+        }
+    } else if let Some((prof, cfg)) = &resolved_image {
+        format!("{} · {}", prof.name, cfg.model)
+    } else {
+        settings.image_gen.model.clone()
+    };
+    let mut img_candidates: Vec<(Option<String>, String, String, bool)> = Vec::new();
+    for d in &detected_images {
+        img_candidates.push((
+            Some(d.profile_id.clone()),
+            d.profile_name.clone(),
+            d.model.clone(),
+            true,
+        ));
+    }
+    for p in &settings.profiles {
+        for m in p.available_models.iter().chain(std::iter::once(&p.model)) {
+            let trimmed = m.trim();
+            if trimmed.is_empty()
+                || img_candidates
+                    .iter()
+                    .any(|(pid, _, mm, _)| pid.as_deref() == Some(p.id.as_str()) && mm == trimmed)
+            {
+                continue;
+            }
+            img_candidates.push((
+                Some(p.id.clone()),
+                p.name.clone(),
+                trimmed.to_string(),
+                false,
+            ));
+        }
+    }
+    let img_cb_menu = actions.set_image_gen_target.clone();
+    let img_picker_btn = Button::new("studio-img-model-picker")
+        .small()
+        .outline()
+        .tab_stop(true)
+        .h(px(tokens.form_control_height()))
+        .px(px(10.))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.surface_deep)
+        .border_color(tokens.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary)
+                        .child(img_picker_label),
+                )
+                .child(Icons::chevron_down(12., tokens.text_muted)),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            let cb_auto = img_cb_menu.clone();
+            let auto_lbl = match locale {
+                Locale::ZhCn => "自动识别（推荐）",
+                Locale::ZhTw => "自動辨識（推薦）",
+                _ => "Auto-detect (recommended)",
+            };
+            menu = menu.item(PopupMenuItem::new(auto_lbl).checked(img_auto).on_click(
+                move |_, w, cx| {
+                    if let Some(cb) = &cb_auto {
+                        cb(None, String::new(), w, cx);
+                    }
+                },
+            ));
+            for (pid, pname, model, detected) in &img_candidates {
+                let tag = if *detected {
+                    match locale {
+                        Locale::ZhCn => "[生图] ",
+                        Locale::ZhTw => "[生圖] ",
+                        _ => "[Image] ",
+                    }
+                } else {
+                    ""
+                };
+                let cb = img_cb_menu.clone();
+                let pid_c = pid.clone();
+                let model_c = model.clone();
+                let item_label = format!("{tag}{pname} · {model}");
+                menu = menu.item(PopupMenuItem::new(item_label).on_click(move |_, w, cx| {
+                    if let Some(cb) = &cb {
+                        cb(pid_c.clone(), model_c.clone(), w, cx);
+                    }
+                }));
+            }
+            menu
+        });
+
     let save_img = actions.clone();
     let image_gen_card = settings_card(tokens)
         .child(
-            Label::new(t(locale, TextKey::ImageGenTitle))
-                .id("studio-img-heading")
-                .text_size(tokens.ui_text(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            Label::new(t(locale, TextKey::ImageGenTitle))
+                                .id("studio-img-heading")
+                                .text_size(tokens.ui_text(TEXT_UI_PX))
+                                .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(if resolved_image.is_some() {
+                                    tokens.status_ok
+                                } else {
+                                    tokens.text_muted
+                                })
+                                .child(img_status),
+                        ),
+                )
+                .child(img_picker_btn),
         )
         .child(
             super::settings::settings_form_pair(tokens)
                 .child(field(
                     "image_gen_model",
-                    t(locale, TextKey::ImageGenModelLabel),
+                    match locale {
+                        Locale::ZhCn => "模型 ID（留空=自动识别）",
+                        Locale::ZhTw => "模型 ID（留空=自動辨識）",
+                        _ => "Model ID (blank = auto)",
+                    },
                     &inputs.image_gen_model,
                     tokens,
                 ))
@@ -1368,6 +1549,211 @@ pub fn render_ai_tab(
             ),
         );
 
+    // 5. Video Generation (`VideoGenConfig`) — auto-detection + explicit picker
+    let detected_videos = quench_core::detect_video_gen_models(settings);
+    let resolved_video = quench_core::resolve_video_gen_target(settings);
+    let vid_auto =
+        settings.video_gen.profile_id.is_none() && settings.video_gen.model.trim().is_empty();
+    let vid_status = match (&resolved_video, vid_auto) {
+        (Some((prof, cfg)), true) => match locale {
+            Locale::ZhCn => format!("自动识别并启用：{} · {}", prof.name, cfg.model),
+            Locale::ZhTw => format!("自動辨識並啟用：{} · {}", prof.name, cfg.model),
+            _ => format!("Auto-detected & active: {} · {}", prof.name, cfg.model),
+        },
+        (Some((prof, cfg)), false) => match locale {
+            Locale::ZhCn => format!("已手动指定：{} · {}", prof.name, cfg.model),
+            Locale::ZhTw => format!("已手動指定：{} · {}", prof.name, cfg.model),
+            _ => format!("Manually selected: {} · {}", prof.name, cfg.model),
+        },
+        (None, _) => match locale {
+            Locale::ZhCn => "未在已添加服务中检测到视频生成模型（可先添加或手动填写）".to_string(),
+            Locale::ZhTw => "未在已新增服務中偵測到影片生成模型（可先新增或手動填寫）".to_string(),
+            _ => "No video model detected yet (add a provider or enter a model ID manually)"
+                .to_string(),
+        },
+    };
+    let vid_picker_label = if vid_auto {
+        match locale {
+            Locale::ZhCn => "自动识别（推荐）".to_string(),
+            Locale::ZhTw => "自動辨識（推薦）".to_string(),
+            _ => "Auto-detect (recommended)".to_string(),
+        }
+    } else if let Some((prof, cfg)) = &resolved_video {
+        format!("{} · {}", prof.name, cfg.model)
+    } else {
+        settings.video_gen.model.clone()
+    };
+    let mut vid_candidates: Vec<(Option<String>, String, String, bool)> = Vec::new();
+    for d in &detected_videos {
+        vid_candidates.push((
+            Some(d.profile_id.clone()),
+            d.profile_name.clone(),
+            d.model.clone(),
+            true,
+        ));
+    }
+    for p in &settings.profiles {
+        for m in p.available_models.iter().chain(std::iter::once(&p.model)) {
+            let trimmed = m.trim();
+            if trimmed.is_empty()
+                || vid_candidates
+                    .iter()
+                    .any(|(pid, _, mm, _)| pid.as_deref() == Some(p.id.as_str()) && mm == trimmed)
+            {
+                continue;
+            }
+            vid_candidates.push((
+                Some(p.id.clone()),
+                p.name.clone(),
+                trimmed.to_string(),
+                false,
+            ));
+        }
+    }
+    let vid_cb_menu = actions.set_video_gen_target.clone();
+    let vid_picker_btn = Button::new("studio-vid-model-picker")
+        .small()
+        .outline()
+        .tab_stop(true)
+        .h(px(tokens.form_control_height()))
+        .px(px(10.))
+        .rounded(px(ITEM_RADIUS))
+        .bg(tokens.surface_deep)
+        .border_color(tokens.border)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary)
+                        .child(vid_picker_label),
+                )
+                .child(Icons::chevron_down(12., tokens.text_muted)),
+        )
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            let cb_auto = vid_cb_menu.clone();
+            let auto_lbl = match locale {
+                Locale::ZhCn => "自动识别（推荐）",
+                Locale::ZhTw => "自動辨識（推薦）",
+                _ => "Auto-detect (recommended)",
+            };
+            menu = menu.item(PopupMenuItem::new(auto_lbl).checked(vid_auto).on_click(
+                move |_, w, cx| {
+                    if let Some(cb) = &cb_auto {
+                        cb(None, String::new(), w, cx);
+                    }
+                },
+            ));
+            for (pid, pname, model, detected) in &vid_candidates {
+                let tag = if *detected {
+                    match locale {
+                        Locale::ZhCn => "[视频] ",
+                        Locale::ZhTw => "[影片] ",
+                        _ => "[Video] ",
+                    }
+                } else {
+                    ""
+                };
+                let cb = vid_cb_menu.clone();
+                let pid_c = pid.clone();
+                let model_c = model.clone();
+                let item_label = format!("{tag}{pname} · {model}");
+                menu = menu.item(PopupMenuItem::new(item_label).on_click(move |_, w, cx| {
+                    if let Some(cb) = &cb {
+                        cb(pid_c.clone(), model_c.clone(), w, cx);
+                    }
+                }));
+            }
+            menu
+        });
+    let save_vid = actions.clone();
+    let video_gen_card = settings_card(tokens)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            Label::new(match locale {
+                                Locale::ZhCn => "视频生成",
+                                Locale::ZhTw => "影片生成",
+                                _ => "Video generation",
+                            })
+                            .id("studio-vid-heading")
+                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                            .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(if resolved_video.is_some() {
+                                    tokens.status_ok
+                                } else {
+                                    tokens.text_muted
+                                })
+                                .child(vid_status),
+                        ),
+                )
+                .child(vid_picker_btn),
+        )
+        .child(
+            super::settings::settings_form_pair(tokens)
+                .child(field(
+                    "video_gen_model",
+                    match locale {
+                        Locale::ZhCn => "模型 ID（留空=自动识别）",
+                        Locale::ZhTw => "模型 ID（留空=自動辨識）",
+                        _ => "Model ID (blank = auto)",
+                    },
+                    &inputs.video_gen_model,
+                    tokens,
+                ))
+                .child(field(
+                    "video_gen_size",
+                    match locale {
+                        Locale::ZhCn => "分辨率",
+                        Locale::ZhTw => "解析度",
+                        _ => "Resolution",
+                    },
+                    &inputs.video_gen_size,
+                    tokens,
+                ))
+                .child(field(
+                    "video_gen_duration",
+                    match locale {
+                        Locale::ZhCn => "时长（秒，可选）",
+                        Locale::ZhTw => "時長（秒，可選）",
+                        _ => "Duration (secs, optional)",
+                    },
+                    &inputs.video_gen_duration,
+                    tokens,
+                )),
+        )
+        .child(
+            div().flex().justify_end().child(
+                super::controls::form_action(Button::new("studio-vid-save"), tokens)
+                    .label(t(locale, TextKey::SaveAndApply))
+                    .small()
+                    .outline()
+                    .on_click(move |_, window, cx| call(&save_vid.save_ai_settings, window, cx)),
+            ),
+        );
+
     div()
         .flex()
         .flex_col()
@@ -1380,6 +1766,7 @@ pub fn render_ai_tab(
         .child(acp_card)
         .child(tool_budget_card)
         .child(image_gen_card)
+        .child(video_gen_card)
 }
 
 /// Renders speech-to-text model and optional local Whisper controls.

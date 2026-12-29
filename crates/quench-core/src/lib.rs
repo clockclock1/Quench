@@ -125,8 +125,11 @@ pub use mcp::{
     registry_with_mcp, render_server_configs,
 };
 pub use media::{
-    DEFAULT_IMAGE_GEN_MODEL, DEFAULT_IMAGE_GEN_SIZE, GenerateImageTool, GeneratedImage,
-    ImageGenConfig, generate_image, generate_image_with_config, transcribe_audio_bytes,
+    DEFAULT_IMAGE_GEN_MODEL, DEFAULT_IMAGE_GEN_SIZE, DEFAULT_VIDEO_GEN_SIZE, DetectedMediaModel,
+    GenerateImageTool, GenerateVideoTool, GeneratedImage, GeneratedVideo, ImageGenConfig,
+    VideoGenConfig, detect_image_gen_models, detect_video_gen_models, generate_image,
+    generate_image_with_config, generate_video_with_config, is_image_gen_model, is_video_gen_model,
+    resolve_image_gen_target, resolve_video_gen_target, transcribe_audio_bytes,
     transcribe_audio_with_config,
 };
 pub use models::{

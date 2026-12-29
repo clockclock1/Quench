@@ -5548,7 +5548,7 @@ impl QuenchApp {
     }
 
     fn current_theme_tokens(&self) -> ThemeTokens {
-        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(320);
+        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
         if let Some((from, to, started)) = &self.theme_transition {
             let p = (started.elapsed().as_secs_f32() / THEME_TRANSITION_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
@@ -5568,8 +5568,11 @@ impl QuenchApp {
         mode: UiThemeMode,
         cx: &mut Context<Self>,
     ) {
-        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(320);
+        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
         let to = ThemeTokens::for_style(style, mode);
+        if from.mode == to.mode && from.style == to.style {
+            return;
+        }
         if cx.reduce_motion() {
             self.theme_transition = None;
             self.theme_transition_task = None;
@@ -5578,41 +5581,10 @@ impl QuenchApp {
         }
         let started = std::time::Instant::now();
         self.theme_transition = Some((from, to.clone(), started));
-        apply_tokens_to_gpui(&self.current_theme_tokens(), mode, cx);
-        self.theme_transition_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let done = this
-                    .update(cx, |app, cx| {
-                        let Some((from, to, started)) = &app.theme_transition else {
-                            return true;
-                        };
-                        let p = (started.elapsed().as_secs_f32()
-                            / THEME_TRANSITION_DURATION.as_secs_f32())
-                        .clamp(0.0, 1.0);
-                        if p >= 1.0 {
-                            let target = to.clone();
-                            app.theme_transition = None;
-                            app.theme_transition_task = None;
-                            apply_tokens_to_gpui(&target, app.workbench.theme_mode, cx);
-                            cx.notify();
-                            true
-                        } else {
-                            let eased = 1.0 - (1.0 - p).powi(3);
-                            let blended = from.lerp(to, eased);
-                            apply_tokens_to_gpui(&blended, app.workbench.theme_mode, cx);
-                            cx.notify();
-                            false
-                        }
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
-            }
-        }));
+        let initial = self.current_theme_tokens();
+        apply_tokens_to_gpui(&initial, mode, cx);
+        self.theme_transition_task = None;
+        let _ = THEME_TRANSITION_DURATION;
     }
 
     /// Switches the top-level UI style (`Classic` Pi shell vs `TemperedSteel` prototype v5 shell) and persists it.
@@ -10663,12 +10635,17 @@ impl QuenchApp {
                 let weak = weak.clone();
                 move |workspace, cx| {
                     let _ = weak.update(cx, |app, cx| {
-                        let pages = app
+                        let expanded = app
                             .workbench
                             .sidebar_recent_pages
-                            .entry(workspace)
-                            .or_insert(1);
-                        *pages = pages.saturating_add(1);
+                            .get(&workspace)
+                            .copied()
+                            .is_some_and(|p| p > 1);
+                        if expanded {
+                            app.workbench.sidebar_recent_pages.remove(&workspace);
+                        } else {
+                            app.workbench.sidebar_recent_pages.insert(workspace, 10_000);
+                        }
                         cx.notify();
                     });
                 }
@@ -12288,6 +12265,38 @@ impl QuenchApp {
                 app.workbench.settings = settings.clone();
                 app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
                 app.load_settings_fields(window, cx);
+            })),
+            set_image_gen_target: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: Option<String>,
+                      model: String,
+                      window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.settings.image_gen.profile_id = profile_id;
+                        app.workbench.settings.image_gen.model = model;
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        app.load_settings_fields(window, cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            set_video_gen_target: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |profile_id: Option<String>,
+                      model: String,
+                      window: &mut Window,
+                      cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.workbench.settings.video_gen.profile_id = profile_id;
+                        app.workbench.settings.video_gen.model = model;
+                        let settings = app.workbench.settings.clone();
+                        app.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+                        app.load_settings_fields(window, cx);
+                        cx.notify();
+                    });
+                }
             })),
             set_close_to_tray: Some(std::rc::Rc::new({
                 let weak = weak.clone();
@@ -14208,6 +14217,20 @@ impl Render for QuenchApp {
         let gpui_theme = cx.theme().clone();
         let typography = AppearanceTypography::from_settings(&self.workbench.settings);
         let mut tokens = self.current_theme_tokens();
+        if let Some((_, to, started)) = &self.theme_transition {
+            const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
+            let p = (started.elapsed().as_secs_f32() / THEME_TRANSITION_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            if p >= 1.0 {
+                let target = to.clone();
+                self.theme_transition = None;
+                apply_tokens_to_gpui(&target, self.workbench.theme_mode, cx);
+                tokens = target;
+            } else {
+                apply_tokens_to_gpui(&tokens, self.workbench.theme_mode, cx);
+                window.request_animation_frame();
+            }
+        }
         tokens.ui_font_scale = typography.interface;
         tokens.reading_width = self
             .workbench
@@ -14834,9 +14857,9 @@ impl Render for QuenchApp {
                                     t(locale, TextKey::WelcomeDraftInProgress)
                                 })
                                 .disabled(!can_insert)
-                                .h(px(30.))
-                                .px(px(12.))
-                                .rounded_full()
+                                .h(px(if is_steel { 44. } else { 30. }))
+                                .px(px(if is_steel { 16. } else { 12. }))
+                                .rounded(px(if is_steel { 12. } else { 999. }))
                                 .child(
                                     div().flex().items_center().gap(px(6.)).child(mark).child(
                                         div()
@@ -14945,7 +14968,17 @@ impl Render for QuenchApp {
                                 .flex_col()
                                 .items_center()
                                 .gap(px(12.))
-                                .child(
+                                .child(if tokens.is_steel() {
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(56.))
+                                        .rounded(px(15.))
+                                        .shadow(tokens.shadow_card())
+                                        .child(Icons::brand_mark(56.))
+                                } else {
                                     div()
                                         .flex()
                                         .flex_none()
@@ -14957,8 +14990,8 @@ impl Render for QuenchApp {
                                         .border_1()
                                         .border_color(tokens.accent.opacity(0.24))
                                         .shadow(tokens.shadow_card())
-                                        .child(Icons::sparkles(20., tokens.accent)),
-                                )
+                                        .child(Icons::sparkles(20., tokens.accent))
+                                })
                                 .child(
                                     Label::new(t(locale, TextKey::WelcomeTitle))
                                         .id("welcome-title")

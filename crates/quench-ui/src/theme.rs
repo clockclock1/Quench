@@ -1746,7 +1746,9 @@ pub fn apply_tokens_to_gpui(tokens: &ThemeTokens, mode: UiThemeMode, cx: &mut Ap
     } else {
         ThemeMode::Light
     };
-    Theme::change(target_mode, None, cx);
+    if Theme::global(cx).mode != target_mode {
+        Theme::change(target_mode, None, cx);
+    }
 
     Theme::update(cx, |theme| {
         theme.radius = px(ITEM_RADIUS);

@@ -724,6 +724,9 @@ pub struct AppSettings {
     /// Dedicated image generation settings (model, size, quality, optional profile).
     #[serde(default)]
     pub image_gen: crate::media::ImageGenConfig,
+    /// Dedicated video generation settings (model, resolution, duration, optional profile).
+    #[serde(default)]
+    pub video_gen: crate::media::VideoGenConfig,
     /// Speech-to-text & live-voice settings (remote STT model or local whisper.cpp).
     #[serde(default)]
     pub voice: crate::voice::VoiceConfig,
@@ -827,6 +830,7 @@ impl Default for AppSettings {
             external_path_grants: Vec::new(),
             turn_permission_ceiling: crate::config::TurnPermissionCeiling::default(),
             image_gen: crate::media::ImageGenConfig::default(),
+            video_gen: crate::media::VideoGenConfig::default(),
             voice: crate::voice::VoiceConfig::default(),
             provider_model_metadata: BTreeMap::new(),
             provider_model_overrides: BTreeMap::new(),
@@ -883,6 +887,7 @@ impl fmt::Debug for AppSettings {
             .field("external_path_grants", &self.external_path_grants)
             .field("turn_permission_ceiling", &self.turn_permission_ceiling)
             .field("image_gen", &self.image_gen)
+            .field("video_gen", &self.video_gen)
             .field("voice", &self.voice)
             .field("s3_sync", &self.s3_sync)
             .field("ui_font_family", &self.ui_font_family)
@@ -1055,7 +1060,7 @@ impl AppSettings {
     pub fn recent_session_page_size(&self) -> usize {
         self.sidebar_recent_page_size
             .filter(|size| (3..=50).contains(size))
-            .map_or(10, usize::from)
+            .map_or(5, usize::from)
     }
 
     /// Resolves the persisted idle limit without confusing a legacy missing field with unlimited.
@@ -2176,7 +2181,7 @@ mod tests {
         assert!(!legacy.transcript_command_first);
         assert_eq!(legacy.transcript_links_embedded, None);
         assert!(!legacy.voice.microphone_enabled);
-        assert_eq!(legacy.recent_session_page_size(), 10);
+        assert_eq!(legacy.recent_session_page_size(), 5);
 
         let mut preferences = AppSettings {
             enter_to_send: Some(false),
@@ -2195,7 +2200,7 @@ mod tests {
         assert_eq!(loaded, preferences);
         assert_eq!(loaded.recent_session_page_size(), 15);
         preferences.sidebar_recent_page_size = Some(99);
-        assert_eq!(preferences.recent_session_page_size(), 10);
+        assert_eq!(preferences.recent_session_page_size(), 5);
     }
 
     #[tokio::test]
@@ -2359,6 +2364,7 @@ mod tests {
             external_path_grants: Vec::new(),
             turn_permission_ceiling: crate::config::TurnPermissionCeiling::Full,
             image_gen: crate::media::ImageGenConfig::default(),
+            video_gen: crate::media::VideoGenConfig::default(),
             voice: crate::voice::VoiceConfig::default(),
             provider_model_metadata: BTreeMap::new(),
             provider_model_overrides: BTreeMap::new(),

@@ -933,12 +933,21 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .label(rail_label(
-                    locale,
-                    "Save project name",
-                    "保存项目名称",
-                    "儲存專案名稱",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_primary)
+                        .child(rail_label(
+                            locale,
+                            "Save project name",
+                            "保存项目名称",
+                            "儲存專案名稱",
+                        )),
+                )
                 .on_click(move |_, _, cx| rename(rename_id.clone(), cx)),
         )
         .when_some(feedback, |menu, (ok, text)| {
@@ -963,13 +972,26 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .icon(Icons::folder_open(13., tokens.text_secondary))
-                .label(rail_label(
-                    locale,
-                    "Open folder",
-                    "打开文件夹",
-                    "開啟資料夾",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(Icons::folder_open(13., tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(rail_label(
+                                    locale,
+                                    "Open folder",
+                                    "打开文件夹",
+                                    "開啟資料夾",
+                                )),
+                        ),
+                )
                 .on_click(move |_, w, cx| {
                     open_folder(open_folder_path.clone(), cx);
                     dismiss_open_folder(dismiss_open_folder_path.clone(), w, cx);
@@ -984,13 +1006,26 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .icon(Icons::external_link(13., tokens.text_secondary))
-                .label(rail_label(
-                    locale,
-                    "Open in editor",
-                    "在编辑器中打开",
-                    "在編輯器中開啟",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(Icons::external_link(13., tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(rail_label(
+                                    locale,
+                                    "Open in editor",
+                                    "在编辑器中打开",
+                                    "在編輯器中開啟",
+                                )),
+                        ),
+                )
                 .on_click(move |_, w, cx| {
                     open_editor(open_editor_path.clone(), cx);
                     dismiss_open_editor(dismiss_open_editor_path.clone(), w, cx);
@@ -1005,13 +1040,26 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .icon(Icons::terminal(13., tokens.text_secondary))
-                .label(rail_label(
-                    locale,
-                    "Open in terminal",
-                    "在终端中打开",
-                    "在終端機中開啟",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(Icons::terminal(13., tokens.text_secondary))
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(rail_label(
+                                    locale,
+                                    "Open in terminal",
+                                    "在终端中打开",
+                                    "在終端機中開啟",
+                                )),
+                        ),
+                )
                 .on_click(move |_, w, cx| {
                     open_terminal(open_terminal_path.clone(), cx);
                     dismiss_open_term(dismiss_open_term_path.clone(), w, cx);
@@ -1027,16 +1075,34 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .icon(if pinned {
-                    Icons::pin_off(13., tokens.accent)
-                } else {
-                    Icons::pin(13., tokens.text_secondary)
-                })
-                .label(if pinned {
-                    rail_label(locale, "Unpin project", "取消置顶项目", "取消釘選專案")
-                } else {
-                    rail_label(locale, "Pin project", "置顶项目", "釘選專案")
-                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(if pinned {
+                            Icons::pin_off(13., tokens.accent)
+                        } else {
+                            Icons::pin(13., tokens.text_secondary)
+                        })
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(if pinned {
+                                    rail_label(
+                                        locale,
+                                        "Unpin project",
+                                        "取消置顶项目",
+                                        "取消釘選專案",
+                                    )
+                                } else {
+                                    rail_label(locale, "Pin project", "置顶项目", "釘選專案")
+                                }),
+                        ),
+                )
                 .on_click(move |_, _, cx| pin(pin_id.clone(), None, Some(!pinned), cx)),
         )
         .child(
@@ -1048,7 +1114,16 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .label(rail_label(locale, "Manage project", "管理项目", "管理專案"))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(rail_label(locale, "Manage project", "管理项目", "管理專案")),
+                )
                 .on_click(move |_, w, cx| {
                     dismiss_manage(dismiss_manage_path.clone(), w, cx);
                     manage(w, cx);
@@ -1063,11 +1138,20 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .label(if archived {
-                    rail_label(locale, "Restore project", "恢复项目", "還原專案")
-                } else {
-                    rail_label(locale, "Archive project", "归档项目", "封存專案")
-                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(if archived {
+                            rail_label(locale, "Restore project", "恢复项目", "還原專案")
+                        } else {
+                            rail_label(locale, "Archive project", "归档项目", "封存專案")
+                        }),
+                )
                 .on_click(move |_, _, cx| archive(archive_id.clone(), Some(!archived), None, cx)),
         )
         .child(
@@ -1079,12 +1163,21 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .label(rail_label(
-                    locale,
-                    "Copy project name",
-                    "复制项目名称",
-                    "複製專案名稱",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(rail_label(
+                            locale,
+                            "Copy project name",
+                            "复制项目名称",
+                            "複製專案名稱",
+                        )),
+                )
                 .on_click(move |_, w, cx| {
                     cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(name.clone()));
                     dismiss_copy_name(dismiss_copy_name_path.clone(), w, cx);
@@ -1099,12 +1192,21 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .label(rail_label(
-                    locale,
-                    "Copy project path",
-                    "复制项目路径",
-                    "複製專案路徑",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                        .text_color(tokens.text_secondary)
+                        .child(rail_label(
+                            locale,
+                            "Copy project path",
+                            "复制项目路径",
+                            "複製專案路徑",
+                        )),
+                )
                 .on_click(move |_, w, cx| {
                     cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(path.clone()));
                     dismiss_copy_path(dismiss_copy_path_owner.clone(), w, cx);
@@ -1120,13 +1222,26 @@ fn project_menu(
                 .px(px(8.))
                 .ghost()
                 .tab_stop(true)
-                .icon(Icons::trash(13., tokens.status_error))
-                .label(rail_label(
-                    locale,
-                    "Remove from sidebar",
-                    "从侧边栏移除",
-                    "從側邊欄移除",
-                ))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(8.))
+                        .child(Icons::trash(13., tokens.status_error))
+                        .child(
+                            div()
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.status_error)
+                                .child(rail_label(
+                                    locale,
+                                    "Remove from sidebar",
+                                    "从侧边栏移除",
+                                    "從側邊欄移除",
+                                )),
+                        ),
+                )
                 .on_click(move |_, _, cx| remove(remove_id.clone(), cx)),
         )
         .relative()
@@ -1460,13 +1575,13 @@ pub fn render(
             }
             let section = (!folded).then(|| {
                 let rows = &group.sessions;
-                let limit = page_size.saturating_mul(
-                    workbench
-                        .sidebar_recent_pages
-                        .get(group.workspace)
-                        .copied()
-                        .unwrap_or(1),
-                );
+                let pages = workbench
+                    .sidebar_recent_pages
+                    .get(group.workspace)
+                    .copied()
+                    .unwrap_or(1);
+                let limit = page_size.saturating_mul(pages);
+                let expanded_more = pages > 1;
                 let place = format!("sidebar-project:{}", group.workspace.display());
                 let mut container = div()
                     .min_w_0()
@@ -1478,18 +1593,55 @@ pub fn render(
                     .flex_col()
                     .pb(px(4.))
                     .child(render_rows(&rows[..rows.len().min(limit)], &place));
-                if rows.len() > limit {
+                if rows.len() > page_size {
                     let callback = actions.load_more.clone();
                     let workspace = group.workspace.to_path_buf();
+                    let remaining = rows.len().saturating_sub(limit);
+                    let label = if expanded_more && remaining == 0 {
+                        match locale {
+                            Locale::ZhCn => "收起会话".to_string(),
+                            Locale::ZhTw => "收合會話".to_string(),
+                            _ => "Show less".to_string(),
+                        }
+                    } else {
+                        match locale {
+                            Locale::ZhCn => format!("展开其余 {remaining} 个会话"),
+                            Locale::ZhTw => format!("展開其餘 {remaining} 個會話"),
+                            _ => format!("Show {remaining} more"),
+                        }
+                    };
+                    let icon = if expanded_more && remaining == 0 {
+                        Icons::chevron_up(12., tokens.text_muted)
+                    } else {
+                        Icons::chevron_down(12., tokens.text_muted)
+                    };
                     container = container.child(
                         Button::new(SharedString::from(format!(
                             "sidebar-load-more:{}",
                             workspace.display()
                         )))
-                        .label(t(locale, TextKey::SettingsSidebarLoadMore))
                         .small()
                         .ghost()
                         .tab_stop(true)
+                        .w_full()
+                        .px(px(8.))
+                        .h(px(26.))
+                        .rounded(px(7.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_start()
+                                .gap(px(5.))
+                                .child(icon)
+                                .child(
+                                    div()
+                                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                        .text_color(tokens.text_muted)
+                                        .child(label),
+                                ),
+                        )
                         .on_click(move |_, _, cx| callback(workspace.clone(), cx))
                         .keyboard_focus_ring(),
                     );
