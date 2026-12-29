@@ -546,9 +546,17 @@ fn dock_shell(
         .flex_col()
         .w(px(drawer_width))
         .h_full()
-        .bg(tokens.workbench_rail())
+        .bg(if tokens.is_steel() {
+            tokens.surface
+        } else {
+            tokens.workbench_rail()
+        })
         .border_l_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .children((!tab_in_titlebar).then(header))
         .child(body)
         .into_any_element()
@@ -644,8 +652,13 @@ fn drawer_home(
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let steel = tokens.is_steel();
     // Group by intent without changing keyboard order or the underlying dock tab identity.
-    let mut list = div().w_full().flex().flex_col().gap(px(2.));
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(if steel { 9. } else { 2. }));
     for (i, tab) in WORKSPACE_TOOLS.into_iter().enumerate() {
         if i % 2 == 0 {
             let title = match i {
@@ -655,13 +668,31 @@ fn drawer_home(
             };
             list = list.child(
                 div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(if steel { 8. } else { 0. }))
                     .pt(px(if i == 0 { 0. } else { 8. }))
                     .pb(px(2.))
-                    .px(px(8.))
-                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_secondary)
-                    .child(title),
+                    .px(px(if steel { 2. } else { 8. }))
+                    .child(
+                        div()
+                            .text_size(tokens.ui_text(if steel { 10.5 } else { TEXT_MICRO_PX }))
+                            .font_weight(if steel {
+                                gpui_kit::FontWeight::BOLD
+                            } else {
+                                gpui_kit::FontWeight::SEMIBOLD
+                            })
+                            .text_color(if steel {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_secondary
+                            })
+                            .child(title),
+                    )
+                    .when(steel, |row| {
+                        row.child(div().flex_1().h(px(1.)).bg(tokens.border))
+                    }),
             );
         }
         let select = actions.select_tab.clone();
@@ -676,10 +707,15 @@ fn drawer_home(
             .ghost()
             .tab_stop(true)
             .when(i == 0, |b| b.track_focus(launcher_focus))
-            .h(px(44.))
+            .h(px(if steel { 58. } else { 44. }))
             .w_full()
-            .px(px(8.))
-            .rounded(px(8.))
+            .px(px(if steel { 12. } else { 8. }))
+            .rounded(px(if steel { 12. } else { 8. }))
+            .when(steel, |b| {
+                b.bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border)
+            })
             .accessibility_label(label)
             .on_click(move |_, w, cx| {
                 if tab == WorkDrawerTab::Browser {
@@ -694,17 +730,21 @@ fn drawer_home(
                     .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(if steel { 12. } else { 8. }))
                     .child(
                         div()
                             .flex_none()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(tokens.surface)
+                            .size(px(if steel { 34. } else { 28. }))
+                            .rounded(px(if steel { 9. } else { 7. }))
+                            .bg(if steel { tokens.hover } else { tokens.surface })
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(tool_icon(tab, 14., tokens.text_secondary)),
+                            .child(tool_icon(
+                                tab,
+                                if steel { 16. } else { 14. },
+                                tokens.text_secondary,
+                            )),
                     )
                     .child(
                         div()
@@ -715,7 +755,11 @@ fn drawer_home(
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                    .text_size(tokens.ui_text(if steel {
+                                        13.5
+                                    } else {
+                                        TEXT_SMALL_PX
+                                    }))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .whitespace_nowrap()
                                     .overflow_hidden()
@@ -729,7 +773,11 @@ fn drawer_home(
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .text_color(tokens.text_secondary)
+                                    .text_color(if steel {
+                                        tokens.text_muted
+                                    } else {
+                                        tokens.text_secondary
+                                    })
                                     .child(tool_hint(locale, tab)),
                             ),
                     )
@@ -742,17 +790,18 @@ fn drawer_home(
         .id("workspace-tool-launcher")
         .debug_selector(|| "dock-tools".into())
         .size_full()
+        .when(steel, |el| el.bg(tokens.surface))
         .overflow_y_scroll()
         .child(
             div()
-                .p(px(4.))
+                .p(px(if steel { 12. } else { 4. }))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(if steel { 10. } else { 8. }))
                 .child(
                     div()
                         .px(px(3.))
-                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .text_size(tokens.ui_text(if steel { 14. } else { TEXT_UI_PX }))
                         .text_color(tokens.text_primary)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .child(dock_copy(locale, "Open a tool", "打开工具", "開啟工具")),
@@ -1269,11 +1318,19 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                 .max_w(px(tab_cap))
                 .h(px(28.))
                 .pr(px(2.))
-                .rounded(px(8.))
-                .bg(if selected {
-                    tokens.accent_tint.opacity(paint.selected_fill)
-                } else {
-                    bg.opacity(0.)
+                .when(tokens.is_steel(), |el| {
+                    el.rounded_t(px(9.)).rounded_b(px(0.)).when(selected, |t| {
+                        t.bg(tokens.surface)
+                            .border_t_2()
+                            .border_color(tokens.border_focus)
+                    })
+                })
+                .when(!tokens.is_steel(), |el| {
+                    el.rounded(px(8.)).bg(if selected {
+                        tokens.accent_tint.opacity(paint.selected_fill)
+                    } else {
+                        bg.opacity(0.)
+                    })
                 })
                 .hover(move |s| if selected { s } else { s.bg(hovered) })
                 .on_mouse_down(gpui_kit::MouseButton::Middle, move |_, w, cx| {
@@ -1366,7 +1423,11 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                 row.h(px(DRAWER_TAB_HEADER_HEIGHT))
                     .bg(tokens.workbench_rail())
                     .border_b_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
             })
             .flex_none()
             .w_full()

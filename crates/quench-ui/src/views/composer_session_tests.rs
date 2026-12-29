@@ -254,7 +254,7 @@ impl Render for Fixture {
             retrying: None,
             completion_dismissed: self.wb.completion_dismissed(),
             compact_toolbar: self.preview.is_none(),
-            voice_enabled: false,
+            voice_enabled: true,
             voice_recording: false,
             voice_transcribing: false,
             send_epoch: 0,

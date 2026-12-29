@@ -52,6 +52,27 @@ pub fn location(root: &Path) -> PathBuf {
     root.join(MANAGED_DIR)
 }
 
+/// Default root directory for managed local Whisper deployments: the software install directory.
+pub fn default_root() -> Result<PathBuf, CoreError> {
+    crate::paths::install_root()
+}
+
+/// Resolves the root holding an existing managed deployment, preferring the software install
+/// directory and falling back to the legacy `data_root()` location when already deployed there.
+pub fn existing_root() -> Result<Option<PathBuf>, CoreError> {
+    if let Ok(install) = crate::paths::install_root()
+        && present(&install)
+    {
+        return Ok(Some(install));
+    }
+    if let Ok(legacy) = crate::paths::data_root()
+        && present(&legacy)
+    {
+        return Ok(Some(legacy));
+    }
+    Ok(None)
+}
+
 fn hash_file(path: &Path) -> Result<String, CoreError> {
     plain(path, false)?;
     let mut f = fs::File::open(path).map_err(io)?;

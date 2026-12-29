@@ -1643,6 +1643,7 @@ pub enum BridgeEvent {
     VoiceTranscriptionState(bool),
     VoiceConnectionTestFinished(Option<String>),
     VoiceDeploymentProgress(u64),
+    VoiceManagedPresence(bool),
     VoiceDeploymentFinished {
         removed: bool,
         error: Option<String>,
@@ -4580,14 +4581,36 @@ impl Worker {
                     });
                     return ControlFlow::Continue;
                 }
-                let root = match quench_core::paths::data_root() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.emit(BridgeEvent::VoiceDeploymentFinished {
-                            removed: false,
-                            error: Some(e.to_string()),
-                        });
-                        return ControlFlow::Continue;
+                let root = if remove {
+                    match managed::existing_root()
+                        .ok()
+                        .flatten()
+                        .ok_or_else(|| {
+                            quench_core::CoreError::Config(
+                                "Managed voice package is not installed".into(),
+                            )
+                        })
+                        .or_else(|_| managed::default_root())
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.emit(BridgeEvent::VoiceDeploymentFinished {
+                                removed: false,
+                                error: Some(e.to_string()),
+                            });
+                            return ControlFlow::Continue;
+                        }
+                    }
+                } else {
+                    match managed::default_root() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.emit(BridgeEvent::VoiceDeploymentFinished {
+                                removed: false,
+                                error: Some(e.to_string()),
+                            });
+                            return ControlFlow::Continue;
+                        }
                     }
                 };
                 let settings = match settings_call(self.settings_store.clone(), |s| {
@@ -7696,6 +7719,11 @@ impl Worker {
             settings,
             needs_onboarding,
         });
+        let voice_present = quench_core::voice::managed::existing_root()
+            .ok()
+            .flatten()
+            .is_some();
+        self.emit(BridgeEvent::VoiceManagedPresence(voice_present));
     }
 
     // Errors returned by subprocesses or HTTP peers are untrusted and may echo secrets.

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.22] - 2026-12-29
+
+### Added
+
+- Add independent top-level **UI Style** switcher (`UiStyle::Classic` **Claude Code 风格** vs `UiStyle::TemperedSteel` **淬钢原型风格**, default on fresh installs) in **Settings → Appearance**, keeping all 18 classic themes untouched alongside 12 dedicated Tempered Steel v5 themes with full theme mockup cards.
+- Add smooth **320ms ease-out theme and UI style switching animation** (`ThemeTokens::lerp` + `apply_tokens_to_gpui`), respecting reduced-motion preferences.
+- Expand keyless built-in **`web_search`** with mainstream domestic and international engines (`Bing CN`, `Bing`, `360 Search`, `Baidu`, `Sogou`, `Yahoo`, `Mojeek`, plus existing `DuckDuckGo HTML/Lite`, `Wikipedia`, `GitHub`, `crates.io`, `Crossref`, `Hacker News`, `Stack Overflow`, and `Wiby`) using `html5ever` parsers, redirect decoding, and regional default ordering.
+
+### Changed
+
+- Upgrade `web_search` in-process shared `Ledger` with **health & latency routing**: automatically promotes recently healthy engines (fastest first), skips unavailable/cooling engines (`skipped (cooldown)`) without retrying, applies progressive failure backoff (`60s → 180s → 600s`) and `600s` cooldown for CAPTCHA/403/3xx/404/410/451 responses, tightens request timeouts (`2.5s` connect / `4.5s` total), and raises the response limit to `1.5 MB` for rich search pages.
+- Default local Whisper voice deployment to the **software install directory** (`<exe_dir>/voice-whisper-v1.8.3-tiny`) with legacy `data_root()` detection fallback; hide the composer voice input button when voice is disabled or unconfigured.
+- Automatically **collapse the right dock** (and exit maximize) when its last tool or browser tab is closed.
+
+### Fixed
+
+- Complete **Tempered Steel v5 visual parity** across topbar (`QUENCH`), sidebar active rows (`active` fill + `3px` orange bar), composer idle circular send button and inline model/reasoning pill, composer popovers (lifted above the textarea with neutral selection and clean headers), right dock tabs (flush `surface` tab + `2px` steel-blue top stripe), Settings navigation hover (`active` instead of tinted orange), Settings theme/style cards and `DEFAULT` badge, inline transcript model footer, and segmented control `2px` bottom orange indicator bars.
+
+### 中文摘要
+
+- **双界面风格与主题切换动画**：新增 **Claude Code 风格**（保留全部 18 套经典主题）与 **淬钢原型风格**（默认，独立 v5 布局 + 12 套专属主题预览卡）切换，并为全部主题与风格切换加入 320ms 平滑缓出过渡动画。
+- **联网搜索升级**：扩充国内外免 Key 搜索引擎池（`Bing CN`、`360 搜索`、`百度`、`搜狗`、`Bing`、`DuckDuckGo HTML/Lite`、`Yahoo`、`Mojeek` 等），新增共享健康探测账本，自动优先调用最快可用引擎，自动跳过不可用/冷却/验证码/3xx/4xx 引擎（绝不绕过验证码）。
+- **淬钢原型全页面精修**：逐页截图对齐顶栏、侧边栏、定时任务、对话底部、输入框及下拉菜单防遮挡、右坞标签与面板、设置导航/卡片/徽章以及分段控件底部 2px 热橙指示条。
+- **本地语音与右侧边栏体验**：本地语音默认部署到软件安装目录，未开启或未配置时隐藏输入框麦克风按钮；关闭右侧边栏最后一个工具或网页标签时自动收起右栏。
+
 ## [0.21.21] - 2026-12-28
 
 ### Removed

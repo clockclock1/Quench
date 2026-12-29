@@ -715,10 +715,19 @@ impl Render for AskChoiceDock {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded(px(crate::theme::CARD_RADIUS))
+                    .rounded(px(if tokens.is_steel() {
+                        14.
+                    } else {
+                        crate::theme::CARD_RADIUS
+                    }))
                     .bg(tokens.surface)
-                    .border_1()
-                    .border_color(tokens.border)
+                    .when(tokens.is_steel(), |el| el.border(px(1.5)))
+                    .when(!tokens.is_steel(), |el| el.border_1())
+                    .border_color(if tokens.is_steel() {
+                        tokens.border_focus
+                    } else {
+                        tokens.border
+                    })
                     .on_key_down(cx.listener(|d, e: &gpui_kit::KeyDownEvent, w, cx| {
                         let key = &e.keystroke;
                         if key.key == "tab"

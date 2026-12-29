@@ -471,21 +471,27 @@ fn session_diagnostic(
 
 fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl IntoElement {
     let label = label.into();
+    let steel = tokens.is_steel();
     div()
         .flex()
         .flex_none()
         .items_center()
+        .gap(px(if steel { 8.0 } else { 0.0 }))
         .min_h(px(22.0))
         .w_full()
         .px(px(10.0))
-        .pt(px(10.0))
-        .pb(px(2.0))
+        .pt(px(if steel { 12.0 } else { 10.0 }))
+        .pb(px(if steel { 4.0 } else { 2.0 }))
         .child(
             Label::new(label.clone())
                 .id(SharedString::from(format!("sidebar-sec-{label}")))
-                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_size(tokens.ui_text(if steel { 10.5 } else { TEXT_MICRO_PX }))
+                .when(steel, |l| l.font_weight(FontWeight::BOLD))
                 .text_color(tokens.text_muted),
         )
+        .when(steel, |row| {
+            row.child(div().flex_1().h(px(1.0)).bg(tokens.border))
+        })
 }
 
 /// Renders the heading that introduces one repository's sessions.
@@ -1336,16 +1342,28 @@ pub fn render(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(if tokens.is_steel() { 8.0 } else { 0.0 }))
                 .px(px(6.))
                 .pt(px(8.))
                 .pb(px(3.))
                 .child(
                     Label::new(rail_label(locale, "Projects", "项目", "專案"))
                         .id("sidebar-sec-projects")
-                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(tokens.ui_text(if tokens.is_steel() {
+                            10.5
+                        } else {
+                            TEXT_MICRO_PX
+                        }))
+                        .font_weight(if tokens.is_steel() {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(tokens.text_muted),
                 )
+                .when(tokens.is_steel(), |row| {
+                    row.child(div().flex_1().h(px(1.0)).bg(tokens.border))
+                })
                 .child(
                     div()
                         .flex_none()
@@ -1581,32 +1599,55 @@ pub fn render(
         .count();
     let scheduled_label = rail_label(locale, "Scheduled tasks", "定时任务", "定時任務");
     // Native buttons give mouse, keyboard, and assistive navigation the same action.
+    let steel = tokens.is_steel();
     let destination = |id: &'static str,
                        label: &'static str,
                        icon: gpui_kit::AnyElement,
                        emphasized: bool,
                        selected: bool,
                        count: usize| {
+        let steel_primary = steel && emphasized && !selected;
         Button::new(id)
             .small()
-            .ghost()
+            .when(steel_primary, |b| b.primary())
+            .when(!steel_primary, |b| b.ghost())
             .tab_stop(true)
             .w_full()
             .min_w_0()
-            .h(px(if emphasized { 32. } else { 30. }))
-            .px(px(9.))
-            .rounded(px(8.))
+            .h(px(if steel_primary {
+                36.
+            } else if emphasized {
+                32.
+            } else {
+                30.
+            }))
+            .px(px(if steel_primary { 11. } else { 9. }))
+            .rounded(px(if steel_primary { 10. } else { 8. }))
             .accessibility_label(label)
             .selected(selected)
-            .when(emphasized && !selected, |b| {
+            .when(steel_primary, |b| b.shadow(tokens.shadow_card()))
+            .when(emphasized && !selected && !steel_primary, |b| {
                 b.bg(tokens.surface.opacity(0.75))
                     .border_1()
                     .border_color(tokens.border_subtle.opacity(0.8))
             })
             .when(selected, |b| {
-                b.bg(tokens.accent_tint)
-                    .border_1()
-                    .border_color(tokens.accent.opacity(0.22))
+                if tokens.is_steel() {
+                    b.relative().bg(tokens.active).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(3.))
+                            .rounded(px(2.))
+                            .bg(tokens.accent),
+                    )
+                } else {
+                    b.bg(tokens.accent_tint)
+                        .border_1()
+                        .border_color(tokens.accent.opacity(0.22))
+                }
             })
             .child(
                 div()
@@ -1634,25 +1675,51 @@ pub fn render(
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .text_size(tokens.ui_text(TEXT_UI_PX))
-                            .text_color(if emphasized || selected {
+                            .text_color(if steel_primary {
+                                tokens.accent_fg
+                            } else if emphasized || selected {
                                 tokens.text_primary
                             } else {
                                 tokens.text_secondary
                             })
-                            .when(emphasized || selected, |l| {
+                            .when(steel_primary, |l| l.font_weight(FontWeight::BOLD))
+                            .when(!steel_primary && (emphasized || selected), |l| {
                                 l.font_weight(FontWeight::MEDIUM)
                             })
                             .child(label),
                     )
+                    .when(steel_primary, |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(tokens.accent_fg.opacity(0.28))
+                                .text_size(tokens.ui_text(10.0))
+                                .text_color(tokens.accent_fg.opacity(0.85))
+                                .child("Ctrl+N"),
+                        )
+                    })
                     .when(count > 0, |r| {
                         r.child(
                             div()
                                 .flex_none()
-                                .px(px(5.5))
+                                .px(px(if steel { 7. } else { 5.5 }))
                                 .py(px(1.))
                                 .rounded(px(999.))
-                                .bg(tokens.tile_deep)
-                                .text_color(tokens.text_secondary)
+                                .bg(if steel {
+                                    tokens.accent
+                                } else {
+                                    tokens.tile_deep
+                                })
+                                .when(steel, |b| b.font_weight(FontWeight::BOLD))
+                                .text_color(if steel {
+                                    tokens.accent_fg
+                                } else {
+                                    tokens.text_secondary
+                                })
                                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
                                 .child(count.to_string()),
                         )
@@ -1672,7 +1739,15 @@ pub fn render(
             destination(
                 "sidebar-nav-new-task",
                 new_task_label(locale),
-                Icons::new_task(15., tokens.accent).into_any_element(),
+                Icons::new_task(
+                    15.,
+                    if steel {
+                        tokens.accent_fg
+                    } else {
+                        tokens.accent
+                    },
+                )
+                .into_any_element(),
                 true,
                 false,
                 0,
@@ -1710,8 +1785,16 @@ pub fn render(
         cx,
     );
     let filter_border = gpui_kit::base::animation::Lerp::lerp(
-        &tokens.border_subtle.opacity(0.65),
-        &tokens.border_focus.opacity(0.6),
+        &if steel {
+            tokens.border
+        } else {
+            tokens.border_subtle.opacity(0.65)
+        },
+        &if steel {
+            tokens.border_focus
+        } else {
+            tokens.border_focus.opacity(0.6)
+        },
         filter_focus_t,
     );
     let has_filter_text = !workbench.sidebar_filter.is_empty();
@@ -1725,7 +1808,11 @@ pub fn render(
         .h_full()
         .bg(tokens.workbench_rail())
         .border_r_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if steel {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(top_nav)
         .child(
             div()
@@ -1744,8 +1831,12 @@ pub fn render(
                         .h(px(30.))
                         .pl(px(9.0))
                         .pr(px(if has_filter_text { 3.0 } else { 8.0 }))
-                        .rounded(px(8.))
-                        .bg(tokens.inset_control_surface())
+                        .rounded(px(if steel { 9. } else { 8. }))
+                        .bg(if steel {
+                            tokens.surface
+                        } else {
+                            tokens.inset_control_surface()
+                        })
                         .border_1()
                         .border_color(filter_border)
                         .child(Icons::search(
@@ -2019,9 +2110,12 @@ fn render_version_badge(
             t(locale, TextKey::SettingsInfo).to_owned(),
             div()
                 .debug_selector(|| "rail-version-label".into())
-                .px(px(5.))
+                .px(px(if tokens.is_steel() { 8. } else { 5. }))
                 .py(px(1.))
-                .rounded(px(5.))
+                .rounded(px(if tokens.is_steel() { 999. } else { 5. }))
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(tokens.border)
+                })
                 .text_size(tokens.ui_text(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted.opacity(0.82))
                 .child(concat!("v", env!("CARGO_PKG_VERSION")))
@@ -2159,13 +2253,17 @@ fn session_row(
     let background = if status == SidebarStatus::AwaitingApproval {
         tokens.status_approval.opacity(0.12)
     } else if active {
-        tokens.accent_tint
+        if tokens.is_steel() {
+            tokens.active
+        } else {
+            tokens.accent_tint
+        }
     } else if menu_open {
         tokens.tile_hover
     } else {
         tokens.sidebar
     };
-    let active_border = if active {
+    let active_border = if active && !tokens.is_steel() {
         tokens.accent.opacity(0.20)
     } else {
         tokens.sidebar.opacity(0.)

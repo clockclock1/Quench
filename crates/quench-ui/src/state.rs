@@ -3114,11 +3114,58 @@ fn derive_session_title(text: &str) -> String {
     title
 }
 
-/// Palette mode for the desktop workbench (defaults to [`Self::PiDark`]).
+/// High-level desktop UI style / skin (completely separate visual layout & palette family).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiStyle {
+    /// Original Claude Code-style interface with 18 classic themes.
+    Classic,
+    /// Tempered Steel prototype v5 interface with 12 dedicated themes.
+    #[default]
+    TemperedSteel,
+}
+
+impl UiStyle {
+    /// Resolves persisted `ui_style` while keeping legacy configs (which only saved `theme`) on `Classic`.
+    pub fn from_setting(style_raw: Option<&str>, theme_raw: Option<&str>) -> Self {
+        match style_raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("classic") => Self::Classic,
+            Some(s) if s.eq_ignore_ascii_case("tempered-steel") => Self::TemperedSteel,
+            _ => match theme_raw.map(str::trim) {
+                Some(t)
+                    if t.eq_ignore_ascii_case("tempered-steel-dark")
+                        || t.eq_ignore_ascii_case("tempered-steel-light") =>
+                {
+                    Self::TemperedSteel
+                }
+                Some(t) if !t.is_empty() => Self::Classic,
+                _ => Self::TemperedSteel,
+            },
+        }
+    }
+
+    /// Stable string key persisted in `settings.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::TemperedSteel => "tempered-steel",
+        }
+    }
+
+    /// Whether this style is the Tempered Steel prototype v5 interface.
+    pub const fn is_steel(self) -> bool {
+        matches!(self, Self::TemperedSteel)
+    }
+}
+
+/// Palette mode for the desktop workbench (defaults to [`Self::TemperedSteelDark`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiThemeMode {
-    /// Neutral monochrome dark palette aligned with PI-Desktop (`#151923` canvas).
+    /// Tempered Steel dark palette: cool steel-gray surfaces with hot orange accent and steel-blue focus.
     #[default]
+    TemperedSteelDark,
+    /// Tempered Steel light palette: crisp cool paper surfaces with burnt orange accent and steel-blue focus.
+    TemperedSteelLight,
+    /// Neutral monochrome dark palette aligned with PI-Desktop (`#151923` canvas).
     PiDark,
     /// Crisp neutral light palette aligned with PI-Desktop (`#F6F8FC` canvas).
     PiLight,
@@ -3157,8 +3204,8 @@ pub enum UiThemeMode {
 }
 
 impl UiThemeMode {
-    /// All shipped theme presets in display order (every dark palette pairs with a light twin).
-    pub const ALL: [Self; 18] = [
+    /// Original 18 Claude Code-style themes (zero deleted).
+    pub const CLASSIC_ALL: [Self; 18] = [
         Self::PiDark,
         Self::PiLight,
         Self::WarmDark,
@@ -3179,9 +3226,52 @@ impl UiThemeMode {
         Self::PureWhite,
     ];
 
-    /// Parses a persisted `settings.json` theme key (`None` defaults to `PiDark`).
+    /// Dedicated 12 Tempered Steel prototype v5 themes from `原型.html`.
+    pub const STEEL_ALL: [Self; 12] = [
+        Self::TemperedSteelDark,
+        Self::TemperedSteelLight,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::CatppuccinMocha,
+        Self::PureBlack,
+        Self::WarmDark,
+        Self::GruvboxDark,
+        Self::EverforestDark,
+        Self::OneDark,
+        Self::CatppuccinLatte,
+        Self::PureWhite,
+    ];
+
+    /// All shipped theme presets in display order (every dark palette pairs with a light twin).
+    pub const ALL: [Self; 20] = [
+        Self::TemperedSteelDark,
+        Self::TemperedSteelLight,
+        Self::PiDark,
+        Self::PiLight,
+        Self::WarmDark,
+        Self::WarmLight,
+        Self::TokyoNight,
+        Self::TokyoLight,
+        Self::CatppuccinMocha,
+        Self::CatppuccinLatte,
+        Self::Nord,
+        Self::NordLight,
+        Self::OneDark,
+        Self::OneLight,
+        Self::GruvboxDark,
+        Self::GruvboxLight,
+        Self::EverforestDark,
+        Self::EverforestLight,
+        Self::PureBlack,
+        Self::PureWhite,
+    ];
+
+    /// Parses a persisted `settings.json` theme key (`None` defaults to `TemperedSteelDark`).
     pub fn from_setting(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("tempered-steel-dark") => Self::TemperedSteelDark,
+            Some(s) if s.eq_ignore_ascii_case("tempered-steel-light") => Self::TemperedSteelLight,
+            Some(s) if s.eq_ignore_ascii_case("pi-dark") => Self::PiDark,
             Some(s) if s.eq_ignore_ascii_case("pi-light") => Self::PiLight,
             Some(s) if s.eq_ignore_ascii_case("warm-dark") || s.eq_ignore_ascii_case("dark") => {
                 Self::WarmDark
@@ -3203,13 +3293,15 @@ impl UiThemeMode {
             Some(s) if s.eq_ignore_ascii_case("everforest-light") => Self::EverforestLight,
             Some(s) if s.eq_ignore_ascii_case("pure-black") => Self::PureBlack,
             Some(s) if s.eq_ignore_ascii_case("pure-white") => Self::PureWhite,
-            _ => Self::PiDark,
+            _ => Self::TemperedSteelDark,
         }
     }
 
     /// Stable string key persisted in `settings.json`.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::TemperedSteelDark => "tempered-steel-dark",
+            Self::TemperedSteelLight => "tempered-steel-light",
             Self::PiDark => "pi-dark",
             Self::PiLight => "pi-light",
             Self::WarmDark => "warm-dark",
@@ -3234,6 +3326,8 @@ impl UiThemeMode {
     /// Toggles dark ↔ light within the same palette family.
     pub const fn toggled(self) -> Self {
         match self {
+            Self::TemperedSteelDark => Self::TemperedSteelLight,
+            Self::TemperedSteelLight => Self::TemperedSteelDark,
             Self::PiDark => Self::PiLight,
             Self::PiLight => Self::PiDark,
             Self::WarmDark => Self::WarmLight,
@@ -3255,9 +3349,16 @@ impl UiThemeMode {
         }
     }
 
+    /// Whether this theme uses the Tempered Steel palette & styling tokens.
+    pub const fn is_tempered_steel(self) -> bool {
+        matches!(self, Self::TemperedSteelDark | Self::TemperedSteelLight)
+    }
+
     /// Human-readable label shown in Settings -> Appearance.
     pub fn label(self) -> &'static str {
         match self {
+            Self::TemperedSteelDark => "Tempered Steel Dark",
+            Self::TemperedSteelLight => "Tempered Steel Light",
             Self::PiDark => "Quench Dark",
             Self::PiLight => "Quench Light",
             Self::WarmDark => "Warm Dark",
@@ -3282,6 +3383,12 @@ impl UiThemeMode {
     /// Short description shown in Settings -> Appearance.
     pub fn description(self) -> &'static str {
         match self {
+            Self::TemperedSteelDark => {
+                "Tempered steel dark surfaces with hot orange accent and steel-blue focus"
+            }
+            Self::TemperedSteelLight => {
+                "Crisp steel daylight surfaces with burnt orange accent and steel-blue focus"
+            }
             Self::PiDark => "Cool graphite surfaces with a periwinkle accent",
             Self::PiLight => "Soft daylight surfaces with a blue accent",
             Self::WarmDark => "Warm charcoal surfaces (#262624) with terracotta accents",
@@ -3307,7 +3414,8 @@ impl UiThemeMode {
     pub fn is_dark(self) -> bool {
         matches!(
             self,
-            Self::PiDark
+            Self::TemperedSteelDark
+                | Self::PiDark
                 | Self::WarmDark
                 | Self::TokyoNight
                 | Self::CatppuccinMocha
@@ -5531,7 +5639,9 @@ pub struct WorkbenchState {
     pub pinned_sessions: Vec<SessionId>,
     /// Delete waiting for a forced confirmation.
     pub dirty_delete_prompt: Option<DirtyDeletePrompt>,
-    /// Current UI palette mode (Warm Dark by default).
+    /// Active UI style (`Classic` Pi interface vs `TemperedSteel` prototype v5 interface).
+    pub ui_style: UiStyle,
+    /// Current UI palette mode (`TemperedSteelDark` by default on fresh installs).
     pub theme_mode: UiThemeMode,
     /// Language preference persisted in `settings.json` (`Auto` by default).
     pub language_setting: LanguageSetting,
@@ -5664,6 +5774,8 @@ pub struct WorkbenchState {
     /// Whether live microphone voice recording is currently active.
     pub voice_recording: bool,
     pub voice_transcribing: bool,
+    /// Whether a managed local Whisper deployment was detected on the background thread.
+    pub voice_managed_present: bool,
     pub voice_deploy_busy: bool,
     pub voice_deploy_bytes: u64,
     pub voice_deploy_error: Option<String>,
@@ -5879,6 +5991,7 @@ impl WorkbenchState {
             hovered_session: None,
             pinned_sessions: Vec::new(),
             dirty_delete_prompt: None,
+            ui_style: UiStyle::default(),
             theme_mode: UiThemeMode::default(),
             language_setting,
             locale,
@@ -5950,6 +6063,7 @@ impl WorkbenchState {
             file_manager_status: None,
             voice_recording: false,
             voice_transcribing: false,
+            voice_managed_present: false,
             voice_deploy_busy: false,
             voice_deploy_bytes: 0,
             voice_deploy_error: None,
@@ -6501,6 +6615,60 @@ impl WorkbenchState {
         // One-shot enter/exit playback: the sidebar view keys its animation by this
         // epoch, so each toggle restarts exactly one transition.
         self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
+    }
+
+    /// Whether voice input is enabled AND backed by a configured transcription backend.
+    pub fn voice_input_ready(&self) -> bool {
+        let voice = &self.settings.voice;
+        if !voice.microphone_enabled {
+            return false;
+        }
+        if voice.use_local_whisper {
+            if voice.use_managed_whisper {
+                self.voice_managed_present
+            } else {
+                !voice.local_model_path.trim().is_empty()
+            }
+        } else {
+            let profile = voice
+                .provider_profile_id
+                .as_deref()
+                .and_then(|id| self.settings.profiles.iter().find(|p| p.id == id))
+                .or_else(|| self.settings.active_profile());
+            profile.is_some_and(|p| !p.api_base.trim().is_empty())
+        }
+    }
+
+    /// Switches the active workbench UI style and coerces `theme_mode` into that style's catalog if needed.
+    pub fn set_ui_style(&mut self, style: UiStyle) {
+        self.ui_style = style;
+        match style {
+            UiStyle::Classic => {
+                if !Self::theme_in(style, self.theme_mode) {
+                    self.theme_mode = if self.theme_mode.is_dark() {
+                        UiThemeMode::PiDark
+                    } else {
+                        UiThemeMode::PiLight
+                    };
+                }
+            }
+            UiStyle::TemperedSteel => {
+                if !Self::theme_in(style, self.theme_mode) {
+                    self.theme_mode = if self.theme_mode.is_dark() {
+                        UiThemeMode::TemperedSteelDark
+                    } else {
+                        UiThemeMode::TemperedSteelLight
+                    };
+                }
+            }
+        }
+    }
+
+    fn theme_in(style: UiStyle, mode: UiThemeMode) -> bool {
+        match style {
+            UiStyle::Classic => UiThemeMode::CLASSIC_ALL.contains(&mode),
+            UiStyle::TemperedSteel => UiThemeMode::STEEL_ALL.contains(&mode),
+        }
     }
 
     /// Switches the active colour palette mode.
@@ -8405,7 +8573,12 @@ impl WorkbenchState {
                 self.set_drawer_tab(WorkDrawerTab::Browser);
             }
             Some(DockTab::Tool(tool)) => self.set_drawer_tab(tool),
-            None => self.set_drawer_tab(WorkDrawerTab::Home),
+            None => {
+                self.set_drawer_tab(WorkDrawerTab::Home);
+                self.drawer_open = false;
+                self.drawer_maximized = false;
+                self.sync_worktree_panel_flag();
+            }
         }
     }
 
@@ -9139,6 +9312,10 @@ impl WorkbenchState {
     /// Applies persisted appearance & operating mode preferences from `self.settings`.
     fn apply_settings_preferences(&mut self) {
         if self.settings.theme.is_some() {
+            self.ui_style = UiStyle::from_setting(
+                self.settings.ui_style.as_deref(),
+                self.settings.theme.as_deref(),
+            );
             self.theme_mode = UiThemeMode::from_setting(self.settings.theme.as_deref());
         }
         let language_setting = LanguageSetting::from_setting(self.settings.language.as_deref());
@@ -10323,7 +10500,14 @@ impl WorkbenchState {
                 self.voice_deploy_bytes = bytes;
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::VoiceDeploymentFinished { removed: _, error } => {
+            BridgeEvent::VoiceManagedPresence(present) => {
+                self.voice_managed_present = present;
+                WorkbenchEffect::REPAINT
+            }
+            BridgeEvent::VoiceDeploymentFinished { removed, error } => {
+                if error.is_none() {
+                    self.voice_managed_present = !removed;
+                }
                 self.voice_deploy_busy = false;
                 self.voice_remove_confirm = false;
                 self.voice_deploy_error = error;
@@ -14617,7 +14801,15 @@ mod workbench_tests {
     #[test]
     fn theme_mode_settings_tab_and_model_menu_transitions() {
         let mut workbench = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
-        assert_eq!(workbench.theme_mode, UiThemeMode::PiDark);
+        assert_eq!(workbench.theme_mode, UiThemeMode::TemperedSteelDark);
+        assert_eq!(
+            UiThemeMode::from_setting(Some("pi-dark")),
+            UiThemeMode::PiDark
+        );
+        assert_eq!(
+            UiThemeMode::from_setting(Some("tempered-steel-light")),
+            UiThemeMode::TemperedSteelLight
+        );
         assert_eq!(workbench.settings_tab, SettingsTab::Appearance);
         assert!(!workbench.model_menu_open);
         assert_eq!(workbench.active_session_title(), "New chat");
@@ -15690,7 +15882,7 @@ mod workbench_tests {
         assert_eq!(w.drawer_tab_order, [Terminal].map(DockTab::Tool));
         w.set_drawer_tab(Terminal);
         w.close_drawer_tab(Terminal);
-        assert!(w.drawer_open && w.drawer_tab_order.is_empty());
+        assert!(!w.drawer_open && w.drawer_tab_order.is_empty());
         assert_eq!(w.drawer_tab, Home);
     }
 
@@ -17751,6 +17943,49 @@ mod conversation_presentation_tests {
         assert!(!s.is_busy());
         assert_eq!(s.agent_state, AgentState::Idle);
         assert!(s.submit_user_message("next task").is_some());
+    }
+
+    #[test]
+    fn voice_input_ready_requires_enabled_and_configured_backend() {
+        let mut wb = WorkbenchState::new("C:/work/Quench", "deepseek-chat");
+        assert!(!wb.voice_input_ready());
+
+        // Remote mode without any profile configured.
+        wb.settings.voice.microphone_enabled = true;
+        wb.settings.voice.use_local_whisper = false;
+        assert!(!wb.voice_input_ready());
+
+        // Remote mode with an active profile that has api_base.
+        wb.settings.profiles.push(quench_core::ProviderProfile {
+            id: "p1".into(),
+            name: "OpenAI".into(),
+            kind: quench_core::ProviderKind::OpenAi,
+            api_base: "https://api.openai.com/v1".into(),
+            model: "whisper-1".into(),
+            api_key: "sk-test-placeholder".into(),
+            available_models: Vec::new(),
+        });
+        wb.settings.active_profile_id = Some("p1".into());
+        assert!(wb.voice_input_ready());
+
+        // Local managed mode requires managed deployment present.
+        wb.settings.voice.use_local_whisper = true;
+        wb.settings.voice.use_managed_whisper = true;
+        wb.voice_managed_present = false;
+        assert!(!wb.voice_input_ready());
+        wb.voice_managed_present = true;
+        assert!(wb.voice_input_ready());
+
+        // Local manual mode requires non-empty model path.
+        wb.settings.voice.use_managed_whisper = false;
+        wb.settings.voice.local_model_path.clear();
+        assert!(!wb.voice_input_ready());
+        wb.settings.voice.local_model_path = "C:/models/ggml-tiny.bin".into();
+        assert!(wb.voice_input_ready());
+
+        // Disabled microphone always hides the button.
+        wb.settings.voice.microphone_enabled = false;
+        assert!(!wb.voice_input_ready());
     }
 }
 

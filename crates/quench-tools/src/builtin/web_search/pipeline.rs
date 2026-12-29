@@ -270,7 +270,18 @@ pub(super) fn rank(
         };
         let (score, overlap) = relevance(&terms, &hit);
         if check_multilingual
-            && matches!(engine, Engine::Ddg | Engine::Lite)
+            && matches!(
+                engine,
+                Engine::BingCn
+                    | Engine::Bing
+                    | Engine::So360
+                    | Engine::Baidu
+                    | Engine::Sogou
+                    | Engine::Ddg
+                    | Engine::Lite
+                    | Engine::Yahoo
+                    | Engine::Mojeek
+            )
             && !useful_multilingual(&terms, &han_groups, &hit, overlap)
         {
             continue;
@@ -329,7 +340,15 @@ impl Group {
 
 fn coverage(engine: Engine) -> &'static str {
     match engine {
-        Engine::Ddg | Engine::Lite => "general_web",
+        Engine::BingCn
+        | Engine::Bing
+        | Engine::So360
+        | Engine::Baidu
+        | Engine::Sogou
+        | Engine::Ddg
+        | Engine::Lite
+        | Engine::Yahoo
+        | Engine::Mojeek => "general_web",
         Engine::Wiby => "independent_web",
         Engine::Searxng | Engine::Tavily | Engine::Brave => "configured",
         _ => "specialized_index",

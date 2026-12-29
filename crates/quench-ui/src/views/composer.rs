@@ -365,19 +365,58 @@ pub(super) fn context_inspector_trigger(
     );
     let color = super::context_popover::pressure_color(policy, ratio, tokens);
     let icon_only = compact && ratio < 0.01;
+    let steel = tokens.is_steel();
     Button::new("composer-context-chip")
         .debug_selector(|| "composer-context-chip".into())
         .small()
         .ghost()
         .h(px(26.))
-        .px(px(if icon_only { 4. } else { 7. }))
-        .rounded(px(ITEM_RADIUS))
+        .px(px(if icon_only {
+            4.
+        } else if steel {
+            9.
+        } else {
+            7.
+        }))
+        .rounded(px(if steel { 9. } else { ITEM_RADIUS }))
+        .when(steel, |b| {
+            b.bg(tokens.surface_deep)
+                .border_1()
+                .border_color(tokens.border)
+        })
         .tab_stop(true)
         .accessibility_label(format!("{title} · {pct} {suffix}"))
         .tooltip(title)
         .on_click(move |_, win, cx| call(&toggle, win, cx))
         .child(if icon_only {
             Icons::layers(13., color).into_any_element()
+        } else if steel {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .w(px(36.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(tokens.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px((36. * ratio.clamp(0.04, 1.0)).round()))
+                                .rounded_full()
+                                .bg(color),
+                        ),
+                )
+                .child(
+                    Label::new(SharedString::from(pct))
+                        .id("composer-ctx-pct-label")
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary),
+                )
+                .into_any_element()
         } else {
             div()
                 .flex()
@@ -843,21 +882,35 @@ fn picker_title(id: &'static str, label: &'static str, tokens: &ThemeTokens) -> 
         .items_center()
         .gap(px(7.))
         .px(px(9.))
-        .py(px(7.))
-        .child(
-            div()
-                .flex_none()
-                .w(px(3.))
-                .h(px(11.))
-                .rounded(px(2.))
-                .bg(tokens.accent),
-        )
+        .py(px(if tokens.is_steel() { 6. } else { 7. }))
+        .when(!tokens.is_steel(), |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .w(px(3.))
+                    .h(px(11.))
+                    .rounded(px(2.))
+                    .bg(tokens.accent),
+            )
+        })
         .child(
             Label::new(label)
                 .id(id)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .text_color(tokens.text_primary),
+                .font_weight(if tokens.is_steel() {
+                    gpui_kit::FontWeight::BOLD
+                } else {
+                    gpui_kit::FontWeight::SEMIBOLD
+                })
+                .text_size(tokens.ui_text(if tokens.is_steel() {
+                    TEXT_MICRO_PX
+                } else {
+                    TEXT_SMALL_PX
+                }))
+                .text_color(if tokens.is_steel() {
+                    tokens.text_muted
+                } else {
+                    tokens.text_primary
+                }),
         )
 }
 
@@ -884,7 +937,11 @@ fn picker_option(
                 .items_center()
                 .justify_center()
                 .bg(if selected {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
                 } else {
                     tokens.tile
                 })
@@ -920,7 +977,7 @@ fn picker_option(
         )
 }
 
-fn popup_anchor(menu: impl IntoElement, align_end: bool) -> impl IntoElement {
+fn popup_anchor(menu: impl IntoElement, align_end: bool, lift_px: f32) -> impl IntoElement {
     let anchor = if align_end {
         gpui_kit::Anchor::BottomRight
     } else {
@@ -937,7 +994,7 @@ fn popup_anchor(menu: impl IntoElement, align_end: bool) -> impl IntoElement {
             gpui_kit::deferred(
                 gpui_kit::anchored()
                     .anchor(anchor)
-                    .offset(gpui_kit::point(px(0.), px(-6.)))
+                    .offset(gpui_kit::point(px(0.), px(-lift_px.max(6.))))
                     .snap_to_window_with_margin(px(12.))
                     .child(menu),
             )
@@ -2386,7 +2443,11 @@ fn render_capsule(
                     .px(px(9.))
                     .rounded(px(ITEM_RADIUS))
                     .bg(if selected {
-                        tokens.accent.opacity(0.13)
+                        if tokens.is_steel() {
+                            tokens.hover
+                        } else {
+                            tokens.accent.opacity(0.13)
+                        }
                     } else {
                         picker_surface
                     })
@@ -2533,50 +2594,52 @@ fn render_capsule(
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation()
             })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .px(px(4.))
-                    .py(px(5.))
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .bg(tokens.accent_tint)
-                            .child(Icons::bot(17., tokens.accent)),
-                    )
-                    .child(
-                        Label::new(t(
-                            locale,
-                            if busy {
-                                TextKey::NextMessageModel
-                            } else {
-                                TextKey::SettingsModels
-                            },
-                        ))
-                        .flex_1()
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
-                        .text_color(tokens.text_primary),
-                    )
-                    .child(
-                        div()
-                            .rounded(px(PILL_RADIUS))
-                            .px(px(8.))
-                            .py(px(2.))
-                            .bg(tokens.tile)
-                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                            .text_color(tokens.text_secondary)
-                            .child(choices.len().to_string()),
-                    ),
-            )
+            .when(!tokens.is_steel(), |menu| {
+                menu.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .px(px(4.))
+                        .py(px(5.))
+                        .child(
+                            div()
+                                .size(px(30.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(10.))
+                                .bg(tokens.accent_tint)
+                                .child(Icons::bot(17., tokens.accent)),
+                        )
+                        .child(
+                            Label::new(t(
+                                locale,
+                                if busy {
+                                    TextKey::NextMessageModel
+                                } else {
+                                    TextKey::SettingsModels
+                                },
+                            ))
+                            .flex_1()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_size(tokens.ui_text(crate::theme::TEXT_BODY_PX))
+                            .text_color(tokens.text_primary),
+                        )
+                        .child(
+                            div()
+                                .rounded(px(PILL_RADIUS))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .bg(tokens.tile)
+                                .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary)
+                                .child(choices.len().to_string()),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -2930,11 +2993,28 @@ fn render_capsule(
                             .px(px(2.))
                             .child(
                                 div()
+                                    .relative()
                                     .size_full()
                                     .rounded(px(4.))
-                                    .bg(tokens.surface)
+                                    .overflow_hidden()
+                                    .bg(if tokens.is_steel() {
+                                        tokens.active
+                                    } else {
+                                        tokens.surface
+                                    })
                                     .border_1()
-                                    .border_color(tokens.border_subtle),
+                                    .border_color(tokens.border_subtle)
+                                    .when(tokens.is_steel(), |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .h(px(2.))
+                                                .bg(tokens.accent),
+                                        )
+                                    }),
                             ),
                     )
                     .child(labels);
@@ -3085,10 +3165,23 @@ fn render_capsule(
         .small()
         .primary()
         .disabled(!can_submit)
+        .when(tokens.is_steel() && !can_submit, |b| b.opacity(0.45))
         .rounded(px(crate::theme::PILL_RADIUS))
-        .h(px(action_height))
-        .min_w(px(action_height))
-        .px(px(if show_action_label { 13. } else { 7. }))
+        .h(px(if tokens.is_steel() {
+            36.0_f32.max(action_height)
+        } else {
+            action_height
+        }))
+        .min_w(px(if tokens.is_steel() {
+            36.0_f32.max(action_height)
+        } else {
+            action_height
+        }))
+        .px(px(if show_action_label && !(tokens.is_steel() && !busy) {
+            13.
+        } else {
+            7.
+        }))
         .tooltip(tip.clone())
         .tab_stop(can_submit)
         .accessibility_label(tip)
@@ -3139,13 +3232,15 @@ fn render_capsule(
                             }
                         }),
                 )
-                .children(show_action_label.then(|| {
-                    Label::new(composer_submit_label(locale, busy))
-                        .id("composer-submit-label")
-                        .whitespace_nowrap()
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .text_color(tint)
-                })),
+                .children(
+                    (show_action_label && !(tokens.is_steel() && !busy)).then(|| {
+                        Label::new(composer_submit_label(locale, busy))
+                            .id("composer-submit-label")
+                            .whitespace_nowrap()
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(tint)
+                    }),
+                ),
         );
         div()
             .id("composer-submit-feedback")
@@ -3193,7 +3288,8 @@ fn render_capsule(
                 .secondary()
                 .outline()
                 .icon(Icons::stop(11.0, tokens.stop_fg))
-                .rounded(px(ITEM_RADIUS))
+                .when(tokens.is_steel(), |b| b.bg(tokens.stop_bg))
+                .rounded(px(if tokens.is_steel() { 999. } else { ITEM_RADIUS }))
                 .w(px(action_height))
                 .h(px(action_height))
                 .tooltip(t(locale, TextKey::StopTip))
@@ -3621,10 +3717,19 @@ fn render_capsule(
             .gap(px(2.0))
             .w_full()
             .pt(px(10.))
-            .rounded(px(crate::theme::COMPOSER_RADIUS))
+            .rounded(px(if tokens.is_steel() {
+                16.0
+            } else {
+                crate::theme::COMPOSER_RADIUS
+            }))
             .bg(tokens.surface)
-            .border_1()
-            .border_color(capsule_border)
+            .when(tokens.is_steel(), |el| el.border(px(1.5)))
+            .when(!tokens.is_steel(), |el| el.border_1())
+            .border_color(if tokens.is_steel() && focused {
+                tokens.border_focus
+            } else {
+                capsule_border
+            })
             .shadow(tokens.shadow_composer_focus(focus_t))
             .children(attachment_strip)
             .children(image_chip)
@@ -3677,7 +3782,12 @@ fn render_capsule(
                                     .ghost()
                                     .w(px(control_height))
                                     .h(px(control_height))
-                                    .rounded(px(ITEM_RADIUS))
+                                    .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
+                                    .when(tokens.is_steel(), |b| {
+                                        b.bg(tokens.surface_deep)
+                                            .border_1()
+                                            .border_color(tokens.border)
+                                    })
                                     .icon(Icons::paperclip(14.0, tokens.text_secondary))
                                     .accessibility_label(t(locale, TextKey::AttachFilesTip))
                                     .tooltip(t(locale, TextKey::AttachFilesTip))
@@ -3685,7 +3795,7 @@ fn render_capsule(
                                         call(&actions_ref.attach_files, window, cx)
                                     })
                             })
-                            .when(true, |bar| {
+                            .when(voice_enabled || voice_recording || voice_transcribing, |bar| {
                                 bar.child({
                                     let actions_ref = actions.clone();
                                     let mut mic_btn = super::controls::action_button(keyboard_controls, "composer-voice-mic")
@@ -3767,12 +3877,19 @@ fn render_capsule(
                                         agent_mode_label(locale, agent_mode)
                                     )))
                                     .selected(mode_menu_open).disabled(selections_locked)
-                                    .bg(if mode_menu_open { tokens.active } else { tokens.surface.opacity(0.) })
+                                    .bg(if mode_menu_open {
+                                        tokens.active
+                                    } else if tokens.is_steel() {
+                                        tokens.surface_deep
+                                    } else {
+                                        tokens.surface.opacity(0.)
+                                    })
+                                    .when(tokens.is_steel(), |b| b.border_1().border_color(tokens.border))
                                     .small()
                                     .ghost()
                                     .h(px(control_height))
                                     .px(px(pill_px))
-                                    .rounded(px(ITEM_RADIUS))
+                                    .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
                                     .tooltip(SharedString::from(format!(
                                         "{}: {}",
                                         t(locale, TextKey::ModeLabel),
@@ -3802,7 +3919,7 @@ fn render_capsule(
                                                     ))
                                             })),
                                     ))
-                                    .children(mode_popover.map(|menu| popup_anchor(menu, false)))
+                                    .children(mode_popover.map(|menu| popup_anchor(menu, false, textarea_h + 26.)))
                             })
                             .child({
                                 let actions_ref = actions.clone();
@@ -3813,9 +3930,16 @@ fn render_capsule(
                                         .tab_stop(true).track_focus(&permission_picker_focus).debug_selector(||"composer-permission-trigger".into())
                                         .accessibility_label(SharedString::from(format!("{}: {label}", t(locale, TextKey::PermissionLabel))))
                                         .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 5. } else { 7. }))
-                                        .rounded(px(ITEM_RADIUS)).disabled(permission_locked)
+                                        .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS })).disabled(permission_locked)
                                         .selected(permission_menu_open)
-                                        .bg(if permission_menu_open { tokens.active } else { tokens.surface.opacity(0.) })
+                                        .bg(if permission_menu_open {
+                                            tokens.active
+                                        } else if tokens.is_steel() {
+                                            tokens.surface_deep
+                                        } else {
+                                            tokens.surface.opacity(0.)
+                                        })
+                                        .when(tokens.is_steel(), |b| b.border_1().border_color(tokens.border))
                                         .tooltip(tooltip)
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
@@ -3829,7 +3953,7 @@ fn render_capsule(
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * perm_chevron_t))
                                             }))),
                                     )
-                                    .children(permission_popover.map(|menu| popup_anchor(menu, false)))
+                                    .children(permission_popover.map(|menu| popup_anchor(menu, false, textarea_h + 26.)))
                             })
                     )
                     .child(
@@ -3858,10 +3982,18 @@ fn render_capsule(
                                         .tab_stop(true).track_focus(&model_picker_focus).debug_selector(||"composer-model-trigger".into())
                                         .small().ghost().h(px(control_height)).px(px(if compact_toolbar { 4. } else { 8. }))
                                         .rounded(px(ITEM_RADIUS)).disabled(model_selection_locked && (!needs_model_setup || busy)).selected(model_menu_open)
-                                        .bg(if model_menu_open { tokens.active } else { tokens.surface })
+                                        .bg(if model_menu_open {
+                                            tokens.active
+                                        } else if tokens.is_steel() {
+                                            tokens.surface_deep
+                                        } else {
+                                            tokens.surface
+                                        })
                                         .border_1()
                                         .border_color(if needs_model_setup {
                                             tokens.accent.opacity(0.32)
+                                        } else if tokens.is_steel() {
+                                            tokens.border
                                         } else {
                                             tokens.border_subtle
                                         })
@@ -3878,17 +4010,30 @@ fn render_capsule(
                                                     .id("composer-model-label").whitespace_nowrap().text_ellipsis()
                                                     .text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(if needs_model_setup { tokens.accent } else { tokens.text_primary })))
                                             .children((!needs_model_setup && show_model_badge && levels.contains(&thinking_level) && thinking_level != ThinkingLevel::Off).then(|| {
-                                                div().flex_none().px(px(5.)).py(px(2.)).rounded(px(4.))
-                                                    .bg(tokens.accent.opacity(0.12))
-                                                    .child(Label::new(label).id("composer-model-reasoning-badge").max_w(px(40.))
-                                                        .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_MICRO_PX)).text_color(tokens.accent))
+                                                if tokens.is_steel() {
+                                                    div().flex_none().child(
+                                                        Label::new(SharedString::from(format!("· {label}")))
+                                                            .id("composer-model-reasoning-badge")
+                                                            .max_w(px(52.))
+                                                            .whitespace_nowrap()
+                                                            .overflow_hidden()
+                                                            .text_ellipsis()
+                                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                                            .text_color(tokens.text_muted),
+                                                    )
+                                                } else {
+                                                    div().flex_none().px(px(5.)).py(px(2.)).rounded(px(4.))
+                                                        .bg(tokens.accent.opacity(0.12))
+                                                        .child(Label::new(label).id("composer-model-reasoning-badge").max_w(px(40.))
+                                                            .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_MICRO_PX)).text_color(tokens.accent))
+                                                }
                                             }))
                                             .children((!needs_model_setup).then(|| {
                                                 Icons::chevron_down(12., tokens.text_muted)
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * model_chevron_t))
                                             }))),
                                     )
-                                    .children(model_popover.map(|menu| popup_anchor(menu, true)))
+                                    .children(model_popover.map(|menu| popup_anchor(menu, true, textarea_h + 26.)))
                             })
                             .child(
                                 div()

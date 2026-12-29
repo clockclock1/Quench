@@ -1393,7 +1393,10 @@ pub fn render_voice(
     let use_local = settings.voice.use_local_whisper;
     let a_whisper = actions.clone();
     let save_voice = actions.clone();
-    let managed_path = quench_core::paths::data_root().ok();
+    let managed_path = quench_core::voice::managed::existing_root()
+        .ok()
+        .flatten()
+        .or_else(|| quench_core::voice::managed::default_root().ok());
     let present = managed_path
         .as_ref()
         .is_some_and(|p| quench_core::voice::managed::present(p));

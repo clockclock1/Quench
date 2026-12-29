@@ -307,12 +307,24 @@ pub fn render(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(Icons::brand_mark(20.0))
+        .child(Icons::brand_mark(if tokens.is_steel() {
+            24.0
+        } else {
+            20.0
+        }))
         .child(
-            Label::new("Quench")
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(tokens.ui_text(TEXT_UI_PX))
-                .text_color(tokens.text_primary),
+            Label::new(if tokens.is_steel() {
+                "QUENCH"
+            } else {
+                "Quench"
+            })
+            .font_weight(if tokens.is_steel() {
+                FontWeight::EXTRA_BOLD
+            } else {
+                FontWeight::SEMIBOLD
+            })
+            .text_size(tokens.ui_text(TEXT_UI_PX))
+            .text_color(tokens.text_primary),
         );
     let show_brand = !sidebar_collapsed && sidebar_width >= 124.;
     let left_header = div()
@@ -443,9 +455,17 @@ pub fn render(
                     .h(px(24.0))
                     .px(px(10.0))
                     .rounded(px(PILL_RADIUS))
-                    .bg(tokens.tile)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface
+                    } else {
+                        tokens.tile
+                    })
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .focusable()
                     .tab_stop(true)
                     .cursor_pointer()
@@ -489,8 +509,8 @@ pub fn render(
                 .icon(Icons::search(14., tokens.text_secondary))
                 .small()
                 .ghost()
-                .w(px(28.))
-                .h(px(28.))
+                .w(px(if tokens.is_steel() { 30. } else { 28. }))
+                .h(px(if tokens.is_steel() { 30. } else { 28. }))
                 .rounded(px(ITEM_RADIUS))
                 .tooltip(t(locale, TextKey::SearchCommandsTip))
                 .accessibility_label(t(locale, TextKey::SearchCommandsTip))
@@ -544,10 +564,21 @@ pub fn render(
 
     TitleBar::new()
         .on_close_window(move |_, window, cx| on_close(window, cx))
-        .h(px(TOP_BAR_HEIGHT))
+        .h(px(if tokens.is_steel() {
+            46.0
+        } else {
+            TOP_BAR_HEIGHT
+        }))
         .pl(px(0.0))
         .border_b_0()
-        .bg(tokens.canvas)
+        .when(tokens.is_steel(), |bar| {
+            bar.border_b_1().border_color(tokens.border)
+        })
+        .bg(if tokens.is_steel() {
+            tokens.sidebar
+        } else {
+            tokens.canvas
+        })
         .child(
             div()
                 .flex()

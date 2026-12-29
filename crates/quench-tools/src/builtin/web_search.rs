@@ -1,5 +1,6 @@
 //! Native, keyless public search with explicit provider scope and bounded network use.
 //! Local Markdown/agent extensions are not involved in search.
+mod html_engines;
 mod native;
 mod pipeline;
 
@@ -177,8 +178,8 @@ impl WebSearchTool {
             .no_deflate()
             .no_zstd()
             .referer(false)
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(6))
+            .connect_timeout(Duration::from_millis(2500))
+            .timeout(Duration::from_millis(4500))
             .build()
             .map_err(|_| ToolError::Execution("Search transport configuration is invalid".into()))
     }
@@ -255,7 +256,22 @@ impl WebSearchTool {
             .filter(|candidate| {
                 build_effective_query(candidate, request.domain.as_deref()).is_ok()
             });
-        for engine in routing(&self.backend, &request.source, q, request.domain.is_some()) {
+        let raw_engines = routing(&self.backend, &request.source, q, request.domain.is_some());
+        let (engines, skipped_cooling) = if automatic {
+            let guard = self
+                .ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.order_and_filter(&raw_engines)
+        } else {
+            (raw_engines, Vec::new())
+        };
+        for skipped in skipped_cooling {
+            group
+                .attempts
+                .push(format!("{}: skipped (cooldown)", skipped.label()));
+        }
+        for engine in engines {
             if engine == Engine::Lite && html_found {
                 continue;
             }
@@ -305,10 +321,19 @@ impl WebSearchTool {
                         // Do not contact further destinations after adequate results.
                         // A single general-web hit can be supplemented; narrow
                         // fallback indexes remain labelled and never crowd out it.
-                        if engine != Engine::Ddg && engine != Engine::Lite
-                            || group.candidates.len() >= cap.min(2)
-                            || !automatic
-                        {
+                        let is_general = matches!(
+                            engine,
+                            Engine::BingCn
+                                | Engine::Bing
+                                | Engine::So360
+                                | Engine::Baidu
+                                | Engine::Sogou
+                                | Engine::Ddg
+                                | Engine::Lite
+                                | Engine::Yahoo
+                                | Engine::Mojeek
+                        );
+                        if !is_general || group.candidates.len() >= cap.min(2) || !automatic {
                             break;
                         }
                         group

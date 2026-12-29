@@ -9,6 +9,7 @@ use gpui_kit::base::{LogicalStyledExt as _, Switch, SwitchTrack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, ThemeStyled as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, RenderOnce, Rgba, SharedString, Styled, Window, div, px,
@@ -98,12 +99,14 @@ pub(super) fn segment_button(button: Button, selected: bool, tokens: &ThemeToken
     // translated label forces the segments to share a narrow row.
     let button = button
         .ghost()
+        .relative()
         .min_w(px(0.))
         .h(px(segment_height(tokens)))
         .min_h(px(segment_height(tokens)))
         .text_size(tokens.ui_text(TEXT_UI_PX))
         .px(px(10.))
         .rounded(px(6.))
+        .overflow_hidden()
         .border_1()
         .border_color(if selected {
             tokens.border
@@ -111,9 +114,24 @@ pub(super) fn segment_button(button: Button, selected: bool, tokens: &ThemeToken
             tokens.border.opacity(0.)
         })
         .bg(if selected {
-            tokens.surface
+            if tokens.is_steel() {
+                tokens.active
+            } else {
+                tokens.surface
+            }
         } else {
             tokens.surface.opacity(0.)
+        })
+        .when(selected && tokens.is_steel(), |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.))
+                    .bg(tokens.accent),
+            )
         })
         .text_color(if selected {
             tokens.text_primary

@@ -2570,6 +2570,15 @@ fn render_assistant_turn(
             .w_full()
             .flex()
             .flex_col()
+            .when(ctx.tokens.is_steel(), |el| {
+                el.rounded(px(12.))
+                    .border_1()
+                    .border_color(ctx.tokens.border)
+                    .bg(ctx.tokens.surface)
+                    .overflow_hidden()
+                    .px(px(6.))
+                    .py(px(4.))
+            })
             .when_some(retry, |el, r| {
                 let attempt = r.attempt;
                 let limit = r.max_attempts.saturating_sub(1).max(attempt);
@@ -3180,6 +3189,7 @@ fn process_header(
         .h(px(crate::theme::CONTROL_COMPACT_PX))
         .px(px(7.))
         .rounded(px(ITEM_RADIUS))
+        .when(tokens.is_steel(), |b| b.bg(tokens.hover))
         .border_1()
         .border_color(if open {
             tokens.border_subtle.opacity(0.65)
@@ -4671,10 +4681,12 @@ fn render_item(
             .py(px(if tokens.column_width < 440. { 6. } else { 8. }))
             .rounded(px(if preview.is_some() {
                 CARD_RADIUS
+            } else if tokens.is_steel() {
+                16.0
             } else {
                 USER_BUBBLE_RADIUS
             }))
-            .rounded_br(px(6.))
+            .rounded_br(px(if tokens.is_steel() { 5. } else { 6. }))
             .border_1()
             .border_color(base_border)
             .bg(tokens.user_bubble)
@@ -5160,13 +5172,19 @@ fn render_item(
                     Label::new(SharedString::from(ctx.model_name.to_string()))
                         .id(SharedString::from(format!("turn-model-{index}")))
                         .flex_none()
-                        .px(px(8.0))
-                        .rounded(px(ITEM_RADIUS))
-                        .border_1()
-                        .border_color(border)
-                        .bg(surface_deep)
+                        .when(!ctx.tokens.is_steel(), |el| {
+                            el.px(px(8.0))
+                                .rounded(px(ITEM_RADIUS))
+                                .border_1()
+                                .border_color(border)
+                                .bg(surface_deep)
+                        })
                         .text_size(px(TEXT_MICRO_PX))
-                        .text_color(text_secondary)
+                        .text_color(if ctx.tokens.is_steel() {
+                            ctx.tokens.text_muted
+                        } else {
+                            text_secondary
+                        })
                 });
                 let context_pill = ctx.context_readout.filter(|(ratio, _)| *ratio > 0.0).map(
                     |(ratio, remaining)| {
@@ -5443,12 +5461,30 @@ fn render_item(
                     ))
                     .into_any_element()
             });
-            let row = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(header)
-                .children(motion.body(detail, 4., Some(tokens.border_subtle), 8.));
+            let row = if tokens.is_steel() {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().flex_1().h(px(1.)).bg(tokens.border))
+                            .child(div().flex_none().child(header))
+                            .child(div().flex_1().h(px(1.)).bg(tokens.border)),
+                    )
+                    .children(motion.body(detail, 4., Some(tokens.border_subtle), 8.))
+            } else {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .children(motion.body(detail, 4., Some(tokens.border_subtle), 8.))
+            };
             if ctx.embedded_assistant {
                 row.into_any_element()
             } else {
@@ -6444,8 +6480,16 @@ fn render_turn_failure(
         .p(px(12.))
         .rounded(px(CARD_RADIUS))
         .border_1()
-        .border_color(tokens.status_error.opacity(0.28))
-        .bg(tokens.status_error.opacity(0.05))
+        .border_color(if tokens.is_steel() {
+            tokens.status_error
+        } else {
+            tokens.status_error.opacity(0.28)
+        })
+        .bg(if tokens.is_steel() {
+            tokens.surface
+        } else {
+            tokens.status_error.opacity(0.05)
+        })
         .child(
             div()
                 .flex()

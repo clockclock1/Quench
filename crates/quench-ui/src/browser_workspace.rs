@@ -545,7 +545,7 @@ mod tests {
         assert!(cold.browser_tabs[0].is_blank()); // internal seed never appears in the strip
         cold.close_drawer_tab(Terminal);
         assert_eq!(cold.drawer_tab, Home);
-        assert!(cold.drawer_tab_order.is_empty());
+        assert!(!cold.drawer_open && cold.drawer_tab_order.is_empty());
     }
 
     #[test]

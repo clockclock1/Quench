@@ -799,7 +799,11 @@ pub(crate) fn render(
         .rounded(px(CARD_RADIUS))
         .bg(tokens.surface)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(header)
         .when(!settled_minimal, |card| {
             card.child(

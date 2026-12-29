@@ -45,7 +45,7 @@ use crate::icons::Icons;
 use crate::shortcuts::{
     EMERGENCY_STOP_ID, SHORTCUT_GROUPS, configured_keystroke, pretty_keystroke, shortcuts_in,
 };
-use crate::state::{ConnectionTestState, SettingsGroup, SettingsTab, UiThemeMode};
+use crate::state::{ConnectionTestState, SettingsGroup, SettingsTab, UiStyle, UiThemeMode};
 use crate::theme::{
     AppearanceTypography, CARD_RADIUS, FORM_CARD_PADDING, FORM_LABEL_GAP, FORM_ROW_GAP, FontScale,
     ITEM_RADIUS, PILL_RADIUS, TEXT_MICRO_PX, TEXT_SMALL_PX, TEXT_UI_PX, ThemeTokens,
@@ -1215,6 +1215,7 @@ type PreferenceHandler = Rc<dyn Fn(Preference, bool, &mut Window, &mut App)>;
 type ProfileHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type TemplateHandler = Rc<dyn Fn(ProviderProfile, &mut Window, &mut App)>;
 type TabHandler = Rc<dyn Fn(SettingsTab, &mut Window, &mut App)>;
+type UiStyleHandler = Rc<dyn Fn(UiStyle, &mut Window, &mut App)>;
 type ThemeHandler = Rc<dyn Fn(UiThemeMode, &mut Window, &mut App)>;
 type LanguageHandler = Rc<dyn Fn(LanguageSetting, &mut Window, &mut App)>;
 type FontScaleHandler = Rc<dyn Fn(FontScale, &mut Window, &mut App)>;
@@ -1328,6 +1329,8 @@ pub struct SettingsActions {
     pub close: Option<Handler>,
     /// Switches the active Settings tab (`Providers` / `Appearance` / `Editor`).
     pub select_tab: Option<TabHandler>,
+    /// Switches the top-level UI style (`Classic` vs `TemperedSteel`) immediately.
+    pub set_ui_style: Option<UiStyleHandler>,
     /// Switches theme mode (`WarmDark` / `WarmLight`) immediately.
     pub set_theme: Option<ThemeHandler>,
     /// Switches UI display language (`Auto` or explicit locale).
@@ -1943,7 +1946,11 @@ fn render_settings_rail(
             let selected = tab == active_tab;
             let actions_ref = actions.clone();
             let bg = if selected {
-                tokens.accent_tint
+                if tokens.is_steel() {
+                    tokens.active
+                } else {
+                    tokens.accent_tint
+                }
             } else {
                 rail_fill
             };
@@ -2014,7 +2021,11 @@ fn render_settings_rail(
                 button: tab_button,
                 idle: bg,
                 hover: if selected {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
                 } else {
                     tokens.tile_hover
                 },
@@ -4116,14 +4127,25 @@ fn model_status_pill(
         .px(px(7.))
         .py(px(2.))
         .bg(if highlighted {
-            tokens.accent.opacity(0.14)
+            if tokens.is_steel() {
+                tokens.accent
+            } else {
+                tokens.accent.opacity(0.14)
+            }
         } else {
             tokens.hover
         })
         .text_color(if highlighted {
-            tokens.accent
+            if tokens.is_steel() {
+                tokens.accent_fg
+            } else {
+                tokens.accent
+            }
         } else {
             tokens.text_secondary
+        })
+        .when(highlighted && tokens.is_steel(), |el| {
+            el.font_weight(FontWeight::BOLD)
         })
         .text_size(tokens.ui_text(TEXT_MICRO_PX))
         .whitespace_nowrap()
@@ -7955,10 +7977,216 @@ impl RenderOnce for FontScaleControl {
 
 fn theme_label(locale: Locale, mode: UiThemeMode) -> &'static str {
     match mode {
+        UiThemeMode::TemperedSteelDark => t(locale, TextKey::TemperedSteelDarkName),
+        UiThemeMode::TemperedSteelLight => t(locale, TextKey::TemperedSteelLightName),
         UiThemeMode::PureBlack => t(locale, TextKey::PureBlackName),
         UiThemeMode::PureWhite => t(locale, TextKey::PureWhiteName),
         _ => mode.label(),
     }
+}
+
+fn steel_theme_label(locale: Locale, mode: UiThemeMode) -> &'static str {
+    match (locale, mode) {
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::TemperedSteelDark) => "Quench深色",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::TemperedSteelLight) => "Quench浅色",
+        (Locale::ZhCn, UiThemeMode::PureBlack) => "纯黑",
+        (Locale::ZhTw, UiThemeMode::PureBlack) => "純黑",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::WarmDark) => "暖炭黑",
+        (Locale::ZhCn, UiThemeMode::PureWhite) => "纯白",
+        (Locale::ZhTw, UiThemeMode::PureWhite) => "純白",
+        (_, UiThemeMode::TemperedSteelDark) => "Quench Dark",
+        (_, UiThemeMode::TemperedSteelLight) => "Quench Light",
+        (_, UiThemeMode::WarmDark) => "Warm Charcoal",
+        (_, UiThemeMode::OneDark) => "One Dark",
+        _ => theme_label(locale, mode),
+    }
+}
+
+fn steel_theme_desc(locale: Locale, mode: UiThemeMode) -> &'static str {
+    match (locale, mode) {
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::TemperedSteelDark) => {
+            "淬钢 · 热橙只给运行与审批，钢蓝作焦点"
+        }
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::TemperedSteelLight) => {
+            "宣纸钢蓝 · 日光下不刺眼的浅色"
+        }
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::TokyoNight) => "霓虹夜蓝 · 冷光与粉紫的平衡",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::Nord) => "北欧霜 · 低饱和的极地冷灰",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::CatppuccinMocha) => "奶咖紫 · 柔和的薰衣草夜色",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::PureBlack) => "OLED 纯黑 · 极致对比与留白",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::WarmDark) => "陶土暖灰 · 炉火旁的纸与炭",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::GruvboxDark) => "暖炉灰 · 复古终端的琥珀光",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::EverforestDark) => "森野 · 苔绿与雾的低对比",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::OneDark) => "原子蓝灰 · 经典编辑器夜色",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::CatppuccinLatte) => "奶咖浅 · 薰衣草味的白天",
+        (Locale::ZhCn | Locale::ZhTw, UiThemeMode::PureWhite) => "极简白 · 只剩内容与留白",
+        _ => mode.description(),
+    }
+}
+
+fn mini_theme_mockup(
+    palette: crate::theme::PaletteHex,
+    steel: bool,
+    height: f32,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .w_full()
+        .h(px(height))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(palette.border))
+        .child(
+            div()
+                .h_full()
+                .w(gpui_kit::relative(0.32))
+                .flex_none()
+                .bg(rgb(palette.sidebar))
+                .border_r_1()
+                .border_color(rgb(palette.border))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .px(px(7.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .w(gpui_kit::relative(0.84))
+                        .h(px(if steel { 8. } else { 5. }))
+                        .rounded(px(if steel { 3. } else { 999. }))
+                        .bg(rgb(palette.accent)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .when(steel, |r| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(2.5))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .bg(rgb(palette.accent)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(rgb(palette.active)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(gpui_kit::relative(0.86))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(rgb(palette.hover)),
+                )
+                .child(
+                    div()
+                        .w(gpui_kit::relative(0.62))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(rgb(palette.hover)),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(rgb(palette.canvas))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(8.))
+                .child(
+                    div()
+                        .self_end()
+                        .w(gpui_kit::relative(0.58))
+                        .h(px(13.))
+                        .rounded(px(6.))
+                        .when(steel, |b| b.rounded_br(px(2.)))
+                        .bg(rgb(palette.user_bubble))
+                        .border_1()
+                        .border_color(rgb(palette.border)),
+                )
+                .child(
+                    div()
+                        .w(gpui_kit::relative(0.86))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(rgb(palette.text_secondary)),
+                )
+                .when(steel, |main| {
+                    main.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(px(6.))
+                            .bg(rgb(palette.surface))
+                            .border(px(1.5))
+                            .border_color(rgb(palette.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.5))
+                                    .rounded_full()
+                                    .bg(rgb(palette.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(22.))
+                                    .h(px(9.))
+                                    .rounded(px(3.5))
+                                    .bg(rgb(palette.accent)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt_auto()
+                            .w(gpui_kit::relative(0.50))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(rgb(palette.diff_add_fg)),
+                    )
+                })
+                .when(!steel, |main| {
+                    main.child(
+                        div()
+                            .w(gpui_kit::relative(0.60))
+                            .h(px(5.))
+                            .rounded_full()
+                            .bg(rgb(palette.border)),
+                    )
+                    .child(
+                        div()
+                            .mt_auto()
+                            .w_full()
+                            .h(px(13.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .pr(px(4.))
+                            .rounded(px(999.))
+                            .bg(rgb(palette.surface))
+                            .border_1()
+                            .border_color(rgb(palette.border))
+                            .child(div().size(px(6.)).rounded_full().bg(rgb(palette.accent))),
+                    )
+                }),
+        )
 }
 
 fn render_appearance_tab(
@@ -7972,18 +8200,34 @@ fn render_appearance_tab(
     let pickers = &inputs.appearance_pickers;
     let theme_action = actions.set_theme.clone();
     let theme_caption = t(locale, TextKey::ThemePaletteSection);
+    let active_style = tokens.style;
+    let active_modes: &[UiThemeMode] = if active_style.is_steel() {
+        &UiThemeMode::STEEL_ALL
+    } else {
+        &UiThemeMode::CLASSIC_ALL
+    };
+    let active_theme_label = if active_style.is_steel() {
+        steel_theme_label(locale, theme_mode)
+    } else {
+        theme_label(locale, theme_mode)
+    };
     let theme = pickers.theme.attach(
         appearance_control(
             "settings-theme-select",
             theme_caption,
-            theme_label(locale, theme_mode),
+            active_theme_label,
             tokens,
         ),
         move |mut menu, _, _| {
-            for mode in UiThemeMode::ALL {
+            for &mode in active_modes {
                 let callback = theme_action.clone();
+                let label = if active_style.is_steel() {
+                    steel_theme_label(locale, mode)
+                } else {
+                    theme_label(locale, mode)
+                };
                 menu = menu.item(
-                    PopupMenuItem::new(theme_label(locale, mode))
+                    PopupMenuItem::new(label)
                         .checked(mode == theme_mode)
                         .on_click(move |_, window, cx| {
                             if let Some(cb) = &callback {
@@ -8179,179 +8423,365 @@ fn render_appearance_tab(
             menu
         },
     );
-    // A real palette sample shows the rail, transcript and accent together.
-    // The picker retains native keyboard access even on a narrow layout.
-    let palette = crate::theme::palette_hex(theme_mode);
-    let sample = div()
-        .flex_none()
-        .flex()
-        .w(px(96.))
-        .h(px(54.))
-        .rounded(px(7.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .child(
-            div()
-                .h_full()
-                .w(px(23.))
-                .bg(rgb(palette.sidebar))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .px(px(4.))
-                .pt(px(8.))
-                .child(div().h(px(4.)).rounded_full().bg(rgb(palette.accent)))
-                .child(div().h(px(3.)).rounded_full().bg(rgb(palette.border)))
-                .child(
-                    div()
-                        .w(px(10.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(palette.border)),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .bg(rgb(palette.canvas))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .p(px(6.))
-                .child(
-                    div()
-                        .self_end()
-                        .w(px(30.))
-                        .h(px(9.))
-                        .rounded(px(4.))
-                        .bg(rgb(palette.user_bubble)),
-                )
-                .child(
-                    div()
-                        .w(px(38.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(palette.text_secondary)),
-                )
-                .child(
-                    div()
-                        .w(px(25.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(palette.border)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .mt_auto()
-                        .h(px(8.))
-                        .items_center()
-                        .justify_end()
-                        .pr(px(2.))
-                        .rounded(px(4.))
-                        .bg(rgb(palette.surface))
-                        .border_1()
-                        .border_color(rgb(palette.border))
-                        .child(div().size(px(4.)).rounded_full().bg(rgb(palette.accent))),
-                ),
-        );
-    // Symmetrical rows: 18 themes pack cleanly into 9x2, 6x3, 3x6, 2x9, or 1x18.
-    let tile_width = 34. * tokens.ui_font_scale.max(1.);
-    let outer = if tokens.column_width < 400. {
-        12.
-    } else {
-        FORM_CARD_PADDING
+    // Top-level interface style switcher: Claude Code shell (18 themes) vs Tempered Steel v5 shell (12 prototype themes).
+    let style_heading = match locale {
+        Locale::ZhCn => "界面风格",
+        Locale::ZhTw => "介面風格",
+        _ => "Interface style",
     };
-    let usable_width = (tokens.column_width - 2. * outer - 16.).max(0.);
-    let columns = [9, 6, 3, 2, 1]
-        .into_iter()
-        .find(|&n| tile_width * n as f32 + 6. * (n - 1) as f32 <= usable_width)
-        .unwrap_or(1);
-    let mut theme_swatches = div()
-        .debug_selector(|| "settings-palette-tray".into())
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(6.));
-    let palette_row = || div().w_full().min_w_0().flex().gap(px(6.));
-    let mut row = palette_row();
-    for (idx, mode) in UiThemeMode::ALL.into_iter().enumerate() {
-        let chosen = mode == theme_mode;
-        let ink = crate::theme::palette_hex(mode);
-        let cb = actions.set_theme.clone();
-        let caption = theme_label(locale, mode);
-        if idx > 0 && idx % columns == 0 {
-            theme_swatches = theme_swatches.child(row);
-            row = palette_row();
-        }
-        row = row.child(
-            Button::new(("settings-theme-swatch", idx))
-                .ghost()
-                .xsmall()
-                .tab_stop(true)
-                .selected(chosen)
-                .accessibility_label(caption)
-                .debug_selector(move || format!("settings-theme-choice-{idx}"))
-                .tooltip(caption)
-                .w(px(34. * tokens.ui_font_scale.max(1.)))
-                .h(px(32. * tokens.ui_font_scale.max(1.)))
-                .p(px(2.5))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(if chosen {
-                    tokens.accent
-                } else {
-                    tokens.border_subtle.opacity(0.85)
-                })
-                .bg(if chosen {
-                    tokens.accent_tint
-                } else {
-                    tokens.surface
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .w(px(26. * tokens.ui_font_scale.max(1.)))
-                        .h(px(24. * tokens.ui_font_scale.max(1.)))
-                        .rounded(px(5.))
-                        .overflow_hidden()
-                        .bg(rgb(ink.canvas))
-                        .border_1()
-                        .border_color(rgb(ink.border))
-                        .child(div().w(px(8.)).h_full().bg(rgb(ink.sidebar)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
+    let classic_title = match locale {
+        Locale::ZhCn => "Claude Code 风格",
+        Locale::ZhTw => "Claude Code 風格",
+        _ => "Claude Code Style",
+    };
+    let classic_desc = match locale {
+        Locale::ZhCn => "原始布局 · 18 套经典配色",
+        Locale::ZhTw => "原始佈局 · 18 套經典配色",
+        _ => "Original layout · 18 classic palettes",
+    };
+    let steel_title = match locale {
+        Locale::ZhCn => "淬钢原型风格",
+        Locale::ZhTw => "淬鋼原型風格",
+        _ => "Tempered Steel Style",
+    };
+    let steel_desc = match locale {
+        Locale::ZhCn => "原型 v5 独立界面 · 12 套主题",
+        Locale::ZhTw => "原型 v5 獨立介面 · 12 套主題",
+        _ => "Prototype v5 shell · 12 themes",
+    };
+    let style_card = |style: UiStyle,
+                      title: &'static str,
+                      desc: &'static str,
+                      preview_hex: crate::theme::PaletteHex,
+                      id: &'static str| {
+        let selected = active_style == style;
+        let cb = actions.set_ui_style.clone();
+        Button::new(id)
+            .ghost()
+            .tab_stop(true)
+            .flex_1()
+            .min_w_0()
+            .h_auto()
+            .p(px(10.))
+            .rounded(px(12.))
+            .border(px(if selected { 1.5 } else { 1.0 }))
+            .border_color(if selected {
+                tokens.accent
+            } else {
+                tokens.border
+            })
+            .bg(if selected && !tokens.is_steel() {
+                tokens.accent_tint
+            } else {
+                tokens.surface_deep
+            })
+            .selected(selected)
+            .accessibility_label(title)
+            .debug_selector(move || id.into())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(mini_theme_mockup(preview_hex, style.is_steel(), 84.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                            .text_color(tokens.text_muted)
+                                            .child(desc),
+                                    ),
+                            )
+                            .when(selected, |row| {
+                                row.child(
                                     div()
-                                        .size(px(11.))
+                                        .flex_none()
+                                        .size(px(18.))
                                         .rounded_full()
-                                        .bg(rgb(ink.accent))
+                                        .bg(tokens.accent)
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .when(chosen, |dot| {
-                                            dot.child(Icons::check(8., rgb(ink.accent_fg).into()))
-                                        }),
-                                ),
-                        ),
-                )
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &cb {
-                        cb(mode, window, cx);
-                    }
-                }),
-        );
-    }
-    let theme_swatches = theme_swatches.child(row);
+                                        .child(Icons::check(11., tokens.accent_fg)),
+                                )
+                            }),
+                    ),
+            )
+            .on_click(move |_, window, cx| {
+                if let Some(cb) = &cb {
+                    cb(style, window, cx);
+                }
+            })
+    };
+    let ui_style_card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(8.))
+        .px(px(6.))
+        .py(px(7.))
+        .child(
+            div()
+                .text_size(tokens.ui_text(TEXT_UI_PX))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tokens.text_primary)
+                .child(style_heading),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .when(tokens.column_width < 430., |row| row.flex_col())
+                .gap(px(10.))
+                .child(style_card(
+                    UiStyle::Classic,
+                    classic_title,
+                    classic_desc,
+                    crate::theme::palette_hex(UiThemeMode::PiDark),
+                    "settings-ui-style-classic",
+                ))
+                .child(style_card(
+                    UiStyle::TemperedSteel,
+                    steel_title,
+                    steel_desc,
+                    crate::theme::steel_palette_hex(UiThemeMode::TemperedSteelDark),
+                    "settings-ui-style-steel",
+                )),
+        )
+        .border_b_1()
+        .border_color(tokens.border_subtle);
+
+    // A real palette sample shows the rail, transcript and accent together.
+    // The picker retains native keyboard access even on a narrow layout.
+    let palette = crate::theme::palette_hex_for_style(active_style, theme_mode);
+    let sample = div()
+        .flex()
+        .flex_none()
+        .w(px(104.))
+        .h(px(58.))
+        .child(mini_theme_mockup(palette, false, 58.));
+    let theme_swatches = if active_style.is_steel() {
+        // Prototype v5 full theme mockup cards (12 dedicated themes).
+        let cols = if tokens.column_width >= 600. {
+            3
+        } else if tokens.column_width >= 380. {
+            2
+        } else {
+            1
+        };
+        let mut grid = div()
+            .debug_selector(|| "settings-palette-tray".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.));
+        let mut row = div().w_full().min_w_0().flex().gap(px(10.));
+        let mut count_in_row = 0usize;
+        for (idx, mode) in UiThemeMode::STEEL_ALL.into_iter().enumerate() {
+            let chosen = mode == theme_mode;
+            let ink = crate::theme::steel_palette_hex(mode);
+            let cb = actions.set_theme.clone();
+            let caption = steel_theme_label(locale, mode);
+            let desc = steel_theme_desc(locale, mode);
+            if count_in_row == cols {
+                grid = grid.child(row);
+                row = div().w_full().min_w_0().flex().gap(px(10.));
+                count_in_row = 0;
+            }
+            count_in_row += 1;
+            row = row.child(
+                Button::new(("settings-steel-card", idx))
+                    .ghost()
+                    .tab_stop(true)
+                    .selected(chosen)
+                    .accessibility_label(caption)
+                    .debug_selector(move || format!("settings-theme-choice-{idx}"))
+                    .flex_1()
+                    .min_w_0()
+                    .h_auto()
+                    .p(px(9.))
+                    .rounded(px(12.))
+                    .border(px(if chosen { 1.5 } else { 1.0 }))
+                    .border_color(if chosen { tokens.accent } else { tokens.border })
+                    .bg(if chosen && !tokens.is_steel() {
+                        tokens.accent_tint
+                    } else {
+                        tokens.surface_deep
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .child(mini_theme_mockup(ink, true, 92.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .child(caption),
+                                    )
+                                    .when(chosen, |r| r.child(Icons::check(12., tokens.accent))),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.text_muted)
+                                    .child(desc),
+                            ),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &cb {
+                            cb(mode, window, cx);
+                        }
+                    }),
+            );
+        }
+        while count_in_row < cols {
+            row = row.child(div().flex_1().min_w_0());
+            count_in_row += 1;
+        }
+        grid.child(row)
+    } else {
+        // Symmetrical rows: 18 Claude Code themes pack cleanly into 9x2, 6x3, 3x6, 2x9, or 1x18.
+        let tile_width = 34. * tokens.ui_font_scale.max(1.);
+        let outer = if tokens.column_width < 400. {
+            12.
+        } else {
+            FORM_CARD_PADDING
+        };
+        let usable_width = (tokens.column_width - 2. * outer - 16.).max(0.);
+        let columns = [9, 6, 3, 2, 1]
+            .into_iter()
+            .find(|&n| tile_width * n as f32 + 6. * (n - 1) as f32 <= usable_width)
+            .unwrap_or(1);
+        let mut theme_swatches = div()
+            .debug_selector(|| "settings-palette-tray".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.));
+        let palette_row = || div().w_full().min_w_0().flex().gap(px(6.));
+        let mut row = palette_row();
+        for (idx, mode) in UiThemeMode::CLASSIC_ALL.into_iter().enumerate() {
+            let chosen = mode == theme_mode;
+            let ink = crate::theme::palette_hex(mode);
+            let cb = actions.set_theme.clone();
+            let caption = theme_label(locale, mode);
+            if idx > 0 && idx % columns == 0 {
+                theme_swatches = theme_swatches.child(row);
+                row = palette_row();
+            }
+            row = row.child(
+                Button::new(("settings-theme-swatch", idx))
+                    .ghost()
+                    .xsmall()
+                    .tab_stop(true)
+                    .selected(chosen)
+                    .accessibility_label(caption)
+                    .debug_selector(move || format!("settings-theme-choice-{idx}"))
+                    .tooltip(caption)
+                    .w(px(34. * tokens.ui_font_scale.max(1.)))
+                    .h(px(32. * tokens.ui_font_scale.max(1.)))
+                    .p(px(2.5))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if chosen {
+                        tokens.accent
+                    } else {
+                        tokens.border_subtle.opacity(0.85)
+                    })
+                    .bg(if chosen {
+                        tokens.accent_tint
+                    } else {
+                        tokens.surface
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .w(px(26. * tokens.ui_font_scale.max(1.)))
+                            .h(px(24. * tokens.ui_font_scale.max(1.)))
+                            .rounded(px(5.))
+                            .overflow_hidden()
+                            .bg(rgb(ink.canvas))
+                            .border_1()
+                            .border_color(rgb(ink.border))
+                            .child(div().w(px(8.)).h_full().bg(rgb(ink.sidebar)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(11.))
+                                            .rounded_full()
+                                            .bg(rgb(ink.accent))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(chosen, |dot| {
+                                                dot.child(Icons::check(
+                                                    8.,
+                                                    rgb(ink.accent_fg).into(),
+                                                ))
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &cb {
+                            cb(mode, window, cx);
+                        }
+                    }),
+            );
+        }
+        theme_swatches.child(row)
+    };
     let theme_card = div()
         .flex()
         .flex_col()
@@ -8365,7 +8795,10 @@ fn render_appearance_tab(
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
-                .when(tokens.column_width > 395., |row| row.child(sample))
+                .when(
+                    tokens.column_width > 395. && !active_style.is_steel(),
+                    |row| row.child(sample),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -8387,6 +8820,7 @@ fn render_appearance_tab(
         .child(
             settings_section(tokens)
                 .child(settings_heading(locale, TextKey::SettingsInterface, tokens))
+                .child(ui_style_card)
                 .child(
                     actions
                         .focus

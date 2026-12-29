@@ -556,7 +556,11 @@ pub(crate) fn render(
                         .mb(px(7.))
                         .rounded(px(9.))
                         .border_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(if tokens.is_steel() {
+                            tokens.border
+                        } else {
+                            tokens.border_subtle
+                        })
                         .bg(tokens.surface_deep)
                         .child(Icons::search(16., tokens.text_secondary))
                         .child(

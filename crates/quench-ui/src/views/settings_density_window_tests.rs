@@ -699,16 +699,44 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
                 "{tab:?}: rail/body overlap"
             );
             if tab == SettingsTab::Appearance {
-                let first = v.debug_bounds("settings-theme-choice-0").unwrap();
-                let ninth = v.debug_bounds("settings-theme-choice-8").unwrap();
-                let tenth = v.debug_bounds("settings-theme-choice-9").unwrap();
-                let last = v.debug_bounds("settings-theme-choice-17").unwrap();
+                const CHOICES: [&str; 18] = [
+                    "settings-theme-choice-0",
+                    "settings-theme-choice-1",
+                    "settings-theme-choice-2",
+                    "settings-theme-choice-3",
+                    "settings-theme-choice-4",
+                    "settings-theme-choice-5",
+                    "settings-theme-choice-6",
+                    "settings-theme-choice-7",
+                    "settings-theme-choice-8",
+                    "settings-theme-choice-9",
+                    "settings-theme-choice-10",
+                    "settings-theme-choice-11",
+                    "settings-theme-choice-12",
+                    "settings-theme-choice-13",
+                    "settings-theme-choice-14",
+                    "settings-theme-choice-15",
+                    "settings-theme-choice-16",
+                    "settings-theme-choice-17",
+                ];
+                let first = v.debug_bounds(CHOICES[0]).unwrap();
+                let last = v.debug_bounds(CHOICES[17]).unwrap();
+                let tiles: Vec<_> = CHOICES
+                    .into_iter()
+                    .map(|id| v.debug_bounds(id).unwrap())
+                    .collect();
+                let cols = tiles.iter().take_while(|b| b.top() == first.top()).count();
                 assert!(
-                    first.top() == ninth.top()
-                        && tenth.top() == last.top()
-                        && last.top() > first.top(),
-                    "unaligned palette at {width}/{scale}: {first:?} {ninth:?} {tenth:?} {last:?}"
+                    cols > 0 && 18 % cols == 0 && last.right() == tiles[cols - 1].right(),
+                    "unaligned palette at {width}/{scale} (cols={cols}): {first:?} {last:?}"
                 );
+                for row in tiles.chunks(cols) {
+                    let row_top = row[0].top();
+                    assert!(
+                        row.iter().all(|b| b.top() == row_top),
+                        "misaligned palette row at {width}/{scale}: {row:?}"
+                    );
+                }
             }
             if tab == SettingsTab::Network {
                 for id in [
@@ -788,7 +816,7 @@ fn compact_settings_picker_and_palette_tiles_apply_real_actions(cx: &mut TestApp
     v.simulate_click(tile.center(), Default::default());
     v.update(|w, cx| {
         w.draw(cx).clear(cx);
-        assert_eq!(entity.read(cx).mode, UiThemeMode::ALL[3]);
+        assert_eq!(entity.read(cx).mode, UiThemeMode::CLASSIC_ALL[3]);
     });
     let picker = v.debug_bounds("settings-compact-destinations").unwrap();
     v.simulate_click(picker.center(), Default::default());

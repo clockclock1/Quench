@@ -524,21 +524,32 @@ pub(crate) fn render(
         }
     };
 
+    let steel = tokens.is_steel();
+    let steel_border = if matches!(request.kind, ApprovalKind::Diff { .. }) {
+        tokens.accent
+    } else {
+        tokens.status_approval
+    };
     let card = div()
         .flex()
         .flex_row()
         .w_full()
         .overflow_hidden()
-        .rounded(px(CARD_RADIUS))
+        .rounded(px(if steel { 14. } else { CARD_RADIUS }))
         .bg(tokens.surface)
-        .border_1()
-        .border_color(tokens.border)
+        .when(steel, |el| el.border(px(1.5)))
+        .when(!steel, |el| el.border_1())
+        .border_color(if steel { steel_border } else { tokens.border })
         .shadow(tokens.shadow_card())
         .child(
             div()
                 .flex_none()
                 .w(px(APPROVAL_ACCENT_BAR_WIDTH))
-                .bg(tokens.status_approval.opacity(0.8)),
+                .bg(if steel {
+                    steel_border
+                } else {
+                    tokens.status_approval.opacity(0.8)
+                }),
         )
         .child(
             div()

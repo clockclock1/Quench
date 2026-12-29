@@ -37,6 +37,15 @@ pub fn portable_data_root(exe: Option<&Path>) -> Option<PathBuf> {
     Some(dir.join(PORTABLE_DATA_DIR))
 }
 
+/// Resolves the software installation directory (the parent directory of the running executable).
+pub fn install_root() -> Result<PathBuf, CoreError> {
+    let exe = std::env::current_exe()
+        .map_err(|e| CoreError::Config(format!("could not resolve the executable path: {e}")))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| CoreError::Config("executable path has no parent directory".to_string()))
+}
+
 /// Resolves the directory every store uses for its files.
 ///
 /// Portable mode wins when the marker is present; otherwise this is the

@@ -75,7 +75,7 @@ use crate::state::{
 };
 use crate::theme::{
     AppearanceTypography, FontScale, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
-    apply_native_type_scale, apply_to_gpui,
+    apply_native_type_scale, apply_style_to_gpui, apply_tokens_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
@@ -688,6 +688,9 @@ pub struct QuenchApp {
     update_handoff_notice: Option<String>,
     /// Dropping this process-local one-package consent cancels the pending idle check.
     deferred_update: Option<Task<()>>,
+    /// Active 320ms ease-out theme/style crossfade `(from, to, started_at)`.
+    theme_transition: Option<(ThemeTokens, ThemeTokens, std::time::Instant)>,
+    theme_transition_task: Option<Task<()>>,
     /// Keep dispatch paused until the preceding bridge field is dropped during teardown.
     #[cfg(windows)]
     update_exit_lease: Option<tokio::sync::watch::Sender<()>>,
@@ -877,7 +880,7 @@ impl QuenchApp {
         let mut workbench = WorkbenchState::new(config.workspace.clone(), config.model.clone());
         workbench.browser_archive = browser_archive;
         workbench.active_context_window_tokens = config.effective_context_window_tokens();
-        apply_to_gpui(workbench.theme_mode, cx);
+        apply_style_to_gpui(workbench.ui_style, workbench.theme_mode, cx);
         let desktop_root = DESKTOP_IO.then(|| quench_core::data_root().ok()).flatten();
         let (bridge, events, startup_error) =
             match DESKTOP_IO.then(|| TokioAgentBridge::start(config.clone())) {
@@ -1382,6 +1385,8 @@ impl QuenchApp {
             update_handoff_notice: None,
             last_update_blockers: Vec::new(),
             deferred_update: None,
+            theme_transition: None,
+            theme_transition_task: None,
             #[cfg(windows)]
             update_exit_lease: None,
             exit_confirmation: ExitConfirmation::default(),
@@ -2681,7 +2686,7 @@ impl QuenchApp {
                 .update(cx, |input, cx| input.set_submit_on_enter(enter_to_send, cx));
             self.pending_settings_sync = true;
             self.pending_placeholder_sync = true;
-            apply_to_gpui(self.workbench.theme_mode, cx);
+            apply_style_to_gpui(self.workbench.ui_style, self.workbench.theme_mode, cx);
             apply_native_type_scale(
                 AppearanceTypography::from_settings(&self.workbench.settings).interface,
                 cx,
@@ -5542,11 +5547,97 @@ impl QuenchApp {
         false
     }
 
+    fn current_theme_tokens(&self) -> ThemeTokens {
+        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(320);
+        if let Some((from, to, started)) = &self.theme_transition {
+            let p = (started.elapsed().as_secs_f32() / THEME_TRANSITION_DURATION.as_secs_f32())
+                .clamp(0.0, 1.0);
+            if p < 1.0 {
+                // Smooth ease-out approximating prototype `cubic-bezier(.2, .8, .25, 1)`.
+                let eased = 1.0 - (1.0 - p).powi(3);
+                return from.lerp(to, eased);
+            }
+        }
+        ThemeTokens::for_style(self.workbench.ui_style, self.workbench.theme_mode)
+    }
+
+    fn start_theme_transition(
+        &mut self,
+        from: ThemeTokens,
+        style: crate::state::UiStyle,
+        mode: UiThemeMode,
+        cx: &mut Context<Self>,
+    ) {
+        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(320);
+        let to = ThemeTokens::for_style(style, mode);
+        if cx.reduce_motion() {
+            self.theme_transition = None;
+            self.theme_transition_task = None;
+            apply_tokens_to_gpui(&to, mode, cx);
+            return;
+        }
+        let started = std::time::Instant::now();
+        self.theme_transition = Some((from, to.clone(), started));
+        apply_tokens_to_gpui(&self.current_theme_tokens(), mode, cx);
+        self.theme_transition_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = this
+                    .update(cx, |app, cx| {
+                        let Some((from, to, started)) = &app.theme_transition else {
+                            return true;
+                        };
+                        let p = (started.elapsed().as_secs_f32()
+                            / THEME_TRANSITION_DURATION.as_secs_f32())
+                        .clamp(0.0, 1.0);
+                        if p >= 1.0 {
+                            let target = to.clone();
+                            app.theme_transition = None;
+                            app.theme_transition_task = None;
+                            apply_tokens_to_gpui(&target, app.workbench.theme_mode, cx);
+                            cx.notify();
+                            true
+                        } else {
+                            let eased = 1.0 - (1.0 - p).powi(3);
+                            let blended = from.lerp(to, eased);
+                            apply_tokens_to_gpui(&blended, app.workbench.theme_mode, cx);
+                            cx.notify();
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Switches the top-level UI style (`Classic` Pi shell vs `TemperedSteel` prototype v5 shell) and persists it.
+    fn set_ui_style(&mut self, style: crate::state::UiStyle, cx: &mut Context<Self>) {
+        let from = self.current_theme_tokens();
+        self.workbench.set_ui_style(style);
+        self.workbench.settings.ui_style = Some(style.as_str().to_string());
+        self.workbench.settings.theme = Some(self.workbench.theme_mode.as_str().to_string());
+        self.start_theme_transition(from, self.workbench.ui_style, self.workbench.theme_mode, cx);
+        apply_native_type_scale(
+            AppearanceTypography::from_settings(&self.workbench.settings).interface,
+            cx,
+        );
+        let settings = self.workbench.settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        cx.notify();
+    }
+
     /// Switches the active palette preset immediately and persists it to `settings.json`.
     fn set_theme_mode(&mut self, mode: UiThemeMode, cx: &mut Context<Self>) {
+        let from = self.current_theme_tokens();
         self.workbench.set_theme_mode(mode);
+        self.workbench.settings.ui_style = Some(self.workbench.ui_style.as_str().to_string());
         self.workbench.settings.theme = Some(mode.as_str().to_string());
-        apply_to_gpui(mode, cx);
+        self.start_theme_transition(from, self.workbench.ui_style, mode, cx);
         apply_native_type_scale(
             AppearanceTypography::from_settings(&self.workbench.settings).interface,
             cx,
@@ -9547,7 +9638,7 @@ impl QuenchApp {
             self.browser_host_theme = None;
             return;
         }
-        let palette = ThemeTokens::for_mode(self.workbench.theme_mode);
+        let palette = ThemeTokens::for_style(self.workbench.ui_style, self.workbench.theme_mode);
         let dark = palette.canvas.l < 0.5;
         let bg_hex = palette.hex.canvas;
         if self.browser_host_theme != Some((hwnd, dark, bg_hex)) {
@@ -11163,6 +11254,12 @@ impl QuenchApp {
                     });
                 }
             })),
+            set_ui_style: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |style: crate::state::UiStyle, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| app.set_ui_style(style, cx));
+                }
+            })),
             set_theme: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |mode: UiThemeMode, _window: &mut Window, cx: &mut App| {
@@ -12741,6 +12838,11 @@ impl QuenchApp {
 
     /// A tab next to the closed entry can be a different tool or a different native WebView.
     fn show_neighbor_after_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workbench.drawer_open {
+            self.dragging_pane = None;
+            self.set_browser_mouse_passthrough(false, cx);
+            return;
+        }
         let tab = self.workbench.drawer_tab;
         if let Some(DockTab::Page(id)) = self.workbench.active_dock_tab() {
             self.select_browser_tab(id, window, cx);
@@ -14105,7 +14207,7 @@ impl Render for QuenchApp {
 
         let gpui_theme = cx.theme().clone();
         let typography = AppearanceTypography::from_settings(&self.workbench.settings);
-        let mut tokens = ThemeTokens::for_mode(self.workbench.theme_mode);
+        let mut tokens = self.current_theme_tokens();
         tokens.ui_font_scale = typography.interface;
         tokens.reading_width = self
             .workbench
@@ -14412,7 +14514,7 @@ impl Render for QuenchApp {
                         tokens.column_width,
                         tokens.reading_width,
                     ) < COMPOSER_COMPACT_WIDTH,
-                    voice_enabled: self.workbench.settings.voice.microphone_enabled,
+                    voice_enabled: self.workbench.voice_input_ready(),
                     voice_recording: self.workbench.voice_recording,
                     voice_transcribing: self.workbench.voice_transcribing,
                     send_epoch: self.composer_send_epoch,
@@ -14694,14 +14796,30 @@ impl Render for QuenchApp {
                         _ => Icons::branch(13., tokens.text_muted),
                     };
                     let hover_bg = tokens.hover;
+                    let is_steel = tokens.is_steel();
+                    let steel_hover_border = tokens.accent;
                     let chip: gpui_kit::AnyElement = {
                         let base = div()
                             .relative()
-                            .rounded_full()
+                            .rounded(px(if is_steel { 12. } else { 999. }))
                             .border_1()
-                            .border_color(tokens.border_subtle.opacity(0.85))
-                            .bg(tokens.surface.opacity(0.55))
-                            .hover(move |s| s.bg(hover_bg))
+                            .border_color(if is_steel {
+                                tokens.border
+                            } else {
+                                tokens.border_subtle.opacity(0.85)
+                            })
+                            .bg(if is_steel {
+                                tokens.surface
+                            } else {
+                                tokens.surface.opacity(0.55)
+                            })
+                            .hover(move |s| {
+                                if is_steel {
+                                    s.bg(hover_bg).border_color(steel_hover_border)
+                                } else {
+                                    s.bg(hover_bg)
+                                }
+                            })
                             .child(
                                 crate::views::controls::action_button(
                                     window.last_input_was_keyboard(),

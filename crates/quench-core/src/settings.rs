@@ -541,6 +541,10 @@ pub struct AppSettings {
     /// Preferred color theme (`"dark"` or `"light"`).
     #[serde(default)]
     pub theme: Option<String>,
+    /// Preferred workbench UI style (`"classic"` or `"tempered-steel"`).
+    /// `None` defaults to `"tempered-steel"` on fresh installs and `"classic"` when a legacy theme key is already saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_style: Option<String>,
     /// Preferred reading typography scale (`"compact"`, `"default"`, `"comfortable"`).
     #[serde(default)]
     pub font_scale: Option<String>,
@@ -767,6 +771,7 @@ impl Default for AppSettings {
             editor_command: None,
             language: None,
             theme: None,
+            ui_style: None,
             font_scale: None,
             ui_font_scale: None,
             reply_font_scale_factor: None,

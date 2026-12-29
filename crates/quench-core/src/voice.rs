@@ -315,7 +315,8 @@ pub async fn transcribe_with_local_whisper(
         ));
     }
     let managed = if config.use_managed_whisper {
-        Some(managed::paths(&crate::paths::data_root()?)?)
+        let root = managed::existing_root()?.unwrap_or(managed::default_root()?);
+        Some(managed::paths(&root)?)
     } else {
         None
     };

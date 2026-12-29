@@ -9,8 +9,15 @@ use std::{
 pub(super) const SOURCE_NAMES: &[&str] = &[
     "auto",
     "web",
+    "bing-cn",
+    "bing",
+    "so360",
+    "baidu",
+    "sogou",
     "ddg-html",
     "ddg-lite",
+    "yahoo",
+    "mojeek",
     "wiby",
     "wikipedia",
     "crossref",
@@ -19,11 +26,19 @@ pub(super) const SOURCE_NAMES: &[&str] = &[
     "crates",
     "stackexchange",
 ];
-const MAX_RESPONSE: usize = 768 * 1024;
+const MAX_RESPONSE: usize = 1536 * 1024;
+const HEALTHY_TTL: Duration = Duration::from_secs(600);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Engine {
+    BingCn,
+    Bing,
+    So360,
+    Baidu,
+    Sogou,
     Ddg,
     Lite,
+    Yahoo,
+    Mojeek,
     Wiby,
     Wiki,
     Crossref,
@@ -38,8 +53,15 @@ pub(super) enum Engine {
 impl Engine {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::BingCn => "Bing CN (必应国内)",
+            Self::Bing => "Bing (必应国际)",
+            Self::So360 => "360 Search (360搜索)",
+            Self::Baidu => "Baidu (百度)",
+            Self::Sogou => "Sogou (搜狗)",
             Self::Ddg => "DuckDuckGo HTML",
             Self::Lite => "DuckDuckGo Lite",
+            Self::Yahoo => "Yahoo Search",
+            Self::Mojeek => "Mojeek",
             Self::Wiby => "Wiby (independent web)",
             Self::Wiki => "Wikipedia",
             Self::Crossref => "Crossref (research)",
@@ -58,11 +80,27 @@ impl Engine {
     fn paid(self) -> bool {
         matches!(self, Self::Tavily | Self::Brave)
     }
+    fn is_html_web(self) -> bool {
+        matches!(
+            self,
+            Self::BingCn
+                | Self::Bing
+                | Self::So360
+                | Self::Baidu
+                | Self::Sogou
+                | Self::Ddg
+                | Self::Lite
+                | Self::Yahoo
+                | Self::Mojeek
+        )
+    }
 }
 #[derive(Default, Debug)]
 pub(super) struct Ledger {
     until: BTreeMap<Engine, Instant>,
     pacing: BTreeMap<Engine, Instant>,
+    healthy: BTreeMap<Engine, (Instant, Duration)>,
+    failures: BTreeMap<Engine, u32>,
     recent_stack_queries: BTreeMap<u64, Instant>,
     stack_salt: std::collections::hash_map::RandomState,
 }
@@ -88,6 +126,61 @@ impl Ledger {
             return Err(Problem::Cooling);
         }
         Ok(())
+    }
+    pub(super) fn order_and_filter(&self, candidates: &[Engine]) -> (Vec<Engine>, Vec<Engine>) {
+        let now = Instant::now();
+        let mut available = Vec::new();
+        let mut skipped = Vec::new();
+        for (idx, &e) in candidates.iter().enumerate() {
+            if self.until.get(&e.key()).is_some_and(|t| *t > now) {
+                skipped.push(e);
+                continue;
+            }
+            let latency = self
+                .healthy
+                .get(&e.key())
+                .filter(|(exp, _)| *exp > now)
+                .map(|(_, d)| *d);
+            available.push((e, latency, idx));
+        }
+        // Prefer recently healthy engines (fastest first), then unprobed in regional order.
+        available.sort_by_key(|&(_, latency, idx)| {
+            (latency.is_none(), latency.unwrap_or_default(), idx)
+        });
+        (available.into_iter().map(|(e, _, _)| e).collect(), skipped)
+    }
+    fn record_success(&mut self, e: Engine, elapsed: Duration) {
+        let key = e.key();
+        self.failures.remove(&key);
+        self.until.remove(&key);
+        self.healthy
+            .insert(key, (Instant::now() + HEALTHY_TTL, elapsed));
+    }
+    fn record_failure(&mut self, e: Engine, err: &Problem) {
+        let key = e.key();
+        self.healthy.remove(&key);
+        let base = match err {
+            Problem::Rate(d) => Some((*d).max(Duration::from_secs(60))),
+            Problem::Denied => Some(Duration::from_secs(600)),
+            Problem::Temporary | Problem::Transport => {
+                let count = self.failures.entry(key).or_insert(0);
+                *count = count.saturating_add(1);
+                let secs = match *count {
+                    1 => 60,
+                    2 => 180,
+                    _ => 600,
+                };
+                Some(Duration::from_secs(secs))
+            }
+            Problem::Status(301 | 302 | 303 | 307 | 308 | 404 | 410 | 451) => {
+                Some(Duration::from_secs(600))
+            }
+            Problem::Status(_) => Some(Duration::from_secs(60)),
+            _ => None,
+        };
+        if let Some(d) = base {
+            self.cool(e, d);
+        }
     }
     fn delay(&mut self, e: Engine) -> Result<Duration, Problem> {
         self.check_cooldown(e)?;
@@ -303,9 +396,15 @@ pub(super) fn routing(
                     .iter()
                     .any(|s| q.contains(*s));
             let package = has(&["crate", "crates", "cratesio"]);
-            // Both DDG formats share one denial/rate-limit ledger. Lite is a
-            // format compatibility fallback, not a way around refusals.
-            let mut engines = vec![Ddg, Lite];
+            let is_zh = matches!(inferred_locale(q), Some("zh-CN" | "zh-TW" | "zh-HK"));
+            // Broad domestic + international keyless pool. Health tracking promotes
+            // the fastest reachable engine automatically and skips unavailable ones.
+            // Both DDG formats share one denial/rate-limit ledger.
+            let mut engines = if is_zh {
+                vec![BingCn, So360, Bing, Baidu, Sogou, Ddg, Lite, Yahoo, Mojeek]
+            } else {
+                vec![Bing, Ddg, Lite, BingCn, Yahoo, Mojeek, So360]
+            };
             if repo {
                 engines.push(Github);
             }
@@ -325,10 +424,32 @@ pub(super) fn routing(
             }
             engines
         }
-        "web" if !site && !needs_current_web && inferred_locale(q).is_none() => {
-            vec![Ddg, Lite, Wiby]
+        "web" if !site => {
+            let is_zh = matches!(inferred_locale(q), Some("zh-CN" | "zh-TW" | "zh-HK"));
+            let mut engines = if is_zh {
+                vec![BingCn, So360, Bing, Baidu, Sogou, Ddg, Lite, Yahoo, Mojeek]
+            } else {
+                vec![Bing, Ddg, Lite, BingCn, Yahoo, Mojeek, So360]
+            };
+            if !needs_current_web && inferred_locale(q).is_none() {
+                engines.push(Wiby);
+            }
+            engines
         }
-        "auto" | "web" => vec![Ddg, Lite],
+        "auto" | "web" => {
+            if matches!(inferred_locale(q), Some("zh-CN" | "zh-TW" | "zh-HK")) {
+                vec![BingCn, So360, Bing, Baidu, Sogou, Ddg, Lite]
+            } else {
+                vec![Bing, Ddg, Lite, BingCn, So360]
+            }
+        }
+        "bing-cn" => vec![BingCn],
+        "bing" => vec![Bing],
+        "so360" => vec![So360],
+        "baidu" => vec![Baidu],
+        "sogou" => vec![Sogou],
+        "yahoo" => vec![Yahoo],
+        "mojeek" => vec![Mojeek],
         "ddg-html" => vec![Ddg],
         "wiby" => vec![Wiby],
         "ddg-lite" => vec![Lite],
@@ -363,14 +484,6 @@ impl Problem {
             Self::Size => "response exceeds size limit".into(),
             Self::Invalid => "unsupported response".into(),
             Self::Transport => "network or timeout failure".into(),
-        }
-    }
-    fn cooldown(&self) -> Option<Duration> {
-        match self {
-            Self::Rate(d) => Some((*d).max(Duration::from_secs(60))),
-            Self::Denied => Some(Duration::from_secs(600)),
-            Self::Temporary | Self::Transport => Some(Duration::from_secs(20)),
-            _ => None,
         }
     }
 }
@@ -423,6 +536,34 @@ fn make_request(
     let lang = wiki_lang(locale);
     let webq = build_effective_query(q, req.domain.as_deref()).map_err(|_| Problem::Invalid)?;
     let b = match e {
+        Engine::BingCn => c
+            .get("https://cn.bing.com/search")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("q", webq.as_str()), ("ensearch", "0")]),
+        Engine::Bing => c
+            .get("https://www.bing.com/search")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("q", webq.as_str())]),
+        Engine::So360 => c
+            .get("https://www.so.com/s")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("q", webq.as_str())]),
+        Engine::Baidu => c
+            .get("https://www.baidu.com/s")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("wd", webq.as_str()), ("rn", &count)]),
+        Engine::Sogou => c
+            .get("https://www.sogou.com/web")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("query", webq.as_str())]),
+        Engine::Yahoo => c
+            .get("https://search.yahoo.com/search")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("p", webq.as_str())]),
+        Engine::Mojeek => c
+            .get("https://www.mojeek.com/search")
+            .header("Accept", "text/html,application/xhtml+xml")
+            .query(&[("q", webq.as_str())]),
         Engine::Ddg | Engine::Lite => {
             let mut b = c
                 .get(if e == Engine::Lite {
@@ -708,18 +849,38 @@ fn parse(
     n: usize,
 ) -> Result<(Vec<WebSearchHit>, Option<Duration>), Problem> {
     let low = s.to_ascii_lowercase();
-    if (matches!(e, Engine::Ddg | Engine::Lite) || s.trim_start().starts_with('<'))
+    if (e.is_html_web() || s.trim_start().starts_with('<'))
         && (low.contains("anomaly-modal")
             || low.contains("challenge-form")
             || low.contains("verify you are human")
             || low.contains("cf-chl-")
-            || low.contains("g-recaptcha"))
+            || low.contains("g-recaptcha")
+            || low.contains("wappass.baidu.com")
+            || low.contains("sec-captcha")
+            || low.contains("antispider")
+            || low.contains("seccode")
+            || s.contains("百度安全验证"))
     {
         return Err(Problem::Denied);
     }
     if matches!(e, Engine::Ddg | Engine::Lite) {
         let hits = parse_duckduckgo_html(s, n);
         if hits.is_empty() && !low.contains("no results") && !low.contains("no-results") {
+            return Err(Problem::Invalid);
+        }
+        return Ok((hits, None));
+    }
+    if e.is_html_web() {
+        let hits = match e {
+            Engine::BingCn | Engine::Bing => html_engines::parse_bing_html(s, n),
+            Engine::So360 => html_engines::parse_so360_html(s, n),
+            Engine::Baidu => html_engines::parse_baidu_html(s, n),
+            Engine::Sogou => html_engines::parse_sogou_html(s, n),
+            Engine::Yahoo => html_engines::parse_yahoo_html(s, n),
+            Engine::Mojeek => html_engines::parse_mojeek_html(s, n),
+            _ => Vec::new(),
+        };
+        if hits.is_empty() {
             return Err(Problem::Invalid);
         }
         return Ok((hits, None));
@@ -844,10 +1005,12 @@ pub(super) async fn attempt(
             }
             r
         };
+        let started = Instant::now();
         let r = match c.execute(mut_request).await {
             Ok(resp) => response(resp).await,
             Err(_) => Err(Problem::Transport),
         };
+        let elapsed = started.elapsed();
         // Some services return a fixed page regardless of the requested count.
         // Filter and deduplicate that page before applying the per-query hit cap.
         let result = r.and_then(|body| parse(e, &body, effective_locale(req, q), 48));
@@ -856,6 +1019,8 @@ pub(super) async fn attempt(
             Ok((hits, backoff)) => {
                 if let Some(d) = backoff {
                     guard().cool(e, d);
+                } else {
+                    guard().record_success(e, elapsed);
                 }
                 return Ok(hits);
             }
@@ -863,9 +1028,7 @@ pub(super) async fn attempt(
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(err) => {
-                if let Some(d) = err.cooldown() {
-                    guard().cool(e, d);
-                }
+                guard().record_failure(e, &err);
                 return Err(err);
             }
         }
@@ -913,7 +1076,7 @@ mod tests {
                 if status.starts_with("chunk") {
                     let _=stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
                     let block = vec![b'x'; 8192];
-                    for _ in 0..110 {
+                    for _ in 0..205 {
                         if stream.write_all(b"2000\r\n").await.is_err()
                             || stream.write_all(&block).await.is_err()
                             || stream.write_all(b"\r\n").await.is_err()
@@ -986,8 +1149,33 @@ mod tests {
         }
         assert_eq!(
             routing(&b, "auto", "rust", true),
-            [Engine::Ddg, Engine::Lite]
+            [
+                Engine::Bing,
+                Engine::Ddg,
+                Engine::Lite,
+                Engine::BingCn,
+                Engine::So360
+            ]
         );
+        let zh_route = routing(&b, "auto", "绿色 史莱姆 表情", false);
+        assert_eq!(zh_route[0], Engine::BingCn);
+        assert!(zh_route.contains(&Engine::So360));
+        assert!(zh_route.contains(&Engine::Baidu));
+        assert!(zh_route.contains(&Engine::Sogou));
+        assert!(zh_route.contains(&Engine::Bing));
+        assert!(zh_route.contains(&Engine::Ddg));
+        assert!(zh_route.contains(&Engine::Yahoo));
+        assert!(zh_route.contains(&Engine::Mojeek));
+
+        // Health tracker promotes fastest reachable engine and skips unavailable ones.
+        let mut ledger = Ledger::default();
+        ledger.record_failure(Engine::BingCn, &Problem::Transport);
+        ledger.record_success(Engine::So360, Duration::from_millis(120));
+        ledger.record_success(Engine::Bing, Duration::from_millis(60));
+        let (ordered, skipped) =
+            ledger.order_and_filter(&[Engine::BingCn, Engine::So360, Engine::Bing, Engine::Ddg]);
+        assert_eq!(ordered, [Engine::Bing, Engine::So360, Engine::Ddg]);
+        assert_eq!(skipped, [Engine::BingCn]);
         assert_eq!(
             searx_endpoint("http://localhost:8811/root").unwrap().path(),
             "/root/search"

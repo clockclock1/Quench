@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 use quench_core::AgentState;
 
-use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiThemeMode};
+use crate::state::{DiffLineKind, SidebarStatus, ToolCardStatus, UiStyle, UiThemeMode};
 
 /// Layout dimensions shared across the workbench shell.
 /// Expanded sidebar width. Reference `--ds-sidebar-width` defaults to 275px
@@ -261,6 +261,71 @@ pub struct PaletteHex {
     pub stop_bg: u32,
     pub stop_fg: u32,
 }
+
+/// Tempered Steel Dark palette: cool steel-gray surfaces with hot orange accent and steel-blue focus.
+pub const TEMPERED_STEEL_DARK_HEX: PaletteHex = PaletteHex {
+    canvas: 0x15181D,
+    sidebar: 0x101216,
+    surface: 0x1C2027,
+    surface_deep: 0x0E1013,
+    user_bubble: 0x232933,
+    hover: 0x21262F,
+    active: 0x2A303B,
+    border: 0x2A303A,
+    border_focus: 0x93BDD1,
+    text_primary: 0xEEF1F4,
+    text_secondary: 0xB9C1CB,
+    text_muted: 0x8B95A3,
+    accent: 0xFF8A3D,
+    accent_hover: 0xFFA25E,
+    accent_fg: 0x1D1307,
+    diff_surface: 0x0F1216,
+    diff_add_bg: 0x152A1E,
+    diff_add_fg: 0x63D68E,
+    diff_del_bg: 0x2E1A1B,
+    diff_del_fg: 0xFF7F74,
+    diff_hunk_fg: 0x7E8A99,
+    status_running: 0x93BDD1,
+    status_approval: 0xFFC24D,
+    status_error: 0xFF6F66,
+    status_idle: 0x6C7582,
+    status_ok: 0x58C987,
+    stop_bg: 0x322E29,
+    stop_fg: 0xF2EBE1,
+};
+
+/// Tempered Steel Light palette: crisp cool daylight surfaces with burnt orange accent and steel-blue focus.
+/// `text_muted` and `accent` are slightly deepened relative to the HTML prototype so every surface passes WCAG AA (>= 4.5).
+pub const TEMPERED_STEEL_LIGHT_HEX: PaletteHex = PaletteHex {
+    canvas: 0xF4F5F7,
+    sidebar: 0xEBEDF0,
+    surface: 0xFFFFFF,
+    surface_deep: 0xEFF1F4,
+    user_bubble: 0xE4ECF2,
+    hover: 0xEEF2F5,
+    active: 0xE0E9EF,
+    border: 0xDCE0E6,
+    border_focus: 0x2E6E8E,
+    text_primary: 0x1C2026,
+    text_secondary: 0x49525E,
+    text_muted: 0x5E6775,
+    accent: 0xB34608,
+    accent_hover: 0x993B06,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0xF0F2F5,
+    diff_add_bg: 0xE4F3E9,
+    diff_add_fg: 0x1E7E46,
+    diff_del_bg: 0xFBE9E7,
+    diff_del_fg: 0xC23B3B,
+    diff_hunk_fg: 0x6E7885,
+    status_running: 0x2E6E8E,
+    status_approval: 0x96660A,
+    status_error: 0xC23B3B,
+    status_idle: 0x939CA7,
+    status_ok: 0x1E7E46,
+    stop_bg: 0xE6EDF1,
+    stop_fg: 0x182630,
+};
 
 /// Quench Graphite palette; retains the historical saved theme key.
 pub const PI_DARK_HEX: PaletteHex = PaletteHex {
@@ -762,7 +827,7 @@ pub const WARM_LIGHT_HEX: PaletteHex = PaletteHex {
     stop_fg: 0x1F1E1D,
 };
 
-/// Resolved `Hsla` design tokens for a [`UiThemeMode`].
+/// Resolved `Hsla` design tokens for a [`UiStyle`] + [`UiThemeMode`].
 #[derive(Debug, Clone)]
 pub struct ThemeTokens {
     /// Shared width for prose and composer.
@@ -771,6 +836,8 @@ pub struct ThemeTokens {
     pub column_width: f32,
     /// Independent semantic text ramp. Does not scale the window or control geometry.
     pub ui_font_scale: f32,
+    /// Top-level interface style (`Classic` Claude Code shell vs `TemperedSteel` prototype v5 shell).
+    pub style: UiStyle,
     pub mode: UiThemeMode,
     pub hex: PaletteHex,
     pub canvas: Hsla,
@@ -850,14 +917,88 @@ impl ProcessStatus {
 }
 
 impl ThemeTokens {
-    /// Returns the full semantic token set for `mode`.
+    /// Whether the active UI style is the Tempered Steel prototype v5 interface.
+    pub const fn is_steel(&self) -> bool {
+        self.style.is_steel()
+    }
+
+    /// Smoothly blends every semantic colour token between `self` and `other` at `t` in `[0, 1]`.
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let p = t.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return self.clone();
+        }
+        if p >= 1.0 {
+            return other.clone();
+        }
+        let mix = |a: Hsla, b: Hsla| {
+            let ar: gpui_kit::Rgba = a.into();
+            let br: gpui_kit::Rgba = b.into();
+            gpui_kit::Rgba {
+                r: ar.r + (br.r - ar.r) * p,
+                g: ar.g + (br.g - ar.g) * p,
+                b: ar.b + (br.b - ar.b) * p,
+                a: ar.a + (br.a - ar.a) * p,
+            }
+            .into()
+        };
+        let mut out = other.clone();
+        out.canvas = mix(self.canvas, other.canvas);
+        out.sidebar = mix(self.sidebar, other.sidebar);
+        out.surface = mix(self.surface, other.surface);
+        out.surface_deep = mix(self.surface_deep, other.surface_deep);
+        out.user_bubble = mix(self.user_bubble, other.user_bubble);
+        out.hover = mix(self.hover, other.hover);
+        out.active = mix(self.active, other.active);
+        out.border = mix(self.border, other.border);
+        out.border_focus = mix(self.border_focus, other.border_focus);
+        out.text_primary = mix(self.text_primary, other.text_primary);
+        out.text_secondary = mix(self.text_secondary, other.text_secondary);
+        out.text_muted = mix(self.text_muted, other.text_muted);
+        out.accent = mix(self.accent, other.accent);
+        out.accent_hover = mix(self.accent_hover, other.accent_hover);
+        out.accent_fg = mix(self.accent_fg, other.accent_fg);
+        out.diff_surface = mix(self.diff_surface, other.diff_surface);
+        out.diff_add_bg = mix(self.diff_add_bg, other.diff_add_bg);
+        out.diff_add_fg = mix(self.diff_add_fg, other.diff_add_fg);
+        out.diff_del_bg = mix(self.diff_del_bg, other.diff_del_bg);
+        out.diff_del_fg = mix(self.diff_del_fg, other.diff_del_fg);
+        out.diff_hunk_fg = mix(self.diff_hunk_fg, other.diff_hunk_fg);
+        out.status_running = mix(self.status_running, other.status_running);
+        out.status_approval = mix(self.status_approval, other.status_approval);
+        out.status_error = mix(self.status_error, other.status_error);
+        out.status_idle = mix(self.status_idle, other.status_idle);
+        out.status_ok = mix(self.status_ok, other.status_ok);
+        out.stop_bg = mix(self.stop_bg, other.stop_bg);
+        out.stop_fg = mix(self.stop_fg, other.stop_fg);
+        out.scrim = mix(self.scrim, other.scrim);
+        out.accent_tint = mix(self.accent_tint, other.accent_tint);
+        out.tile = mix(self.tile, other.tile);
+        out.tile_hover = mix(self.tile_hover, other.tile_hover);
+        out.tile_deep = mix(self.tile_deep, other.tile_deep);
+        out.border_subtle = mix(self.border_subtle, other.border_subtle);
+        out
+    }
+
+    /// Returns the full semantic token set for `mode` (infers `TemperedSteel` for the steel presets, `Classic` for the original 18).
     pub fn for_mode(mode: UiThemeMode) -> Self {
-        let hex = palette_hex(mode);
+        let style = if mode.is_tempered_steel() {
+            UiStyle::TemperedSteel
+        } else {
+            UiStyle::Classic
+        };
+        Self::for_style(style, mode)
+    }
+
+    /// Returns the full semantic token set for an explicit `style` + `mode` pair.
+    pub fn for_style(style: UiStyle, mode: UiThemeMode) -> Self {
+        let hex = palette_hex_for_style(style, mode);
         let dark = mode.is_dark();
         let scrim: Hsla = rgb(if dark { 0x000000 } else { 0x181818 }).into();
         let accent: Hsla = rgb(hex.accent).into();
         let text_primary: Hsla = rgb(hex.text_primary).into();
         Self {
+            style,
             mode,
             hex,
             reading_width: CONTENT_MAX_WIDTH,
@@ -1068,9 +1209,330 @@ impl ThemeTokens {
     }
 }
 
+/// Returns the Tempered Steel prototype v5 palette hex values (from `原型.html`),
+/// with minor `text_muted`/`accent` nudges on `OneDark`, `CatppuccinLatte`, and `PureWhite`
+/// so every surface satisfies WCAG AA contrast (>= 4.5).
+pub const fn steel_palette_hex(mode: UiThemeMode) -> PaletteHex {
+    match mode {
+        UiThemeMode::TemperedSteelDark => TEMPERED_STEEL_DARK_HEX,
+        UiThemeMode::TemperedSteelLight => TEMPERED_STEEL_LIGHT_HEX,
+        UiThemeMode::TokyoNight => PaletteHex {
+            canvas: 0x1A1C2A,
+            sidebar: 0x151724,
+            surface: 0x22263A,
+            surface_deep: 0x12141F,
+            user_bubble: 0x2A3050,
+            hover: 0x272C44,
+            active: 0x313856,
+            border: 0x333A55,
+            border_focus: 0x7AA2F7,
+            text_primary: 0xE8ECFA,
+            text_secondary: 0xB9C2E4,
+            text_muted: 0x8E99C2,
+            accent: 0x7AA2F7,
+            accent_hover: 0x93B4FA,
+            accent_fg: 0x10162A,
+            diff_surface: 0x141726,
+            diff_add_bg: 0x1B2B2A,
+            diff_add_fg: 0x9ECE6A,
+            diff_del_bg: 0x33202E,
+            diff_del_fg: 0xF7768E,
+            diff_hunk_fg: 0x7E88B0,
+            status_running: 0x7AA2F7,
+            status_approval: 0xE0AF68,
+            status_error: 0xF7768E,
+            status_idle: 0x5E688C,
+            status_ok: 0x9ECE6A,
+            stop_bg: 0x2B3050,
+            stop_fg: 0xE8ECFA,
+        },
+        UiThemeMode::Nord => PaletteHex {
+            canvas: 0x262B36,
+            sidebar: 0x20242E,
+            surface: 0x2F3542,
+            surface_deep: 0x1C2029,
+            user_bubble: 0x344155,
+            hover: 0x343B49,
+            active: 0x3C4456,
+            border: 0x3E4658,
+            border_focus: 0x88C0D0,
+            text_primary: 0xEDF0F5,
+            text_secondary: 0xC6CEDC,
+            text_muted: 0x9AA6BA,
+            accent: 0x88C0D0,
+            accent_hover: 0x9CCEDB,
+            accent_fg: 0x16222B,
+            diff_surface: 0x20242E,
+            diff_add_bg: 0x26332B,
+            diff_add_fg: 0xA3BE8C,
+            diff_del_bg: 0x37262B,
+            diff_del_fg: 0xE38A93,
+            diff_hunk_fg: 0x8A97AC,
+            status_running: 0x81A1C1,
+            status_approval: 0xEBCB8B,
+            status_error: 0xE38A93,
+            status_idle: 0x6B768C,
+            status_ok: 0xA3BE8C,
+            stop_bg: 0x39424F,
+            stop_fg: 0xEDF0F5,
+        },
+        UiThemeMode::CatppuccinMocha => PaletteHex {
+            canvas: 0x1E1E2E,
+            sidebar: 0x181825,
+            surface: 0x26263A,
+            surface_deep: 0x151521,
+            user_bubble: 0x322C4A,
+            hover: 0x2E2E44,
+            active: 0x383854,
+            border: 0x3E3E58,
+            border_focus: 0xCBA6F7,
+            text_primary: 0xEDF0FA,
+            text_secondary: 0xC3CBE6,
+            text_muted: 0x9CA6C4,
+            accent: 0xCBA6F7,
+            accent_hover: 0xD8BAF9,
+            accent_fg: 0x1C1730,
+            diff_surface: 0x191926,
+            diff_add_bg: 0x1F3129,
+            diff_add_fg: 0xA6E3A1,
+            diff_del_bg: 0x37222E,
+            diff_del_fg: 0xF38BA8,
+            diff_hunk_fg: 0x8E97B8,
+            status_running: 0x89B4FA,
+            status_approval: 0xFAB387,
+            status_error: 0xF38BA8,
+            status_idle: 0x6E7394,
+            status_ok: 0xA6E3A1,
+            stop_bg: 0x34344E,
+            stop_fg: 0xEDF0FA,
+        },
+        UiThemeMode::PureBlack => PaletteHex {
+            canvas: 0x000000,
+            sidebar: 0x050505,
+            surface: 0x121212,
+            surface_deep: 0x0A0A0A,
+            user_bubble: 0x1C1C1C,
+            hover: 0x1A1A1A,
+            active: 0x242424,
+            border: 0x2A2A2A,
+            border_focus: 0xB8C4D4,
+            text_primary: 0xF4F4F4,
+            text_secondary: 0xC4C4C4,
+            text_muted: 0x9A9A9A,
+            accent: 0xF2F2F2,
+            accent_hover: 0xFFFFFF,
+            accent_fg: 0x0A0A0A,
+            diff_surface: 0x080808,
+            diff_add_bg: 0x12241A,
+            diff_add_fg: 0x4CC97E,
+            diff_del_bg: 0x2A1517,
+            diff_del_fg: 0xFF6F6A,
+            diff_hunk_fg: 0x8A8A8A,
+            status_running: 0xA8BFFF,
+            status_approval: 0xFF9A52,
+            status_error: 0xFF6F6A,
+            status_idle: 0x6E6E6E,
+            status_ok: 0x4CC97E,
+            stop_bg: 0x262626,
+            stop_fg: 0xF4F4F4,
+        },
+        UiThemeMode::WarmDark => PaletteHex {
+            canvas: 0x1F1B18,
+            sidebar: 0x191512,
+            surface: 0x292420,
+            surface_deep: 0x171310,
+            user_bubble: 0x332A24,
+            hover: 0x2F2822,
+            active: 0x3A312A,
+            border: 0x3D352D,
+            border_focus: 0xD8A48A,
+            text_primary: 0xF2EAE2,
+            text_secondary: 0xCDBFB2,
+            text_muted: 0xA08E7E,
+            accent: 0xD97757,
+            accent_hover: 0xE58E6E,
+            accent_fg: 0x241209,
+            diff_surface: 0x1A1512,
+            diff_add_bg: 0x22301F,
+            diff_add_fg: 0x9CC184,
+            diff_del_bg: 0x38211C,
+            diff_del_fg: 0xE88B7A,
+            diff_hunk_fg: 0xA08E7E,
+            status_running: 0xD8A48A,
+            status_approval: 0xE0A458,
+            status_error: 0xE06C5C,
+            status_idle: 0x7A6C5E,
+            status_ok: 0x8FB573,
+            stop_bg: 0x3A2E26,
+            stop_fg: 0xF2E6DA,
+        },
+        UiThemeMode::GruvboxDark => PaletteHex {
+            canvas: 0x262423,
+            sidebar: 0x201E1C,
+            surface: 0x302C29,
+            surface_deep: 0x1D1B19,
+            user_bubble: 0x3A342C,
+            hover: 0x35302B,
+            active: 0x403A33,
+            border: 0x45403A,
+            border_focus: 0x83A598,
+            text_primary: 0xF2E5BC,
+            text_secondary: 0xD5C4A1,
+            text_muted: 0xA89984,
+            accent: 0xFABD2F,
+            accent_hover: 0xFCD06B,
+            accent_fg: 0x28210A,
+            diff_surface: 0x22201D,
+            diff_add_bg: 0x32361F,
+            diff_add_fg: 0xB8BB26,
+            diff_del_bg: 0x3D2622,
+            diff_del_fg: 0xFB7A6B,
+            diff_hunk_fg: 0xA89984,
+            status_running: 0x83A598,
+            status_approval: 0xFE8019,
+            status_error: 0xFB594B,
+            status_idle: 0x7C7261,
+            status_ok: 0xB8BB26,
+            stop_bg: 0x3C3836,
+            stop_fg: 0xEBDBB2,
+        },
+        UiThemeMode::EverforestDark => PaletteHex {
+            canvas: 0x272E33,
+            sidebar: 0x21282D,
+            surface: 0x2E363C,
+            surface_deep: 0x1E2429,
+            user_bubble: 0x35424A,
+            hover: 0x333D44,
+            active: 0x3B474F,
+            border: 0x414E55,
+            border_focus: 0x7FBBB3,
+            text_primary: 0xE3E8D8,
+            text_secondary: 0xBEC5B2,
+            text_muted: 0x93A195,
+            accent: 0xA7C080,
+            accent_hover: 0xBAD099,
+            accent_fg: 0x1C2616,
+            diff_surface: 0x232A2E,
+            diff_add_bg: 0x2C3A2A,
+            diff_add_fg: 0xA7C080,
+            diff_del_bg: 0x3A2C2E,
+            diff_del_fg: 0xE67E80,
+            diff_hunk_fg: 0x93A195,
+            status_running: 0x7FBBB3,
+            status_approval: 0xDBBC7F,
+            status_error: 0xE67E80,
+            status_idle: 0x75817A,
+            status_ok: 0xA7C080,
+            stop_bg: 0x374247,
+            stop_fg: 0xE3E8D8,
+        },
+        UiThemeMode::OneDark => PaletteHex {
+            canvas: 0x282C34,
+            sidebar: 0x21252B,
+            surface: 0x2F343F,
+            surface_deep: 0x1F2329,
+            user_bubble: 0x363D4A,
+            hover: 0x343A45,
+            active: 0x3E4654,
+            border: 0x3E4451,
+            border_focus: 0x61AFEF,
+            text_primary: 0xE6EAF2,
+            text_secondary: 0xABB2BF,
+            text_muted: 0x9AA2B0,
+            accent: 0x61AFEF,
+            accent_hover: 0x82C2F5,
+            accent_fg: 0x10151D,
+            diff_surface: 0x23272F,
+            diff_add_bg: 0x26382C,
+            diff_add_fg: 0x98C379,
+            diff_del_bg: 0x3B2A2E,
+            diff_del_fg: 0xE06C75,
+            diff_hunk_fg: 0x828997,
+            status_running: 0x61AFEF,
+            status_approval: 0xE5C07B,
+            status_error: 0xE06C75,
+            status_idle: 0x636D7E,
+            status_ok: 0x98C379,
+            stop_bg: 0x3A404D,
+            stop_fg: 0xE6EAF2,
+        },
+        UiThemeMode::CatppuccinLatte => PaletteHex {
+            canvas: 0xEFF1F5,
+            sidebar: 0xE6E9EF,
+            surface: 0xFFFFFF,
+            surface_deep: 0xE9ECF2,
+            user_bubble: 0xE4DCF5,
+            hover: 0xE9EDF4,
+            active: 0xDDE3EE,
+            border: 0xCCD0DA,
+            border_focus: 0x8839EF,
+            text_primary: 0x4C4F69,
+            text_secondary: 0x5C5F77,
+            text_muted: 0x5E627A,
+            accent: 0x7A2FE0,
+            accent_hover: 0x6824C4,
+            accent_fg: 0xFFFFFF,
+            diff_surface: 0xF2F4F8,
+            diff_add_bg: 0xE2F2E4,
+            diff_add_fg: 0x2E8B4F,
+            diff_del_bg: 0xFBE7EC,
+            diff_del_fg: 0xD20F39,
+            diff_hunk_fg: 0x8C8FA1,
+            status_running: 0x1E66F5,
+            status_approval: 0xDF8E1D,
+            status_error: 0xD20F39,
+            status_idle: 0x9CA0B0,
+            status_ok: 0x40A02B,
+            stop_bg: 0xDCE0E8,
+            stop_fg: 0x4C4F69,
+        },
+        UiThemeMode::PureWhite => PaletteHex {
+            canvas: 0xFAFAFA,
+            sidebar: 0xF2F2F2,
+            surface: 0xFFFFFF,
+            surface_deep: 0xF0F0F0,
+            user_bubble: 0xECECEC,
+            hover: 0xF3F3F3,
+            active: 0xE8E8E8,
+            border: 0xE0E0E0,
+            border_focus: 0x2E6E8E,
+            text_primary: 0x171717,
+            text_secondary: 0x525252,
+            text_muted: 0x626262,
+            accent: 0x171717,
+            accent_hover: 0x333333,
+            accent_fg: 0xFFFFFF,
+            diff_surface: 0xF5F5F5,
+            diff_add_bg: 0xE7F4EA,
+            diff_add_fg: 0x1E7E46,
+            diff_del_bg: 0xFCE9E7,
+            diff_del_fg: 0xC83A3A,
+            diff_hunk_fg: 0x8A8A8A,
+            status_running: 0x2E6E8E,
+            status_approval: 0xB7791F,
+            status_error: 0xD64541,
+            status_idle: 0xA3A3A3,
+            status_ok: 0x2E9E5B,
+            stop_bg: 0xE8E8E8,
+            stop_fg: 0x262626,
+        },
+        other => palette_hex(other),
+    }
+}
+
+/// Returns the palette hex values for the given UI style and theme preset.
+pub const fn palette_hex_for_style(style: UiStyle, mode: UiThemeMode) -> PaletteHex {
+    match style {
+        UiStyle::Classic => palette_hex(mode),
+        UiStyle::TemperedSteel => steel_palette_hex(mode),
+    }
+}
+
 /// Returns the pure-integer palette hex values for `mode` (GPUI-independent for unit testing).
 pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
     match mode {
+        UiThemeMode::TemperedSteelDark => TEMPERED_STEEL_DARK_HEX,
+        UiThemeMode::TemperedSteelLight => TEMPERED_STEEL_LIGHT_HEX,
         UiThemeMode::PiDark => PI_DARK_HEX,
         UiThemeMode::PiLight => PI_LIGHT_HEX,
         UiThemeMode::WarmDark => WARM_DARK_HEX,
@@ -1263,6 +1725,22 @@ pub fn apply_native_type_scale(scale: f32, cx: &mut App) {
 
 /// Synchronizes `mode` onto `gpui-kit`'s global `Theme` and Base layer (`TextView`, inputs, scrollbars).
 pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
+    let style = if mode.is_tempered_steel() {
+        UiStyle::TemperedSteel
+    } else {
+        UiStyle::Classic
+    };
+    apply_style_to_gpui(style, mode, cx);
+}
+
+/// Synchronizes an explicit `style` + `mode` pair onto `gpui-kit`'s global `Theme` and Base layer.
+pub fn apply_style_to_gpui(style: UiStyle, mode: UiThemeMode, cx: &mut App) {
+    let tokens = ThemeTokens::for_style(style, mode);
+    apply_tokens_to_gpui(&tokens, mode, cx);
+}
+
+/// Projects an arbitrary (possibly mid-transition interpolated) [`ThemeTokens`] onto `gpui-kit`'s global `Theme`.
+pub fn apply_tokens_to_gpui(tokens: &ThemeTokens, mode: UiThemeMode, cx: &mut App) {
     let target_mode = if mode.is_dark() {
         ThemeMode::Dark
     } else {
@@ -1270,7 +1748,6 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
     };
     Theme::change(target_mode, None, cx);
 
-    let tokens = ThemeTokens::for_mode(mode);
     Theme::update(cx, |theme| {
         theme.radius = px(ITEM_RADIUS);
         theme.radius_lg = px(CARD_RADIUS);
@@ -1291,7 +1768,11 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.accent_foreground = tokens.text_primary;
         c.border = tokens.border;
         c.input = tokens.border;
-        c.ring = tokens.accent;
+        c.ring = if tokens.is_steel() {
+            tokens.border_focus
+        } else {
+            tokens.accent
+        };
         c.caret = tokens.accent;
         c.selection = tokens.accent.opacity(0.24);
 
@@ -1343,12 +1824,16 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
         c.scrollbar_thumb = tokens.border;
         c.scrollbar_thumb_hover = tokens.text_muted;
         c.overlay = tokens.scrim;
-        c.title_bar = tokens.canvas;
+        c.title_bar = if tokens.is_steel() {
+            tokens.sidebar
+        } else {
+            tokens.canvas
+        };
         c.title_bar_border = tokens.border;
 
         // Markdown / data tables: high-contrast header text over a tonal band,
         // soft row separators and a hover/active pair shared by dark & light.
-        let tables = table_palette(&tokens);
+        let tables = table_palette(tokens);
         c.table = tables.surface;
         c.table_even = tables.even;
         c.table_head = tables.head;
@@ -1364,6 +1849,26 @@ pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn theme_tokens_lerp_preserves_endpoints_and_blends_midpoint() {
+        use super::ThemeTokens;
+        use crate::state::{UiStyle, UiThemeMode};
+        let dark = ThemeTokens::for_style(UiStyle::TemperedSteel, UiThemeMode::TemperedSteelDark);
+        let light = ThemeTokens::for_style(UiStyle::TemperedSteel, UiThemeMode::TemperedSteelLight);
+        let start = dark.lerp(&light, 0.0);
+        let end = dark.lerp(&light, 1.0);
+        let mid = dark.lerp(&light, 0.5);
+        assert_eq!(start.canvas, dark.canvas);
+        assert_eq!(end.canvas, light.canvas);
+        let dr: gpui_kit::Rgba = dark.canvas.into();
+        let lr: gpui_kit::Rgba = light.canvas.into();
+        let mr: gpui_kit::Rgba = mid.canvas.into();
+        assert!((mr.r - (dr.r + lr.r) * 0.5).abs() < 0.01);
+        assert!((mr.g - (dr.g + lr.g) * 0.5).abs() < 0.01);
+        assert!((mr.b - (dr.b + lr.b) * 0.5).abs() < 0.01);
+        assert_eq!(mid.style, UiStyle::TemperedSteel);
+    }
+
     #[test]
     fn chat_content_width_tracks_visible_split_and_reading_preference() {
         use super::{CONTENT_MAX_WIDTH, conversation_content_width};
@@ -1572,6 +2077,8 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         };
         for mode in [
+            UiThemeMode::TemperedSteelDark,
+            UiThemeMode::TemperedSteelLight,
             UiThemeMode::PiDark,
             UiThemeMode::PiLight,
             UiThemeMode::TokyoNight,
@@ -1601,6 +2108,19 @@ mod tests {
                 }
             }
             assert!(contrast(p.accent, p.accent_fg) >= 4.5);
+        }
+        for mode in UiThemeMode::STEEL_ALL {
+            let p = steel_palette_hex(mode);
+            assert_ne!(p.sidebar, p.canvas, "steel {mode:?}");
+            for bg in [p.canvas, p.sidebar, p.surface] {
+                for fg in [p.text_primary, p.text_secondary, p.text_muted, p.accent] {
+                    assert!(
+                        contrast(fg, bg) >= 4.5,
+                        "steel {mode:?}: {fg:06X} on {bg:06X}"
+                    );
+                }
+            }
+            assert!(contrast(p.accent, p.accent_fg) >= 4.5, "steel {mode:?}");
         }
     }
 
