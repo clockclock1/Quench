@@ -1741,12 +1741,23 @@ pub fn apply_style_to_gpui(style: UiStyle, mode: UiThemeMode, cx: &mut App) {
 
 /// Projects an arbitrary (possibly mid-transition interpolated) [`ThemeTokens`] onto `gpui-kit`'s global `Theme`.
 pub fn apply_tokens_to_gpui(tokens: &ThemeTokens, mode: UiThemeMode, cx: &mut App) {
+    apply_tokens_to_gpui_ext(tokens, mode, true, cx);
+}
+
+/// Same as [`apply_tokens_to_gpui`], allowing callers mid-transition to defer the discrete
+/// `Theme::change` polarity flip until halfway through the blend to prevent a frame-0 flash.
+pub fn apply_tokens_to_gpui_ext(
+    tokens: &ThemeTokens,
+    mode: UiThemeMode,
+    allow_mode_flip: bool,
+    cx: &mut App,
+) {
     let target_mode = if mode.is_dark() {
         ThemeMode::Dark
     } else {
         ThemeMode::Light
     };
-    if Theme::global(cx).mode != target_mode {
+    if allow_mode_flip && Theme::global(cx).mode != target_mode {
         Theme::change(target_mode, None, cx);
     }
 
@@ -1766,6 +1777,19 @@ pub fn apply_tokens_to_gpui(tokens: &ThemeTokens, mode: UiThemeMode, cx: &mut Ap
         c.muted_foreground = tokens.text_secondary;
         c.popover = tokens.surface;
         c.popover_foreground = tokens.text_primary;
+        c.list_hover = tokens.hover;
+        c.list_active = tokens.active;
+        c.list_active_border = if tokens.is_steel() {
+            tokens.border_focus
+        } else {
+            tokens.accent
+        };
+        c.switch = tokens.border;
+        c.switch_thumb = if tokens.is_steel() {
+            tokens.text_primary
+        } else {
+            rgb(0xFFFFFF).into()
+        };
         c.accent = tokens.hover;
         c.accent_foreground = tokens.text_primary;
         c.border = tokens.border;

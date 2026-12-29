@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.24] - 2026-12-29
+
+### Added
+
+- Add an **adaptive AIMD + throughput-feedback concurrency controller** (`AdaptiveController`) for update Range downloads (`MIN_PARALLEL_WORKERS = 2`, `INITIAL_PARALLEL_WORKERS = 4`, **`MAX_PARALLEL_WORKERS = 32`**), with per-route epoch deduplication, HTTP `429` throttle backoff cooldowns (`250ms`), and single-route parallel Range support with seamless sequential fallback.
+- Add `pool_max_idle_per_host(MAX_PARALLEL_WORKERS)` on the updater HTTP client so keep-alive connections stay warm across up to 32 concurrent streams.
+
+### Changed
+
+- Upgrade **theme and UI style switching animation**: defer the discrete `Theme::change` polarity flip until midpoint (`p >= 0.5`) to eliminate frame-0 flash on dark/light switches, sync missing `switch` / `switch_thumb` / `list_hover` / `list_active` / `list_active_border` tokens, and add a soft full-window `360ms` cubic ease-out crossfade veil.
+
+### Fixed
+
+- Complete third-pass **Tempered Steel v5** visual parity across Settings, modals, chat cards, and the right dock:
+  - Set the Settings right-pane background to `tokens.surface` (establishing the exact 3-layer steel hierarchy: `sidebar` / `surface` / recessed `surface_deep` cards with `12px` radius and `tokens.border` strokes) and keep the top header + close button (`×`) fixed so scrolled pages never collide with it.
+  - Tighten Settings left-nav row height & group spacing in Steel mode so all **17 destinations (including Editor)** fit cleanly without scrolling.
+  - Fix the **Editor** tab `Save` button clipping caused by redundant `.w_full()` on the flex input wrapper.
+  - Polish `AnimatedSwitch` (clean icon-less `38×22` pill), `slider_track` (`5px` rail + `17px` solid accent thumb), `segment_track` (`9px` bordered pill), approval reason box, rewind info strip, active right-dock tab (`2px` top `border_focus` bar), and Review segmented switcher.
+  - Localize `/theme` slash command description and 16 remaining English placeholders across Modes, Scheduled Tasks, Web Search, Skills, Subagents, Image Gen, and Video Gen.
+
+### 中文摘要
+
+- **更新下载自适应并发（最高 32 线程）**：引入 `AdaptiveController` 动态调配并发（保底 2 路、起步 4 路、上限 32 路），支持单线路自适应并行、吞吐增长扩容、平台期稳态停驻、骤降与 HTTP `429` 波次去重退避冷却，并同步设置 HTTP 连接池复用上限为 `32`。
+- **主题切换动画优化**：暗/亮切换时将离散 `Theme::change` 极性翻转延后至动画中点避免首帧闪烁，补齐开关与下拉菜单语义色同步，并叠加 `360ms` 全窗口渐变遮罩过渡。
+- **淬钢原型风格全页面精修**：对齐设置页三层钢灰层次（`#101317` / `#1C2027` / `#0E1013`）与固定页头防重叠、一屏完整显示全部 17 项设置导航、修复编辑器页「保存设置」按钮右边界裁切、优化纯净开关/实心橙滑块/右坞顶部 `2px` 钢蓝指示条/审批卡与回滚弹窗样式，并补齐 `/theme` 描述与 16 处中文占位符。
+
 ## [0.21.23] - 2026-12-29
 
 ### Added

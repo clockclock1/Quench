@@ -578,3 +578,215 @@ async fn ranked_prefers_higher_throughput_route_over_fast_first_byte_stall() {
     let ordered = routes::ranked(&probe_client, vec![slow_url, fast_url.clone()], total).await;
     assert_eq!(ordered[0], fast_url);
 }
+
+#[test]
+fn adaptive_controller_scales_up_to_32_on_growing_throughput() {
+    let start = std::time::Instant::now();
+    let mut now = start;
+    let mut ctrl = transfer::AdaptiveController::new(1, 64, now);
+    assert_eq!(ctrl.global_limit(), transfer::INITIAL_PARALLEL_WORKERS);
+
+    let mut per_window_bytes = 512 * 1024u64;
+    for _ in 0..16 {
+        let count = ctrl.global_limit();
+        for _ in 0..count {
+            now += Duration::from_millis(80);
+            ctrl.on_success(0, per_window_bytes, Duration::from_millis(80), now);
+        }
+        per_window_bytes = per_window_bytes.saturating_mul(120) / 100;
+        if ctrl.global_limit() == transfer::MAX_PARALLEL_WORKERS {
+            break;
+        }
+    }
+    assert_eq!(ctrl.global_limit(), transfer::MAX_PARALLEL_WORKERS);
+    assert!(ctrl.effective_route_cap(0) <= transfer::MAX_PARALLEL_WORKERS);
+}
+
+#[test]
+fn adaptive_controller_backs_off_on_throughput_drop_and_plateau() {
+    let mut now = std::time::Instant::now();
+    let mut ctrl = transfer::AdaptiveController::new(1, 64, now);
+
+    // Baseline window -> steps up from 4 to 6.
+    for _ in 0..4 {
+        now += Duration::from_millis(100);
+        ctrl.on_success(0, 512 * 1024, Duration::from_millis(100), now);
+    }
+    let after_baseline = ctrl.global_limit();
+    assert!(after_baseline > transfer::INITIAL_PARALLEL_WORKERS);
+
+    // Sustained plateau (same bytes/sec per window) must not blindly climb to 32.
+    for _ in 0..3 {
+        let n = ctrl.global_limit();
+        for _ in 0..n {
+            now += Duration::from_millis(100);
+            ctrl.on_success(0, 512 * 1024, Duration::from_millis(100), now);
+        }
+    }
+    assert!(
+        ctrl.global_limit() <= after_baseline + 1,
+        "plateau should hold near sweet spot, got {}",
+        ctrl.global_limit()
+    );
+
+    // Sharp throughput drop (>15%) must reduce concurrency.
+    let before_drop = ctrl.global_limit();
+    for _ in 0..before_drop {
+        now += Duration::from_millis(400);
+        ctrl.on_success(0, 128 * 1024, Duration::from_millis(400), now);
+    }
+    assert!(
+        ctrl.global_limit() < before_drop,
+        "expected drop backoff: {before_drop} -> {}",
+        ctrl.global_limit()
+    );
+}
+
+#[test]
+fn adaptive_controller_throttle_wave_backs_off_once_without_killing_route() {
+    let mut now = std::time::Instant::now();
+    let mut ctrl = transfer::AdaptiveController::new(1, 64, now);
+    // Ramp up route limit so a throttle wave halves from > 1.
+    for _ in 0..12 {
+        now += Duration::from_millis(50);
+        ctrl.on_success(0, 1024 * 1024, Duration::from_millis(50), now);
+    }
+    let pre_limit = ctrl.route_limit(0);
+    assert!(pre_limit >= 4);
+    let epoch = ctrl.route_epoch(0);
+
+    // Four concurrent requests from the same wave all receive HTTP 429.
+    let first_counts = ctrl.on_error(0, epoch, true, 1, now);
+    assert!(!first_counts, "first throttle should back off, not disable");
+    let halved = ctrl.route_limit(0);
+    assert!(halved < pre_limit);
+    assert!(ctrl.pick_route(&[true], &[0], now).is_none());
+
+    for _ in 0..3 {
+        assert!(
+            !ctrl.on_error(0, epoch, true, 1, now),
+            "stale 429s from the same wave must not pile on"
+        );
+    }
+    assert_eq!(ctrl.route_limit(0), halved);
+
+    // After cooldown expires the route becomes pickable again.
+    let later = now + Duration::from_millis(300);
+    assert_eq!(ctrl.pick_route(&[true], &[0], later), Some(0));
+
+    // Once backed off all the way to 1 stream, repeated 429s may disable the route.
+    let mut cur_now = later;
+    let mut disabled_count = false;
+    for _ in 0..8 {
+        let ep = ctrl.route_epoch(0);
+        if ctrl.on_error(0, ep, true, 1, cur_now) {
+            disabled_count = true;
+            break;
+        }
+        cur_now += Duration::from_millis(300);
+    }
+    assert!(disabled_count, "persistent 429 at 1 stream must disable");
+}
+
+#[tokio::test]
+async fn parallel_range_download_adapts_single_route_under_concurrency_429() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let payload: Arc<Vec<u8>> = Arc::new((0..(768 * 1024)).map(|i| (i * 29 % 251) as u8).collect());
+    let total = payload.len() as u64;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let throttled_hits = Arc::new(AtomicUsize::new(0));
+    let active_c = active.clone();
+    let peak_c = peak.clone();
+    let thr_c = throttled_hits.clone();
+    let p_c = payload.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let active = active_c.clone();
+            let peak = peak_c.clone();
+            let thr = thr_c.clone();
+            let payload = p_c.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard(active);
+                if cur > 2 {
+                    thr.fetch_add(1, Ordering::SeqCst);
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let text = String::from_utf8_lossy(&req);
+                if let Some(line) = text
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    && let Some(spec) = line.split("bytes=").nth(1)
+                    && let Some((a, b)) = spec.trim().split_once('-')
+                    && let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
+                {
+                    let slice = &payload[start..=end];
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(slice).await;
+                }
+            });
+        }
+    });
+
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().join("adaptive_429.part");
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap();
+    let validator = cache.path().join("adaptive_429.etag");
+    let mut offset = 0u64;
+    let (done, err) = transfer::download_parallel(
+        &client(),
+        &[url],
+        &validator,
+        &mut file,
+        &mut offset,
+        total,
+        &CancellationToken::new(),
+        &|_, _| {},
+        64 * 1024,
+    )
+    .await
+    .unwrap();
+    assert!(done, "adaptive backoff should complete download: {err:?}");
+    assert_eq!(offset, total);
+    assert!(
+        throttled_hits.load(Ordering::SeqCst) >= 1,
+        "test server should have exercised 429 backoff path"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), *payload);
+}

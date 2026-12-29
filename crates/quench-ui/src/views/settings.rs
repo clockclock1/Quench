@@ -847,25 +847,69 @@ impl SettingsInputs {
                 .new(|cx| InputState::new(window, cx).masked(true).placeholder("{…}")),
             mcp_args: cx
                 .new(|cx| InputState::new(window, cx).placeholder("-y @modelcontextprotocol/...")),
-            skill_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Review")),
+            skill_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Code Review",
+                    "例如：代码审查",
+                    "例如：程式碼審查",
+                ))
+            }),
             skill_desc: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Checklist for reviewing changes")
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Checklist for reviewing changes",
+                    "例如：变更审查清单与风险检查",
+                    "例如：變更審查清單與風險檢查",
+                ))
             }),
             skill_body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Write reusable Markdown instructions...")
+                TextareaState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Write reusable Markdown instructions...",
+                    "填写可复用的 Markdown 技能说明…",
+                    "填寫可重複使用的 Markdown 技能說明…",
+                ))
             }),
-            subagent_name: cx.new(|cx| InputState::new(window, cx).placeholder("Code Reviewer")),
+            subagent_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Code Reviewer",
+                    "例如：代码审查官",
+                    "例如：程式碼審查員",
+                ))
+            }),
             subagent_desc: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Audits diffs for regressions & edge cases")
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Audits diffs for regressions & edge cases",
+                    "例如：审查 diff 中的回归风险与边界情况",
+                    "例如：審查 diff 中的回歸風險與邊界情況",
+                ))
             }),
-            subagent_model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("claude-sonnet-4 (optional)")),
-            subagent_fallback: cx
-                .new(|cx| InputState::new(window, cx).placeholder("gpt-4o-mini (optional)")),
+            subagent_model: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "claude-sonnet-4 (optional)",
+                    "claude-sonnet-4（可选）",
+                    "claude-sonnet-4（選填）",
+                ))
+            }),
+            subagent_fallback: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "gpt-4o-mini (optional)",
+                    "gpt-4o-mini（可选）",
+                    "gpt-4o-mini（選填）",
+                ))
+            }),
             subagent_prompt: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("System instructions for this subagent persona...")
+                TextareaState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "System instructions for this subagent persona...",
+                    "填写此子智能体角色的系统提示词…",
+                    "填寫此子智慧體角色的系統提示詞…",
+                ))
             }),
             global_instructions: cx.new(|cx| TextareaState::new(window, cx)),
             project_memory: cx.new(|cx| {
@@ -875,24 +919,53 @@ impl SettingsInputs {
                     "Persistent project facts, conventions, commands..."
                 })
             }),
-            mode_name: cx.new(|cx| InputState::new(window, cx).placeholder("Security Auditor")),
-            mode_desc: cx
-                .new(|cx| InputState::new(window, cx).placeholder("Read-only vulnerability check")),
+            mode_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Security Auditor",
+                    "例如：安全审计员",
+                    "例如：安全稽核員",
+                ))
+            }),
+            mode_desc: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Read-only vulnerability check",
+                    "例如：只读漏洞与风险检查",
+                    "例如：唯讀漏洞與風險檢查",
+                ))
+            }),
             mode_steps: cx.new(|cx| InputState::new(window, cx).placeholder("15")),
             mode_tools: cx
                 .new(|cx| InputState::new(window, cx).placeholder("read_file, grep_search")),
             mode_body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Write mode-specific system instructions...")
+                TextareaState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Write mode-specific system instructions...",
+                    "填写此模式专用的系统提示词…",
+                    "填寫此模式專用的系統提示詞…",
+                ))
             }),
             proxy_url: cx
                 .new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:7890")),
             proxy_no_proxy: cx
                 .new(|cx| InputState::new(window, cx).placeholder("localhost,127.0.0.1")),
-            sched_name: cx.new(|cx| InputState::new(window, cx).placeholder("Nightly Test Check")),
+            sched_name: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Nightly Test Check",
+                    "例如：每日依赖与测试检查",
+                    "例如：每日相依與測試檢查",
+                ))
+            }),
             sched_interval: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
             sched_prompt: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Run cargo test and summarize failures")
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "Run cargo test and summarize failures",
+                    "例如：运行 cargo test 并总结失败项",
+                    "例如：執行 cargo test 並總結失敗項",
+                ))
             }),
             sched_model: cx.new(|cx| InputState::new(window, cx).placeholder("")),
             sched_mode: cx.new(|cx| InputState::new(window, cx).placeholder("agent / plan / goal")),
@@ -906,17 +979,35 @@ impl SettingsInputs {
                 InputState::new(window, cx)
                     .placeholder(t(locale, TextKey::SettingsSearchPlaceholder))
             }),
-            web_search_arg: cx
-                .new(|cx| InputState::new(window, cx).placeholder("https://... or API key")),
+            web_search_arg: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "https://... or API key",
+                    "https://… 或 API 密钥",
+                    "https://… 或 API 金鑰",
+                ))
+            }),
             tool_budget_max: cx.new(|cx| InputState::new(window, cx).placeholder("18")),
             model_idle_timeout: cx.new(|cx| InputState::new(window, cx).placeholder("300")),
-            image_gen_model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("auto (e.g. gpt-image-1)")),
+            image_gen_model: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "auto (e.g. gpt-image-1)",
+                    "auto（例如 gpt-image-1）",
+                    "auto（例如 gpt-image-1）",
+                ))
+            }),
             image_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1024x1024")),
             image_gen_quality: cx
                 .new(|cx| InputState::new(window, cx).placeholder("standard / hd")),
-            video_gen_model: cx
-                .new(|cx| InputState::new(window, cx).placeholder("auto (e.g. kling-v2 / sora-2)")),
+            video_gen_model: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(model_copy(
+                    locale,
+                    "auto (e.g. kling-v2 / sora-2)",
+                    "auto（例如 kling-v2 / sora-2）",
+                    "auto（例如 kling-v2 / sora-2）",
+                ))
+            }),
             video_gen_size: cx.new(|cx| InputState::new(window, cx).placeholder("1280x720")),
             video_gen_duration: cx.new(|cx| InputState::new(window, cx).placeholder("5")),
             voice_stt_model: cx.new(|cx| InputState::new(window, cx).placeholder("whisper-1")),
@@ -1859,7 +1950,19 @@ fn settings_page_heading(
 }
 
 /// Related decisions share one quiet surface instead of one tile per switch.
+/// In Tempered Steel mode, matches prototype `.setmain`: flat rows directly on modal surface
+/// separated by crisp hairlines rather than nested boxes.
 pub(super) fn settings_section(tokens: &ThemeTokens) -> gpui_kit::Div {
+    if tokens.is_steel() {
+        return div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .px(px(2.))
+            .py(px(6.));
+    }
     div()
         .flex_none()
         .flex()
@@ -1982,12 +2085,18 @@ fn render_settings_rail(
         nav = nav.child(
             div()
                 .flex_none()
-                .pt(px(if index == 0 { 2. } else { 10. }))
+                .pt(px(if index == 0 {
+                    2.
+                } else if tokens.is_steel() {
+                    7.
+                } else {
+                    10.
+                }))
                 .child(
                     Label::new(t(locale, group.text_key()))
                         .id(SharedString::from(format!("settings-grp-{group:?}")))
                         .px(px(9.0))
-                        .pb(px(3.0))
+                        .pb(px(if tokens.is_steel() { 2.0 } else { 3.0 }))
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(tokens.ui_text(TEXT_MICRO_PX))
                         .text_color(tokens.text_muted.opacity(0.85)),
@@ -2002,6 +2111,11 @@ fn render_settings_rail(
             index += 1;
             let selected = tab == active_tab;
             let actions_ref = actions.clone();
+            let row_h = if tokens.is_steel() {
+                26.0
+            } else {
+                SETTINGS_ROW_HEIGHT
+            };
             let bg = if selected {
                 if tokens.is_steel() {
                     tokens.active
@@ -2024,8 +2138,8 @@ fn render_settings_rail(
                 .flex_none()
                 .accessibility_label(tab_label(locale, tab))
                 .relative()
-                .rounded(px(7.))
-                .h(px(SETTINGS_ROW_HEIGHT))
+                .rounded(px(if tokens.is_steel() { 9. } else { 7. }))
+                .h(px(row_h))
                 .tooltip(tab_label(locale, tab))
                 .w_full()
                 .px(px(8.))
@@ -2034,7 +2148,7 @@ fn render_settings_rail(
                     key: format!("settings-mark-{tab:?}").into(),
                     selected,
                     color: tokens.accent,
-                    center_y: SETTINGS_ROW_HEIGHT * 0.5,
+                    center_y: row_h * 0.5,
                 })
                 .on_click(move |_, window, cx| {
                     if let Some(action) = &actions_ref.select_tab {
@@ -2580,7 +2694,11 @@ pub fn render(
                     .h_full()
                     .bg(rail_fill)
                     .border_r_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(
                         div()
                             .px(px(14.))
@@ -2609,12 +2727,53 @@ pub fn render(
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .h_full()
-                .bg(tokens.canvas)
+                .bg(if tokens.is_steel() {
+                    tokens.surface
+                } else {
+                    tokens.canvas
+                })
                 .child(crate::motion::smooth_wheel_canvas(
                     inputs.body_wheel.clone(),
                     &actions.focus.scroll,
                     Some(inputs.provider_catalog_scroll.clone()),
                 ))
+                .when(tokens.is_steel() && !top_navigation, |pane| {
+                    let close_steel = actions.close.clone();
+                    pane.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .pl(px(left_pad))
+                            .pr(px(16.))
+                            .py(px(13.))
+                            .border_b_1()
+                            .border_color(tokens.border)
+                            .child(div().flex_1().min_w_0().child(settings_page_heading(
+                                locale,
+                                active_tab,
+                                section_title,
+                                onboarding,
+                                top_navigation,
+                                tokens,
+                            )))
+                            .child(
+                                Button::new("settings-close")
+                                    .icon(Icons::close(13., tokens.text_secondary))
+                                    .small()
+                                    .size(px(28.))
+                                    .rounded(px(8.))
+                                    .ghost()
+                                    .tab_stop(true)
+                                    .accessibility_label(t(locale, TextKey::CloseSettings))
+                                    .tooltip(t(locale, TextKey::CloseSettings))
+                                    .on_click(move |_, window, cx| call(&close_steel, window, cx)),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id(("settings-body-scroll", active_tab as usize))
@@ -2633,7 +2792,7 @@ pub fn render(
                         } else {
                             right_pad
                         }))
-                        .pt(px(if top_navigation {
+                        .pt(px(if top_navigation || tokens.is_steel() {
                             16.
                         } else {
                             SETTINGS_CONTENT_PAD_TOP
@@ -2650,14 +2809,16 @@ pub fn render(
                                 .gap(px(if compact { 16. } else { 22. }))
                                 .flex_none()
                                 .w_full()
-                                .child(settings_page_heading(
-                                    locale,
-                                    active_tab,
-                                    section_title,
-                                    onboarding,
-                                    top_navigation,
-                                    tokens,
-                                ))
+                                .when(!(tokens.is_steel() && !top_navigation), |col| {
+                                    col.child(settings_page_heading(
+                                        locale,
+                                        active_tab,
+                                        section_title,
+                                        onboarding,
+                                        top_navigation,
+                                        tokens,
+                                    ))
+                                })
                                 .child(body)
                                 .relative()
                                 .with_animation(
@@ -2850,19 +3011,21 @@ pub fn render(
                     }),
                 ),
         )
-        .child(
-            div().absolute().top(px(12.)).right(px(16.)).child(
-                Button::new("settings-close")
-                    .icon(Icons::close(12., tokens.text_secondary))
-                    .small()
-                    .size(px(24.))
-                    .ghost()
-                    .tab_stop(true)
-                    .accessibility_label(t(locale, TextKey::CloseSettings))
-                    .tooltip(t(locale, TextKey::CloseSettings))
-                    .on_click(move |_, window, cx| call(&close_button.close, window, cx)),
-            ),
-        )
+        .when(!(tokens.is_steel() && !top_navigation), |m| {
+            m.child(
+                div().absolute().top(px(12.)).right(px(16.)).child(
+                    Button::new("settings-close")
+                        .icon(Icons::close(12., tokens.text_secondary))
+                        .small()
+                        .size(px(24.))
+                        .ghost()
+                        .tab_stop(true)
+                        .accessibility_label(t(locale, TextKey::CloseSettings))
+                        .tooltip(t(locale, TextKey::CloseSettings))
+                        .on_click(move |_, window, cx| call(&close_button.close, window, cx)),
+                ),
+            )
+        })
         .relative()
         .focus_trap("settings-studio-focus", &inputs.settings_scope)
         .with_animation("settings-modal-in", crate::motion::surface_in(), |el, p| {
@@ -3986,6 +4149,11 @@ fn render_provider_service_chooser(
                 .h(px(56.))
                 .min_w(px(200.))
                 .flex_1()
+                .when(tokens.is_steel(), |b| {
+                    b.rounded(px(12.))
+                        .bg(tokens.surface_deep)
+                        .border_color(tokens.border)
+                })
                 .accessibility_label(SharedString::from(name.clone()))
                 .child(
                     div()
@@ -8649,7 +8817,11 @@ fn render_appearance_tab(
                 )),
         )
         .border_b_1()
-        .border_color(tokens.border_subtle);
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        });
 
     // A real palette sample shows the rail, transcript and accent together.
     // The picker retains native keyboard access even on a narrow layout.
@@ -8662,13 +8834,8 @@ fn render_appearance_tab(
         .child(mini_theme_mockup(palette, false, 58.));
     let theme_swatches = if active_style.is_steel() {
         // Prototype v5 full theme mockup cards (12 dedicated themes).
-        let cols = if tokens.column_width >= 600. {
-            3
-        } else if tokens.column_width >= 380. {
-            2
-        } else {
-            1
-        };
+        // Use the Settings pane width (not `tokens.column_width` which tracks the chat column).
+        let cols = if tokens.column_width >= 480. { 3 } else { 2 };
         let mut grid = div()
             .debug_selector(|| "settings-palette-tray".into())
             .w_full()
@@ -8700,22 +8867,18 @@ fn render_appearance_tab(
                     .flex_1()
                     .min_w_0()
                     .h_auto()
-                    .p(px(9.))
-                    .rounded(px(12.))
-                    .border(px(if chosen { 1.5 } else { 1.0 }))
+                    .p(px(11.))
+                    .rounded(px(14.))
+                    .border(px(if chosen { 2.0 } else { 1.0 }))
                     .border_color(if chosen { tokens.accent } else { tokens.border })
-                    .bg(if chosen && !tokens.is_steel() {
-                        tokens.accent_tint
-                    } else {
-                        tokens.surface_deep
-                    })
+                    .bg(tokens.surface_deep)
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(7.))
-                            .child(mini_theme_mockup(ink, true, 92.))
+                            .child(mini_theme_mockup(ink, true, 96.))
                             .child(
                                 div()
                                     .w_full()
@@ -8890,7 +9053,11 @@ fn render_appearance_tab(
         )
         .child(theme_swatches)
         .border_b_1()
-        .border_color(tokens.border_subtle);
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        });
     div()
         .flex()
         .flex_col()
@@ -9475,7 +9642,7 @@ fn render_editor_tab(
                         |row| row.flex_col().items_start(),
                     )
                     .child(
-                        div().flex_1().min_w_0().w_full().child(
+                        div().flex_1().min_w_0().child(
                             field_chrome(
                                 Input::new(&inputs.editor_command)
                                     .prefix(Icons::terminal(15., tokens.text_muted)),
@@ -10756,11 +10923,23 @@ pub(crate) fn settings_card(tokens: &ThemeTokens) -> gpui_kit::Div {
         } else {
             FORM_CARD_PADDING
         }))
-        .py(px(FORM_CARD_PADDING))
-        .rounded(px(8.))
+        .py(px(if tokens.is_steel() {
+            14.
+        } else {
+            FORM_CARD_PADDING
+        }))
+        .rounded(px(if tokens.is_steel() { 12. } else { 8. }))
         .border_1()
-        .border_color(tokens.border_subtle)
-        .bg(tokens.surface)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
 }
 
 /// One settings decision: name and optional help on the left, control on the right.
@@ -10808,7 +10987,11 @@ fn form_row_at(
         .px(px(4.))
         .py(px(9.))
         .border_b_1()
-        .border_color(tokens.border_subtle);
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        });
     row = if stacked {
         row.flex_col().items_start().gap(px(FORM_LABEL_GAP))
     } else {

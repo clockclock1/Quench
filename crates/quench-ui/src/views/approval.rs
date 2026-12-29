@@ -682,9 +682,13 @@ pub(crate) fn render(
                         .gap_2()
                         .w_full()
                         .min_h(px(48.0))
-                        .bg(tokens.tile)
+                        .bg(if steel { tokens.surface } else { tokens.tile })
                         .border_t_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(if steel {
+                            tokens.border
+                        } else {
+                            tokens.border_subtle
+                        })
                         .py(px(12.0))
                         .px(px(crate::theme::FORM_CARD_PADDING))
                         .child(
@@ -696,10 +700,18 @@ pub(crate) fn render(
                                 .min_h(px(tokens.form_control_height()))
                                 .px(px(10.0))
                                 .py(px(2.0))
-                                .rounded(px(ITEM_RADIUS))
-                                .bg(tokens.canvas)
+                                .rounded(px(if steel { 9.0 } else { ITEM_RADIUS }))
+                                .bg(if steel {
+                                    tokens.surface_deep
+                                } else {
+                                    tokens.canvas
+                                })
                                 .border_1()
-                                .border_color(tokens.border_subtle)
+                                .border_color(if steel {
+                                    tokens.border
+                                } else {
+                                    tokens.border_subtle
+                                })
                                 .child(
                                     Input::new(&reason_input)
                                         .disabled(!interactive)

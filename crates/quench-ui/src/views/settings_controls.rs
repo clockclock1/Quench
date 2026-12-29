@@ -88,10 +88,14 @@ pub(super) fn segment_track(tokens: &ThemeTokens) -> Div {
         .items_center()
         .gap(px(2.))
         .p(px(SEGMENT_INSET))
-        .rounded(px(ITEM_RADIUS))
+        .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
         .bg(tokens.inset_control_surface())
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
 }
 
 pub(super) fn segment_button(button: Button, selected: bool, tokens: &ThemeTokens) -> Button {
@@ -188,6 +192,10 @@ pub(super) fn slider_track(
     tokens: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let position = gpui_kit::relative(fraction.clamp(0., 1.));
+    let steel = tokens.is_steel();
+    let track_h = if steel { 5. } else { 4. };
+    let thumb_size = if steel { 17. } else { 14. };
+    let thumb_top = (track_h - thumb_size) * 0.5;
     SliderTrack::new(slider)
         .axis(gpui_kit::Axis::Horizontal)
         .relative()
@@ -198,8 +206,8 @@ pub(super) fn slider_track(
                 .absolute()
                 .left(px(8.))
                 .right(px(8.))
-                .top(px((tokens.form_control_height() - 4.) * 0.5))
-                .h(px(4.))
+                .top(px((tokens.form_control_height() - track_h) * 0.5))
+                .h(px(track_h))
                 .rounded_full()
                 .bg(tokens.border)
                 .child(
@@ -216,13 +224,13 @@ pub(super) fn slider_track(
                     SliderThumb::new(slider)
                         .absolute()
                         .left(position)
-                        .top(px(-5.))
-                        .ml(px(-7.))
-                        .size(px(14.))
+                        .top(px(thumb_top))
+                        .ml(px(-thumb_size * 0.5))
+                        .size(px(thumb_size))
                         .rounded_full()
-                        .bg(tokens.surface)
+                        .bg(if steel { tokens.accent } else { tokens.surface })
                         .border_2()
-                        .border_color(tokens.accent),
+                        .border_color(if steel { tokens.surface } else { tokens.accent }),
                 ),
         )
 }
@@ -309,9 +317,11 @@ impl RenderOnce for AnimatedSwitch {
             .clone();
         let focused =
             focus.is_focused(window) && window.last_input_was_keyboard() && !self.disabled;
-        let colors = &cx.theme().tokens;
-        let color = switch_fill(*colors.switch, *colors.primary, progress);
-        let thumb = *colors.switch_thumb;
+        let theme_colors = &cx.theme().colors;
+        let color = switch_fill(theme_colors.switch, theme_colors.primary, progress);
+        let thumb_off = theme_colors.switch_thumb;
+        let thumb_on = theme_colors.primary_foreground;
+        let thumb = switch_fill(thumb_off, thumb_on, progress);
         let (thumb_start, thumb_width) = thumb_geometry(progress);
         let track = SwitchTrack::new((self.id.clone(), "track"))
             .checked(self.checked)
@@ -322,30 +332,9 @@ impl RenderOnce for AnimatedSwitch {
             .flex_shrink_0()
             .rounded_full()
             .border_1()
-            .border_color(thumb.opacity(0.25))
+            .border_color(color.opacity(0.))
             .bg(color)
             .opacity(if self.disabled { 0.46 } else { 1. })
-            // Non-colour cues are painted inside the track. They never receive
-            // events and do not shift the thumb or focus rectangle.
-            .child(
-                div()
-                    .absolute()
-                    .inset_s(px(4.), cx)
-                    .top(px(5.))
-                    .opacity(progress)
-                    .child(crate::icons::Icons::check(10., thumb)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_s(px(TRACK_W - 12.), cx)
-                    .top(px(7.))
-                    .size(px(6.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(thumb.opacity(0.75))
-                    .opacity(1. - progress),
-            )
             .child(
                 div()
                     .absolute()

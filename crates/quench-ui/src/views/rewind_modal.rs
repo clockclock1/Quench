@@ -314,9 +314,17 @@ pub fn render(
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(ITEM_RADIUS))
-            .bg(tokens.tile)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.tile
+            })
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
             .child(Icons::file(13.0, tokens.text_muted))
             .child(
                 Label::new(copy(

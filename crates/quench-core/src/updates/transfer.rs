@@ -13,14 +13,329 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub(super) const PARALLEL_MIN_BYTES: u64 = 1024 * 1024;
 /// Fixed segment size for parallel Range work-stealing across distinct routes.
 pub(super) const SEGMENT_BYTES: u64 = 512 * 1024;
+/// Minimum concurrent HTTP Range requests kept active while parallel download is running.
+pub(super) const MIN_PARALLEL_WORKERS: usize = 2;
+/// Starting concurrent HTTP Range requests before the adaptive controller measures throughput.
+pub(super) const INITIAL_PARALLEL_WORKERS: usize = 4;
 /// Maximum concurrent HTTP Range requests active during parallel download.
-const MAX_PARALLEL_WORKERS: usize = 4;
+pub(super) const MAX_PARALLEL_WORKERS: usize = 32;
+/// Evaluation window floor before adjusting global concurrency on sustained throughput.
+const ADAPT_WINDOW_MIN: Duration = Duration::from_millis(600);
+/// Temporary pause after a route returns HTTP 429 so in-flight requests drain cleanly.
+const THROTTLE_BACKOFF: Duration = Duration::from_millis(250);
 /// Grace period before checking sustained speed for slow-route failover.
 const SLOW_STALL_GRACE: Duration = Duration::from_secs(5);
 /// Minimum sustained throughput (bytes/sec) required to stay on a slow route when alternatives exist.
 const SLOW_STALL_MIN_BPS: u64 = 32 * 1024;
 /// Per-chunk inactivity timeout while streaming a segment or sequential transfer.
 const SEGMENT_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Dynamic AIMD + throughput-feedback concurrency controller for parallel Range downloads.
+/// Starts conservatively at `INITIAL_PARALLEL_WORKERS` (or route count if larger), ramps up to
+/// `MAX_PARALLEL_WORKERS` (32) while aggregate throughput improves, holds steady when a link
+/// saturates, and backs off immediately on throughput drops, timeouts, or HTTP 429 throttling.
+pub(super) struct AdaptiveController {
+    ceiling: usize,
+    min_global: usize,
+    global_limit: usize,
+    in_slow_start: bool,
+    route_limit: Vec<usize>,
+    route_bps: Vec<u64>,
+    route_successes: Vec<u32>,
+    route_slow_start: Vec<bool>,
+    route_backoff_until: Vec<Option<std::time::Instant>>,
+    route_epoch: Vec<u64>,
+    window_started: std::time::Instant,
+    window_bytes: u64,
+    window_completed: usize,
+    window_errors: u32,
+    window_route_errors: Vec<bool>,
+    prev_window_bps: u64,
+    prev_window_limit: usize,
+    flat_windows: u32,
+}
+
+impl AdaptiveController {
+    pub(super) fn new(route_count: usize, max_segments: usize, now: std::time::Instant) -> Self {
+        let ceiling = MAX_PARALLEL_WORKERS.min(max_segments.max(1));
+        let min_global = MIN_PARALLEL_WORKERS.min(ceiling);
+        let initial_global = route_count
+            .max(INITIAL_PARALLEL_WORKERS)
+            .min(ceiling)
+            .max(min_global);
+        let initial_per_route = if route_count <= 1 {
+            initial_global
+        } else {
+            INITIAL_PARALLEL_WORKERS
+                .div_ceil(2)
+                .min(initial_global)
+                .max(1)
+        };
+        // Seed live throughput scores from `routes::ranked()` order so fastest routes run first.
+        let route_bps = (0..route_count)
+            .map(|i| 100_000u64.saturating_sub(i as u64 * 10_000))
+            .collect();
+        Self {
+            ceiling,
+            min_global,
+            global_limit: initial_global,
+            in_slow_start: true,
+            route_limit: vec![initial_per_route; route_count],
+            route_bps,
+            route_successes: vec![0; route_count],
+            route_slow_start: vec![true; route_count],
+            route_backoff_until: vec![None; route_count],
+            route_epoch: vec![0; route_count],
+            window_started: now,
+            window_bytes: 0,
+            window_completed: 0,
+            window_errors: 0,
+            window_route_errors: vec![false; route_count],
+            prev_window_bps: 0,
+            prev_window_limit: initial_global,
+            flat_windows: 0,
+        }
+    }
+
+    pub(super) fn global_limit(&self) -> usize {
+        self.global_limit
+    }
+
+    pub(super) fn effective_route_cap(&self, route_idx: usize) -> usize {
+        self.route_limit[route_idx].min(self.global_limit).max(1)
+    }
+
+    pub(super) fn route_epoch(&self, route_idx: usize) -> u64 {
+        self.route_epoch[route_idx]
+    }
+
+    #[cfg(test)]
+    pub(super) fn route_limit(&self, route_idx: usize) -> usize {
+        self.route_limit[route_idx]
+    }
+
+    pub(super) fn pick_route(
+        &self,
+        healthy: &[bool],
+        in_flight_per_route: &[usize],
+        now: std::time::Instant,
+    ) -> Option<usize> {
+        (0..healthy.len())
+            .filter(|&i| {
+                healthy[i]
+                    && in_flight_per_route[i] < self.effective_route_cap(i)
+                    && self.route_backoff_until[i].is_none_or(|until| now >= until)
+            })
+            .max_by_key(|&i| {
+                (
+                    in_flight_per_route[i] == 0,
+                    self.route_bps[i] / (in_flight_per_route[i] as u64 + 1),
+                )
+            })
+    }
+
+    pub(super) fn next_backoff_deadline(
+        &self,
+        healthy: &[bool],
+        now: std::time::Instant,
+    ) -> Option<std::time::Instant> {
+        (0..healthy.len())
+            .filter(|&i| healthy[i])
+            .filter_map(|i| self.route_backoff_until[i].filter(|&until| until > now))
+            .min()
+    }
+
+    fn reset_window(&mut self, now: std::time::Instant) {
+        self.window_started = now;
+        self.window_bytes = 0;
+        self.window_completed = 0;
+        self.window_errors = 0;
+        self.window_route_errors.fill(false);
+    }
+
+    pub(super) fn on_success(
+        &mut self,
+        route_idx: usize,
+        bytes: u64,
+        seg_elapsed: Duration,
+        now: std::time::Instant,
+    ) {
+        let sample_bps = bytes.saturating_mul(1_000) / seg_elapsed.as_millis().max(1) as u64;
+        self.route_bps[route_idx] = (self.route_bps[route_idx] / 2).saturating_add(sample_bps / 2);
+        self.route_successes[route_idx] = self.route_successes[route_idx].saturating_add(1);
+        if self.route_backoff_until[route_idx].is_some_and(|until| now >= until) {
+            self.route_backoff_until[route_idx] = None;
+        }
+
+        // Per-route ramp-up: faster during slow start, additive (+1) after any backoff.
+        let rlim = self.route_limit[route_idx];
+        if rlim < self.ceiling {
+            let needed = if self.route_slow_start[route_idx] {
+                rlim.min(4) as u32
+            } else {
+                rlim.max(2) as u32
+            };
+            if self.route_successes[route_idx] >= needed {
+                let step = if self.route_slow_start[route_idx] {
+                    (rlim / 2).clamp(1, 4)
+                } else {
+                    1
+                };
+                self.route_limit[route_idx] = (rlim + step).min(self.ceiling);
+                self.route_successes[route_idx] = 0;
+            }
+        }
+
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        self.window_completed = self.window_completed.saturating_add(1);
+
+        let elapsed = now.saturating_duration_since(self.window_started);
+        let ready = (self.window_completed >= 2 && elapsed >= ADAPT_WINDOW_MIN)
+            || self.window_completed >= self.global_limit.max(4);
+        if !ready {
+            return;
+        }
+
+        let agg_bps = self.window_bytes.saturating_mul(1_000) / elapsed.as_millis().max(1) as u64;
+        let old_limit = self.global_limit;
+
+        if self.window_errors > 0 {
+            self.prev_window_bps = agg_bps;
+            self.prev_window_limit = self.global_limit;
+            self.flat_windows = 0;
+        } else if self.prev_window_bps == 0 {
+            // Baseline measured cleanly; step up to probe higher bandwidth.
+            let step = (self.global_limit / 2).clamp(2, 4);
+            self.global_limit = (self.global_limit + step).min(self.ceiling);
+            self.prev_window_bps = agg_bps;
+            self.prev_window_limit = old_limit;
+            self.flat_windows = 0;
+        } else if agg_bps >= self.prev_window_bps.saturating_mul(105) / 100 {
+            let strong_gain = agg_bps >= self.prev_window_bps.saturating_mul(115) / 100;
+            let step = if self.in_slow_start && strong_gain {
+                (self.global_limit / 2).clamp(2, 4)
+            } else if self.in_slow_start {
+                2
+            } else {
+                1
+            };
+            self.global_limit = (self.global_limit + step).min(self.ceiling);
+            self.prev_window_bps = agg_bps;
+            self.prev_window_limit = old_limit;
+            self.flat_windows = 0;
+        } else if agg_bps < self.prev_window_bps.saturating_mul(85) / 100 {
+            // Aggregate throughput dropped meaningfully; exit slow start and back off.
+            self.in_slow_start = false;
+            self.global_limit = (self.global_limit * 3 / 4).max(self.min_global);
+            self.prev_window_bps = agg_bps;
+            self.prev_window_limit = self.global_limit;
+            self.flat_windows = 0;
+        } else {
+            // Throughput plateaued within [85%, 105%): hold near the saturation sweet spot.
+            self.flat_windows = self.flat_windows.saturating_add(1);
+            if self.flat_windows >= 2 && self.global_limit > self.min_global {
+                self.in_slow_start = false;
+                if self.global_limit > self.prev_window_limit {
+                    self.global_limit -= 1;
+                }
+                self.flat_windows = 0;
+            }
+            self.prev_window_bps = self.prev_window_bps.max(agg_bps);
+        }
+
+        // Keep healthy routes' ceilings aligned when global limit increases cleanly.
+        if self.global_limit > old_limit {
+            for (i, rlim) in self.route_limit.iter_mut().enumerate() {
+                if !self.window_route_errors[i]
+                    && self.route_slow_start[i]
+                    && *rlim < self.global_limit
+                {
+                    *rlim = (*rlim + (self.global_limit - old_limit).min(2)).min(self.global_limit);
+                }
+            }
+            tracing::debug!(
+                old_limit,
+                new_limit = self.global_limit,
+                agg_bps,
+                "adaptive updater scaled concurrency up"
+            );
+        } else if self.global_limit < old_limit {
+            tracing::debug!(
+                old_limit,
+                new_limit = self.global_limit,
+                agg_bps,
+                "adaptive updater scaled concurrency down"
+            );
+        }
+
+        self.reset_window(now);
+    }
+
+    /// Applies AIMD backoff after a retryable segment error or HTTP 429 throttle.
+    /// Returns `true` if this failure belongs to the current backoff epoch and should count
+    /// toward permanently disabling the route.
+    pub(super) fn on_error(
+        &mut self,
+        route_idx: usize,
+        seg_epoch: u64,
+        throttled: bool,
+        active_routes_count: usize,
+        now: std::time::Instant,
+    ) -> bool {
+        self.route_bps[route_idx] /= 2;
+        self.route_successes[route_idx] = 0;
+        self.window_errors = self.window_errors.saturating_add(1);
+        self.window_route_errors[route_idx] = true;
+
+        let stale_wave = seg_epoch < self.route_epoch[route_idx];
+        if stale_wave && throttled {
+            // Another request from the same high-concurrency wave already triggered backoff.
+            return false;
+        }
+
+        let old_rlim = self.route_limit[route_idx];
+        self.route_slow_start[route_idx] = false;
+        self.route_limit[route_idx] = if throttled {
+            (old_rlim / 2).max(1)
+        } else if old_rlim >= 4 {
+            old_rlim / 2
+        } else {
+            (old_rlim.saturating_sub(1)).max(1)
+        };
+        if throttled {
+            self.route_epoch[route_idx] = self.route_epoch[route_idx].saturating_add(1);
+            self.route_backoff_until[route_idx] = Some(now + THROTTLE_BACKOFF);
+        }
+
+        let old_global = self.global_limit;
+        if active_routes_count <= 1 {
+            self.in_slow_start = false;
+            self.global_limit = if throttled {
+                (old_global / 2).max(self.min_global)
+            } else {
+                old_global
+                    .saturating_sub((old_global / 4).max(1))
+                    .max(self.min_global)
+            };
+        } else if throttled && self.global_limit > self.min_global {
+            self.in_slow_start = false;
+            self.global_limit = (old_global - 1).max(self.min_global);
+        }
+
+        tracing::debug!(
+            route_idx,
+            throttled,
+            old_rlim,
+            new_rlim = self.route_limit[route_idx],
+            old_global,
+            new_global = self.global_limit,
+            "adaptive updater backed off after segment error"
+        );
+
+        // Only disable a throttled route once it has already backed off to a single stream.
+        !throttled || old_rlim == 1
+    }
+}
 
 #[derive(Debug)]
 enum Failure {
@@ -218,9 +533,16 @@ async fn transfer(
 }
 
 enum SegError {
-    RetryRoute(CoreError),
+    RetryRoute { err: CoreError, throttled: bool },
     DisableRoute(CoreError),
     RangeRejected,
+}
+
+fn retry_err(err: CoreError) -> SegError {
+    SegError::RetryRoute {
+        err,
+        throttled: false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,7 +570,7 @@ async fn fetch_segment(
     let mut resp = client
         .fetch_range(url, Some(&range), if_range, Duration::from_secs(90))
         .await
-        .map_err(SegError::RetryRoute)?;
+        .map_err(retry_err)?;
     let _ = route_idx;
     match resp.status() {
         StatusCode::PARTIAL_CONTENT => {
@@ -287,9 +609,10 @@ async fn fetch_segment(
                     StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
                 ) =>
         {
-            return Err(SegError::RetryRoute(update_error(format!(
-                "update source unavailable: HTTP {status}"
-            ))));
+            return Err(SegError::RetryRoute {
+                err: update_error(format!("update source unavailable: HTTP {status}")),
+                throttled: status == StatusCode::TOO_MANY_REQUESTS,
+            });
         }
         status => {
             return Err(SegError::DisableRoute(update_error(format!(
@@ -318,14 +641,14 @@ async fn fetch_segment(
             Ok(Ok(chunk)) => chunk,
             Ok(Err(err)) => {
                 rollback_progress(&progress_counter, buf.len());
-                return Err(SegError::RetryRoute(update_error(format!(
+                return Err(retry_err(update_error(format!(
                     "update segment interrupted: {}",
                     err.without_url()
                 ))));
             }
             Err(_) => {
                 rollback_progress(&progress_counter, buf.len());
-                return Err(SegError::RetryRoute(update_error("update segment stalled")));
+                return Err(retry_err(update_error("update segment stalled")));
             }
         };
         let Some(chunk) = next else {
@@ -353,7 +676,7 @@ async fn fetch_segment(
                     (buf.len() as u64).saturating_mul(1_000) / elapsed.as_millis().max(1) as u64;
                 if bps < SLOW_STALL_MIN_BPS {
                     rollback_progress(&progress_counter, buf.len());
-                    return Err(SegError::RetryRoute(update_error(
+                    return Err(retry_err(update_error(
                         "update segment too slow; switching route",
                     )));
                 }
@@ -362,9 +685,7 @@ async fn fetch_segment(
     }
     if buf.len() as u64 != expected_len {
         rollback_progress(&progress_counter, buf.len());
-        return Err(SegError::RetryRoute(update_error(
-            "incomplete update segment",
-        )));
+        return Err(retry_err(update_error("incomplete update segment")));
     }
     Ok(buf)
 }
@@ -413,10 +734,8 @@ pub(super) async fn download_parallel(
     let mut healthy = vec![true; routes.len()];
     let mut failures = vec![0u32; routes.len()];
     let mut in_flight_per_route = vec![0usize; routes.len()];
-    // Seed live throughput scores from `routes::ranked()` order so fastest routes run first.
-    let mut route_bps: Vec<u64> = (0..routes.len())
-        .map(|i| 100_000u64.saturating_sub(i as u64 * 10_000))
-        .collect();
+    let mut controller =
+        AdaptiveController::new(routes.len(), pending.len(), std::time::Instant::now());
     let mut completed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut seg_retries: BTreeMap<u64, u32> = BTreeMap::new();
     let mut in_flight = FuturesUnordered::new();
@@ -430,40 +749,23 @@ pub(super) async fn download_parallel(
         .await
         .map_err(|e| update_error(format!("update cache I/O failed: {e}")))?;
 
-    // Limit to 1 concurrent Range request per distinct host when multiple routes are healthy
-    // to prevent per-IP mirror throttling while aggregating speed across distinct hosts.
-    let pick_route = |healthy: &[bool],
-                      in_flight_per_route: &[usize],
-                      route_bps: &[u64],
-                      active_routes_count: usize|
-     -> Option<usize> {
-        let per_route_cap = if active_routes_count >= 2 { 1 } else { 2 };
-        (0..healthy.len())
-            .filter(|&i| healthy[i] && in_flight_per_route[i] < per_route_cap)
-            .max_by_key(|&i| route_bps[i])
-    };
-
-    let worker_cap = MAX_PARALLEL_WORKERS.min(pending.len());
     let buffer_cap = MAX_PARALLEL_WORKERS * 2;
 
     loop {
         if cancel.is_cancelled() {
             return Ok((false, Some(update_error("update download cancelled"))));
         }
-        while in_flight.len() < worker_cap && completed.len() < buffer_cap {
+        let now = std::time::Instant::now();
+        while in_flight.len() < controller.global_limit() && completed.len() < buffer_cap {
             let Some((seg_start, seg_end)) = pending.front().copied() else {
                 break;
             };
-            let Some(route_idx) = pick_route(
-                &healthy,
-                &in_flight_per_route,
-                &route_bps,
-                active_routes_count,
-            ) else {
+            let Some(route_idx) = controller.pick_route(&healthy, &in_flight_per_route, now) else {
                 break;
             };
             pending.pop_front();
             in_flight_per_route[route_idx] = in_flight_per_route[route_idx].saturating_add(1);
+            let seg_epoch = controller.route_epoch(route_idx);
             let url = routes[route_idx].clone();
             let validator = route_validators[route_idx].clone();
             let pc = progress_counter.clone();
@@ -476,11 +778,28 @@ pub(super) async fn download_parallel(
                     mr, progress,
                 )
                 .await;
-                (seg_start, seg_end, route_idx, seg_started.elapsed(), res)
+                (
+                    seg_start,
+                    seg_end,
+                    route_idx,
+                    seg_epoch,
+                    seg_started.elapsed(),
+                    res,
+                )
             });
         }
 
         if in_flight.is_empty() {
+            if !pending.is_empty()
+                && let Some(deadline) = controller.next_backoff_deadline(&healthy, now)
+            {
+                let wait = deadline.saturating_duration_since(now);
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok((false, Some(update_error("update download cancelled")))),
+                    _ = tokio::time::sleep(wait) => continue,
+                }
+            }
             break;
         }
 
@@ -489,17 +808,16 @@ pub(super) async fn download_parallel(
             _ = cancel.cancelled() => return Ok((false, Some(update_error("update download cancelled")))),
             item = in_flight.next() => item,
         };
-        let Some((seg_start, seg_end, route_idx, seg_elapsed, result)) = next else {
+        let Some((seg_start, seg_end, route_idx, seg_epoch, seg_elapsed, result)) = next else {
             break;
         };
         in_flight_per_route[route_idx] = in_flight_per_route[route_idx].saturating_sub(1);
+        let done_at = std::time::Instant::now();
 
         match result {
             Ok(data) => {
                 failures[route_idx] = 0;
-                let sample_bps = (data.len() as u64).saturating_mul(1_000)
-                    / seg_elapsed.as_millis().max(1) as u64;
-                route_bps[route_idx] = (route_bps[route_idx] / 2).saturating_add(sample_bps / 2);
+                controller.on_success(route_idx, data.len() as u64, seg_elapsed, done_at);
                 completed.insert(seg_start, data);
                 while let Some(chunk) = completed.remove(offset) {
                     file.write_all(&chunk)
@@ -532,17 +850,25 @@ pub(super) async fn download_parallel(
                 }
                 pending.push_front((seg_start, seg_end));
             }
-            Err(SegError::RetryRoute(err)) => {
+            Err(SegError::RetryRoute { err, throttled }) => {
                 last_err = Some(err);
-                route_bps[route_idx] /= 2;
-                failures[route_idx] = failures[route_idx].saturating_add(1);
-                if failures[route_idx] >= 3 && healthy[route_idx] {
-                    healthy[route_idx] = false;
-                    active_routes_count = active_routes_count.saturating_sub(1);
+                let count_failure = controller.on_error(
+                    route_idx,
+                    seg_epoch,
+                    throttled,
+                    active_routes_count,
+                    done_at,
+                );
+                if count_failure {
+                    failures[route_idx] = failures[route_idx].saturating_add(1);
+                    if failures[route_idx] >= 3 && healthy[route_idx] {
+                        healthy[route_idx] = false;
+                        active_routes_count = active_routes_count.saturating_sub(1);
+                    }
                 }
                 let tries = seg_retries.entry(seg_start).or_insert(0);
                 *tries = tries.saturating_add(1);
-                if *tries <= routes.len().saturating_mul(2) as u32 + 2 {
+                if *tries <= routes.len().saturating_mul(2) as u32 + 6 {
                     pending.push_front((seg_start, seg_end));
                 } else {
                     break;
@@ -723,7 +1049,7 @@ pub(super) async fn download(
     if !ready {
         let ranked = tokio::select! { _=cancel.cancelled()=>Vec::new(), v=routes::ranked(client,urls,total)=>v};
         if !cancel.is_cancelled()
-            && ranked.len() >= 2
+            && !ranked.is_empty()
             && total.saturating_sub(offset) >= PARALLEL_MIN_BYTES
             && let Ok((done, maybe_err)) = download_parallel(
                 client,

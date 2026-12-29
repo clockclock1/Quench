@@ -75,7 +75,7 @@ use crate::state::{
 };
 use crate::theme::{
     AppearanceTypography, FontScale, TEXT_SMALL_PX, TEXT_WELCOME_PX, ThemeTokens,
-    apply_native_type_scale, apply_style_to_gpui, apply_tokens_to_gpui,
+    apply_native_type_scale, apply_style_to_gpui,
 };
 use crate::views::composer::{ComposerActions, ComposerIntent, ComposerProps};
 use crate::views::context_popover::ContextPopoverActions;
@@ -5548,7 +5548,7 @@ impl QuenchApp {
     }
 
     fn current_theme_tokens(&self) -> ThemeTokens {
-        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
+        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(360);
         if let Some((from, to, started)) = &self.theme_transition {
             let p = (started.elapsed().as_secs_f32() / THEME_TRANSITION_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
@@ -5568,7 +5568,6 @@ impl QuenchApp {
         mode: UiThemeMode,
         cx: &mut Context<Self>,
     ) {
-        const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
         let to = ThemeTokens::for_style(style, mode);
         if from.mode == to.mode && from.style == to.style {
             return;
@@ -5576,15 +5575,15 @@ impl QuenchApp {
         if cx.reduce_motion() {
             self.theme_transition = None;
             self.theme_transition_task = None;
-            apply_tokens_to_gpui(&to, mode, cx);
+            crate::theme::apply_tokens_to_gpui_ext(&to, mode, true, cx);
             return;
         }
         let started = std::time::Instant::now();
         self.theme_transition = Some((from, to.clone(), started));
         let initial = self.current_theme_tokens();
-        apply_tokens_to_gpui(&initial, mode, cx);
+        // Defer discrete dark/light polarity flip until p >= 0.5 in render() to avoid frame-0 flash.
+        crate::theme::apply_tokens_to_gpui_ext(&initial, mode, false, cx);
         self.theme_transition_task = None;
-        let _ = THEME_TRANSITION_DURATION;
     }
 
     /// Switches the top-level UI style (`Classic` Pi shell vs `TemperedSteel` prototype v5 shell) and persists it.
@@ -14217,17 +14216,32 @@ impl Render for QuenchApp {
         let gpui_theme = cx.theme().clone();
         let typography = AppearanceTypography::from_settings(&self.workbench.settings);
         let mut tokens = self.current_theme_tokens();
-        if let Some((_, to, started)) = &self.theme_transition {
-            const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(400);
+        let mut theme_fade_overlay: Option<(gpui_kit::Hsla, f32)> = None;
+        if let Some((from, to, started)) = &self.theme_transition {
+            const THEME_TRANSITION_DURATION: Duration = Duration::from_millis(360);
             let p = (started.elapsed().as_secs_f32() / THEME_TRANSITION_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
             if p >= 1.0 {
                 let target = to.clone();
                 self.theme_transition = None;
-                apply_tokens_to_gpui(&target, self.workbench.theme_mode, cx);
+                crate::theme::apply_tokens_to_gpui_ext(
+                    &target,
+                    self.workbench.theme_mode,
+                    true,
+                    cx,
+                );
                 tokens = target;
             } else {
-                apply_tokens_to_gpui(&tokens, self.workbench.theme_mode, cx);
+                let eased = 1.0 - (1.0 - p).powi(3);
+                // Soft cross-fade tint veil helps dark/light and style swaps feel silky
+                // across non-interpolated glyphs, icons, and component borders.
+                theme_fade_overlay = Some((from.canvas, (1.0 - eased) * 0.22));
+                crate::theme::apply_tokens_to_gpui_ext(
+                    &tokens,
+                    self.workbench.theme_mode,
+                    p >= 0.5,
+                    cx,
+                );
                 window.request_animation_frame();
             }
         }
@@ -16336,6 +16350,12 @@ impl Render for QuenchApp {
             .children(rewind_modal)
             .children(settings_exit_shade)
             .children(settings_panel)
+            .children(theme_fade_overlay.map(|(tint, alpha)| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(tint.opacity(alpha))
+            }))
             .children(self.toast.as_ref().map(|(serial, message)| {
                 div()
                     .id(crate::motion::scoped_id("quench-toast", *serial))

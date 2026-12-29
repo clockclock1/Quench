@@ -1191,7 +1191,11 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
             let handles = focuses.clone();
             let hovered = tokens.tile_hover;
             let tint = if selected {
-                tokens.accent
+                if tokens.is_steel() {
+                    tokens.text_primary
+                } else {
+                    tokens.accent
+                }
             } else {
                 tokens.text_muted
             };
@@ -1320,9 +1324,15 @@ impl gpui_kit::RenderOnce for WorkspaceStrip {
                 .pr(px(2.))
                 .when(tokens.is_steel(), |el| {
                     el.rounded_t(px(9.)).rounded_b(px(0.)).when(selected, |t| {
-                        t.bg(tokens.surface)
-                            .border_t_2()
-                            .border_color(tokens.border_focus)
+                        t.bg(tokens.surface).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top_0()
+                                .h(px(2.))
+                                .bg(tokens.border_focus),
+                        )
                     })
                 })
                 .when(!tokens.is_steel(), |el| {
@@ -2155,7 +2165,10 @@ fn render_review_tab(
         .flex_none()
         .flex()
         .p(px(2.))
-        .rounded(px(8.))
+        .rounded(px(if tokens.is_steel() { 9. } else { 8. }))
+        .when(tokens.is_steel(), |el| {
+            el.border_1().border_color(tokens.border)
+        })
         .bg(tokens.inset_control_surface())
         .flex_row()
         .items_center()
