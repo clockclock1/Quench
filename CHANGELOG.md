@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.27] - 2026-12-29
+
+### Changed
+
+- Overhaul **legacy Windows `cmd.exe` / `conhost.exe` TUI compatibility** in `quench-cli`:
+  - Add `Glyphs::detect()` (`crates/quench-cli/src/tui/glyphs.rs`) to automatically select strict 1-cell ASCII borders and glyphs on legacy `conhost.exe` (when `WT_SESSION`, `TERM_PROGRAM`, `ALACRITTY_SOCKET`, `WEZTERM_EXECUTABLE`, and `ConEmuPID` are absent), while preserving rounded Unicode on modern terminals. Supports `QUENCH_ASCII=1` and `QUENCH_UNICODE=1` overrides.
+  - Clear the screen on `Event::Resize`, brighten border/muted colors for dark console readability, widen the `@` mention path column (up to 52 cells), enlarge `/help` layout spacing, add horizontal padding and visual-wrap cursor tracking to the composer, and reserve a 1-column left gutter (`layout_area`) in `g.ascii` mode so `conhost.exe` never clips column 0 (plus 1-space left indent on `TranscriptEntry::Assistant` lines for consistent alignment).
+- Refresh **`README.md`** and **`README.zh-CN.md`** from `v0.21.2` to `v0.21.27`, documenting the full-screen TUI, `conhost.exe` compatibility, UI/TUI session-sharing behavior, dual UI styles, VS Code-style File Manager, adaptive 2–32 thread updater, expanded keyless search pool, and image/video generation auto-detection.
+
+### Fixed
+
+- Eliminate **East Asian Ambiguous Width cursor desync** in legacy Windows `conhost.exe`:
+  - Add `arrow` (`->` / `→`) and `dash` (`-` / `—`) to `Glyphs`, and route every hardcoded `…`, `→`, `•`, and `—` in `state.rs` and `mod.rs` through `Glyphs` (`summarize_args`, `clip_one_line`, `clip_tail`, compaction notices, slash flashes, and skills modal).
+  - Add `sanitize_ambiguous_char` / `sanitize_buffer_for_ascii` as a final render pass when `g.ascii` is active to neutralize ambiguous punctuation emitted by models or tool outputs (`—`, `–`, `‘`, `’`, `“`, `”`, `…`, `→`, `←`, `•`, etc.) while keeping CJK double-width glyphs intact.
+- Fix **horizontal clipping in the TUI `Approval` modal**: wrap `ToolExecution` summary/JSON and `RecoveredToolBatch` lines to the panel width via `markdown::wrap_plain_spans` so full long commands remain readable and scrollable, and clip overlong modal titles cleanly.
+- Verified live on Windows `cmd.exe` against both `solo-deepseek-v4.1-flash-1214` and `group/free-deepseek-flash`, including `ReadConsoleOutputCharacterW` buffer confirmation, long-command wrapping, and ambiguous-punctuation + CJK rendering.
+
+### 中文摘要
+
+- **老版 Windows `cmd.exe`（`conhost.exe`）TUI 完整适配**：新增 `Glyphs::detect()`，在缺少现代终端环境变量时自动切换严格单列宽 ASCII 边框与符号（可用 `QUENCH_ASCII=1` / `QUENCH_UNICODE=1` 强制覆盖）；同步优化 `Resize` 清屏、边框对比度、`@` 路径列宽、`/help` 排版、输入框水平内边距与折行光标计算，并在 `g.ascii` 模式下预留第 0 列左边距、为助手正文增加 1 格左缩进，彻底消除首字符与左边框裁切。
+- **消除东亚歧义宽度字符导致的光标错位**：将 `state.rs` / `mod.rs` 中全部硬编码 `…`、`→`、`•`、`—` 改走 `Glyphs`，并增加 `sanitize_buffer_for_ascii` 最终兜底归一化，中和模型或工具输出中的弯引号、破折号、省略号与箭头，同时保留中文双列宽排版。
+- **修复审批弹窗长命令横向裁切**：对 `ToolExecution` 与 `RecoveredToolBatch` 内容按面板宽度调用 `markdown::wrap_plain_spans` 自动折行并保留准确滚动，同时裁剪超长弹窗标题。
+- **文档全面更新**：将 `README.md` 与 `README.zh-CN.md` 从 `v0.21.2` 同步更新至 `v0.21.27`，补齐 TUI、双界面风格、文件管理器、自适应 2–32 线程更新、多模态生成与 UI/TUI 会话共享现状说明。
+
 ## [0.21.26] - 2026-12-29
 
 ### Added

@@ -1,5 +1,6 @@
 //! Interactive full-screen TUI runner for `quench-cli`.
 
+pub mod glyphs;
 pub mod markdown;
 pub mod state;
 pub mod theme;
@@ -221,6 +222,9 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                         }
                     }
                     Event::Mouse(mouse) => handle_mouse(mouse, &mut state),
+                    Event::Resize(_, _) => {
+                        let _ = terminal.clear();
+                    }
                     _ => {}
                 }
             }
@@ -310,7 +314,7 @@ async fn handle_key(
         }
         if state.is_busy() {
             let _ = command_tx.send(UserCommand::CancelCurrentTurn);
-            state.flash("Cancelling current turn…");
+            state.flash(format!("Cancelling current turn{}", state.glyphs.ellipsis));
             state.last_ctrl_c = None;
             return None;
         }
@@ -335,7 +339,11 @@ async fn handle_key(
     if key.code == KeyCode::BackTab {
         let next = state.cycle_permission_mode();
         let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
-        state.flash(format!("Permission mode → {}", permission_mode_label(next)));
+        state.flash(format!(
+            "Permission mode {} {}",
+            state.glyphs.arrow,
+            permission_mode_label(next)
+        ));
         return None;
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -579,7 +587,7 @@ async fn handle_key(
         KeyCode::Esc => {
             if state.is_busy() {
                 let _ = command_tx.send(UserCommand::CancelCurrentTurn);
-                state.flash("Cancelling current turn…");
+                state.flash(format!("Cancelling current turn{}", state.glyphs.ellipsis));
             }
         }
         KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -851,7 +859,10 @@ fn apply_model_choice(
             config: state.config.clone(),
         });
     }
-    state.flash(format!("Model → {}", state.config.model));
+    state.flash(format!(
+        "Model {} {}",
+        state.glyphs.arrow, state.config.model
+    ));
 }
 
 fn switch_session(
@@ -909,7 +920,7 @@ fn execute_slash_command(
         "compact" => {
             let _ = command_tx.send(UserCommand::CompactConversation);
             state.transcript.push(TranscriptEntry::System {
-                text: "Compacting conversation history…".to_string(),
+                text: format!("Compacting conversation history{}", state.glyphs.ellipsis),
             });
         }
         "model" => {
@@ -920,7 +931,7 @@ fn execute_slash_command(
                 let _ = command_tx.send(UserCommand::UpdateConfig {
                     config: state.config.clone(),
                 });
-                state.flash(format!("Model → {arg}"));
+                state.flash(format!("Model {} {arg}", state.glyphs.arrow));
             }
         }
         "mode" => {
@@ -938,7 +949,11 @@ fn execute_slash_command(
             let _ = command_tx.send(UserCommand::UpdateConfig {
                 config: state.config.clone(),
             });
-            state.flash(format!("Mode → {}", agent_mode_label(next)));
+            state.flash(format!(
+                "Mode {} {}",
+                state.glyphs.arrow,
+                agent_mode_label(next)
+            ));
         }
         "permission" | "perm" => {
             let next = match arg.to_lowercase().as_str() {
@@ -955,7 +970,11 @@ fn execute_slash_command(
             };
             state.config.permission_mode = next;
             let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
-            state.flash(format!("Permission → {}", permission_mode_label(next)));
+            state.flash(format!(
+                "Permission {} {}",
+                state.glyphs.arrow,
+                permission_mode_label(next)
+            ));
         }
         "thinking" | "think" => {
             let next = match arg.to_lowercase().as_str() {
@@ -980,7 +999,7 @@ fn execute_slash_command(
             let _ = command_tx.send(UserCommand::UpdateConfig {
                 config: state.config.clone(),
             });
-            state.flash(format!("Thinking → {}", next.as_str()));
+            state.flash(format!("Thinking {} {}", state.glyphs.arrow, next.as_str()));
         }
         "todos" => {
             state.side_panel = if state.side_panel == SidePanel::Todos {
@@ -1001,7 +1020,16 @@ fn execute_slash_command(
             let set = SkillSet::load(ws_root.as_ref());
             let mut rows: Vec<String> = set
                 .skill_records()
-                .map(|(src, s)| format!("• {} ({}) — {}", s.id, src.as_str(), s.name))
+                .map(|(src, s)| {
+                    format!(
+                        "{}{} ({}) {} {}",
+                        state.glyphs.bullet,
+                        s.id,
+                        src.as_str(),
+                        state.glyphs.dash,
+                        s.name
+                    )
+                })
                 .collect();
             rows.sort();
             if rows.is_empty() {
@@ -1086,7 +1114,10 @@ fn execute_slash_command(
             });
         }
         other => {
-            state.flash(format!("Unknown command `/{other}` — try /help"));
+            state.flash(format!(
+                "Unknown command `/{other}` {} try /help",
+                state.glyphs.dash
+            ));
         }
     }
     None

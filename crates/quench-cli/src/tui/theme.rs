@@ -17,8 +17,8 @@ pub const BG_DIFF_ADD: Color = Color::Rgb(20, 42, 30);
 /// Subtle red tint for removed diff lines.
 pub const BG_DIFF_DEL: Color = Color::Rgb(48, 24, 28);
 
-/// Primary crisp hairline border (`#2E3540`).
-pub const BORDER: Color = Color::Rgb(46, 53, 64);
+/// Primary crisp hairline border (`#4C586A`, readable on dark conhost & WT).
+pub const BORDER: Color = Color::Rgb(76, 88, 106);
 /// Steel blue focus border (`#5B9BD5`).
 pub const BORDER_FOCUS: Color = Color::Rgb(91, 155, 213);
 
@@ -37,5 +37,5 @@ pub const INFO: Color = Color::Rgb(56, 189, 248);
 pub const TEXT_PRIMARY: Color = Color::Rgb(230, 237, 243);
 /// Secondary foreground (`#9BA7B4`).
 pub const TEXT_SECONDARY: Color = Color::Rgb(155, 167, 180);
-/// Muted hint / metadata foreground (`#6B7785`).
-pub const TEXT_MUTED: Color = Color::Rgb(107, 119, 133);
+/// Muted hint / metadata foreground (`#8492A4`).
+pub const TEXT_MUTED: Color = Color::Rgb(132, 146, 164);

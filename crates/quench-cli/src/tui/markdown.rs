@@ -4,14 +4,28 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use super::glyphs::Glyphs;
 use super::theme;
 
-/// Renders a Markdown document into styled Ratatui lines wrapped to `max_width` columns.
+/// Renders a Markdown document into styled Ratatui lines wrapped to `max_width` columns
+/// using Unicode glyphs (kept as a convenience helper for tests).
+#[cfg(test)]
 pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
+    render_markdown_with_glyphs(source, max_width, Glyphs::unicode())
+}
+
+/// Renders a Markdown document into styled Ratatui lines using `glyphs`.
+pub fn render_markdown_with_glyphs(
+    source: &str,
+    max_width: usize,
+    glyphs: Glyphs,
+) -> Vec<Line<'static>> {
     let width = max_width.max(8);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut in_code = false;
     let mut code_lang = String::new();
+    let rule = glyphs.rule;
+    let vbar = glyphs.vbar;
 
     for raw in source.split('\n') {
         let line = raw.trim_end_matches('\r');
@@ -22,11 +36,11 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
                 in_code = true;
                 code_lang = rest.trim().to_string();
                 let header = if code_lang.is_empty() {
-                    "─── code ".to_string()
+                    format!("{rule}{rule}{rule} code ")
                 } else {
-                    format!("─── {} ", code_lang)
+                    format!("{rule}{rule}{rule} {} ", code_lang)
                 };
-                let fill = "─".repeat(width.saturating_sub(display_width(&header)).min(80));
+                let fill = rule.repeat(width.saturating_sub(display_width(&header)).min(80));
                 lines.push(Line::from(Span::styled(
                     format!("{header}{fill}"),
                     Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_DEEP),
@@ -35,7 +49,7 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
                 in_code = false;
                 code_lang.clear();
                 lines.push(Line::from(Span::styled(
-                    "─".repeat(width.min(80)),
+                    rule.repeat(width.min(80)),
                     Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
                 )));
             }
@@ -57,7 +71,7 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
         // Horizontal rule.
         if is_horizontal_rule(trimmed) {
             lines.push(Line::from(Span::styled(
-                "─".repeat(width.min(72)),
+                rule.repeat(width.min(72)),
                 Style::default().fg(theme::BORDER),
             )));
             continue;
@@ -72,13 +86,14 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
             };
             let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
             let prefix = match level {
-                1 => "▌ ",
-                2 => "▍ ",
-                _ => "· ",
+                1 => glyphs.h1_prefix,
+                2 => glyphs.h2_prefix,
+                _ => glyphs.h3_prefix,
             };
+            let cont = " ".repeat(display_width(prefix));
             let mut spans = vec![Span::styled(prefix.to_string(), style)];
             spans.extend(parse_inline(body, style));
-            lines.extend(wrap_plain_spans(spans, width, "  ", style));
+            lines.extend(wrap_plain_spans(spans, width, &cont, style));
             continue;
         }
 
@@ -90,12 +105,13 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
             let base = Style::default()
                 .fg(theme::TEXT_SECONDARY)
                 .add_modifier(Modifier::ITALIC);
+            let q_prefix = format!("{vbar} ");
             let mut spans = vec![Span::styled(
-                "│ ".to_string(),
+                q_prefix.clone(),
                 Style::default().fg(theme::BORDER_FOCUS),
             )];
             spans.extend(parse_inline(body.trim_start(), base));
-            lines.extend(wrap_plain_spans(spans, width, "│ ", base));
+            lines.extend(wrap_plain_spans(spans, width, &q_prefix, base));
             continue;
         }
 
@@ -109,7 +125,7 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
             };
             let spans = if is_sep {
                 vec![Span::styled(
-                    "─".repeat(width.min(trimmed.chars().count())),
+                    rule.repeat(width.min(trimmed.chars().count())),
                     style,
                 )]
             } else {
@@ -120,7 +136,7 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
         }
 
         // Bullet / numbered lists.
-        if let Some((indent, bullet, body)) = parse_list_item(line) {
+        if let Some((indent, bullet, body)) = parse_list_item(line, glyphs.bullet) {
             let base = Style::default().fg(theme::TEXT_PRIMARY);
             let mut spans = vec![
                 Span::raw(indent.to_string()),
@@ -149,7 +165,7 @@ pub fn render_markdown(source: &str, max_width: usize) -> Vec<Line<'static>> {
 
     if in_code {
         lines.push(Line::from(Span::styled(
-            "─".repeat(width.min(80)),
+            rule.repeat(width.min(80)),
             Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
         )));
     }
@@ -242,7 +258,7 @@ fn parse_heading(trimmed: &str) -> Option<(usize, &str)> {
     rest.strip_prefix(' ').map(|body| (hashes, body))
 }
 
-fn parse_list_item(line: &str) -> Option<(&str, String, &str)> {
+fn parse_list_item<'a>(line: &'a str, bullet: &str) -> Option<(&'a str, String, &'a str)> {
     let leading = line.len() - line.trim_start().len();
     let indent = &line[..leading];
     let trimmed = &line[leading..];
@@ -251,7 +267,7 @@ fn parse_list_item(line: &str) -> Option<(&str, String, &str)> {
         .or_else(|| trimmed.strip_prefix("* "))
         .or_else(|| trimmed.strip_prefix("+ "))
     {
-        return Some((indent, "• ".to_string(), body));
+        return Some((indent, bullet.to_string(), body));
     }
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 && digits <= 4 {

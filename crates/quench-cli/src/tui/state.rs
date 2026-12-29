@@ -310,6 +310,7 @@ impl ComposerState {
     }
 
     /// Returns `(line_index, col_chars)` for cursor rendering.
+    #[cfg(test)]
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
         let line = before.bytes().filter(|&b| b == b'\n').count();
@@ -481,6 +482,7 @@ pub enum SidePanel {
 
 /// Top-level TUI application state.
 pub struct TuiState {
+    pub glyphs: super::glyphs::Glyphs,
     pub workspace: PathBuf,
     pub config: AgentConfig,
     pub profiles: Vec<ProviderProfile>,
@@ -522,6 +524,7 @@ impl TuiState {
         session_title: String,
     ) -> Self {
         Self {
+            glyphs: super::glyphs::Glyphs::detect(),
             workspace,
             config,
             profiles,
@@ -565,8 +568,7 @@ impl TuiState {
     }
 
     pub fn spinner_glyph(&self) -> &'static str {
-        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-        FRAMES[self.spinner_tick % FRAMES.len()]
+        self.glyphs.spinner_frame(self.spinner_tick)
     }
 
     pub fn is_busy(&self) -> bool {
@@ -667,7 +669,7 @@ impl TuiState {
                     let idx = self.transcript.len();
                     self.transcript.push(TranscriptEntry::ToolCall {
                         name: tool_name.clone(),
-                        args_summary: summarize_args(arguments),
+                        args_summary: summarize_args(arguments, self.glyphs.ellipsis),
                         output: String::new(),
                         status: ToolCardStatus::Running,
                         started_at: Instant::now(),
@@ -688,7 +690,7 @@ impl TuiState {
                             ..
                         }) = self.transcript.get_mut(idx)
                     {
-                        *slot = clip_tail(output, MAX_TOOL_OUTPUT_CHARS);
+                        *slot = clip_tail(output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                         *status = if *is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -703,7 +705,8 @@ impl TuiState {
                 } => {
                     self.transcript.push(TranscriptEntry::System {
                         text: format!(
-                            "Context compacted: {before_messages} → {after_messages} messages"
+                            "Context compacted: {before_messages} {} {after_messages} messages",
+                            self.glyphs.arrow
                         ),
                     });
                 }
@@ -804,7 +807,7 @@ impl TuiState {
                 let idx = self.transcript.len();
                 self.transcript.push(TranscriptEntry::ToolCall {
                     name: tool_name,
-                    args_summary: summarize_args(&arguments),
+                    args_summary: summarize_args(&arguments, self.glyphs.ellipsis),
                     output: String::new(),
                     status: ToolCardStatus::Running,
                     started_at: Instant::now(),
@@ -839,7 +842,7 @@ impl TuiState {
                 {
                     output.push_str(&chunk);
                     if output.len() > MAX_TOOL_OUTPUT_CHARS * 2 {
-                        *output = clip_tail(output, MAX_TOOL_OUTPUT_CHARS);
+                        *output = clip_tail(output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                     }
                 }
             }
@@ -859,7 +862,7 @@ impl TuiState {
                         ..
                     }) = self.transcript.get_mut(idx)
                     {
-                        *slot = clip_tail(&output, MAX_TOOL_OUTPUT_CHARS);
+                        *slot = clip_tail(&output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis);
                         *status = if is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -871,7 +874,7 @@ impl TuiState {
                     self.transcript.push(TranscriptEntry::ToolCall {
                         name: tool_name,
                         args_summary: String::new(),
-                        output: clip_tail(&output, MAX_TOOL_OUTPUT_CHARS),
+                        output: clip_tail(&output, MAX_TOOL_OUTPUT_CHARS, self.glyphs.ellipsis),
                         status: if is_error {
                             ToolCardStatus::Failed
                         } else {
@@ -928,7 +931,8 @@ impl TuiState {
             } => {
                 self.transcript.push(TranscriptEntry::System {
                     text: format!(
-                        "Compacted conversation: {before_messages} → {after_messages} messages"
+                        "Compacted conversation: {before_messages} {} {after_messages} messages",
+                        self.glyphs.arrow
                     ),
                 });
             }
@@ -1189,34 +1193,34 @@ fn find_active_mention(before_cursor: &str) -> Option<usize> {
     Some(at)
 }
 
-fn summarize_args(args: &serde_json::Value) -> String {
+fn summarize_args(args: &serde_json::Value, ellipsis: &str) -> String {
     if let Some(obj) = args.as_object() {
         for key in ["path", "file_path", "command", "query", "pattern", "url"] {
             if let Some(val) = obj.get(key).and_then(|v| v.as_str()) {
-                return clip_one_line(val, 80);
+                return clip_one_line(val, 80, ellipsis);
             }
         }
     }
-    clip_one_line(&args.to_string(), 80)
+    clip_one_line(&args.to_string(), 80, ellipsis)
 }
 
-fn clip_one_line(s: &str, max_chars: usize) -> String {
+fn clip_one_line(s: &str, max_chars: usize, ellipsis: &str) -> String {
     let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.chars().count() <= max_chars {
         return compact;
     }
     let head: String = compact.chars().take(max_chars).collect();
-    format!("{head}…")
+    format!("{head}{ellipsis}")
 }
 
-fn clip_tail(s: &str, max_chars: usize) -> String {
+fn clip_tail(s: &str, max_chars: usize, ellipsis: &str) -> String {
     let count = s.chars().count();
     if count <= max_chars {
         return s.to_string();
     }
     let skip = count - max_chars;
     let tail: String = s.chars().skip(skip).collect();
-    format!("…(truncated)\n{tail}")
+    format!("{ellipsis}(truncated)\n{tail}")
 }
 
 #[cfg(test)]
@@ -1351,5 +1355,60 @@ mod tests {
         assert_eq!(state.cycle_agent_mode(), AgentMode::Plan);
         assert_eq!(state.cycle_agent_mode(), AgentMode::Goal);
         assert_eq!(state.cycle_agent_mode(), AgentMode::Agent);
+    }
+
+    #[test]
+    fn ascii_mode_never_leaks_unicode_ellipsis_or_arrow() {
+        let mut state = test_state();
+        state.glyphs = super::super::glyphs::Glyphs::ascii();
+
+        let long_cmd = "python -c \"import calc; assert calc.add(2, 3) == 5 and calc.add(-1, 1) == 0 and calc.add(10, 20) == 30\"";
+        state.apply_event(AgentEvent::ToolCallRequested {
+            turn_id: 1,
+            call_id: "c1".into(),
+            tool_name: "run_command".into(),
+            arguments: serde_json::json!({"command": long_cmd}),
+        });
+        state.apply_event(AgentEvent::ToolCallFinished {
+            turn_id: 1,
+            call_id: "c1".into(),
+            tool_name: "run_command".into(),
+            output: "x".repeat(MAX_TOOL_OUTPUT_CHARS + 20),
+            is_error: false,
+        });
+        state.apply_event(AgentEvent::ContextCompacted {
+            turn_id: Some(1),
+            before_messages: 12,
+            after_messages: 4,
+            summary_preview: "ok".into(),
+        });
+
+        match &state.transcript[0] {
+            TranscriptEntry::ToolCall {
+                args_summary,
+                output,
+                ..
+            } => {
+                assert!(
+                    args_summary.is_ascii() && args_summary.ends_with("..."),
+                    "unexpected args_summary: {args_summary:?}"
+                );
+                assert!(
+                    output.is_ascii() && output.starts_with("...(truncated)\n"),
+                    "unexpected output prefix: {:?}",
+                    &output[..20]
+                );
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        match &state.transcript[1] {
+            TranscriptEntry::System { text } => {
+                assert!(
+                    text.is_ascii() && text.contains("12 -> 4"),
+                    "unexpected compaction notice: {text:?}"
+                );
+            }
+            other => panic!("expected System, got {other:?}"),
+        }
     }
 }

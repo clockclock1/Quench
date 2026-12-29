@@ -4,10 +4,11 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use quench_core::{AgentMode, AgentState, ApprovalKind, PermissionMode, TodoStatus, WorkPhase};
 
+use super::glyphs::Glyphs;
 use super::markdown;
 use super::state::{
     ApprovalModal, CompletionPopup, ModalState, SLASH_COMMANDS, SidePanel, ToolCardStatus,
@@ -18,6 +19,12 @@ use super::theme;
 /// Renders the entire TUI frame.
 pub fn draw(frame: &mut Frame, state: &mut TuiState) {
     let area = frame.area();
+    if area.width < 12 || area.height < 5 {
+        return;
+    }
+
+    // In legacy Windows `conhost.exe`, avoid repainting arbitrary RGB background cells across
+    // blank areas that trigger double-width font fallback quirks; keep crisp dark canvas.
     frame.render_widget(
         Block::default().style(
             Style::default()
@@ -27,18 +34,32 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
         area,
     );
 
-    let input_height = composer_height(state, area.height);
+    let g = state.glyphs;
+    // Legacy Windows `conhost.exe` clips column 0 inside its left frame border on
+    // standard 120-column windows; reserve a 1-column gutter so borders and text stay intact.
+    let layout_area = if g.ascii && area.width >= 20 {
+        Rect {
+            x: area.x + 1,
+            y: area.y,
+            width: area.width - 1,
+            height: area.height,
+        }
+    } else {
+        area
+    };
+
+    let input_height = composer_height(state, layout_area.width, layout_area.height);
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(3),
+            Constraint::Min(1),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
-        .split(area);
+        .split(layout_area);
 
-    draw_header(frame, root[0], state);
+    draw_header(frame, root[0], state, g);
 
     let body_area = root[1];
     if state.side_panel != SidePanel::None && body_area.width >= 76 {
@@ -46,39 +67,118 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(44), Constraint::Length(32)])
             .split(body_area);
-        draw_transcript(frame, split[0], state);
-        draw_side_panel(frame, split[1], state);
+        draw_transcript(frame, split[0], state, g);
+        draw_side_panel(frame, split[1], state, g);
     } else {
-        draw_transcript(frame, body_area, state);
+        draw_transcript(frame, body_area, state, g);
     }
 
-    draw_composer(frame, root[2], state);
-    draw_status_bar(frame, root[3], state);
+    draw_composer(frame, root[2], state, g);
+    draw_status_bar(frame, root[3], state, g);
 
     // Floating completion popover anchored immediately above the composer.
     if state.modal.is_none()
         && state.approval.is_none()
         && let Some(popup) = state.popup.clone()
     {
-        draw_popup(frame, root[2], &popup);
+        draw_popup(frame, root[2], &popup, g);
     }
 
     // Interactive overlays.
     if let Some(approval) = state.approval.clone() {
-        draw_approval_modal(frame, area, &approval);
+        draw_approval_modal(frame, area, &approval, g);
     } else if let Some(modal) = state.modal.clone() {
-        draw_modal(frame, area, &modal);
+        draw_modal(frame, area, &modal, g);
+    }
+
+    // Final safety net for legacy Windows `conhost.exe`: neutralize any East Asian Ambiguous
+    // Width punctuation (`—`, `’`, `“`, `”`, `…`, `→`) emitted by models or tool outputs.
+    if g.ascii {
+        super::glyphs::sanitize_buffer_for_ascii(frame.buffer_mut());
     }
 }
 
-fn composer_height(state: &TuiState, total_height: u16) -> u16 {
-    let line_count = state.composer.text.split('\n').count().max(1);
+fn composer_inner_width(total_width: u16) -> usize {
+    // Border (2) + horizontal padding (2) + prompt (2).
+    total_width.saturating_sub(6).max(8) as usize
+}
+
+fn composer_wrapped_lines(text: &str, inner_width: usize) -> Vec<String> {
+    let limit = inner_width.max(8);
+    let mut rows = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            rows.push(String::new());
+            continue;
+        }
+        let mut buf = String::new();
+        let mut col = 0usize;
+        for ch in raw.chars() {
+            let w = markdown::display_width(&ch.to_string());
+            if col + w > limit && col > 0 {
+                rows.push(std::mem::take(&mut buf));
+                col = 0;
+            }
+            buf.push(ch);
+            col += w;
+        }
+        rows.push(buf);
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
+fn composer_cursor_visual(text: &str, cursor: usize, inner_width: usize) -> (usize, usize) {
+    let limit = inner_width.max(8);
+    let before = &text[..cursor.min(text.len())];
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for ch in before.chars() {
+        if ch == '\n' {
+            row += 1;
+            col = 0;
+            continue;
+        }
+        let w = markdown::display_width(&ch.to_string());
+        if col + w > limit && col > 0 {
+            row += 1;
+            col = 0;
+        }
+        col += w;
+    }
+    (row, col)
+}
+
+fn composer_height(state: &TuiState, total_width: u16, total_height: u16) -> u16 {
+    let inner_w = composer_inner_width(total_width);
+    let line_count = composer_wrapped_lines(&state.composer.text, inner_w).len();
     let inner = line_count.clamp(1, 6) as u16;
-    let max_allowed = total_height.saturating_sub(6).max(3);
+    let max_allowed = total_height.saturating_sub(4).max(3);
     (inner + 2).min(max_allowed)
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn styled_block(
+    title: String,
+    border_color: ratatui::style::Color,
+    bg: ratatui::style::Color,
+    g: Glyphs,
+) -> Block<'static> {
+    Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(theme::TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_set(g.border)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(bg).fg(theme::TEXT_PRIMARY))
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let ws_name = state
         .workspace
         .file_name()
@@ -97,77 +197,116 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
         PermissionMode::Auto => theme::ACCENT,
     };
 
-    let mut spans = vec![
-        Span::styled(
-            format!(" QUENCH {} ", env!("CARGO_PKG_VERSION")),
-            Style::default()
-                .fg(theme::BG_DEEP)
-                .bg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            ws_name,
-            Style::default()
-                .fg(theme::TEXT_PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" · ", Style::default().fg(theme::TEXT_MUTED)),
-        Span::styled(
-            clip_chars(&state.session_title, 28),
-            Style::default().fg(theme::TEXT_SECONDARY),
-        ),
-        Span::styled(" · ", Style::default().fg(theme::TEXT_MUTED)),
-        Span::styled(
-            clip_chars(&state.config.model, 32),
-            Style::default().fg(theme::BORDER_FOCUS),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!(" {} ", agent_mode_label(state.config.agent_mode)),
-            Style::default()
-                .fg(mode_color)
-                .bg(theme::BG_SURFACE)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!(" {} ", permission_mode_label(state.config.permission_mode)),
-            Style::default()
-                .fg(perm_color)
-                .bg(theme::BG_SURFACE)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
-
-    if state.config.effective_thinking_level() != quench_core::ThinkingLevel::Off {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
+    let brand = format!(" QUENCH {} ", env!("CARGO_PKG_VERSION"));
+    let mode_badge = format!(" {} ", agent_mode_label(state.config.agent_mode));
+    let perm_badge = format!(" {} ", permission_mode_label(state.config.permission_mode));
+    let think_badge = (state.config.effective_thinking_level() != quench_core::ThinkingLevel::Off)
+        .then(|| {
             format!(
                 " think:{} ",
                 thinking_level_label(state.config.effective_thinking_level())
-            ),
+            )
+        });
+
+    let right_fixed_w = markdown::display_width(&mode_badge)
+        + 1
+        + markdown::display_width(&perm_badge)
+        + think_badge
+            .as_ref()
+            .map_or(0, |t| 1 + markdown::display_width(t));
+    let left_budget = (area.width as usize).saturating_sub(right_fixed_w + 2);
+
+    let mut left_spans = vec![Span::styled(
+        brand.clone(),
+        Style::default()
+            .fg(theme::BG_DEEP)
+            .bg(theme::ACCENT)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut used = markdown::display_width(&brand);
+
+    let ws_part = format!(" {}", g.clip(&ws_name, 22));
+    if used + markdown::display_width(&ws_part) <= left_budget {
+        used += markdown::display_width(&ws_part);
+        left_spans.push(Span::styled(
+            ws_part,
+            Style::default()
+                .fg(theme::TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let model_room = left_budget.saturating_sub(used + markdown::display_width(g.sep) + 1);
+    if model_room >= 6 {
+        let model_txt = g.clip(&state.config.model, model_room.min(32));
+        used += markdown::display_width(g.sep) + markdown::display_width(&model_txt);
+        left_spans.push(Span::styled(g.sep, Style::default().fg(theme::TEXT_MUTED)));
+        left_spans.push(Span::styled(
+            model_txt,
+            Style::default().fg(theme::BORDER_FOCUS),
+        ));
+    }
+
+    let title_room = left_budget.saturating_sub(used + markdown::display_width(g.sep) + 1);
+    if title_room >= 8 && state.session_title != "New session" {
+        let title_txt = g.clip(&state.session_title, title_room.min(26));
+        used += markdown::display_width(g.sep) + markdown::display_width(&title_txt);
+        left_spans.push(Span::styled(g.sep, Style::default().fg(theme::TEXT_MUTED)));
+        left_spans.push(Span::styled(
+            title_txt,
+            Style::default().fg(theme::TEXT_SECONDARY),
+        ));
+    }
+
+    let pad = (area.width as usize).saturating_sub(used + right_fixed_w);
+    if pad > 0 {
+        left_spans.push(Span::raw(" ".repeat(pad)));
+    }
+
+    left_spans.push(Span::styled(
+        mode_badge,
+        Style::default()
+            .fg(mode_color)
+            .bg(theme::BG_SURFACE)
+            .add_modifier(Modifier::BOLD),
+    ));
+    left_spans.push(Span::raw(" "));
+    left_spans.push(Span::styled(
+        perm_badge,
+        Style::default()
+            .fg(perm_color)
+            .bg(theme::BG_SURFACE)
+            .add_modifier(Modifier::BOLD),
+    ));
+    if let Some(t) = think_badge {
+        left_spans.push(Span::raw(" "));
+        left_spans.push(Span::styled(
+            t,
             Style::default().fg(theme::INFO).bg(theme::BG_SURFACE),
         ));
     }
 
-    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::BG_CHROME));
+    let bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme::BG_CHROME));
     frame.render_widget(bar, area);
 }
 
-fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
-    let content_width = area.width.saturating_sub(3) as usize;
+fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
+    let content_width = area.width.saturating_sub(2).max(10) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.transcript.is_empty() {
-        lines.extend(welcome_lines(state, content_width));
+        lines.extend(welcome_lines(state, content_width, g));
     } else {
         for entry in &state.transcript {
             match entry {
                 TranscriptEntry::User { text } => {
                     lines.push(Line::default());
                     for (idx, part) in text.split('\n').enumerate() {
-                        let prefix = if idx == 0 { "▌ › " } else { "▌   " };
+                        let prefix = if idx == 0 {
+                            format!("{}{}", g.user_bar, g.prompt)
+                        } else {
+                            format!("{}  ", g.user_bar_cont)
+                        };
                         let p_style = Style::default()
                             .fg(theme::ACCENT)
                             .bg(theme::BG_SURFACE)
@@ -175,12 +314,15 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                         let t_style = Style::default()
                             .fg(theme::TEXT_PRIMARY)
                             .bg(theme::BG_SURFACE);
-                        let mut spans = vec![Span::styled(prefix.to_string(), p_style)];
-                        spans.push(Span::styled(part.to_string(), t_style));
+                        let cont = format!("{}  ", g.user_bar_cont);
+                        let spans = vec![
+                            Span::styled(prefix, p_style),
+                            Span::styled(part.to_string(), t_style),
+                        ];
                         lines.extend(markdown::wrap_plain_spans(
                             spans,
                             content_width,
-                            "▌   ",
+                            &cont,
                             t_style,
                         ));
                     }
@@ -190,14 +332,17 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                     let glyph = if *streaming {
                         state.spinner_glyph()
                     } else {
-                        "◌"
+                        g.thought
                     };
                     if !state.expand_reasoning {
                         let chars = text.chars().count();
                         let label = if *streaming {
-                            format!("{glyph} Thinking… ({chars} chars · Ctrl+T to expand)")
+                            format!(
+                                " {glyph} Thinking{} ({chars} chars{}Ctrl+T)",
+                                g.ellipsis, g.sep
+                            )
                         } else {
-                            format!("◌ Thought ({chars} chars · Ctrl+T to expand)")
+                            format!(" {} Thought ({chars} chars{}Ctrl+T)", g.thought, g.sep)
                         };
                         lines.push(Line::from(Span::styled(
                             label,
@@ -208,9 +353,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                         continue;
                     }
                     let hdr = if *streaming {
-                        format!("{glyph} Thinking")
+                        format!(" {glyph} Thinking")
                     } else {
-                        "◌ Thought".to_string()
+                        format!(" {} Thought", g.thought)
                     };
                     lines.push(Line::from(Span::styled(
                         hdr,
@@ -221,27 +366,37 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                     let r_style = Style::default()
                         .fg(theme::TEXT_SECONDARY)
                         .add_modifier(Modifier::ITALIC);
+                    let r_prefix = format!(" {} ", g.vbar);
                     for raw in text.split('\n') {
                         let spans = vec![
-                            Span::styled("│ ", Style::default().fg(theme::BORDER)),
+                            Span::styled(r_prefix.clone(), Style::default().fg(theme::BORDER)),
                             Span::styled(raw.trim_end_matches('\r').to_string(), r_style),
                         ];
                         lines.extend(markdown::wrap_plain_spans(
                             spans,
                             content_width,
-                            "│ ",
+                            &r_prefix,
                             r_style,
                         ));
                     }
                     lines.push(Line::default());
                 }
                 TranscriptEntry::Assistant { text, streaming } => {
-                    let mut rendered = markdown::render_markdown(text, content_width);
-                    if *streaming {
-                        if let Some(last) = rendered.last_mut() {
-                            last.spans
-                                .push(Span::styled(" ▊", Style::default().fg(theme::ACCENT)));
+                    let mut rendered = markdown::render_markdown_with_glyphs(
+                        text,
+                        content_width.saturating_sub(1),
+                        g,
+                    );
+                    for line in &mut rendered {
+                        if !line.spans.is_empty() {
+                            line.spans.insert(0, Span::raw(" "));
                         }
+                    }
+                    if *streaming && let Some(last) = rendered.last_mut() {
+                        last.spans.push(Span::styled(
+                            format!(" {}", g.stream_cursor),
+                            Style::default().fg(theme::ACCENT),
+                        ));
                     }
                     lines.extend(rendered);
                     if !*streaming {
@@ -259,8 +414,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                     let (icon, color) = match status {
                         ToolCardStatus::Running => (state.spinner_glyph(), theme::INFO),
                         ToolCardStatus::AwaitingApproval => ("?", theme::WARN),
-                        ToolCardStatus::Succeeded => ("✓", theme::OK),
-                        ToolCardStatus::Failed => ("✗", theme::ERR),
+                        ToolCardStatus::Succeeded => (g.check, theme::OK),
+                        ToolCardStatus::Failed => (g.cross, theme::ERR),
                     };
                     let dur = elapsed_ms
                         .map(|ms| {
@@ -271,6 +426,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                             }
                         })
                         .unwrap_or_default();
+                    let args_budget = content_width
+                        .saturating_sub(name.len() + dur.len() + 6)
+                        .max(8);
                     let header_spans = vec![
                         Span::styled(
                             format!(" {icon} "),
@@ -284,7 +442,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            format!(" {}", args_summary),
+                            format!(" {}", g.clip(args_summary, args_budget)),
                             Style::default()
                                 .fg(theme::TEXT_SECONDARY)
                                 .bg(theme::BG_SURFACE),
@@ -297,26 +455,37 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                     lines.push(Line::from(header_spans));
                     if !output.trim().is_empty() {
                         if state.expand_tool_output {
+                            let line_prefix = format!("   {} ", g.vbar);
                             for raw in output.lines().take(24) {
                                 lines.push(Line::from(vec![
-                                    Span::styled("   │ ", Style::default().fg(theme::BORDER)),
                                     Span::styled(
-                                        raw.to_string(),
+                                        line_prefix.clone(),
+                                        Style::default().fg(theme::BORDER),
+                                    ),
+                                    Span::styled(
+                                        g.clip(raw, content_width.saturating_sub(6)),
                                         Style::default().fg(theme::TEXT_SECONDARY),
                                     ),
                                 ]));
                             }
                             if output.lines().count() > 24 {
                                 lines.push(Line::from(Span::styled(
-                                    format!("   │ … ({} more lines)", output.lines().count() - 24),
+                                    format!(
+                                        "{line_prefix}{} ({} more lines)",
+                                        g.ellipsis,
+                                        output.lines().count() - 24
+                                    ),
                                     Style::default().fg(theme::TEXT_MUTED),
                                 )));
                             }
                         } else {
                             let one_line = output.split_whitespace().collect::<Vec<_>>().join(" ");
-                            let preview = clip_chars(&one_line, content_width.saturating_sub(8));
+                            let preview = g.clip(&one_line, content_width.saturating_sub(8));
                             lines.push(Line::from(vec![
-                                Span::styled("   └ ", Style::default().fg(theme::BORDER)),
+                                Span::styled(
+                                    g.tree_end.to_string(),
+                                    Style::default().fg(theme::BORDER),
+                                ),
                                 Span::styled(preview, Style::default().fg(theme::TEXT_MUTED)),
                             ]));
                         }
@@ -331,9 +500,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                     reason,
                 } => {
                     let (badge, color) = if *approved {
-                        ("✓ applied", theme::OK)
+                        (format!("{} applied", g.check), theme::OK)
                     } else {
-                        ("✗ rejected", theme::ERR)
+                        (format!("{} rejected", g.cross), theme::ERR)
                     };
                     let mut spans = vec![
                         Span::styled(format!(" {badge} "), Style::default().fg(color)),
@@ -362,14 +531,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
                 }
                 TranscriptEntry::System { text } => {
                     lines.push(Line::from(Span::styled(
-                        format!(" · {text}"),
+                        format!(" - {text}"),
                         Style::default().fg(theme::TEXT_MUTED),
                     )));
                 }
                 TranscriptEntry::Error { text } => {
                     lines.push(Line::from(vec![
                         Span::styled(
-                            " ✗ error: ",
+                            format!(" {} error: ", g.cross),
                             Style::default().fg(theme::ERR).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(text.clone(), Style::default().fg(theme::ERR)),
@@ -381,7 +550,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
 
     if let Some(retry) = &state.retry_notice {
         lines.push(Line::from(Span::styled(
-            format!(" ↻ {retry}"),
+            format!(" {} {retry}", g.retry),
             Style::default().fg(theme::WARN),
         )));
     }
@@ -403,8 +572,8 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
 
     // Subtle scroll indicator when scrolled above bottom.
     if state.scroll_from_bottom > 0 && area.width > 18 {
-        let label = format!(" ↑ {} lines (End) ", state.scroll_from_bottom);
-        let badge_w = (label.chars().count() as u16).min(area.width);
+        let label = format!(" {} {} lines (End) ", g.scroll_up, state.scroll_from_bottom);
+        let badge_w = (markdown::display_width(&label) as u16).min(area.width);
         let badge_area = Rect {
             x: area.x + area.width.saturating_sub(badge_w + 1),
             y: area.y,
@@ -422,12 +591,12 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState) {
     }
 }
 
-fn welcome_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
+fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     lines.push(Line::default());
     lines.push(Line::from(vec![
         Span::styled(
-            "  ▌ ",
+            format!("  {}", g.h1_prefix),
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
@@ -439,7 +608,7 @@ fn welcome_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            " — Native Rust Coding Agent TUI",
+            " - Coding Agent TUI",
             Style::default().fg(theme::TEXT_SECONDARY),
         ),
     ]));
@@ -447,7 +616,7 @@ fn welcome_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(vec![
         Span::styled("    Workspace  ", Style::default().fg(theme::TEXT_MUTED)),
         Span::styled(
-            clip_chars(
+            g.clip(
                 &state.workspace.display().to_string(),
                 width.saturating_sub(16),
             ),
@@ -457,7 +626,7 @@ fn welcome_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(vec![
         Span::styled("    Model      ", Style::default().fg(theme::TEXT_MUTED)),
         Span::styled(
-            state.config.model.clone(),
+            g.clip(&state.config.model, width.saturating_sub(16)),
             Style::default().fg(theme::BORDER_FOCUS),
         ),
     ]));
@@ -471,20 +640,30 @@ fn welcome_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
     if state.config.api_key.trim().is_empty() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
-            "    ⚠ No API key configured. Run /model or set QUENCH_API_KEY.",
+            format!(
+                "    {} No API key configured. Run /model or set QUENCH_API_KEY.",
+                g.warn
+            ),
             Style::default().fg(theme::WARN),
         )));
     }
     lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        "    Tips: type `/` for commands · `@` to attach file context · Shift+Tab permission · Ctrl+G todos · /help",
-        Style::default().fg(theme::TEXT_MUTED),
-    )));
+    let tips_text = format!(
+        "    Tips: / commands{}@ files{}Shift+Tab perm{}Ctrl+G todos{}/help",
+        g.sep, g.sep, g.sep, g.sep
+    );
+    let tips_style = Style::default().fg(theme::TEXT_MUTED);
+    lines.extend(markdown::wrap_plain_spans(
+        vec![Span::styled(tips_text, tips_style)],
+        width,
+        "          ",
+        tips_style,
+    ));
     lines.push(Line::default());
     lines
 }
 
-fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let title = match state.side_panel {
         SidePanel::Todos => {
             let (done, total) = state.todo_counts();
@@ -494,16 +673,7 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
         SidePanel::None => return,
     };
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER))
-        .style(
-            Style::default()
-                .bg(theme::BG_SURFACE)
-                .fg(theme::TEXT_PRIMARY),
-        );
+    let block = styled_block(title, theme::BORDER, theme::BG_SURFACE, g);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -518,11 +688,11 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
             } else {
                 for item in &state.todos {
                     let (glyph, color) = match item.status {
-                        TodoStatus::Completed => ("✓", theme::OK),
-                        TodoStatus::InProgress => ("◉", theme::INFO),
-                        TodoStatus::Pending => ("○", theme::TEXT_MUTED),
-                        TodoStatus::Blocked => ("!", theme::WARN),
-                        TodoStatus::Cancelled => ("×", theme::TEXT_MUTED),
+                        TodoStatus::Completed => (g.check, theme::OK),
+                        TodoStatus::InProgress => (g.in_progress, theme::INFO),
+                        TodoStatus::Pending => (g.pending, theme::TEXT_MUTED),
+                        TodoStatus::Blocked => (g.warn, theme::WARN),
+                        TodoStatus::Cancelled => ("x", theme::TEXT_MUTED),
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("{glyph} "), Style::default().fg(color)),
@@ -556,15 +726,15 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
                         _ => theme::TEXT_MUTED,
                     };
                     lines.push(Line::from(vec![
-                        Span::styled(format!("• {:?} ", run.phase), Style::default().fg(color)),
+                        Span::styled(format!("- {:?} ", run.phase), Style::default().fg(color)),
                         Span::styled(
-                            clip_chars(&run.title, inner.width.saturating_sub(12) as usize),
+                            g.clip(&run.title, inner.width.saturating_sub(12) as usize),
                             Style::default().fg(theme::TEXT_PRIMARY),
                         ),
                     ]));
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "  steps {} · tools {}",
+                            "  steps {} / tools {}",
                             run.details.steps, run.details.tool_calls
                         ),
                         Style::default().fg(theme::TEXT_MUTED),
@@ -578,7 +748,7 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let border_color = if state.approval.is_some() {
         theme::WARN
     } else if state.is_busy() {
@@ -592,61 +762,65 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState) {
     };
 
     let title = if state.is_busy() {
-        " Queue follow-up (Ctrl+C to stop) "
+        " Queue follow-up (Ctrl+C stop) ".to_string()
     } else {
-        " Message · / commands · @ files "
+        format!(" Message{}/ commands{}@ files ", g.sep, g.sep)
     };
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(theme::BG_DEEP).fg(theme::TEXT_PRIMARY));
+    let block = styled_block(title, border_color, theme::BG_DEEP, g);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let (cursor_line, cursor_col) = state.composer.cursor_line_col();
-    let max_lines = inner.height.max(1) as usize;
-    let raw_lines: Vec<&str> = state.composer.text.split('\n').collect();
+    if inner.width < 4 || inner.height == 0 {
+        return;
+    }
+
+    // Reserve 1 space padding left & right so text & IME cursor never touch borders.
+    let inner_w = composer_inner_width(area.width);
+    let (cursor_line, cursor_col) =
+        composer_cursor_visual(&state.composer.text, state.composer.cursor, inner_w);
+    let max_lines = inner.height as usize;
+    let wrapped = composer_wrapped_lines(&state.composer.text, inner_w);
     let start_line = if cursor_line >= max_lines {
         cursor_line + 1 - max_lines
     } else {
         0
     };
 
+    let prompt_w = markdown::display_width(g.prompt);
     let display_lines: Vec<Line<'static>> = if state.composer.text.is_empty() {
+        let ph = g.clip("Ask Quench to inspect, edit, or run tests", inner_w);
         vec![Line::from(vec![
+            Span::raw(" "),
             Span::styled(
-                "› ",
+                g.prompt,
                 Style::default()
                     .fg(theme::ACCENT)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "Ask Quench to inspect, edit, or run tests…",
-                Style::default().fg(theme::TEXT_MUTED),
-            ),
+            Span::styled(ph, Style::default().fg(theme::TEXT_MUTED)),
         ])]
     } else {
-        raw_lines
+        wrapped
             .iter()
             .enumerate()
             .skip(start_line)
             .take(max_lines)
             .map(|(i, text)| {
-                let prefix = if i == 0 { "› " } else { "  " };
+                let prefix = if i == 0 {
+                    g.prompt.to_string()
+                } else {
+                    " ".repeat(prompt_w)
+                };
                 Line::from(vec![
+                    Span::raw(" "),
                     Span::styled(
                         prefix,
                         Style::default()
                             .fg(theme::ACCENT)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        (*text).to_string(),
-                        Style::default().fg(theme::TEXT_PRIMARY),
-                    ),
+                    Span::styled(text.clone(), Style::default().fg(theme::TEXT_PRIMARY)),
                 ])
             })
             .collect()
@@ -654,47 +828,57 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &TuiState) {
 
     frame.render_widget(Paragraph::new(display_lines), inner);
 
-    if state.modal.is_none() && state.approval.is_none() && inner.width > 2 && inner.height > 0 {
+    if state.modal.is_none() && state.approval.is_none() {
         let visible_row = cursor_line.saturating_sub(start_line) as u16;
-        let cx = inner.x + (2 + cursor_col as u16).min(inner.width.saturating_sub(1));
+        let cx = inner.x
+            + (1 + prompt_w + cursor_col).min(inner.width.saturating_sub(1) as usize) as u16;
         let cy = inner.y + visible_row.min(inner.height.saturating_sub(1));
         frame.set_cursor_position((cx, cy));
     }
 }
 
-fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let mut left_spans = Vec::new();
+    let mut left_w = 0usize;
+
     if let Some(flash) = state.active_flash() {
-        left_spans.push(Span::styled(
-            format!(" {flash} "),
-            Style::default().fg(theme::WARN),
-        ));
+        let txt = format!(" {} ", g.clip(flash, area.width.saturating_sub(2) as usize));
+        left_w += markdown::display_width(&txt);
+        left_spans.push(Span::styled(txt, Style::default().fg(theme::WARN)));
     } else if state.is_busy() {
         let label = match state.agent_state {
             AgentState::Thinking => "thinking",
-            AgentState::AwaitingApproval => "awaiting approval",
-            AgentState::ExecutingTool => "running tool",
-            AgentState::Cancelling => "cancelling",
+            AgentState::AwaitingApproval => "approval",
+            AgentState::ExecutingTool => "tool",
+            AgentState::Cancelling => "stopping",
             AgentState::Idle => "idle",
         };
         let elapsed = state
             .turn_started_at
             .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f64()))
             .unwrap_or_default();
+        let txt = format!(" {} {label}{elapsed} ", state.spinner_glyph());
+        left_w += markdown::display_width(&txt);
         left_spans.push(Span::styled(
-            format!(" {} {label}{elapsed} ", state.spinner_glyph()),
+            txt,
             Style::default()
                 .fg(theme::ACCENT)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
-        left_spans.push(Span::styled(" ● ready ", Style::default().fg(theme::OK)));
+        let txt = format!(" {} ready ", g.dot_ready);
+        left_w += markdown::display_width(&txt);
+        left_spans.push(Span::styled(txt, Style::default().fg(theme::OK)));
     }
 
     let pct = (state.context_ratio() * 100.0).round() as u32;
     let bar_cells = 8usize;
     let filled = ((state.context_ratio() * bar_cells as f64).round() as usize).min(bar_cells);
-    let ctx_bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_cells - filled));
+    let ctx_bar = format!(
+        "{}{}",
+        g.bar_fill.repeat(filled),
+        g.bar_empty.repeat(bar_cells - filled)
+    );
     let ctx_color = if pct >= 85 {
         theme::ERR
     } else if pct >= 65 {
@@ -702,42 +886,75 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
     } else {
         theme::TEXT_SECONDARY
     };
-    left_spans.push(Span::styled(
-        format!(" ctx {ctx_bar} {pct}%"),
-        Style::default().fg(ctx_color),
-    ));
+    let ctx_txt = if g.ascii {
+        format!("ctx [{ctx_bar}] {pct}%")
+    } else {
+        format!("ctx {ctx_bar} {pct}%")
+    };
+    left_w += markdown::display_width(&ctx_txt);
+    left_spans.push(Span::styled(ctx_txt, Style::default().fg(ctx_color)));
 
     if let Some(cost) = state.estimated_cost() {
+        let cost_txt = format!("{}{cost}", g.sep);
+        left_w += markdown::display_width(&cost_txt);
         left_spans.push(Span::styled(
-            format!(" · {cost}"),
+            cost_txt,
             Style::default().fg(theme::TEXT_SECONDARY),
         ));
     }
 
     let (done, total) = state.todo_counts();
     if total > 0 {
-        left_spans.push(Span::styled(
-            format!(" · todos {done}/{total}"),
-            Style::default().fg(theme::INFO),
-        ));
+        let todo_txt = format!("{}todos {done}/{total}", g.sep);
+        left_w += markdown::display_width(&todo_txt);
+        left_spans.push(Span::styled(todo_txt, Style::default().fg(theme::INFO)));
     }
     if let Some(snap) = &state.last_snapshot_summary {
+        let snap_txt = format!("{}{} {snap}", g.sep, g.delta);
+        if left_w + markdown::display_width(&snap_txt) < area.width as usize {
+            left_w += markdown::display_width(&snap_txt);
+            left_spans.push(Span::styled(
+                snap_txt,
+                Style::default().fg(theme::TEXT_MUTED),
+            ));
+        }
+    }
+
+    let full_hints = [
+        format!(
+            "Shift+Tab perm{}Ctrl+O tools{}Ctrl+T think{}Ctrl+C stop ",
+            g.sep, g.sep, g.sep
+        ),
+        format!("Shift+Tab perm{}Ctrl+C stop ", g.sep),
+        "/help ".to_string(),
+    ];
+    let room = (area.width as usize).saturating_sub(left_w + 2);
+    if let Some(hints) = full_hints
+        .iter()
+        .find(|h| markdown::display_width(h) <= room)
+    {
+        let gap = (area.width as usize).saturating_sub(left_w + markdown::display_width(hints));
+        if gap > 0 {
+            left_spans.push(Span::styled(
+                " ".repeat(gap),
+                Style::default().bg(theme::BG_CHROME),
+            ));
+        }
         left_spans.push(Span::styled(
-            format!(" · Δ {snap}"),
-            Style::default().fg(theme::TEXT_MUTED),
+            hints.clone(),
+            Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_CHROME),
         ));
     }
 
-    let hints = " Shift+Tab perm · Ctrl+O tools · Ctrl+T think · Ctrl+G todos · Ctrl+C stop";
-    left_spans.push(Span::styled(hints, Style::default().fg(theme::TEXT_MUTED)));
-
+    let bg_fill = Block::default().style(Style::default().bg(theme::BG_CHROME));
+    frame.render_widget(bg_fill, area);
     frame.render_widget(
         Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme::BG_CHROME)),
         area,
     );
 }
 
-fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
+fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup, g: Glyphs) {
     let items: Vec<(String, String)> = match popup {
         CompletionPopup::Slash { matches, .. } => matches
             .iter()
@@ -770,7 +987,7 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
     if h < 3 {
         return;
     }
-    let w = composer_area.width.min(72);
+    let w = composer_area.width.min(78);
     let area = Rect {
         x: composer_area.x,
         y: composer_area.y.saturating_sub(h),
@@ -778,16 +995,17 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
         height: h,
     };
     frame.render_widget(Clear, area);
-    let title = match popup {
-        CompletionPopup::Slash { .. } => " Commands (Tab/Enter to pick) ",
-        CompletionPopup::Mention { .. } => " Files (Tab/Enter to insert) ",
+    let is_mention = matches!(popup, CompletionPopup::Mention { .. });
+    let name_col = if is_mention {
+        inner_name_width(w, 16).clamp(24, 52)
+    } else {
+        26
     };
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER_FOCUS))
-        .style(Style::default().bg(theme::BG_SURFACE));
+    let title = match popup {
+        CompletionPopup::Slash { .. } => " Commands (Tab/Enter pick) ".to_string(),
+        CompletionPopup::Mention { .. } => " Files (Tab/Enter insert) ".to_string(),
+    };
+    let block = styled_block(title, theme::BORDER_FOCUS, theme::BG_SURFACE, g);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -801,13 +1019,14 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
             } else {
                 theme::BG_SURFACE
             };
+            let desc_budget = (inner.width as usize).saturating_sub(name_col + 4);
             Line::from(vec![
                 Span::styled(
-                    if active { "▸ " } else { "  " },
+                    if active { g.active_mark } else { "  " },
                     Style::default().fg(theme::ACCENT).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<24}", clip_chars(&name, 23)),
+                    format!("{:<width$}  ", g.clip(&name, name_col), width = name_col),
                     Style::default()
                         .fg(if active {
                             theme::TEXT_PRIMARY
@@ -822,7 +1041,7 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
                         }),
                 ),
                 Span::styled(
-                    clip_chars(&desc, inner.width.saturating_sub(28) as usize),
+                    g.clip(&desc, desc_budget),
                     Style::default().fg(theme::TEXT_SECONDARY).bg(bg),
                 ),
             ])
@@ -831,35 +1050,27 @@ fn draw_popup(frame: &mut Frame, composer_area: Rect, popup: &CompletionPopup) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) {
+fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal, g: Glyphs) {
     let w = full.width.saturating_sub(6).clamp(40, 96);
     let h = full.height.saturating_sub(4).clamp(12, 28);
     let area = centered_rect(full, w, h);
     frame.render_widget(Clear, area);
 
-    let title = match &approval.request.kind {
+    let raw_title = match &approval.request.kind {
         ApprovalKind::Diff { tool_name, preview } => format!(
-            " Approval · {tool_name} · {} (+{} -{}) ",
-            preview.display_path, preview.additions, preview.deletions
+            " Approval{}{tool_name}{}{} (+{} -{}) ",
+            g.sep, g.sep, preview.display_path, preview.additions, preview.deletions
         ),
         ApprovalKind::ToolExecution { tool_name, .. } => {
-            format!(" Approval · {tool_name} ")
+            format!(" Approval{}{tool_name} ", g.sep)
         }
         ApprovalKind::RecoveredToolBatch { .. } => {
-            " Approval · Recovered tool proposals ".to_string()
+            format!(" Approval{}Recovered tool proposals ", g.sep)
         }
     };
+    let title = g.clip(&raw_title, w.saturating_sub(4) as usize);
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::WARN))
-        .style(
-            Style::default()
-                .bg(theme::BG_SURFACE)
-                .fg(theme::TEXT_PRIMARY),
-        );
+    let block = styled_block(title, theme::WARN, theme::BG_SURFACE, g);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -872,39 +1083,51 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) 
         ])
         .split(inner);
 
+    let body_width = sections[0].width.saturating_sub(1).max(12) as usize;
     let body_lines: Vec<Line<'static>> = match &approval.request.kind {
         ApprovalKind::Diff { preview, .. } => markdown::render_diff(&preview.unified_diff),
         ApprovalKind::ToolExecution {
             summary, arguments, ..
         } => {
-            let mut v = vec![Line::from(Span::styled(
-                summary.clone(),
-                Style::default()
-                    .fg(theme::TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ))];
+            let sum_style = Style::default()
+                .fg(theme::TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD);
+            let mut v = markdown::wrap_plain_spans(
+                vec![Span::styled(summary.clone(), sum_style)],
+                body_width,
+                "",
+                sum_style,
+            );
             v.push(Line::default());
+            let arg_style = Style::default().fg(theme::TEXT_SECONDARY);
             for line in serde_json::to_string_pretty(arguments)
                 .unwrap_or_else(|_| arguments.to_string())
                 .lines()
             {
-                v.push(Line::from(Span::styled(
-                    line.to_string(),
-                    Style::default().fg(theme::TEXT_SECONDARY),
-                )));
+                v.extend(markdown::wrap_plain_spans(
+                    vec![Span::styled(line.to_string(), arg_style)],
+                    body_width,
+                    "  ",
+                    arg_style,
+                ));
             }
             v
         }
-        ApprovalKind::RecoveredToolBatch { proposals } => serde_json::to_string_pretty(proposals)
-            .unwrap_or_else(|_| proposals.to_string())
-            .lines()
-            .map(|l| {
-                Line::from(Span::styled(
-                    l.to_string(),
-                    Style::default().fg(theme::WARN),
-                ))
-            })
-            .collect(),
+        ApprovalKind::RecoveredToolBatch { proposals } => {
+            let warn_style = Style::default().fg(theme::WARN);
+            serde_json::to_string_pretty(proposals)
+                .unwrap_or_else(|_| proposals.to_string())
+                .lines()
+                .flat_map(|l| {
+                    markdown::wrap_plain_spans(
+                        vec![Span::styled(l.to_string(), warn_style)],
+                        body_width,
+                        "  ",
+                        warn_style,
+                    )
+                })
+                .collect()
+        }
     };
 
     let view_h = sections[0].height as usize;
@@ -918,7 +1141,7 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) 
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            "─".repeat(sections[1].width as usize),
+            g.rule.repeat(sections[1].width as usize),
             Style::default().fg(theme::BORDER),
         ))),
         sections[1],
@@ -936,7 +1159,10 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) 
         .map(|(i, label)| {
             let active = i == approval.selected && !approval.typing_reason;
             Line::from(Span::styled(
-                format!(" {} {label}", if active { "▸" } else { " " }),
+                format!(
+                    " {} {label}",
+                    if active { g.active_mark.trim() } else { " " }
+                ),
                 Style::default()
                     .fg(if active {
                         theme::BG_DEEP
@@ -962,7 +1188,7 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) 
         opt_lines.push(Line::from(vec![
             Span::styled(" Reason: ", Style::default().fg(theme::WARN)),
             Span::styled(
-                format!("{}▊", approval.reason),
+                format!("{}{}", approval.reason, g.stream_cursor),
                 Style::default().fg(theme::TEXT_PRIMARY),
             ),
         ]));
@@ -970,24 +1196,23 @@ fn draw_approval_modal(frame: &mut Frame, full: Rect, approval: &ApprovalModal) 
     frame.render_widget(Paragraph::new(opt_lines), sections[2]);
 }
 
-fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
-    let w = full.width.saturating_sub(6).clamp(36, 78);
-    let h = full.height.saturating_sub(4).clamp(10, 22);
+fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState, g: Glyphs) {
+    let w = full.width.saturating_sub(4).clamp(36, 86);
+    let h = match modal {
+        ModalState::Help => full.height.saturating_sub(3).clamp(12, 29),
+        _ => full.height.saturating_sub(4).clamp(10, 22),
+    };
     let area = centered_rect(full, w, h);
     frame.render_widget(Clear, area);
 
     match modal {
         ModalState::Help => {
-            let block = Block::default()
-                .title(" Quench TUI · Help (Esc to close) ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                .style(
-                    Style::default()
-                        .bg(theme::BG_SURFACE)
-                        .fg(theme::TEXT_PRIMARY),
-                );
+            let block = styled_block(
+                format!(" Quench TUI{}Help (Esc close) ", g.sep),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let mut lines = vec![
@@ -997,15 +1222,11 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                         .fg(theme::ACCENT)
                         .add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  Enter         Send message / accept popup"),
-                Line::from("  Alt+Enter     Insert newline (also Shift+Enter)"),
-                Line::from("  Tab           Accept / or @ completion"),
-                Line::from("  Shift+Tab     Cycle permission mode (Ask → Edits → Auto)"),
-                Line::from("  Ctrl+O        Toggle expanded tool output"),
-                Line::from("  Ctrl+T        Toggle reasoning / thinking blocks"),
-                Line::from("  Ctrl+G        Toggle live checklist / subagents panel"),
-                Line::from("  PgUp / PgDn   Scroll transcript (Home/End jump)"),
-                Line::from("  Ctrl+C        Cancel active turn (press twice to quit)"),
+                Line::from("  Enter         Send / accept   Alt+Enter  Newline   Tab  Complete"),
+                Line::from("  Shift+Tab     Cycle perm      Ctrl+O     Tools     Ctrl+T  Thinking"),
+                Line::from(
+                    "  Ctrl+G        Checklist/Agent PgUp/PgDn  Scroll    Ctrl+C  Stop/Quit",
+                ),
                 Line::default(),
                 Line::from(Span::styled(
                     "Slash commands",
@@ -1014,10 +1235,22 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                         .add_modifier(Modifier::BOLD),
                 )),
             ];
+            let cmd_col = 36usize
+                .min((inner.width as usize).saturating_sub(18))
+                .max(20);
             for cmd in SLASH_COMMANDS {
+                let full_cmd = if cmd.args.is_empty() {
+                    cmd.name.to_string()
+                } else {
+                    format!("{} {}", cmd.name, cmd.args)
+                };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  {:<22}", format!("{} {}", cmd.name, cmd.args)),
+                        format!(
+                            "  {:<width$}  ",
+                            g.clip(&full_cmd, cmd_col),
+                            width = cmd_col
+                        ),
                         Style::default().fg(theme::TEXT_PRIMARY),
                     ),
                     Span::styled(cmd.description, Style::default().fg(theme::TEXT_SECONDARY)),
@@ -1030,16 +1263,12 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
             filter,
             selected,
         } => {
-            let block = Block::default()
-                .title(" Switch Model / Provider (Enter select · Esc close) ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                .style(
-                    Style::default()
-                        .bg(theme::BG_SURFACE)
-                        .fg(theme::TEXT_PRIMARY),
-                );
+            let block = styled_block(
+                format!(" Switch Model / Provider (Enter select{}Esc close) ", g.sep),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let q = filter.to_lowercase();
@@ -1054,10 +1283,13 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                 .collect();
             let mut lines = vec![Line::from(vec![
                 Span::styled(" Filter: ", Style::default().fg(theme::TEXT_MUTED)),
-                Span::styled(format!("{filter}▊"), Style::default().fg(theme::INFO)),
+                Span::styled(
+                    format!("{filter}{}", g.stream_cursor),
+                    Style::default().fg(theme::INFO),
+                ),
             ])];
             lines.push(Line::from(Span::styled(
-                "─".repeat(inner.width as usize),
+                g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
             let max_rows = inner.height.saturating_sub(2) as usize;
@@ -1071,11 +1303,15 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        if item.is_current { " ● " } else { "   " },
+                        if item.is_current {
+                            format!(" {} ", g.dot_ready)
+                        } else {
+                            "   ".to_string()
+                        },
                         Style::default().fg(theme::OK).bg(bg),
                     ),
                     Span::styled(
-                        clip_chars(&item.model, 36),
+                        g.clip(&item.model, 36),
                         Style::default()
                             .fg(theme::TEXT_PRIMARY)
                             .bg(bg)
@@ -1104,16 +1340,12 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
             filter,
             selected,
         } => {
-            let block = Block::default()
-                .title(" Resume Session (Enter open · Esc close) ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                .style(
-                    Style::default()
-                        .bg(theme::BG_SURFACE)
-                        .fg(theme::TEXT_PRIMARY),
-                );
+            let block = styled_block(
+                format!(" Resume Session (Enter open{}Esc close) ", g.sep),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let q = filter.to_lowercase();
@@ -1127,10 +1359,13 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                 .collect();
             let mut lines = vec![Line::from(vec![
                 Span::styled(" Filter: ", Style::default().fg(theme::TEXT_MUTED)),
-                Span::styled(format!("{filter}▊"), Style::default().fg(theme::INFO)),
+                Span::styled(
+                    format!("{filter}{}", g.stream_cursor),
+                    Style::default().fg(theme::INFO),
+                ),
             ])];
             lines.push(Line::from(Span::styled(
-                "─".repeat(inner.width as usize),
+                g.rule.repeat(inner.width as usize),
                 Style::default().fg(theme::BORDER),
             )));
             let max_rows = inner.height.saturating_sub(2) as usize;
@@ -1144,15 +1379,15 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(
-                        if active { "▸ " } else { "  " },
+                        if active { g.active_mark } else { "  " },
                         Style::default().fg(theme::ACCENT).bg(bg),
                     ),
                     Span::styled(
-                        format!("{:<32}", clip_chars(&item.title, 31)),
+                        format!("{:<32}", g.clip(&item.title, 31)),
                         Style::default().fg(theme::TEXT_PRIMARY).bg(bg),
                     ),
                     Span::styled(
-                        format!("  {} · {}", item.id.as_str(), item.model),
+                        format!("  {}{}{}", item.id.as_str(), g.sep, item.model),
                         Style::default().fg(theme::TEXT_MUTED).bg(bg),
                     ),
                 ]));
@@ -1166,16 +1401,12 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
             frame.render_widget(Paragraph::new(lines), inner);
         }
         ModalState::Info { title, lines } => {
-            let block = Block::default()
-                .title(format!(" {title} (Esc to close) "))
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::BORDER_FOCUS))
-                .style(
-                    Style::default()
-                        .bg(theme::BG_SURFACE)
-                        .fg(theme::TEXT_PRIMARY),
-                );
+            let block = styled_block(
+                format!(" {title} (Esc close) "),
+                theme::BORDER_FOCUS,
+                theme::BG_SURFACE,
+                g,
+            );
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let content: Vec<Line<'static>> = lines
@@ -1192,6 +1423,10 @@ fn draw_modal(frame: &mut Frame, full: Rect, modal: &ModalState) {
     }
 }
 
+fn inner_name_width(popup_w: u16, desc_min: usize) -> usize {
+    (popup_w as usize).saturating_sub(desc_min + 6)
+}
+
 fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
@@ -1203,17 +1438,6 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-fn clip_chars(s: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let head: String = s.chars().take(max.saturating_sub(1)).collect();
-    format!("{head}…")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1222,59 +1446,121 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn sample_state() -> TuiState {
+    fn sample_state(glyphs: Glyphs) -> TuiState {
         let tmp = std::env::temp_dir();
-        TuiState::new(
+        let mut s = TuiState::new(
             tmp.clone(),
             AgentConfig::new(tmp),
             Vec::new(),
             SessionId::generate(),
             "demo session".to_string(),
-        )
+        );
+        s.glyphs = glyphs;
+        s
     }
 
     #[test]
-    fn renders_cleanly_at_small_and_standard_sizes() {
-        for (w, h) in [(60, 20), (120, 36)] {
-            let mut state = sample_state();
-            let backend = TestBackend::new(w, h);
-            let mut terminal = Terminal::new(backend).unwrap();
-            terminal.draw(|f| draw(f, &mut state)).unwrap();
+    fn ascii_mode_emits_zero_non_ascii_chrome_and_keeps_header_on_row_0() {
+        let mut state = sample_state(Glyphs::ascii());
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
 
-            state.apply_event(AgentEvent::TextDelta {
-                turn_id: 1,
-                delta: "# Hello\n\nTesting **bold** and `code`.".into(),
-            });
-            state.composer.set_text("/mo".into());
-            state.refresh_popup();
-            state.side_panel = SidePanel::Todos;
-            terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row0: String = (0..100).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row0.contains("QUENCH"), "row 0 missing header: {row0:?}");
+        for y in 0..24 {
+            for x in 0..100 {
+                let sym = buf[(x, y)].symbol();
+                assert!(
+                    sym.is_ascii(),
+                    "non-ASCII symbol {sym:?} leaked at ({x},{y}) in ASCII mode"
+                );
+            }
+        }
+    }
 
-            state.approval = Some(ApprovalModal {
-                request: ApprovalRequest {
+    #[test]
+    fn renders_cleanly_in_both_glyph_modes_across_sizes_and_modals() {
+        for glyphs in [Glyphs::ascii(), Glyphs::unicode()] {
+            for (w, h) in [(60, 20), (120, 36)] {
+                let mut state = sample_state(glyphs);
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).unwrap();
+                terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+                state.apply_event(AgentEvent::TextDelta {
                     turn_id: 1,
-                    call_id: "c1".into(),
-                    kind: ApprovalKind::Diff {
-                        tool_name: "edit_file".into(),
-                        preview: DiffPreview {
-                            display_path: "src/main.rs".into(),
-                            unified_diff: "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n".into(),
-                            additions: 1,
-                            deletions: 1,
-                            base_sha256: Some("abc".into()),
+                    delta: "# Hello\n\nTesting **bold** and `code`.".into(),
+                });
+                state.composer.set_text("你好 world".into());
+                terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+                state.composer.set_text("/mo".into());
+                state.refresh_popup();
+                state.side_panel = SidePanel::Todos;
+                terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+                state.approval = Some(ApprovalModal {
+                    request: ApprovalRequest {
+                        turn_id: 1,
+                        call_id: "c1".into(),
+                        kind: ApprovalKind::Diff {
+                            tool_name: "edit_file".into(),
+                            preview: DiffPreview {
+                                display_path: "src/main.rs".into(),
+                                unified_diff: "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n".into(),
+                                additions: 1,
+                                deletions: 1,
+                                base_sha256: Some("abc".into()),
+                            },
                         },
                     },
-                },
-                selected: 0,
-                typing_reason: false,
-                reason: String::new(),
-                diff_scroll: 0,
-            });
-            terminal.draw(|f| draw(f, &mut state)).unwrap();
+                    selected: 0,
+                    typing_reason: false,
+                    reason: String::new(),
+                    diff_scroll: 0,
+                });
+                terminal.draw(|f| draw(f, &mut state)).unwrap();
 
-            state.approval = None;
-            state.open_model_picker();
-            terminal.draw(|f| draw(f, &mut state)).unwrap();
+                state.approval = None;
+                state.open_model_picker();
+                terminal.draw(|f| draw(f, &mut state)).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn tool_execution_approval_wraps_long_commands_without_clipping() {
+        let mut state = sample_state(Glyphs::ascii());
+        let tail_marker = "TAIL_CHECK_987654";
+        let cmd = format!(
+            "python -c \"import calc; assert calc.add(2, 3) == 5 and calc.add(-1, 1) == 0 and '{tail_marker}' == '{tail_marker}'\""
+        );
+        state.approval = Some(ApprovalModal {
+            request: ApprovalRequest {
+                turn_id: 1,
+                call_id: "c-run".into(),
+                kind: ApprovalKind::ToolExecution {
+                    tool_name: "run_command".into(),
+                    summary: format!("Run `{cmd}`"),
+                    arguments: serde_json::json!({ "command": cmd }),
+                },
+            },
+            selected: 0,
+            typing_reason: false,
+            reason: String::new(),
+            diff_scroll: 0,
+        });
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let joined: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            joined.contains(tail_marker),
+            "expected wrapped approval modal to reveal command tail `{tail_marker}`"
+        );
     }
 }
