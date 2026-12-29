@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.28] - 2026-12-29
+
+### Changed
+
+- Strip **stale historical `reasoning_content`** on outbound LLM requests (`strip_historical_reasoning` in `crates/quench-core/src/runtime.rs`): assistant thinking strictly before the active turn (`index < base_len`) without a `provider_continuation` signature is omitted from wire payloads and ACP token counting, drastically reducing repeated prompt-token growth while preserving active-turn thinking (e.g. DeepSeek tool-call loops), Anthropic/Gemini continuations, and the durable JSONL/UI transcript.
+- Tighten oversized single-call tool output limits to prevent context snowballing:
+  - `grep_search`: `MAX_MATCHES` `200 → 120`, `MAX_BYTES` `64 KiB → 24 KiB`.
+  - `run_command`: `MAX_OUTPUT_BYTES` `64 KiB → 24 KiB` (preserving head/tail 12 KiB with truncation note).
+
+### Fixed
+
+- Make **ACP sidecar persistence crash-safe** (`crates/quench-core/src/acp/store.rs`): write via unique temp files (`pid` + monotonic sequence) with `sync_all()`, maintain a verified `.acp.json.bak` snapshot before replacing primary state, automatically recover from `.bak` when primary is missing or corrupt while preserving corrupt files as `.corrupt`, clean `.bak` on `delete()`, and log a `warn!` instead of silently swallowing load errors in `runtime.rs`.
+- Unify **per-turn footer statistics and completion time** in `quench-ui` (`state.rs`, `i18n.rs`, `views/timeline.rs`, `app.rs`):
+  - Track `last_usage`, `context_tokens` (without downgrading authoritative prompt counts to estimates), and `completed_at_ms` on `TurnPresentation` across both live turns and session replay.
+  - Render each turn's own context usage ratio instead of the whole session's live context percentage, fall back cleanly to `TurnPresentation` for elapsed duration/tokens/cost (including same-millisecond multi-record turns), and append local completion clock time (`HH:MM` today, `MM-DD HH:MM` on other days) via zero-dependency OS timezone APIs.
+
+### 中文摘要
+
+- **自动剥离历史轮次 `reasoning_content`**：在 `project_step_messages` 出站投影及 ACP 计 token 前清理已完成历史轮次（`index < base_len` 且无 `provider_continuation` 签名）的思考文本，保留当前活跃轮次思考、Anthropic/Gemini 签名续接及本地历史展示，大幅降低多轮对话重复计费的上下文膨胀。
+- **收紧大输出工具单次返回上限**：`grep_search` 收紧至 `120` 条 / `24 KiB`，`run_command` 收紧至 `24 KiB`（头尾各保留 12 KiB 与截断提示）。
+- **ACP 持久化防丢与自动备份恢复**：写盘改为唯一临时文件 + `sync_all()` + `.acp.json.bak` 有效快照备份；主文件缺失或损坏时自动从 `.bak` 恢复并将损坏文件保留为 `.corrupt`，加载失败记录 `warn!` 日志，不再被下一次空状态静默覆盖。
+- **统一每轮结束总结左下角统计并补齐完成时间**：按轮次独立记录 `last_usage`、`context_tokens` 与 `completed_at_ms`；页脚上下文百分比改为该轮自身占比（不再误用整场会话实时值），回放与非流式收尾统一保留耗时/token/费用，并在末尾追加本地完成时刻（当天 `HH:MM`，跨天 `MM-DD HH:MM`）。
+
 ## [0.21.27] - 2026-12-29
 
 ### Changed

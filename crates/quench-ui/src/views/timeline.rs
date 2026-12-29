@@ -1752,7 +1752,7 @@ struct TimelineRenderCtx<'a> {
     scroller: &'a Entity<MessageScrollerState>,
     rich_cache: &'a RefCell<RichCache>,
     rich_style: &'a gpui_kit::component::text::TextViewStyle,
-    context_readout: Option<(f32, bool)>,
+    context_readout: Option<(u32, bool)>,
     disclosures: &'a HashMap<ProcessDisclosure, bool>,
     motion_scope: u64,
     fresh_sent_item_id: Option<crate::state::ItemId>,
@@ -1991,7 +1991,7 @@ pub(crate) fn render(
     phase: quench_core::AgentState,
     failure_controls: FailureControls,
     on_failure: impl Fn(crate::state::ItemId, FailureAction, &mut Window, &mut App) + 'static,
-    context_readout: Option<(f32, bool)>,
+    context_readout: Option<(u32, bool)>,
     live: Option<LiveActivity>,
     on_image: impl Fn(String, &mut App) + 'static,
     on_turn: impl Fn(TurnActionTarget, TurnAction, &mut App) + 'static,
@@ -4928,6 +4928,7 @@ fn render_item(
         }
         TimelineItem::AssistantMessage {
             id,
+            turn_id,
             text,
             streaming,
             elapsed_ms,
@@ -4935,6 +4936,7 @@ fn render_item(
             ..
         } => {
             let id = *id;
+            let turn_id = *turn_id;
             let streaming = *streaming;
             let elapsed_ms = *elapsed_ms;
             let turn_tokens = *turn_tokens;
@@ -5169,10 +5171,33 @@ fn render_item(
                         .child(label_node),
                 );
             } else if final_answer {
+                let known_turn = ctx.presentations.get(&turn_id).copied().unwrap_or_default();
+                let effective_elapsed = elapsed_ms.or(known_turn.elapsed_ms);
+                let effective_tokens = turn_tokens.or(known_turn.last_usage);
                 let turn_capsule = ctx
                     .display
                     .turn_stats
-                    .then(|| format_turn_stats_with_cost(ctx.model_name, elapsed_ms, turn_tokens))
+                    .then(|| {
+                        let mut text = format_turn_stats_with_cost(
+                            ctx.model_name,
+                            effective_elapsed,
+                            effective_tokens,
+                        );
+                        if let Some(completed_ms) = known_turn.completed_at_ms {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map_or(0, |d| d.as_millis() as u64);
+                            if let Some(clock) = i18n::format_completion_time(completed_ms, now_ms)
+                            {
+                                text = Some(match text {
+                                    Some(existing) => format!("{existing} · {clock}"),
+                                    None => clock,
+                                });
+                            }
+                        }
+                        text
+                    })
                     .flatten();
                 let model_capsule = (!ctx.model_name.trim().is_empty()).then(|| {
                     Label::new(SharedString::from(ctx.model_name.to_string()))
@@ -5192,8 +5217,17 @@ fn render_item(
                             text_secondary
                         })
                 });
-                let context_pill = ctx.context_readout.filter(|(ratio, _)| *ratio > 0.0).map(
-                    |(ratio, remaining)| {
+                let context_pill = ctx
+                    .context_readout
+                    .and_then(|(window, remaining)| {
+                        if window == 0 {
+                            return None;
+                        }
+                        let tokens_used = known_turn.context_tokens?;
+                        let ratio = (tokens_used as f32 / window as f32).clamp(0.0, 1.0);
+                        (ratio > 0.0).then_some((ratio, remaining))
+                    })
+                    .map(|(ratio, remaining)| {
                         let used = ratio.clamp(0.0, 1.0);
                         let shown = if remaining { 1.0 - used } else { used };
                         let suffix = if remaining {
@@ -5213,8 +5247,7 @@ fn render_item(
                         .flex_none()
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(text_muted)
-                    },
-                );
+                    });
                 let actions = message_actions(index, "assistant-tools", tokens)
                     .debug_selector(move || format!("assistant-footer-actions-{index}"))
                     .child({

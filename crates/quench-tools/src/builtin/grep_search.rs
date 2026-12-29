@@ -9,9 +9,9 @@ use crate::error::ToolError;
 use crate::tool::{Tool, ToolContext, ToolOutput, ToolPreparation, ToolSpec};
 
 /// Maximum number of reported matches before truncation kicks in.
-const MAX_MATCHES: usize = 200;
+const MAX_MATCHES: usize = 120;
 /// Maximum number of bytes of report text returned to the model.
-const MAX_BYTES: usize = 64 * 1024;
+const MAX_BYTES: usize = 24 * 1024;
 /// Files larger than this are skipped to keep the search cheap.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Matches longer than this are clipped so a single line cannot eat the budget.

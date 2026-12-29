@@ -15049,7 +15049,6 @@ impl Render for QuenchApp {
             let context_artifact_link = weak.clone();
             let mermaid_handle = weak.clone();
             let inspect_sub_handle = weak.clone();
-            let context_ratio = self.workbench.active_context_usage_ratio();
             let timeline_session = self.workbench.active_session_id.clone();
             let card_session = timeline_session.clone();
             let failure_session = timeline_session.clone();
@@ -15224,7 +15223,9 @@ impl Render for QuenchApp {
                     });
                 },
                 show_context_pill.then_some((
-                    context_ratio,
+                    active_state.map_or(self.workbench.active_context_window_tokens, |s| {
+                        s.context_window_tokens
+                    }),
                     self.workbench
                         .settings
                         .context_usage_remaining

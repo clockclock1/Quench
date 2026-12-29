@@ -9299,6 +9299,94 @@ pub fn format_hms(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// Converts a Unix epoch millisecond timestamp to local `(year, month, day, hour, minute)`
+/// using the OS timezone APIs without adding external date dependencies.
+fn local_ymd_hm(timestamp_ms: u64) -> Option<(i32, u32, u32, u32, u32)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn FileTimeToLocalFileTime(ft: *const FileTime, local: *mut FileTime) -> i32;
+            fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SystemTimeWin) -> i32;
+        }
+        // Windows FILETIME counts 100-ns intervals since 1601-01-01 UTC.
+        const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        let ticks = EPOCH_DIFF_100NS.checked_add(timestamp_ms.checked_mul(10_000)?)?;
+        let utc = FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        };
+        let mut local = FileTime { low: 0, high: 0 };
+        let mut st = SystemTimeWin::default();
+        // SAFETY: `utc`, `local`, and `st` are valid stack-allocated POD structs.
+        let ok = unsafe {
+            FileTimeToLocalFileTime(&utc, &mut local) != 0
+                && FileTimeToSystemTime(&local, &mut st) != 0
+        };
+        ok.then_some((
+            i32::from(st.year),
+            u32::from(st.month),
+            u32::from(st.day),
+            u32::from(st.hour),
+            u32::from(st.minute),
+        ))
+    }
+    #[cfg(unix)]
+    {
+        let secs = (timestamp_ms / 1_000) as libc::time_t;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: `secs` and `tm` are valid pointers; `localtime_r` is thread-safe.
+        let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let tm = unsafe { tm.assume_init() };
+        Some((
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = timestamp_ms;
+        None
+    }
+}
+
+/// Formats a turn's local completion timestamp (`16:52` today, `12-29 16:52` on other days).
+pub fn format_completion_time(timestamp_ms: u64, now_ms: u64) -> Option<String> {
+    if timestamp_ms == 0 {
+        return None;
+    }
+    let (y, m, d, hh, mm) = local_ymd_hm(timestamp_ms)?;
+    if let Some((ny, nm, nd, _, _)) = local_ymd_hm(now_ms)
+        && (y, m, d) == (ny, nm, nd)
+    {
+        return Some(format!("{hh:02}:{mm:02}"));
+    }
+    Some(format!("{m:02}-{d:02} {hh:02}:{mm:02}"))
+}
+
 /// Formats the live activity row shown while the model thinks (`Thinking · 00:00:03`).
 pub fn fmt_thinking_elapsed(locale: Locale, secs: u64) -> String {
     let timer = format_hms(secs);
@@ -9599,4 +9687,23 @@ fn diff_omitted_marker_is_localized() {
             "{locale:?} must keep the count: {text}"
         );
     }
+}
+
+#[test]
+fn format_completion_time_handles_same_day_other_day_and_zero() {
+    assert_eq!(format_completion_time(0, 1_000_000), None);
+    let ts = 1_767_000_000_000u64;
+    let same_day = format_completion_time(ts, ts + 60_000).expect("same day");
+    assert_eq!(same_day.len(), 5, "expected HH:MM, got {same_day:?}");
+    assert_eq!(same_day.as_bytes()[2], b':');
+
+    let other_day = format_completion_time(ts, ts + 2 * 86_400_000).expect("other day");
+    assert_eq!(
+        other_day.len(),
+        11,
+        "expected MM-DD HH:MM, got {other_day:?}"
+    );
+    assert_eq!(other_day.as_bytes()[2], b'-');
+    assert_eq!(other_day.as_bytes()[5], b' ');
+    assert_eq!(other_day.as_bytes()[8], b':');
 }

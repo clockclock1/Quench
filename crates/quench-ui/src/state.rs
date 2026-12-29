@@ -1412,7 +1412,7 @@ impl AppState {
         // Usage records are only replayed when the metadata carries no counters, so the two
         // sources are never summed twice.
         let replay_usage = meta.prompt_tokens == 0 && meta.completion_tokens == 0;
-        let mut turn_times: HashMap<TurnId, (u64, u64)> = HashMap::new();
+        let mut turn_times: HashMap<TurnId, (u64, u64, usize)> = HashMap::new();
         let mut call_times = HashMap::new();
         let mut call_cards = HashMap::new();
         let mut turn_cards: HashMap<TurnId, Vec<usize>> = HashMap::new();
@@ -1434,8 +1434,9 @@ impl AppState {
                     .and_modify(|times| {
                         times.0 = times.0.min(timestamp);
                         times.1 = times.1.max(timestamp);
+                        times.2 = times.2.saturating_add(1);
                     })
-                    .or_insert((timestamp, timestamp));
+                    .or_insert((timestamp, timestamp, 1));
             }
             // Legacy logs can split narration from tools and may even lack a request row.
             // Later tool activity disproves a supposed final step, not an explicit stop/failure.
@@ -1638,6 +1639,7 @@ impl AppState {
                     state.apply_todo_snapshot(*turn_id, *revision, items.clone(), false);
                 }
                 SessionRecord::UsageUpdated {
+                    turn_id,
                     prompt_tokens,
                     completion_tokens,
                     ..
@@ -1648,6 +1650,11 @@ impl AppState {
                         state.prompt_tokens += u64::from(*prompt_tokens);
                         state.completion_tokens += u64::from(*completion_tokens);
                     }
+                    let p = std::sync::Arc::make_mut(&mut state.turn_presentation)
+                        .entry(*turn_id)
+                        .or_default();
+                    p.last_usage = Some((*prompt_tokens, *completion_tokens));
+                    p.record_context_tokens(u64::from(*prompt_tokens), true);
                 }
                 // Metrics never create transcript rows or advance its scrolling anchor.
                 SessionRecord::TurnMetrics {
@@ -1758,12 +1765,15 @@ impl AppState {
         {
             state.fold_todos_once(turn_id);
         }
-        for (turn_id, (start, end)) in turn_times {
-            if start != end {
-                std::sync::Arc::make_mut(&mut state.turn_presentation)
-                    .entry(turn_id)
-                    .or_default()
-                    .elapsed_ms = Some(u128::from(end - start));
+        for (turn_id, (start, end, count)) in turn_times {
+            let p = std::sync::Arc::make_mut(&mut state.turn_presentation)
+                .entry(turn_id)
+                .or_default();
+            if end != 0 {
+                p.completed_at_ms = Some(end);
+            }
+            if count >= 2 {
+                p.elapsed_ms = Some(u128::from(end.saturating_sub(start)));
             }
         }
         Some(state)
@@ -2451,15 +2461,20 @@ impl AppState {
                 ReduceEffect::UPDATED_LAST
             }
             AgentEvent::UsageUpdated {
+                turn_id,
                 prompt_tokens,
                 completion_tokens,
-                ..
             } => {
                 self.prompt_tokens += u64::from(prompt_tokens);
                 self.completion_tokens += u64::from(completion_tokens);
                 self.last_prompt_tokens = Some(prompt_tokens);
                 self.turn_latest_usage = Some((prompt_tokens, completion_tokens));
                 self.estimated_context_chars = 0;
+                let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+                    .entry(turn_id)
+                    .or_default();
+                p.last_usage = Some((prompt_tokens, completion_tokens));
+                p.record_context_tokens(u64::from(prompt_tokens), true);
                 ReduceEffect::REPAINT
             }
             AgentEvent::TurnCompleted {
@@ -2475,12 +2490,21 @@ impl AppState {
                     self.configure_next_model(model, budget);
                 }
                 let elapsed = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
+                let usage_snap = self.turn_latest_usage.take();
                 let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
                     .entry(turn_id)
                     .or_default();
                 p.outcome = Some(TurnOutcome::Completed);
-                p.elapsed_ms = elapsed;
-                let usage_snap = self.turn_latest_usage.take();
+                if let Some(ms) = elapsed {
+                    p.elapsed_ms = Some(ms);
+                }
+                p.completed_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as u64);
+                if usage_snap.is_some() {
+                    p.last_usage = usage_snap;
+                }
                 self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 let mut effect = ReduceEffect::UPDATED_LAST;
                 let has_streaming = matches!(
@@ -2537,7 +2561,13 @@ impl AppState {
                     .entry(turn_id)
                     .or_default();
                 p.outcome = Some(TurnOutcome::Stopped);
-                p.elapsed_ms = self.turn_started_at.take().map(|s| s.elapsed().as_millis());
+                if let Some(ms) = self.turn_started_at.take().map(|s| s.elapsed().as_millis()) {
+                    p.elapsed_ms = Some(ms);
+                }
+                p.completed_at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as u64);
                 self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 let mut effect = ReduceEffect::UPDATED_LAST;
                 if self.seal_streaming() {
@@ -2593,7 +2623,13 @@ impl AppState {
                         .entry(turn_id)
                         .or_default();
                     p.outcome = Some(TurnOutcome::Failed);
-                    p.elapsed_ms = elapsed_ms;
+                    if let Some(ms) = elapsed_ms {
+                        p.elapsed_ms = Some(ms);
+                    }
+                    p.completed_at_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as u64);
                     self.collapse_finished_turn_disclosures(turn_id, auto_collapse_thinking);
                 }
                 self.has_error = true;
@@ -2746,6 +2782,14 @@ impl AppState {
             return;
         } else if let Some(prompt) = snapshot.reported_prompt {
             self.last_prompt_tokens = Some(prompt);
+        }
+        let p = std::sync::Arc::make_mut(&mut self.turn_presentation)
+            .entry(turn_id)
+            .or_default();
+        if let Some(prompt) = snapshot.reported_prompt {
+            p.record_context_tokens(u64::from(prompt), true);
+        } else {
+            p.record_context_tokens(snapshot.estimated_tokens(), false);
         }
         self.request_context = Some(snapshot);
     }
@@ -3668,9 +3712,31 @@ pub struct TurnPresentation {
     pub interrupted: Option<ModelStopCause>,
     pub outcome: Option<TurnOutcome>,
     pub elapsed_ms: Option<u128>,
+    /// Unix epoch milliseconds when this turn finished (live or replayed).
+    pub completed_at_ms: Option<u64>,
+    /// Last reported `(prompt_tokens, completion_tokens)` for this turn (live or replayed).
+    pub last_usage: Option<(u32, u32)>,
+    /// Last known context input tokens for this turn (authoritative prompt count or estimate).
+    pub context_tokens: Option<u64>,
+    /// Whether `context_tokens` came from an authoritative provider prompt-token count.
+    pub context_tokens_authoritative: bool,
     /// True once this turn received live runtime events in this process (including
     /// while the session was running in the background) and has not yet settled.
     pub live_seen: bool,
+}
+
+impl TurnPresentation {
+    /// Records context input tokens for this turn without downgrading an authoritative
+    /// provider prompt-token count to an estimate.
+    pub fn record_context_tokens(&mut self, tokens: u64, authoritative: bool) {
+        if tokens == 0 {
+            return;
+        }
+        if authoritative || !self.context_tokens_authoritative {
+            self.context_tokens = Some(tokens);
+            self.context_tokens_authoritative = authoritative;
+        }
+    }
 }
 
 /// Consecutive assistant and tool records with the same turn share one scroller row.
@@ -18006,6 +18072,101 @@ mod conversation_presentation_tests {
         // Disabled microphone always hides the button.
         wb.settings.voice.microphone_enabled = false;
         assert!(!wb.voice_input_ready());
+    }
+
+    #[test]
+    fn turn_presentation_keeps_per_turn_stats_across_live_and_replay() {
+        let mut live = AppState::new(".", "fixture-model");
+        live.apply_event(AgentEvent::UsageUpdated {
+            turn_id: 1,
+            prompt_tokens: 4_000,
+            completion_tokens: 200,
+        });
+        live.apply_event(AgentEvent::UsageUpdated {
+            turn_id: 2,
+            prompt_tokens: 20_000,
+            completion_tokens: 800,
+        });
+        let p1 = live.turn_presentation[&1];
+        let p2 = live.turn_presentation[&2];
+        assert_eq!(p1.last_usage, Some((4_000, 200)));
+        assert_eq!(p1.context_tokens, Some(4_000));
+        assert_eq!(p2.last_usage, Some((20_000, 800)));
+        assert_eq!(p2.context_tokens, Some(20_000));
+
+        let meta = SessionMeta::new(SessionId::generate(), "s", ".", "fixture-model");
+        let records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 1_000,
+                turn_id: 1,
+                content: "hi".into(),
+                images: vec![],
+            },
+            SessionRecord::UsageUpdated {
+                timestamp_ms: 2_500,
+                turn_id: 1,
+                prompt_tokens: 4_000,
+                completion_tokens: 200,
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 3_000,
+                turn_id: 1,
+                content: "one".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 10_000,
+                turn_id: 2,
+                content: "more".into(),
+                images: vec![],
+            },
+            SessionRecord::UsageUpdated {
+                timestamp_ms: 15_000,
+                turn_id: 2,
+                prompt_tokens: 20_000,
+                completion_tokens: 800,
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 16_000,
+                turn_id: 2,
+                content: "two".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ];
+        let replayed = AppState::from_meta_and_records(&meta, &records);
+        let r1 = replayed.turn_presentation[&1];
+        let r2 = replayed.turn_presentation[&2];
+        assert_eq!(r1.elapsed_ms, Some(2_000));
+        assert_eq!(r1.completed_at_ms, Some(3_000));
+        assert_eq!(r1.last_usage, Some((4_000, 200)));
+        assert_eq!(r1.context_tokens, Some(4_000));
+        assert_eq!(r2.elapsed_ms, Some(6_000));
+        assert_eq!(r2.completed_at_ms, Some(16_000));
+        assert_eq!(r2.last_usage, Some((20_000, 800)));
+        assert_eq!(r2.context_tokens, Some(20_000));
+
+        // Same-millisecond turns with multiple records still keep elapsed_ms = 0 and completed_at_ms.
+        let instant_records = vec![
+            SessionRecord::UserMessage {
+                timestamp_ms: 5_000,
+                turn_id: 3,
+                content: "fast".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 5_000,
+                turn_id: 3,
+                content: "done".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ];
+        let instant = AppState::from_meta_and_records(&meta, &instant_records);
+        let r3 = instant.turn_presentation[&3];
+        assert_eq!(r3.elapsed_ms, Some(0));
+        assert_eq!(r3.completed_at_ms, Some(5_000));
     }
 }
 

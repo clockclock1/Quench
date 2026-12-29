@@ -1760,6 +1760,22 @@ struct TurnRunner {
     acp_envelope: Arc<Mutex<crate::acp::AcpSessionEnvelope>>,
 }
 
+/// Strips `reasoning_content` from assistant messages belonging to previous completed turns
+/// (`index < base_len`) when projecting an outbound LLM request.
+///
+/// The active turn's reasoning (`index >= base_len`) is kept intact to satisfy thinking-mode
+/// tool-call requirements (e.g. DeepSeek), and any message carrying a cryptographic
+/// `provider_continuation` (Anthropic/Gemini signatures) is left untouched. The durable
+/// conversation transcript is never mutated.
+fn strip_historical_reasoning(messages: &mut [Message], base_len: usize) {
+    let limit = base_len.min(messages.len());
+    for msg in &mut messages[..limit] {
+        if msg.role == Role::Assistant && msg.provider_continuation.is_none() {
+            msg.reasoning_content = None;
+        }
+    }
+}
+
 impl TurnRunner {
     async fn apply_supplements(&mut self) {
         let batch = std::mem::take(
@@ -3576,7 +3592,8 @@ impl TurnRunner {
         effective_system_prompt: &str,
         all_tool_specs: &[quench_tools::ToolSpec],
     ) -> Vec<Message> {
-        let raw_messages = { self.conversation.lock().await.snapshot() };
+        let mut raw_messages = { self.conversation.lock().await.snapshot() };
+        strip_historical_reasoning(&mut raw_messages, self.base_len);
         let mut messages = if self.config.acp.enabled {
             let mut acp_cfg = self.config.acp.clone();
             acp_cfg.model_context_limit = self.config.effective_context_window_tokens() as usize;
@@ -4496,7 +4513,17 @@ impl AgentRuntime {
             .and_then(|p| {
                 p.acp_store
                     .as_ref()
-                    .and_then(|s| s.load(&p.session_id).ok())
+                    .and_then(|s| match s.load(&p.session_id) {
+                        Ok(env) => Some(env),
+                        Err(error) => {
+                            tracing::warn!(
+                                session = %p.session_id,
+                                %error,
+                                "failed to load ACP state on resume"
+                            );
+                            None
+                        }
+                    })
             })
             .unwrap_or_default();
         Self {
@@ -5910,5 +5937,44 @@ mod output_recovery_tests {
         unk_g.observe_call(&make_cmd("ut2", "cargo test"), &pass_out("ok"));
         assert!(unk_g.last_verified_epoch.is_some());
         assert!(!unk_g.verification_unknown);
+    }
+
+    #[test]
+    fn strip_historical_reasoning_preserves_active_turn_and_continuations() {
+        let mut old_plain = Message::assistant("old answer", vec![]);
+        old_plain.reasoning_content = Some("stale reasoning".repeat(100));
+
+        let mut old_signed = Message::assistant("old signed answer", vec![]);
+        old_signed.reasoning_content = Some("signed thinking".into());
+        old_signed.provider_continuation = Some(crate::conversation::ProviderContinuation {
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            endpoint: "https://api.anthropic.com/v1/messages".into(),
+            items: vec![],
+        });
+
+        let mut current = Message::assistant("active step", vec![]);
+        current.reasoning_content = Some("active turn thinking".into());
+
+        let mut msgs = vec![
+            Message::system("sys"),
+            Message::user("t1"),
+            old_plain,
+            old_signed,
+            Message::user("t2"),
+            current,
+        ];
+        // base_len = 4 means indices 0..4 are previous completed turns.
+        strip_historical_reasoning(&mut msgs, 4);
+
+        assert_eq!(msgs[2].reasoning_content, None);
+        assert_eq!(
+            msgs[3].reasoning_content.as_deref(),
+            Some("signed thinking")
+        );
+        assert_eq!(
+            msgs[5].reasoning_content.as_deref(),
+            Some("active turn thinking")
+        );
     }
 }

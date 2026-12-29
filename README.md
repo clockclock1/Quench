@@ -4,7 +4,7 @@
 
 Quench is a native Rust coding agent with a desktop workbench (`quench-ui`) and a terminal client (`quench`). Open a repository, choose a model, and ask it to trace a bug. You can inspect the files it read, review its proposed edit, approve the test command, and see the result in the same conversation. Use an isolated Git worktree when you want to review a task before bringing its changes back to your branch.
 
-**New in v0.21.27:** Legacy Windows `cmd.exe` (`conhost.exe`) TUI auto-ASCII compatibility, ambiguous-width punctuation sanitizer (preventing cursor desync on model-emitted quotes/em-dashes/ellipses), column-0 border gutter, wrapped long-command approval modals, and refreshed English/Chinese READMEs. [Release notes](CHANGELOG.md#02127---2026-12-29)
+**New in v0.21.28:** Crash-safe ACP sidecar persistence with `.bak` recovery, automatic stripping of stale historical `reasoning_content` on outbound requests, tighter `grep_search`/`run_command` output caps (`24 KiB`), and unified per-turn footer stats with local completion time. [Release notes](CHANGELOG.md#02128---2026-12-29)
 
 [Get started](#get-started) · [Workbench](#working-in-a-session) · [Tools and permissions](#tools-and-permissions) · [Architecture and credits](#architecture-and-credits) · [Build and test](#build-and-test)
 

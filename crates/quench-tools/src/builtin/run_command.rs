@@ -26,7 +26,7 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// Hard upper bound accepted from the model.
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Maximum bytes of combined stdout/stderr returned to the model.
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_BYTES: usize = 24 * 1024;
 /// Time window after which pending output is flushed as a chunk.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Byte window after which pending output is flushed as a chunk.
