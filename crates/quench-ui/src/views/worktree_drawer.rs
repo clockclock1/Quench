@@ -1759,10 +1759,18 @@ fn render_browser_tab(
         .gap(px(4.0))
         .pl(px(if show_status_icon { 5.0 } else { 8.0 }))
         .pr(px(3.0))
-        .rounded(px(8.))
-        .bg(tokens.inset_control_surface())
+        .rounded(px(if tokens.is_steel() { 9.0 } else { 8.0 }))
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.inset_control_surface()
+        })
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .when(show_status_icon, |el| {
             let error = browser_error.map(str::to_owned);
             let icon = if error.is_some() {
@@ -1943,7 +1951,11 @@ fn render_browser_tab(
                 .gap(px(6.0))
                 .bg(tokens.workbench_rail())
                 .border_b_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .child(nav_cluster)
                 .child(omnibox)
                 .child(tools_cluster),
@@ -1968,17 +1980,24 @@ fn render_browser_tab(
                                 .flex_col()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(8.))
+                                .gap(px(10.))
                                 .px(px(20.))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .size(px(32.))
-                                        .rounded(px(8.))
-                                        .bg(tokens.tile)
-                                        .child(Icons::globe(17., tokens.text_secondary)),
+                                        .size(px(40.))
+                                        .rounded(px(10.))
+                                        .bg(if tokens.is_steel() {
+                                            tokens.surface_deep
+                                        } else {
+                                            tokens.tile
+                                        })
+                                        .when(tokens.is_steel(), |el| {
+                                            el.border_1().border_color(tokens.border)
+                                        })
+                                        .child(Icons::globe(18., tokens.text_muted)),
                                 )
                                 .child(
                                     div()
@@ -2011,66 +2030,95 @@ fn render_browser_tab(
                             .debug_selector(|| "browser-navigation-error".into())
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .items_start()
+                            .when(tokens.is_steel(), |el| el.items_center().justify_center())
+                            .when(!tokens.is_steel(), |el| el.items_start())
                             .w_full()
-                            .max_w(px(480.))
-                            .mx_auto()
                             .h_full()
                             .p(px(24.))
                             .overflow_y_scroll()
                             .child(
                                 div()
-                                    .flex_none()
-                                    .size(px(32.))
-                                    .rounded(px(8.))
-                                    .bg(tokens.status_error.opacity(0.12))
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(Icons::alert(16., tokens.status_error)),
-                            )
-                            .child(
-                                Label::new(title)
-                                    .text_size(tokens.ui_text(TEXT_UI_PX))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text_primary),
-                            )
-                            .child(
-                                div()
+                                    .flex_col()
+                                    .gap(px(if tokens.is_steel() { 10. } else { 8. }))
+                                    .when(tokens.is_steel(), |el| {
+                                        el.items_center()
+                                            .p(px(22.))
+                                            .rounded(px(12.))
+                                            .bg(tokens.surface_deep)
+                                            .border_1()
+                                            .border_color(tokens.border)
+                                    })
+                                    .when(!tokens.is_steel(), |el| el.items_start())
                                     .w_full()
-                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                    .text_color(tokens.text_secondary)
-                                    .whitespace_normal()
-                                    .child(error),
-                            )
-                            .child(
-                                Button::new("drawer-browser-retry-error")
-                                    .debug_selector(|| "drawer-browser-retry-error".into())
-                                    .label(retry_label)
-                                    .small()
-                                    .ghost()
-                                    .tab_stop(true)
-                                    .disabled(
-                                        retry.browser_retry_blocked
-                                            || (retry.browser_reload.is_none()
-                                                && retry.browser_navigate.is_none()),
+                                    .max_w(px(440.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .size(px(if tokens.is_steel() { 40. } else { 32. }))
+                                            .rounded(px(if tokens.is_steel() { 10. } else { 8. }))
+                                            .bg(tokens.status_error.opacity(0.12))
+                                            .when(tokens.is_steel(), |el| {
+                                                el.border_1()
+                                                    .border_color(tokens.status_error.opacity(0.28))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(Icons::alert(
+                                                if tokens.is_steel() { 18. } else { 16. },
+                                                tokens.status_error,
+                                            )),
                                     )
-                                    .on_click(move |_, window, cx| {
-                                        if retry.browser_retry_blocked {
-                                            return;
-                                        }
-                                        if retry.browser_reload.is_some() {
-                                            call(&retry.browser_reload, window, cx);
-                                        } else if let Some(navigate) =
-                                            retry.browser_navigate.as_ref()
-                                        {
-                                            let address = retry_address.read(cx).value();
-                                            if !address.trim().is_empty() {
-                                                navigate(address.trim().to_owned(), window, cx);
-                                            }
-                                        }
-                                    }),
+                                    .child(
+                                        Label::new(title)
+                                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_primary)
+                                            .when(tokens.is_steel(), |el| el.text_center()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                            .when(tokens.is_steel(), |el| el.text_center())
+                                            .whitespace_normal()
+                                            .child(error),
+                                    )
+                                    .child(
+                                        Button::new("drawer-browser-retry-error")
+                                            .debug_selector(|| "drawer-browser-retry-error".into())
+                                            .label(retry_label)
+                                            .small()
+                                            .when(tokens.is_steel(), |b| b.outline())
+                                            .when(!tokens.is_steel(), |b| b.ghost())
+                                            .tab_stop(true)
+                                            .disabled(
+                                                retry.browser_retry_blocked
+                                                    || (retry.browser_reload.is_none()
+                                                        && retry.browser_navigate.is_none()),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                if retry.browser_retry_blocked {
+                                                    return;
+                                                }
+                                                if retry.browser_reload.is_some() {
+                                                    call(&retry.browser_reload, window, cx);
+                                                } else if let Some(navigate) =
+                                                    retry.browser_navigate.as_ref()
+                                                {
+                                                    let address = retry_address.read(cx).value();
+                                                    if !address.trim().is_empty() {
+                                                        navigate(
+                                                            address.trim().to_owned(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                    ),
                             ),
                     )
                 }),
@@ -2088,28 +2136,52 @@ fn render_no_worktree_state(
         .debug_selector(|| "dock-primary".into())
         .flex()
         .flex_col()
-        .items_start()
-        .gap(px(8.))
-        .p(px(16.))
-        .rounded(px(8.))
-        .bg(tokens.surface)
+        .when(tokens.is_steel(), |el| el.items_center())
+        .when(!tokens.is_steel(), |el| el.items_start())
+        .gap(px(if tokens.is_steel() { 10. } else { 8. }))
+        .p(px(if tokens.is_steel() { 22. } else { 16. }))
+        .rounded(px(if tokens.is_steel() { 12. } else { 8. }))
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(
             div()
                 .flex()
-                .size(px(32.))
+                .size(px(if tokens.is_steel() { 40. } else { 32. }))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
-                .bg(tokens.accent_tint)
-                .child(Icons::branch(16., tokens.accent)),
+                .rounded(px(if tokens.is_steel() { 10. } else { 8. }))
+                .bg(if tokens.is_steel() {
+                    tokens.surface
+                } else {
+                    tokens.accent_tint
+                })
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(tokens.border)
+                })
+                .child(Icons::branch(
+                    if tokens.is_steel() { 18. } else { 16. },
+                    if tokens.is_steel() {
+                        tokens.text_muted
+                    } else {
+                        tokens.accent
+                    },
+                )),
         )
         .child(
             Label::new(i18n::t(locale, TextKey::PrimaryWorkspaceSession))
                 .text_size(tokens.ui_text(TEXT_UI_PX))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary),
+                .text_color(tokens.text_primary)
+                .when(tokens.is_steel(), |el| el.text_center()),
         )
         .child(
             Label::new(if worktree_available {
@@ -2118,7 +2190,8 @@ fn render_no_worktree_state(
                 i18n::t(locale, TextKey::WorktreeRequiresGit)
             })
             .text_size(px(TEXT_SMALL_PX))
-            .text_color(tokens.text_secondary),
+            .text_color(tokens.text_secondary)
+            .when(tokens.is_steel(), |el| el.text_center()),
         )
         .child(
             Button::new("drawer-create-worktree")
@@ -2344,9 +2417,17 @@ fn render_review_tab(
                     .gap(px(10.0))
                     .p(px(14.0))
                     .rounded(px(CARD_RADIUS))
-                    .bg(tokens.surface)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface_deep
+                    } else {
+                        tokens.surface
+                    })
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(
                         Label::new(match locale {
                             Locale::ZhCn => "当前目录不是 Git 仓库。可切换到「按轮快照」查看本会话的文件改动并一键还原。",
@@ -2394,9 +2475,17 @@ fn render_review_tab(
                 div()
                     .p(px(14.0))
                     .rounded(px(CARD_RADIUS))
-                    .bg(tokens.surface)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface_deep
+                    } else {
+                        tokens.surface
+                    })
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(
                         Label::new(i18n::t(locale, TextKey::ChangesEmpty))
                             .text_size(px(TEXT_SMALL_PX))
@@ -2446,13 +2535,26 @@ fn render_review_tab(
                     .label(SharedString::from(format!("T{num} ({})", paths.len())))
                     .xsmall()
                     .ghost()
+                    .when(tokens.is_steel(), |el| {
+                        el.border_1().border_color(if active {
+                            tokens.border_focus
+                        } else {
+                            tokens.border
+                        })
+                    })
                     .bg(if active {
                         tokens.active
+                    } else if tokens.is_steel() {
+                        tokens.surface_deep
                     } else {
                         tokens.surface
                     })
                     .text_color(if active {
-                        tokens.accent
+                        if tokens.is_steel() {
+                            tokens.text_primary
+                        } else {
+                            tokens.accent
+                        }
                     } else {
                         tokens.text_secondary
                     })
@@ -2490,6 +2592,8 @@ fn render_review_tab(
         let hover_bg = tokens.tile_hover;
         let row_bg = if is_selected {
             tokens.active
+        } else if tokens.is_steel() {
+            tokens.surface_deep
         } else {
             tokens.surface
         };
@@ -2521,6 +2625,13 @@ fn render_review_tab(
                 .px(px(8.0))
                 .rounded(px(ITEM_RADIUS))
                 .bg(row_bg)
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(if is_selected {
+                        tokens.border_focus
+                    } else {
+                        tokens.border
+                    })
+                })
                 .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
@@ -2926,21 +3037,43 @@ fn render_snapshots_review(
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(8.0))
-                .p(px(18.0))
+                .gap(px(10.0))
+                .p(px(20.0))
                 .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface)
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .child(
                     div()
-                        .size(px(32.0))
-                        .rounded(px(9.0))
+                        .size(px(40.0))
+                        .rounded(px(10.0))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(tokens.accent_tint)
-                        .child(Icons::clock(16.0, tokens.accent)),
+                        .bg(if tokens.is_steel() {
+                            tokens.surface
+                        } else {
+                            tokens.accent_tint
+                        })
+                        .when(tokens.is_steel(), |el| {
+                            el.border_1().border_color(tokens.border)
+                        })
+                        .child(Icons::clock(
+                            18.0,
+                            if tokens.is_steel() {
+                                tokens.text_muted
+                            } else {
+                                tokens.accent
+                            },
+                        )),
                 )
                 .child(
                     Label::new(match locale {
@@ -2975,14 +3108,23 @@ fn render_snapshots_review(
         let tid = snap.turn_id;
         let rb_turn_cb = actions.rollback_snapshot.clone();
         let mut card = div()
+            .id(SharedString::from(format!("snap-turn-card-{tid}")))
             .flex()
             .flex_col()
             .gap(px(4.0))
             .p(px(8.0))
             .rounded(px(CARD_RADIUS))
-            .bg(tokens.surface)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.surface
+            })
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
             .child(
                 div()
                     .flex()
@@ -3010,6 +3152,7 @@ fn render_snapshots_review(
                                 snap.total_deletions()
                             ),
                         }))
+                        .id(SharedString::from(format!("snap-turn-title-{tid}")))
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_primary),
                     )
@@ -3067,8 +3210,17 @@ fn render_snapshots_review(
                     .rounded(px(ITEM_RADIUS))
                     .bg(if is_sel {
                         tokens.active
+                    } else if tokens.is_steel() {
+                        tokens.surface
                     } else {
                         tokens.surface_deep
+                    })
+                    .when(tokens.is_steel(), |el| {
+                        el.border_1().border_color(if is_sel {
+                            tokens.border_focus
+                        } else {
+                            tokens.border
+                        })
                     })
                     .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
@@ -3084,6 +3236,7 @@ fn render_snapshots_review(
                             } else {
                                 file.path.clone()
                             }))
+                            .id(SharedString::from(format!("snap-file-path-{tid}-{fidx}")))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
@@ -3107,6 +3260,7 @@ fn render_snapshots_review(
                                     "+{} -{}",
                                     file.insertions, file.deletions
                                 )))
+                                .id(SharedString::from(format!("snap-file-stat-{tid}-{fidx}")))
                                 .text_size(px(TEXT_MICRO_PX))
                                 .text_color(tokens.text_muted),
                             )
@@ -3244,6 +3398,29 @@ fn render_snapshots_review(
     root
 }
 
+/// Semantic VS Code-style icon tint for a file path based on its extension.
+fn file_icon_color(path: &str, tokens: &ThemeTokens) -> Hsla {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" | "toml" => tokens.accent,
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "java" | "c" | "cpp" | "h" => {
+            tokens.border_focus
+        }
+        "json" | "yaml" | "yml" | "xml" | "sql" => tokens.status_approval,
+        "html" | "css" | "scss" | "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" => {
+            tokens.status_ok
+        }
+        "ps1" | "sh" | "bat" | "cmd" => tokens.status_running,
+        _ => tokens.text_muted,
+    }
+}
+
+/// Compact fixed height of one VS Code-style file-tree row.
+const TREE_ROW_HEIGHT: f32 = 25.;
+
 #[allow(clippy::too_many_arguments)]
 fn render_files_tab(
     locale: Locale,
@@ -3257,8 +3434,39 @@ fn render_files_tab(
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
-    if let Some(path) = preview_path {
-        let tabs = extras.preview_tabs;
+    let tabs = extras.preview_tabs;
+    // Legacy direct preview with no indexed session still uses its original close.
+    if let Some(path) = preview_path.as_ref()
+        && tabs.is_empty()
+    {
+        return render_preview_pane(
+            locale,
+            path.clone(),
+            preview,
+            extras.preview_highlight_line,
+            extras.preview_markdown_rendered,
+            drawer_width < 480.,
+            true,
+            extras.preview_editor.clone(),
+            extras.gpui_theme,
+            actions,
+            tokens,
+        )
+        .into_any_element();
+    }
+
+    let has_active_file = preview_path.is_some();
+    let tree = render_manageable_file_tree(
+        locale,
+        touched_files,
+        workspace_tree_files,
+        collapsed_tree_dirs,
+        preview_path.as_deref(),
+        actions,
+        tokens,
+    );
+
+    let document = if let Some(path) = preview_path {
         let body = render_preview_pane(
             locale,
             path.clone(),
@@ -3266,22 +3474,9 @@ fn render_files_tab(
             extras.preview_highlight_line,
             extras.preview_markdown_rendered,
             drawer_width < 480.,
-            tabs.is_empty(),
+            false,
             extras.preview_editor.clone(),
             extras.gpui_theme,
-            actions,
-            tokens,
-        );
-        // Legacy direct preview with no indexed session still uses its original close.
-        if tabs.is_empty() {
-            return body.into_any_element();
-        }
-        let tree = preview_file_tree(
-            locale,
-            touched_files,
-            workspace_tree_files,
-            collapsed_tree_dirs,
-            &path,
             actions,
             tokens,
         );
@@ -3290,13 +3485,12 @@ fn render_files_tab(
             Locale::ZhTw => "最多開啟 12 個預覽標籤，請先關閉一個。",
             _ => "At most 12 preview tabs can be open. Close one first.",
         };
-        let document = div()
+        div()
             .flex()
             .flex_col()
             .size_full()
             .min_h(px(0.))
             .min_w(px(0.))
-            .gap(px(4.))
             .child(preview_tabs_strip(
                 locale,
                 tabs,
@@ -3307,6 +3501,8 @@ fn render_files_tab(
             ))
             .children(extras.preview_capacity_reached.then(|| {
                 div()
+                    .px(px(8.))
+                    .py(px(3.))
                     .text_size(px(TEXT_SMALL_PX))
                     .text_color(tokens.status_approval)
                     .whitespace_normal()
@@ -3319,73 +3515,123 @@ fn render_files_tab(
                     .min_w(px(0.))
                     .overflow_hidden()
                     .child(body),
+            )
+            .into_any_element()
+    } else {
+        let empty_tab_strip = div()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(px(32.))
+            .items_center()
+            .px(px(10.))
+            .bg(tokens.workbench_rail())
+            .border_b_1()
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
+            .child(
+                Label::new(match locale {
+                    Locale::ZhCn => "预览",
+                    Locale::ZhTw => "預覽",
+                    _ => "Preview",
+                })
+                .text_size(px(TEXT_SMALL_PX))
+                .text_color(tokens.text_muted),
             );
-        return files_split(drawer_width, tree, document, tokens).into_any_element();
-    }
-
-    let empty_document_title = match locale {
-        Locale::ZhCn => "还没有打开的文件",
-        Locale::ZhTw => "還沒有開啟的檔案",
-        _ => "No open files",
-    };
-    let empty_document = div()
-        .id("files-empty-document")
-        .flex()
-        .flex_col()
-        .items_start()
-        .justify_center()
-        .gap(px(8.))
-        .size_full()
-        .p(px(16.))
-        .rounded(px(8.))
-        .bg(tokens.canvas)
-        .child(
-            div()
-                .size(px(32.))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(tokens.accent_tint)
-                .child(Icons::file(14., tokens.accent)),
-        )
-        .child(
-            Label::new(empty_document_title)
-                .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary),
-        )
-        .child(
-            div()
-                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(tokens.text_secondary)
-                .child(super::settings::model_copy(
-                    locale,
-                    "Select a file to preview it here.",
-                    "在左侧文件树中点击任意文件即可预览，右键可打开所在目录或终端。",
-                    "在左側檔案樹點擊任意檔案即可預覽，右鍵可開啟目錄或終端機。",
-                )),
-        );
-    let tree = render_manageable_file_tree(
-        locale,
-        touched_files,
-        workspace_tree_files,
-        collapsed_tree_dirs,
-        actions,
-        tokens,
-    );
-    let body =
-        if drawer_width < 480. && (!workspace_tree_files.is_empty() || !touched_files.is_empty()) {
-            // No document is open: the tree owns the narrow lane instead of clipping filenames
-            // to make room for an empty preview. Its context actions remain reachable.
-            div()
-                .debug_selector(|| "dock-files-tree-only".into())
-                .size_full()
-                .child(tree)
-                .into_any_element()
-        } else {
-            files_split(drawer_width, tree, empty_document, tokens).into_any_element()
+        let empty_document_title = match locale {
+            Locale::ZhCn => "还没有打开的文件",
+            Locale::ZhTw => "還沒有開啟的檔案",
+            _ => "No open files",
         };
+        let empty_document = div()
+            .id("files-empty-document")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .p(px(20.))
+            .bg(tokens.canvas)
+            .child(
+                div()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(if tokens.is_steel() {
+                        tokens.surface_deep
+                    } else {
+                        tokens.accent_tint
+                    })
+                    .border_1()
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border.opacity(0.)
+                    })
+                    .child(Icons::file(
+                        18.,
+                        if tokens.is_steel() {
+                            tokens.text_muted
+                        } else {
+                            tokens.accent
+                        },
+                    )),
+            )
+            .child(
+                Label::new(empty_document_title)
+                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_primary),
+            )
+            .child(
+                div()
+                    .max_w(px(280.))
+                    .text_center()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(tokens.text_muted)
+                    .child(super::settings::model_copy(
+                        locale,
+                        "Select a file from the explorer to preview it here.",
+                        "在左侧文件树中点击任意文件即可预览，右键可打开所在目录或终端。",
+                        "在左側檔案樹點擊任意檔案即可預覽，右鍵可開啟目錄或終端機。",
+                    )),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .child(empty_tab_strip)
+            .child(empty_document)
+            .into_any_element()
+    };
+
+    let body = if !has_active_file
+        && drawer_width < 480.
+        && (!workspace_tree_files.is_empty() || !touched_files.is_empty())
+    {
+        // No document is open: the tree owns the narrow lane instead of clipping filenames
+        // to make room for an empty preview. Its context actions remain reachable.
+        div()
+            .debug_selector(|| "dock-files-tree-only".into())
+            .size_full()
+            .child(tree)
+            .into_any_element()
+    } else {
+        files_split(drawer_width, tree, document, tokens).into_any_element()
+    };
+
+    // Keep the management bar permanently mounted in the exact same position so opening,
+    // switching, or closing a file causes zero vertical drift on the tree or preview pane.
     div()
         .flex()
         .flex_col()
@@ -3397,7 +3643,13 @@ fn render_files_tab(
 }
 
 fn files_tree_width(drawer_width: f32) -> Option<f32> {
-    (drawer_width >= 440.).then(|| ((drawer_width - FILES_PADDING * 2.) * 0.39).clamp(102., 160.))
+    (drawer_width >= 440.).then(|| {
+        if drawer_width > 640. {
+            ((drawer_width - FILES_PADDING * 2.) * 0.28).clamp(160., 240.)
+        } else {
+            ((drawer_width - FILES_PADDING * 2.) * 0.39).clamp(102., 160.)
+        }
+    })
 }
 
 fn files_split(
@@ -3461,9 +3713,17 @@ fn files_management_bar(
         .mb(px(8.0))
         .p(px(4.0))
         .rounded(px(9.0))
-        .bg(tokens.surface)
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(
             div().flex_1().min_w(px(0.0)).pl(px(4.0)).child(
                 Input::new(&extras.new_entry_input)
@@ -3535,9 +3795,10 @@ fn render_manageable_file_tree(
     touched_files: &[TouchedFile],
     workspace_tree_files: &[String],
     collapsed_tree_dirs: &HashSet<String>,
+    active_path: Option<&str>,
     actions: &Rc<WorktreePanelActions>,
     tokens: &ThemeTokens,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     if touched_files.is_empty() && workspace_tree_files.is_empty() {
         return div()
             .flex()
@@ -3590,19 +3851,42 @@ fn render_manageable_file_tree(
             FileTouchKind::Read => tokens.text_muted,
         };
         let hover_bg = tokens.hover;
+        let is_active = active_path == Some(file.path.as_str());
+        let icon_color = file_icon_color(&file.path, tokens);
         list = list.child(
             div()
                 .id(SharedString::from(format!("touched-file-{idx}")))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .h(px(32.0))
+                .gap(px(6.0))
+                .h(px(28.0))
                 .px(px(8.0))
-                .rounded(px(ITEM_RADIUS))
-                .bg(tokens.surface)
-                .hover(move |s| s.bg(hover_bg))
+                .rounded(px(6.0))
+                .bg(if is_active {
+                    tokens.active
+                } else {
+                    tokens.surface
+                })
+                .when(is_active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(4.))
+                            .bottom(px(4.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(if tokens.is_steel() {
+                                tokens.border_focus
+                            } else {
+                                tokens.accent
+                            }),
+                    )
+                })
+                .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     if let Some(cb) = &preview {
@@ -3617,7 +3901,7 @@ fn render_manageable_file_tree(
                         .gap(px(6.0))
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(Icons::file(13.0, tokens.text_secondary))
+                        .child(Icons::file(12.5, icon_color))
                         .child(
                             div().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                 Label::new(SharedString::from(file.path.clone()))
@@ -3693,8 +3977,10 @@ fn render_manageable_file_tree(
         );
         let tree_rows = build_folder_tree(workspace_tree_files, collapsed_tree_dirs);
         for (idx, row) in tree_rows.into_iter().take(280).enumerate() {
-            let indent = (row.depth * 8).min(30) as f32;
-            let hover_bg = tokens.tile_hover;
+            let indent = (row.depth * 10).min(50) as f32;
+            let guide_levels = row.depth.min(5);
+            let hover_bg = tokens.hover;
+            let guide_color = tokens.border_subtle.opacity(0.7);
             let icon_muted = tokens.text_secondary;
             let icon_danger = tokens.status_error;
             if row.is_dir {
@@ -3702,18 +3988,24 @@ fn render_manageable_file_tree(
                 let dir_path = row.path.clone();
                 let ctx_actions = actions.clone();
                 let ctx_path = row.path.clone();
+                let folder_icon = if row.collapsed {
+                    Icons::folder(13.0, tokens.border_focus)
+                } else {
+                    Icons::folder_open(13.0, tokens.border_focus)
+                };
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ws-tree-dir-{idx}")))
+                        .relative()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .flex_none()
-                        .h(px(crate::theme::CONTROL_COMPACT_PX))
-                        .pl(px(8.0 + indent))
-                        .pr(px(8.0))
-                        .rounded(px(ITEM_RADIUS))
+                        .h(px(TREE_ROW_HEIGHT))
+                        .pl(px(6.0 + indent))
+                        .pr(px(6.0))
+                        .rounded(px(5.0))
                         .hover(move |s| s.bg(hover_bg))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
@@ -3721,19 +4013,28 @@ fn render_manageable_file_tree(
                                 cb(dir_path.clone(), window, cx);
                             }
                         })
+                        .children((0..guide_levels).map(|level| {
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(px(11. + level as f32 * 10.))
+                                .w(px(1.))
+                                .bg(guide_color)
+                        }))
                         .child(if row.collapsed {
                             Icons::chevron_right(11.0, tokens.text_muted)
                         } else {
                             Icons::chevron_down(11.0, tokens.text_muted)
                         })
-                        .child(Icons::folder(12.0, tokens.accent))
+                        .child(folder_icon)
                         .child(
                             Label::new(SharedString::from(row.label))
                                 .id(SharedString::from(format!("ws-tree-dir-lbl-{idx}")))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .text_size(px(TEXT_MONO_PX))
+                                .text_size(px(TEXT_SMALL_PX))
                                 .text_color(tokens.text_primary),
                         )
                         .context_menu(move |menu, _, _| {
@@ -3821,21 +4122,54 @@ fn render_manageable_file_tree(
             let path_preview = row.path.clone();
             let path_open = row.path.clone();
             let path_mention = row.path.clone();
+            let is_active = active_path == Some(row.path.as_str());
+            let icon_color = file_icon_color(&row.path, tokens);
             let file_label = SharedString::from(row.path);
+            let actions_bg = if is_active { tokens.active } else { hover_bg };
             list = list.child(
                 div()
                     .id(SharedString::from(format!("ws-tree-file-row-{idx}")))
                     .group("ws-file-row")
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
                     .flex_none()
-                    .gap(px(2.))
-                    .pl(px(indent))
-                    .pr(px(4.))
-                    .h(px(crate::theme::CONTROL_COMPACT_PX))
-                    .rounded(px(ITEM_RADIUS))
-                    .hover(move |s| s.bg(hover_bg))
+                    .pl(px(6.0 + indent))
+                    .pr(px(6.0))
+                    .h(px(TREE_ROW_HEIGHT))
+                    .rounded(px(5.0))
+                    .bg(if is_active {
+                        tokens.active
+                    } else {
+                        tokens.surface.opacity(0.)
+                    })
+                    .when(is_active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(3.))
+                                .bottom(px(3.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(if tokens.is_steel() {
+                                    tokens.border_focus
+                                } else {
+                                    tokens.accent
+                                }),
+                        )
+                    })
+                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                    .children((0..guide_levels).map(|level| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(11. + level as f32 * 10.))
+                            .w(px(1.))
+                            .bg(guide_color)
+                    }))
                     .child(
                         Button::new(SharedString::from(format!("ws-tree-file-{idx}")))
                             .small()
@@ -3843,7 +4177,8 @@ fn render_manageable_file_tree(
                             .tab_stop(true)
                             .flex_1()
                             .min_w(px(0.))
-                            .h(px(crate::theme::CONTROL_COMPACT_PX))
+                            .h(px(TREE_ROW_HEIGHT))
+                            .px(px(2.))
                             .accessibility_label(file_label.clone())
                             .tooltip(file_label)
                             .on_click(move |_, window, cx| {
@@ -3859,7 +4194,7 @@ fn render_manageable_file_tree(
                                     .gap(px(5.))
                                     .w_full()
                                     .min_w(px(0.))
-                                    .child(Icons::file(12., tokens.text_muted))
+                                    .child(Icons::file(12.5, icon_color))
                                     .child(
                                         div()
                                             .flex_1()
@@ -3868,17 +4203,29 @@ fn render_manageable_file_tree(
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .text_size(px(TEXT_SMALL_PX))
+                                            .text_color(if is_active {
+                                                tokens.text_primary
+                                            } else {
+                                                tokens.text_secondary
+                                            })
                                             .child(row.label),
                                     ),
                             ),
                     )
+                    // Overlay hover actions on the right so idle filenames always get 100% width.
                     .child(
                         div()
-                            .flex_none()
+                            .absolute()
+                            .right(px(4.))
+                            .top(px(2.))
+                            .bottom(px(2.))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(2.))
+                            .gap(px(1.))
+                            .pl(px(4.))
+                            .rounded(px(4.))
+                            .bg(actions_bg)
                             .opacity(0.0)
                             .group_hover("ws-file-row", |s| s.opacity(1.0))
                             .child(
@@ -4073,8 +4420,13 @@ fn preview_tabs_strip(
         .min_w(px(0.))
         .h(px(32.))
         .items_center()
-        .gap(px(2.))
         .bg(tokens.workbench_rail())
+        .border_b_1()
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .overflow_x_scroll()
         .track_scroll(scroll)
         .children(tabs.iter().map(|tab| {
@@ -4089,18 +4441,31 @@ fn preview_tabs_strip(
                 i18n::t(locale, TextKey::DrawerCloseTab)
             ));
             let tab_label = SharedString::from(tab.clone());
+            let icon_color = file_icon_color(tab, tokens);
             div()
+                .relative()
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .pr(px(3.))
-                .h(px(28.))
-                .rounded(px(7.))
+                .pl(px(6.))
+                .pr(px(4.))
+                .h_full()
+                .border_r_1()
+                .border_color(tokens.border_subtle)
                 .bg(if selected {
-                    tokens.accent_tint
+                    tokens.surface
                 } else {
                     tokens.workbench_rail()
+                })
+                .when(selected, |el| {
+                    el.child(div().absolute().left_0().right_0().top_0().h(px(2.)).bg(
+                        if tokens.is_steel() {
+                            tokens.border_focus
+                        } else {
+                            tokens.accent
+                        },
+                    ))
                 })
                 .child(
                     Button::new(SharedString::from(format!("select-preview-tab-{tab}")))
@@ -4109,7 +4474,8 @@ fn preview_tabs_strip(
                         .tab_stop(true)
                         .selected(selected)
                         .toggled(selected)
-                        .max_w(px(120.))
+                        .max_w(px(148.))
+                        .px(px(4.))
                         .accessibility_label(tab_label.clone())
                         .tooltip(tab_label)
                         .on_click(move |_, window, cx| {
@@ -4119,11 +4485,24 @@ fn preview_tabs_strip(
                         })
                         .child(
                             div()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .overflow_hidden()
-                                .text_size(px(TEXT_SMALL_PX))
-                                .child(display.to_owned()),
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .min_w(px(0.))
+                                .child(Icons::file(12., icon_color))
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .overflow_hidden()
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(if selected {
+                                            tokens.text_primary
+                                        } else {
+                                            tokens.text_secondary
+                                        })
+                                        .child(display.to_owned()),
+                                ),
                         ),
                 )
                 .child(
@@ -4142,272 +4521,6 @@ fn preview_tabs_strip(
                         .keyboard_focus_ring(),
                 )
         }))
-}
-
-/// The narrow companion tree is a read-only selector; existing CRUD lives in the full tree.
-fn preview_file_tree(
-    locale: Locale,
-    touched_files: &[TouchedFile],
-    workspace_tree_files: &[String],
-    collapsed: &HashSet<String>,
-    active: &str,
-    actions: &Rc<WorktreePanelActions>,
-    tokens: &ThemeTokens,
-) -> impl IntoElement {
-    let fallback;
-    let files = if workspace_tree_files.is_empty() {
-        fallback = touched_files
-            .iter()
-            .map(|file| file.path.clone())
-            .collect::<Vec<_>>();
-        &fallback
-    } else {
-        workspace_tree_files
-    };
-    let title = i18n::t(locale, TextKey::WorkspaceFilesSection);
-    div()
-        .flex()
-        .flex_col()
-        .size_full()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .rounded(px(ITEM_RADIUS))
-        .border_1()
-        .border_color(tokens.border_subtle)
-        .child(
-            div()
-                .flex_none()
-                .px(px(6.))
-                .py(px(4.))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(tokens.text_muted)
-                .child(title),
-        )
-        .child(
-            div()
-                .id("preview-companion-tree")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .w_full()
-                .overflow_y_scroll()
-                .children(
-                    build_folder_tree(files, collapsed)
-                        .into_iter()
-                        .take(280)
-                        .map(|row| {
-                            let is_dir = row.is_dir;
-                            let cb = if is_dir {
-                                actions.toggle_tree_dir.clone()
-                            } else {
-                                actions.preview_file.clone()
-                            };
-                            let selected = !is_dir && row.path == active;
-                            let path = row.path;
-                            let target = path.clone();
-                            let ctx_path = path.clone();
-                            let ctx_actions = actions.clone();
-                            let icon_muted = tokens.text_secondary;
-                            let icon_danger = tokens.status_error;
-                            div()
-                                .id(SharedString::from(format!("preview-tree-wrap-{path}")))
-                                .w_full()
-                                .child(
-                                    Button::new(SharedString::from(format!("preview-tree-{path}")))
-                                        .ghost()
-                                        .small()
-                                        .tab_stop(true)
-                                        .w_full()
-                                        .selected(selected)
-                                        .toggled(selected)
-                                        .accessibility_label(SharedString::from(path))
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(cb) = &cb {
-                                                cb(target.clone(), window, cx);
-                                            }
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .min_w(px(0.))
-                                                .w_full()
-                                                .pl(px((row.depth * 8).min(30) as f32))
-                                                .child(if is_dir {
-                                                    Icons::folder(11., tokens.text_muted)
-                                                } else {
-                                                    Icons::file(11., tokens.text_muted)
-                                                })
-                                                .child(
-                                                    div()
-                                                        .whitespace_nowrap()
-                                                        .text_ellipsis()
-                                                        .overflow_hidden()
-                                                        .text_size(px(TEXT_SMALL_PX))
-                                                        .child(row.label),
-                                                ),
-                                        ),
-                                )
-                                .context_menu(move |menu, _, _| {
-                                    let open_cb = ctx_actions.open_editor.clone();
-                                    let default_app_cb = ctx_actions.open_default_app.clone();
-                                    let open_with_cb = ctx_actions.open_with_app.clone();
-                                    let browser_cb = ctx_actions.preview_in_browser.clone();
-                                    let reveal_cb = ctx_actions.reveal_in_explorer.clone();
-                                    let term_cb = ctx_actions.open_in_terminal.clone();
-                                    let mention_cb = ctx_actions.insert_file_mention.clone();
-                                    let delete_cb = ctx_actions.delete_workspace_entry.clone();
-                                    let is_web_previewable = !is_dir
-                                        && crate::views::timeline::is_browser_previewable_artifact(
-                                            &ctx_path,
-                                        );
-                                    let p_open = ctx_path.clone();
-                                    let p_default = ctx_path.clone();
-                                    let p_with = ctx_path.clone();
-                                    let p_browser = ctx_path.clone();
-                                    let p_reveal = ctx_path.clone();
-                                    let p_term = ctx_path.clone();
-                                    let p_mention = ctx_path.clone();
-                                    let p_copy = ctx_path.clone();
-                                    let p_del = ctx_path.clone();
-                                    let mut menu = menu;
-                                    if is_web_previewable {
-                                        menu = menu.item(
-                                            PopupMenuItem::new(match locale {
-                                                Locale::ZhCn => "在内置浏览器预览",
-                                                Locale::ZhTw => "在內建瀏覽器預覽",
-                                                _ => "Preview in built-in browser",
-                                            })
-                                            .icon(Icons::globe(13., icon_muted))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &browser_cb {
-                                                    cb(p_browser.clone(), window, cx);
-                                                }
-                                            }),
-                                        );
-                                    }
-                                    if !is_dir {
-                                        menu = menu
-                                            .item(
-                                                PopupMenuItem::new(match locale {
-                                                    Locale::ZhCn => "使用默认应用打开",
-                                                    Locale::ZhTw => "使用預設應用程式開啟",
-                                                    _ => "Open with default app",
-                                                })
-                                                .icon(Icons::external_link(13., icon_muted))
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(cb) = &default_app_cb {
-                                                        cb(p_default.clone(), window, cx);
-                                                    }
-                                                }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new(match locale {
-                                                    Locale::ZhCn => "用其他应用打开…",
-                                                    Locale::ZhTw => "使用其他應用程式開啟…",
-                                                    _ => "Open with another app…",
-                                                })
-                                                .icon(Icons::settings(13., icon_muted))
-                                                .on_click(move |_, window, cx| {
-                                                    if let Some(cb) = &open_with_cb {
-                                                        cb(p_with.clone(), window, cx);
-                                                    }
-                                                }),
-                                            );
-                                    }
-                                    menu = menu
-                                        .item(
-                                            PopupMenuItem::new(i18n::t(
-                                                locale,
-                                                TextKey::OpenInEditor,
-                                            ))
-                                            .icon(Icons::code(13., icon_muted))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &open_cb {
-                                                    cb(p_open.clone(), None, window, cx);
-                                                }
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(match locale {
-                                                Locale::ZhCn => "在资源管理器中显示",
-                                                Locale::ZhTw => "在檔案管理員中顯示",
-                                                _ => "Reveal in File Explorer",
-                                            })
-                                            .icon(Icons::folder_open(13., icon_muted))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &reveal_cb {
-                                                    cb(p_reveal.clone(), window, cx);
-                                                }
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(match locale {
-                                                Locale::ZhCn => "在终端中打开",
-                                                Locale::ZhTw => "在終端機中開啟",
-                                                _ => "Open in terminal",
-                                            })
-                                            .icon(Icons::terminal(13., icon_muted))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &term_cb {
-                                                    cb(p_term.clone(), window, cx);
-                                                }
-                                            }),
-                                        );
-                                    if !is_dir {
-                                        menu = menu.item(
-                                            PopupMenuItem::new(match locale {
-                                                Locale::ZhCn => "引用到输入框 (@)",
-                                                Locale::ZhTw => "引用到輸入框 (@)",
-                                                _ => "Mention in composer (@)",
-                                            })
-                                            .icon(Icons::file(13., icon_muted))
-                                            .on_click(move |_, window, cx| {
-                                                if let Some(cb) = &mention_cb {
-                                                    cb(p_mention.clone(), window, cx);
-                                                }
-                                            }),
-                                        );
-                                    }
-                                    menu.item(
-                                        PopupMenuItem::new(match locale {
-                                            Locale::ZhCn => "复制相对路径",
-                                            Locale::ZhTw => "複製相對路徑",
-                                            _ => "Copy relative path",
-                                        })
-                                        .icon(Icons::copy(13., icon_muted))
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui_kit::gpui::ClipboardItem::new_string(
-                                                        p_copy.clone(),
-                                                    ),
-                                                );
-                                            },
-                                        ),
-                                    )
-                                    .separator()
-                                    .item(
-                                        PopupMenuItem::new(match locale {
-                                            Locale::ZhCn => "删除",
-                                            Locale::ZhTw => "刪除",
-                                            _ => "Delete",
-                                        })
-                                        .icon(Icons::trash(13., icon_danger))
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                if let Some(cb) = &delete_cb {
-                                                    cb(p_del.clone(), window, cx);
-                                                }
-                                            },
-                                        ),
-                                    )
-                                })
-                        }),
-                ),
-        )
 }
 
 /// Caches parsed unified diffs on the UI thread so high-Hz repaints never re-parse diff text.
@@ -4601,7 +4714,7 @@ fn render_preview_pane(
                 .gap(px(6.0))
                 .flex_1()
                 .min_w(px(0.0))
-                .child(Icons::file(13.0, tokens.text_secondary))
+                .child(Icons::file(13.0, file_icon_color(&path, tokens)))
                 .child(
                     div()
                         .debug_selector(|| "dock-preview-name".into())
@@ -5023,7 +5136,7 @@ fn render_worktree_tab(
     let message = feedback_text(locale, &view.feedback, view.confirm_pending);
     let message_color = feedback_color(&view.feedback, view.confirm_pending, tokens);
 
-    let mut files = div().flex().flex_col().gap(px(4.0)).w_full();
+    let mut files = div().flex().flex_col().gap(px(2.0)).w_full();
     if let Some(diff) = &view.diff {
         if diff.files.is_empty() {
             files = files.child(
@@ -5036,6 +5149,11 @@ fn render_worktree_tab(
                 let path = file.path.clone();
                 let open = actions.open_editor.clone();
                 let hover_bg = tokens.hover;
+                let status_color = match file.status.as_str() {
+                    "A" | "??" => tokens.diff_add_fg,
+                    "D" => tokens.diff_del_fg,
+                    _ => tokens.status_approval,
+                };
                 files = files.child(
                     div()
                         .id(SharedString::from(format!("wt-file-{idx}")))
@@ -5044,9 +5162,9 @@ fn render_worktree_tab(
                         .items_center()
                         .justify_between()
                         .gap_2()
+                        .h(px(TREE_ROW_HEIGHT))
                         .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(ITEM_RADIUS))
+                        .rounded(px(5.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_click(move |_, window, cx| {
@@ -5055,18 +5173,30 @@ fn render_worktree_tab(
                             }
                         })
                         .child(
-                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                Label::new(SharedString::from(format!(
-                                    "{} {}",
-                                    file.status, file.path
-                                )))
-                                .id(SharedString::from(format!("wt-file-path-{idx}")))
-                                .whitespace_nowrap()
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
                                 .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_MONO_PX))
-                                .text_color(tokens.text_primary),
-                            ),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(TEXT_MICRO_PX))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(status_color)
+                                        .child(file.status.clone()),
+                                )
+                                .child(
+                                    Label::new(SharedString::from(file.path.clone()))
+                                        .id(SharedString::from(format!("wt-file-path-{idx}")))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(TEXT_SMALL_PX))
+                                        .text_color(tokens.text_primary),
+                                ),
                         )
                         .child(
                             div()
@@ -5136,40 +5266,80 @@ fn render_worktree_tab(
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .min_w(px(0.))
+                .flex_col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(CARD_RADIUS))
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(tokens.border)
+                })
                 .child(
                     div()
-                        .flex_none()
-                        .size(px(28.))
-                        .rounded(px(7.))
-                        .bg(tokens.accent_tint)
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .justify_center()
-                        .child(Icons::branch(14., tokens.accent)),
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(28.))
+                                .rounded(px(7.))
+                                .bg(if tokens.is_steel() {
+                                    tokens.surface
+                                } else {
+                                    tokens.accent_tint
+                                })
+                                .when(tokens.is_steel(), |el| {
+                                    el.border_1().border_color(tokens.border)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icons::branch(
+                                    14.,
+                                    if tokens.is_steel() {
+                                        tokens.border_focus
+                                    } else {
+                                        tokens.accent
+                                    },
+                                )),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!(
+                                "{} → {}",
+                                view.branch, view.base_branch
+                            )))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(tokens.ui_text(TEXT_UI_PX))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_primary),
+                        )
+                        .child({
+                            let actions = actions.clone();
+                            Button::new("worktree-refresh")
+                                .debug_selector(|| "worktree-refresh".into())
+                                .icon(Icons::refresh(12., tokens.text_secondary))
+                                .tooltip(i18n::t(locale, TextKey::Refresh))
+                                .xsmall()
+                                .ghost()
+                                .on_click(move |_, window, cx| call(&actions.refresh, window, cx))
+                        }),
                 )
                 .child(
-                    Label::new(SharedString::from(format!(
-                        "{} → {}",
-                        view.branch, view.base_branch
-                    )))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_size(tokens.ui_text(TEXT_UI_PX))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_primary),
+                    Label::new(SharedString::from(summary))
+                        .text_size(px(TEXT_SMALL_PX))
+                        .text_color(summary_color),
                 ),
-        )
-        .child(
-            Label::new(SharedString::from(summary))
-                .text_size(px(TEXT_SMALL_PX))
-                .text_color(summary_color),
         )
         .child(
             div()
@@ -5179,81 +5349,179 @@ fn render_worktree_tab(
                 .gap(px(4.0))
                 .p(px(8.0))
                 .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface)
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .child(files),
         )
-        .child(
+        .child({
+            let squash_selected = view.strategy == MergeStrategy::Squash;
+            let merge_selected = view.strategy == MergeStrategy::MergeCommit;
+            let actions_sq = actions.clone();
+            let actions_mg = actions.clone();
+            let _ = (strategy_button_label, other_strategy);
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child({
-                    let actions = actions.clone();
-                    Button::new("worktree-refresh")
-                        .debug_selector(|| "worktree-refresh".into())
-                        .icon(Icons::refresh(13., tokens.text_secondary))
-                        .label(i18n::t(locale, TextKey::Refresh))
-                        .small()
-                        .ghost()
-                        .on_click(move |_, window, cx| call(&actions.refresh, window, cx))
+                .w_full()
+                .p(px(2.))
+                .rounded(px(if tokens.is_steel() { 9. } else { 8. }))
+                .bg(tokens.surface_deep)
+                .border_1()
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
                 })
-                .child({
-                    let actions = actions.clone();
-                    let strategy = other_strategy;
-                    Button::new("worktree-strategy")
-                        .label(SharedString::from(strategy_button_label))
-                        .small()
-                        .outline()
-                        .tooltip(i18n::t(locale, TextKey::SwitchMergeStrategy))
-                        .on_click(move |_, window, cx| {
-                            if let Some(action) = &actions.set_strategy {
-                                action(strategy.clone(), window, cx);
+                .gap(px(2.))
+                .child(
+                    Button::new("worktree-strategy-squash")
+                        .debug_selector(|| "worktree-strategy".into())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .relative()
+                        .overflow_hidden()
+                        .ghost()
+                        .selected(squash_selected)
+                        .toggled(squash_selected)
+                        .label(strategy_label(locale, &MergeStrategy::Squash))
+                        .bg(if squash_selected {
+                            if tokens.is_steel() {
+                                tokens.active
+                            } else {
+                                tokens.accent_tint
                             }
+                        } else {
+                            tokens.surface_deep
                         })
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    Label::new(i18n::t(locale, TextKey::AutoCommitDirtyWorktree))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
-                )
-                .child({
-                    let actions = actions.clone();
-                    Switch::new("worktree-auto-commit")
-                        .checked(view.auto_commit)
+                        .when(squash_selected && tokens.is_steel(), |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(tokens.accent),
+                            )
+                        })
                         .on_click(move |_, window, cx| {
-                            call(&actions.toggle_auto_commit, window, cx)
+                            if let Some(action) = &actions_sq.set_strategy {
+                                action(MergeStrategy::Squash, window, cx);
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("worktree-strategy-merge")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(28.))
+                        .rounded(px(6.))
+                        .relative()
+                        .overflow_hidden()
+                        .ghost()
+                        .selected(merge_selected)
+                        .toggled(merge_selected)
+                        .label(strategy_label(locale, &MergeStrategy::MergeCommit))
+                        .bg(if merge_selected {
+                            if tokens.is_steel() {
+                                tokens.active
+                            } else {
+                                tokens.accent_tint
+                            }
+                        } else {
+                            tokens.surface_deep
                         })
-                }),
-        )
+                        .when(merge_selected && tokens.is_steel(), |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(2.))
+                                    .bg(tokens.accent),
+                            )
+                        })
+                        .on_click(move |_, window, cx| {
+                            if let Some(action) = &actions_mg.set_strategy {
+                                action(MergeStrategy::MergeCommit, window, cx);
+                            }
+                        }),
+                )
+        })
         .child(
             div()
                 .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(CARD_RADIUS))
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(tokens.border)
+                })
                 .child(
-                    Label::new(i18n::t(locale, TextKey::CleanUpAfterMerge))
-                        .text_size(px(TEXT_SMALL_PX))
-                        .text_color(tokens.text_secondary),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Label::new(i18n::t(locale, TextKey::AutoCommitDirtyWorktree))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        )
+                        .child({
+                            let actions = actions.clone();
+                            Switch::new("worktree-auto-commit")
+                                .checked(view.auto_commit)
+                                .on_click(move |_, window, cx| {
+                                    call(&actions.toggle_auto_commit, window, cx)
+                                })
+                        }),
                 )
-                .child({
-                    let actions = actions.clone();
-                    Switch::new("worktree-cleanup")
-                        .checked(view.cleanup_after_merge)
-                        .on_click(move |_, window, cx| call(&actions.toggle_cleanup, window, cx))
-                }),
+                .child(div().w_full().h(px(1.)).bg(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Label::new(i18n::t(locale, TextKey::CleanUpAfterMerge))
+                                .text_size(px(TEXT_SMALL_PX))
+                                .text_color(tokens.text_secondary),
+                        )
+                        .child({
+                            let actions = actions.clone();
+                            Switch::new("worktree-cleanup")
+                                .checked(view.cleanup_after_merge)
+                                .on_click(move |_, window, cx| {
+                                    call(&actions.toggle_cleanup, window, cx)
+                                })
+                        }),
+                ),
         )
         .child(
             div()

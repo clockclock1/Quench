@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.25] - 2026-12-29
+
+### Changed
+
+- Overhaul the right-dock **File Manager** into a VS Code-style zero-drift layout:
+  - Keep `files_management_bar` permanently mounted and unify onto a single `render_manageable_file_tree(..., active_path)` (removing the legacy split `preview_file_tree`) so opening or closing files never shifts the tree.
+  - Reserve a persistent `32px` top tab strip on the preview pane (`预览` when empty, semantic extension-colored icons + `2px` top `border_focus` bar when open).
+  - Add compact `25px` rows, `1px` vertical indent guides, `folder_open` / `folder` toggling, active row `2px` left bar, and right-overlay hover actions (`@` / external link) so filenames keep 100% idle width.
+- Complete **Tempered Steel v5** optimization across all 5 remaining right-dock panels while preserving `Classic` style and existing test selectors:
+  - **Review & Snapshots**: framed segmented `Git 改动` / `按轮快照` switcher with `2px` bottom accent bar, recessed `surface_deep` + `tokens.border` cards (`40×40` neutral icon box on empty snapshots), and bordered turn filter chips / file rows / snapshot cards.
+  - **Terminal**: aligned `terminal-view-switcher`, shell picker bar, session tabs (`2px` top `border_focus` bar), empty terminal / background task cards (`40×40` neutral icon boxes), background launcher & log drawer, and all Environment cards & chips.
+  - **Worktree**: centered `dock-primary` card (`surface_deep` + `tokens.border` + `12px` radius + `40×40` icon box), framed branch header, `TREE_ROW_HEIGHT` file rows with semantic status colors, two-button merge strategy segmented pill, and grouped switch card.
+  - **Subagents**: aligned header/group/trace dividers, count pills, summary & `agent-result` cards, and centered `40×40` empty-state card (`agent-runs-empty`).
+  - **Browser**: steel-framed `omnibox` (`surface_deep` + `tokens.border` + `9px` radius), toolbar bottom hairline, centered `40×40` blank placeholder, and recessed `12px` `browser-navigation-error` card with `outline()` retry button.
+
+### Fixed
+
+- Fix **duplicate accessibility node IDs** in `render_snapshots_review` by assigning explicit `.id(...)` values to each per-turn snapshot card (`snap-turn-card-{tid}`) and its `Label` elements (`snap-turn-title-{tid}`, `snap-file-path-{tid}-{fidx}`, `snap-file-stat-{tid}-{fidx}`), eliminating debug-build UIA `Duplicate a11y node id` panics and preventing release builds from silently discarding subsequent snapshot labels.
+
+### 中文摘要
+
+- **右侧栏文件管理器 VS Code 风格与零漂移重构**：常驻顶部操作栏并统一文件树渲染，右侧预览区常驻 `32px` 标签栏（含文件扩展名语义色图标与顶部 `2px` 钢蓝指示条），补齐 `25px` 紧凑行高、缩进参考线、目录开合图标、左侧 `2px` 选中条与悬浮覆盖操作按钮，打开文件界面零漂移。
+- **审阅 / 终端 / 分支隔离 / 智能体 / 浏览器全量淬钢风格优化**：统一五面板的三层对比（`surface` / 下沉 `surface_deep` + `tokens.border`）、`40×40` 中性图标盒空状态/错误卡片、带 `2px` 底部橙条的分段切换器以及顶部 `2px` 钢蓝激活标签条；同步完成 debug 构建全量 UIA 实时截图复核并居中对齐智能体空状态文案。
+- **修复按轮快照重复无障碍节点 ID**：为 `render_snapshots_review` 的轮次卡片与内部 `Label` 显式绑定唯一 `.id(...)`，消除 debug 构建 UIA 遍历 `Duplicate a11y node id` 崩溃与 release 构建丢弃后续标签的问题。
+
 ## [0.21.24] - 2026-12-29
 
 ### Added

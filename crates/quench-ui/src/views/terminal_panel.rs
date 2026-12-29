@@ -328,8 +328,15 @@ fn render_top_strip(
         .tab_stop(true)
         .h(px(27.))
         .px(px(8.))
-        .rounded(px(7.))
-        .bg(tokens.surface)
+        .rounded(px(if tokens.is_steel() { 8. } else { 7. }))
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
+        .when(tokens.is_steel(), |b| {
+            b.border_1().border_color(tokens.border)
+        })
         .accessibility_label(active_label.clone())
         .child(
             div()
@@ -492,6 +499,8 @@ fn render_console_view(
         };
         tabs_left = tabs_left.child(
             div()
+                .relative()
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -507,9 +516,24 @@ fn render_console_view(
                 })
                 .border_1()
                 .border_color(if is_active {
-                    tokens.accent.opacity(0.5)
+                    if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.accent.opacity(0.5)
+                    }
                 } else {
                     tokens.border_subtle
+                })
+                .when(is_active && tokens.is_steel(), |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .h(px(2.))
+                            .bg(tokens.border_focus),
+                    )
                 })
                 .child(
                     div()
@@ -578,12 +602,24 @@ fn render_console_view(
                 .rounded(px(7.))
                 .border_1()
                 .border_color(if shell_picker_open {
-                    tokens.accent.opacity(0.55)
+                    if tokens.is_steel() {
+                        tokens.border_focus
+                    } else {
+                        tokens.accent.opacity(0.55)
+                    }
+                } else if tokens.is_steel() {
+                    tokens.border
                 } else {
                     tokens.border_subtle
                 })
                 .bg(if shell_picker_open {
-                    tokens.accent_tint
+                    if tokens.is_steel() {
+                        tokens.active
+                    } else {
+                        tokens.accent_tint
+                    }
+                } else if tokens.is_steel() {
+                    tokens.surface_deep
                 } else {
                     tokens.surface
                 })
@@ -617,9 +653,17 @@ fn render_console_view(
             .gap(px(4.))
             .p(px(6.))
             .rounded(px(8.))
-            .bg(tokens.surface)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.surface
+            })
             .border_1()
-            .border_color(tokens.border_subtle);
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            });
         if let Some(env) = host_env {
             for (idx, shell) in env.shells.iter().enumerate() {
                 let active = selected_shell_id == Some(shell.id.as_str());
@@ -640,12 +684,24 @@ fn render_console_view(
                         .rounded(px(6.))
                         .border_1()
                         .border_color(if active {
-                            tokens.accent.opacity(0.55)
+                            if tokens.is_steel() {
+                                tokens.border_focus
+                            } else {
+                                tokens.accent.opacity(0.55)
+                            }
+                        } else if tokens.is_steel() {
+                            tokens.border
                         } else {
                             tokens.border_subtle
                         })
                         .bg(if active {
-                            tokens.accent_tint
+                            if tokens.is_steel() {
+                                tokens.active
+                            } else {
+                                tokens.accent_tint
+                            }
+                        } else if tokens.is_steel() {
+                            tokens.surface
                         } else {
                             tokens.surface_deep
                         })
@@ -853,27 +909,45 @@ fn render_console_view(
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface_deep)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .child(
                     div()
                         .flex_1()
                         .min_h(px(0.))
                         .flex()
                         .flex_col()
-                        .items_start()
+                        .items_center()
                         .justify_center()
-                        .gap(px(6.))
-                        .px(px(14.))
-                        .py(px(8.))
+                        .gap(px(10.))
+                        .px(px(16.))
+                        .py(px(12.))
                         .child(
                             div()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .bg(tokens.accent_tint)
+                                .size(px(40.))
+                                .rounded(px(10.))
+                                .bg(if tokens.is_steel() {
+                                    tokens.surface
+                                } else {
+                                    tokens.accent_tint
+                                })
+                                .when(tokens.is_steel(), |el| {
+                                    el.border_1().border_color(tokens.border)
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icons::square_terminal(14., tokens.accent)),
+                                .child(Icons::square_terminal(
+                                    18.,
+                                    if tokens.is_steel() {
+                                        tokens.text_muted
+                                    } else {
+                                        tokens.accent
+                                    },
+                                )),
                         )
                         .child(
                             div()
@@ -1036,9 +1110,17 @@ fn render_docked_prompt_bar(
         .gap(px(6.))
         .px(px(8.))
         .py(px(6.))
-        .bg(tokens.surface)
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
         .border_t_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(
             div()
                 .flex_none()
@@ -1114,9 +1196,17 @@ fn render_background_view(
         .gap(px(8.))
         .p(px(12.))
         .rounded(px(CARD_RADIUS))
-        .bg(tokens.surface)
+        .bg(if tokens.is_steel() {
+            tokens.surface_deep
+        } else {
+            tokens.surface
+        })
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(if tokens.is_steel() {
+            tokens.border
+        } else {
+            tokens.border_subtle
+        })
         .child(
             div()
                 .flex()
@@ -1201,14 +1291,31 @@ fn render_background_view(
                 .rounded(px(CARD_RADIUS))
                 .bg(tokens.surface_deep)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
-                .p(px(16.))
-                .child(Icons::square_terminal(18.0, tokens.text_muted))
+                .gap(px(if tokens.is_steel() { 10. } else { 6. }))
+                .p(px(if tokens.is_steel() { 22. } else { 16. }))
+                .child(
+                    div()
+                        .size(px(if tokens.is_steel() { 40. } else { 24. }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(tokens.is_steel(), |el| {
+                            el.rounded(px(10.))
+                                .bg(tokens.surface)
+                                .border_1()
+                                .border_color(tokens.border)
+                        })
+                        .child(Icons::square_terminal(18.0, tokens.text_muted)),
+                )
                 .child(
                     div()
                         .text_center()
@@ -1253,9 +1360,17 @@ fn render_background_view(
             .flex_col()
             .overflow_hidden()
             .rounded(px(CARD_RADIUS))
-            .bg(tokens.surface)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.surface
+            })
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
             .child(
                 div()
                     .id(("terminal-bg-row", idx))
@@ -1364,8 +1479,16 @@ fn render_background_view(
                     .overflow_y_scroll()
                     .p(px(9.))
                     .border_t_1()
-                    .border_color(tokens.border_subtle)
-                    .bg(tokens.surface_deep)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
+                    .bg(if tokens.is_steel() {
+                        tokens.surface
+                    } else {
+                        tokens.surface_deep
+                    })
                     .font_family(mono_font.clone())
                     .text_size(px(TEXT_MONO_PX))
                     .line_height(rems(1.42))
@@ -1430,7 +1553,14 @@ fn render_environment_view(
                 .gap(px(8.))
                 .p(px(12.))
                 .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface)
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
+                .when(tokens.is_steel(), |el| {
+                    el.border_1().border_color(tokens.border)
+                })
                 .child(Icons::square_terminal(15., tokens.text_secondary))
                 .child(
                     div()
@@ -1456,9 +1586,17 @@ fn render_environment_view(
             .px(px(12.))
             .py(px(crate::theme::FORM_ROW_GAP))
             .rounded(px(CARD_RADIUS))
-            .bg(tokens.surface)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.surface
+            })
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
             .child(
                 div()
                     .flex()
@@ -1503,9 +1641,17 @@ fn render_environment_view(
                 div()
                     .p(px(8.))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.accent_tint)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface
+                    } else {
+                        tokens.accent_tint
+                    })
                     .border_1()
-                    .border_color(tokens.accent.opacity(0.32))
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.accent.opacity(0.32)
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(3.))
@@ -1552,9 +1698,17 @@ fn render_environment_view(
                 .px(px(12.))
                 .py(px(crate::theme::FORM_ROW_GAP))
                 .rounded(px(CARD_RADIUS))
-                .bg(tokens.surface)
+                .bg(if tokens.is_steel() {
+                    tokens.surface_deep
+                } else {
+                    tokens.surface
+                })
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(if tokens.is_steel() {
+                    tokens.border
+                } else {
+                    tokens.border_subtle
+                })
                 .child(
                     div()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
@@ -1581,10 +1735,20 @@ fn render_environment_view(
                         .px(px(8.))
                         .py(px(6.))
                         .rounded(px(ITEM_RADIUS))
-                        .bg(tokens.surface_deep)
+                        .bg(if tokens.is_steel() {
+                            tokens.surface
+                        } else {
+                            tokens.surface_deep
+                        })
                         .border_1()
                         .border_color(if shell.is_default_for_tools {
-                            tokens.accent.opacity(0.35)
+                            if tokens.is_steel() {
+                                tokens.border_focus
+                            } else {
+                                tokens.accent.opacity(0.35)
+                            }
+                        } else if tokens.is_steel() {
+                            tokens.border
                         } else {
                             tokens.border_subtle
                         })
@@ -1666,9 +1830,17 @@ fn render_environment_view(
                         .px(px(7.))
                         .py(px(3.))
                         .rounded(px(6.))
-                        .bg(tokens.surface_deep)
+                        .bg(if tokens.is_steel() {
+                            tokens.surface
+                        } else {
+                            tokens.surface_deep
+                        })
                         .border_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(if tokens.is_steel() {
+                            tokens.border
+                        } else {
+                            tokens.border_subtle
+                        })
                         .font_family(mono_font.clone())
                         .text_size(px(TEXT_MICRO_PX))
                         .text_color(tokens.text_secondary)
@@ -1684,9 +1856,17 @@ fn render_environment_view(
                     .px(px(12.))
                     .py(px(crate::theme::FORM_ROW_GAP))
                     .rounded(px(CARD_RADIUS))
-                    .bg(tokens.surface)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface_deep
+                    } else {
+                        tokens.surface
+                    })
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(
                         div()
                             .text_size(tokens.ui_text(TEXT_SMALL_PX))
@@ -1717,9 +1897,17 @@ fn render_environment_view(
             .px(px(12.))
             .py(px(crate::theme::FORM_ROW_GAP))
             .rounded(px(CARD_RADIUS))
-            .bg(tokens.surface)
+            .bg(if tokens.is_steel() {
+                tokens.surface_deep
+            } else {
+                tokens.surface
+            })
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(if tokens.is_steel() {
+                tokens.border
+            } else {
+                tokens.border_subtle
+            })
             .child(
                 div()
                     .text_size(tokens.ui_text(TEXT_SMALL_PX))
@@ -1749,9 +1937,17 @@ fn render_environment_view(
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(ITEM_RADIUS))
-                    .bg(tokens.surface_deep)
+                    .bg(if tokens.is_steel() {
+                        tokens.surface
+                    } else {
+                        tokens.surface_deep
+                    })
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(if tokens.is_steel() {
+                        tokens.border
+                    } else {
+                        tokens.border_subtle
+                    })
                     .child(
                         div()
                             .flex()

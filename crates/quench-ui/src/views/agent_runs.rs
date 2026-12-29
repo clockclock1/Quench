@@ -10,6 +10,7 @@ use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnimationExt as _, AnyElement, App, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -803,8 +804,16 @@ fn detail(
         .py(px(crate::theme::FORM_ROW_GAP))
         .rounded(px(CARD_RADIUS))
         .border_1()
-        .border_color(t.border_subtle)
-        .bg(t.surface)
+        .border_color(if t.is_steel() {
+            t.border
+        } else {
+            t.border_subtle
+        })
+        .bg(if t.is_steel() {
+            t.surface_deep
+        } else {
+            t.surface
+        })
         .flex()
         .flex_col()
         .gap(px(5.))
@@ -903,7 +912,11 @@ fn detail(
                 .gap(px(10.))
                 .pt(px(4.))
                 .border_t_1()
-                .border_color(t.border_subtle)
+                .border_color(if t.is_steel() {
+                    t.border
+                } else {
+                    t.border_subtle
+                })
                 .text_size(t.ui_text(TEXT_SMALL_PX))
                 .child(metric(d.steps, w[9]))
                 .child(metric(d.tool_calls, w[10])),
@@ -921,7 +934,12 @@ fn detail(
                 .min_w(px(0.))
                 .p(px(12.))
                 .rounded(px(ITEM_RADIUS))
-                .bg(t.surface)
+                .bg(if t.is_steel() {
+                    t.surface_deep
+                } else {
+                    t.surface
+                })
+                .when(t.is_steel(), |el| el.border_1().border_color(t.border))
                 .text_size(px(TEXT_SMALL_PX))
                 .text_color(t.text_primary)
                 .child(SharedString::from(result.to_owned())),
@@ -1027,7 +1045,11 @@ fn detail(
                 .gap(px(7.))
                 .py(px(3.))
                 .border_b_1()
-                .border_color(t.border_subtle)
+                .border_color(if t.is_steel() {
+                    t.border
+                } else {
+                    t.border_subtle
+                })
                 .children(offset.map(|s| clipped(s, t.text_muted, TEXT_MICRO_PX).flex_none()))
                 .child(heading(line, tone).flex_1()),
         );
@@ -1144,24 +1166,43 @@ pub(crate) fn render_with_legacy(
                 .flex_none()
                 .flex()
                 .flex_col()
-                .items_start()
-                .gap(px(8.))
-                .p(px(16.))
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .p(px(22.))
                 .rounded(px(CARD_RADIUS))
-                .bg(t.surface)
+                .bg(if t.is_steel() {
+                    t.surface_deep
+                } else {
+                    t.surface
+                })
                 .border_1()
-                .border_color(t.border_subtle)
+                .border_color(if t.is_steel() {
+                    t.border
+                } else {
+                    t.border_subtle
+                })
                 .child(
                     div()
-                        .size(px(32.))
+                        .size(px(40.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.))
-                        .bg(t.accent_tint)
-                        .child(Icons::bot(15., t.accent)),
+                        .rounded(px(10.))
+                        .bg(if t.is_steel() {
+                            t.surface
+                        } else {
+                            t.accent_tint
+                        })
+                        .when(t.is_steel(), |el| el.border_1().border_color(t.border))
+                        .child(Icons::bot(
+                            18.,
+                            if t.is_steel() { t.text_muted } else { t.accent },
+                        )),
                 )
-                .child(heading(w[4].into(), t.text_primary)),
+                .child(
+                    heading(w[4].into(), t.text_primary).when(t.is_steel(), |el| el.text_center()),
+                ),
         );
     }
     for (title, selector, group) in buckets {
@@ -1188,13 +1229,18 @@ pub(crate) fn render_with_legacy(
                         .rounded(px(5.))
                         .px(px(5.))
                         .bg(t.tile_deep)
+                        .when(t.is_steel(), |el| el.border_1().border_color(t.border))
                         .child(clipped(
                             group.len().to_string(),
                             t.text_secondary,
                             TEXT_MICRO_PX,
                         )),
                 )
-                .child(div().flex_1().h(px(1.)).bg(t.border_subtle)),
+                .child(div().flex_1().h(px(1.)).bg(if t.is_steel() {
+                    t.border
+                } else {
+                    t.border_subtle
+                })),
         );
         for (turn, j) in group {
             list = list.child(row(
@@ -1231,7 +1277,11 @@ pub(crate) fn render_with_legacy(
                 .items_center()
                 .gap(px(6.))
                 .border_b_1()
-                .border_color(t.border_subtle)
+                .border_color(if t.is_steel() {
+                    t.border
+                } else {
+                    t.border_subtle
+                })
                 .child(Icons::bot(15., t.text_secondary))
                 .child(
                     clipped(w[0].into(), t.text_primary, TEXT_SMALL_PX)
