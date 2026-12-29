@@ -935,6 +935,7 @@ impl TuiLocale {
         )
     }
 
+    #[cfg(windows)]
     pub fn update_silent_handoff_notice(self, ellipsis: &str) -> String {
         match self {
             Self::En => {
