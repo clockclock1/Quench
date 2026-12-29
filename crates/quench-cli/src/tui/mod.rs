@@ -14,15 +14,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
-use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use crossterm::{execute, queue};
 use futures_util::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -64,6 +65,8 @@ impl TerminalGuard {
         execute!(
             stdout,
             EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
             EnableBracketedPaste,
             EnableMouseCapture
         )?;
@@ -78,6 +81,7 @@ impl TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            Show,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
@@ -482,6 +486,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            Show,
             DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen
@@ -490,8 +495,9 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     }));
 
     let mut guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+    let writer = io::BufWriter::with_capacity(64 * 1024, io::stdout());
+    let backend = CrosstermBackend::new(writer);
+    let mut terminal: Terminal<CrosstermBackend<io::BufWriter<Stdout>>> = Terminal::new(backend)?;
     terminal.clear()?;
 
     #[cfg(windows)]
@@ -518,21 +524,11 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
 
     let mut dirty = true;
     let mut had_flash = state.active_flash().is_some();
+    let mut tick_count: u64 = 0;
 
     let result = loop {
         if dirty {
-            // Synchronized Output (DECSET 2026) prevents partial-frame tearing/flicker on
-            // modern terminals; skip on legacy Windows `conhost.exe` (`g.ascii`).
-            let sync = !state.glyphs.ascii;
-            if sync {
-                let _ = io::stdout().write_all(b"\x1b[?2026h");
-            }
-            let draw_res = terminal.draw(|f| ui::draw(f, &mut state));
-            if sync {
-                let _ = io::stdout().write_all(b"\x1b[?2026l");
-                let _ = io::stdout().flush();
-            }
-            if let Err(err) = draw_res {
+            if let Err(err) = draw_frame_atomic(&mut terminal, &mut state) {
                 break Err(err.into());
             }
             dirty = false;
@@ -601,10 +597,16 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                 }
             }
             _ = tick.tick() => {
+                tick_count = tick_count.wrapping_add(1);
                 let flash_now = state.active_flash().is_some();
                 if state.is_busy() || state.update_busy {
-                    state.spinner_tick = state.spinner_tick.wrapping_add(1);
-                    dirty = true;
+                    // Legacy Windows `conhost.exe` has a 4-frame ASCII spinner; stepping at
+                    // 200ms (5 Hz) stays calm and avoids frantic status bar repainting.
+                    let step_now = !state.glyphs.ascii || tick_count % 2 == 0;
+                    if step_now {
+                        state.spinner_tick = state.spinner_tick.wrapping_add(1);
+                        dirty = true;
+                    }
                 } else if had_flash && !flash_now {
                     dirty = true;
                 }
@@ -616,6 +618,36 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     runtime.shutdown().await;
     guard.restore();
     result
+}
+
+/// Renders one frame into a single buffered flush with `Hide -> diff -> MoveTo -> Show`.
+///
+/// Ratatui's built-in `Terminal::draw()` flushes cell diffs while the cursor is still visible
+/// and calls `show_cursor()` before `set_cursor_position()`, which makes the white hardware
+/// cursor visibly flash over the bottom status bar during busy spinner updates.
+fn draw_frame_atomic(
+    terminal: &mut Terminal<CrosstermBackend<io::BufWriter<Stdout>>>,
+    state: &mut TuiState,
+) -> io::Result<()> {
+    let sync = !state.glyphs.ascii;
+    if sync {
+        terminal.backend_mut().write_all(b"\x1b[?2026h")?;
+    }
+    queue!(terminal.backend_mut(), Hide)?;
+    terminal.autoresize()?;
+    let cursor_pos = {
+        let mut frame = terminal.get_frame();
+        ui::draw_deferred_cursor(&mut frame, state)
+    };
+    terminal.flush()?;
+    terminal.swap_buffers();
+    if let Some((cx, cy)) = cursor_pos {
+        queue!(terminal.backend_mut(), MoveTo(cx, cy), Show)?;
+    }
+    if sync {
+        terminal.backend_mut().write_all(b"\x1b[?2026l")?;
+    }
+    terminal.backend_mut().flush()
 }
 
 fn load_or_create_session(

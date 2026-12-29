@@ -341,6 +341,10 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
 }
 
 /// Wraps styled spans into lines fitting within `max_width` terminal cells.
+///
+/// Keeps ASCII/Latin words, numbers, and punctuation intact across line breaks whenever a
+/// token fits on the next line, while breaking CJK characters cleanly per display cell and
+/// hard-wrapping individual oversized tokens (such as long file paths or hashes).
 pub fn wrap_plain_spans(
     spans: Vec<Span<'static>>,
     max_width: usize,
@@ -353,30 +357,127 @@ pub fn wrap_plain_spans(
     let mut current: Vec<Span<'static>> = Vec::new();
     let mut col = 0usize;
 
+    let push_newline =
+        |out: &mut Vec<Line<'static>>, current: &mut Vec<Span<'static>>, col: &mut usize| {
+            out.push(Line::from(std::mem::take(current)));
+            if cont_width > 0 {
+                current.push(Span::styled(continuation_indent.to_string(), cont_style));
+                *col = cont_width;
+            } else {
+                *col = 0;
+            }
+        };
+
+    let append_styled = |current: &mut Vec<Span<'static>>, text: &str, style: Style| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = current.last_mut()
+            && last.style == style
+        {
+            last.content.to_mut().push_str(text);
+        } else {
+            current.push(Span::styled(text.to_string(), style));
+        }
+    };
+
+    // Group contiguous characters into wrappable atoms:
+    // - CJK / wide chars are individual atoms (may break anywhere cleanly)
+    // - ASCII/Latin non-whitespace runs stay together as a single word atom
+    // - Whitespace runs are separate atoms (trimmed when wrapping at line start)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AtomKind {
+        Word,
+        Space,
+        Wide,
+    }
+    let classify = |ch: char| -> AtomKind {
+        if ch.is_whitespace() {
+            AtomKind::Space
+        } else if ch.width().unwrap_or(0) >= 2 {
+            AtomKind::Wide
+        } else {
+            AtomKind::Word
+        }
+    };
+
+    let mut atoms: Vec<(AtomKind, String, Style, usize)> = Vec::new();
     for span in spans {
         let style = span.style;
+        let mut chars = span.content.chars().peekable();
+        while let Some(ch) = chars.next() {
+            let kind = classify(ch);
+            if kind == AtomKind::Wide {
+                let w = ch.width().unwrap_or(0);
+                let mut s = String::new();
+                s.push(ch);
+                atoms.push((kind, s, style, w));
+                continue;
+            }
+            let mut s = String::new();
+            let mut w = ch.width().unwrap_or(0);
+            s.push(ch);
+            while let Some(&next) = chars.peek() {
+                if classify(next) != kind {
+                    break;
+                }
+                s.push(next);
+                w += next.width().unwrap_or(0);
+                chars.next();
+            }
+            atoms.push((kind, s, style, w));
+        }
+    }
+
+    for (kind, text, style, atom_w) in atoms {
+        if kind == AtomKind::Space {
+            if col == cont_width && !out.is_empty() {
+                // Swallow leading spaces at wrapped continuation line starts.
+                continue;
+            }
+            if col + atom_w > limit && col > cont_width {
+                push_newline(&mut out, &mut current, &mut col);
+                continue;
+            }
+            append_styled(&mut current, &text, style);
+            col += atom_w;
+            continue;
+        }
+
+        if col + atom_w <= limit {
+            append_styled(&mut current, &text, style);
+            col += atom_w;
+            continue;
+        }
+
+        // Token fits cleanly on a fresh line: wrap before it instead of splitting mid-word.
+        let fresh_cap = limit.saturating_sub(cont_width).max(1);
+        if atom_w <= fresh_cap && col > cont_width {
+            push_newline(&mut out, &mut current, &mut col);
+            append_styled(&mut current, &text, style);
+            col += atom_w;
+            continue;
+        }
+
+        // Oversized single token (or narrow viewport): hard-wrap per character.
         let mut chunk = String::new();
-        for ch in span.content.chars() {
+        for ch in text.chars() {
             let w = ch.width().unwrap_or(0);
-            if col + w > limit && col > 0 {
+            if col + w > limit && col > cont_width {
                 if !chunk.is_empty() {
-                    current.push(Span::styled(std::mem::take(&mut chunk), style));
+                    append_styled(&mut current, &chunk, style);
+                    chunk.clear();
                 }
-                out.push(Line::from(std::mem::take(&mut current)));
-                if cont_width > 0 {
-                    current.push(Span::styled(continuation_indent.to_string(), cont_style));
-                    col = cont_width;
-                } else {
-                    col = 0;
-                }
+                push_newline(&mut out, &mut current, &mut col);
             }
             chunk.push(ch);
             col += w;
         }
         if !chunk.is_empty() {
-            current.push(Span::styled(chunk, style));
+            append_styled(&mut current, &chunk, style);
         }
     }
+
     if !current.is_empty() || out.is_empty() {
         out.push(Line::from(current));
     }
@@ -413,6 +514,35 @@ mod tests {
             let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
             assert!(display_width(&text) <= 10, "overflowed line: {text}");
         }
+    }
+
+    #[test]
+    fn wraps_ascii_words_without_mid_word_splits() {
+        let style = Style::default();
+        let lines = wrap_plain_spans(
+            vec![Span::styled(
+                "thin stroke #67c7c4 opacity .6 stroke-linecap round".to_string(),
+                style,
+            )],
+            28,
+            " | ",
+            style,
+        );
+        let texts: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        for line in &texts {
+            assert!(display_width(line) <= 28, "line overflowed: {line:?}");
+        }
+        assert!(
+            texts.iter().any(|l| l.contains("opacity")),
+            "expected 'opacity' intact without mid-word split: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|l| l.contains("round")),
+            "expected 'round' intact without mid-word split: {texts:?}"
+        );
     }
 
     #[test]

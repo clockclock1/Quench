@@ -351,26 +351,47 @@ impl TuiLocale {
         self.pick("todos", "清单", "清單")
     }
 
-    pub fn status_hints_full(self, sep: &str) -> String {
+    pub fn status_hint_pairs_full(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::En => {
-                format!("Shift+Tab perm{sep}Ctrl+O tools{sep}Ctrl+T think{sep}Ctrl+C stop ")
-            }
-            Self::ZhCn => {
-                format!("Shift+Tab 权限{sep}Ctrl+O 工具{sep}Ctrl+T 思考{sep}Ctrl+C 停止 ")
-            }
-            Self::ZhTw => {
-                format!("Shift+Tab 權限{sep}Ctrl+O 工具{sep}Ctrl+T 思考{sep}Ctrl+C 停止 ")
-            }
+            Self::En => &[
+                ("Shift+Tab", "perm"),
+                ("Ctrl+O", "tools"),
+                ("Ctrl+T", "think"),
+                ("Ctrl+C", "stop"),
+            ],
+            Self::ZhCn => &[
+                ("Shift+Tab", "权限"),
+                ("Ctrl+O", "工具"),
+                ("Ctrl+T", "思考"),
+                ("Ctrl+C", "停止"),
+            ],
+            Self::ZhTw => &[
+                ("Shift+Tab", "權限"),
+                ("Ctrl+O", "工具"),
+                ("Ctrl+T", "思考"),
+                ("Ctrl+C", "停止"),
+            ],
         }
     }
 
-    pub fn status_hints_compact(self, sep: &str) -> String {
+    pub fn status_hint_pairs_compact(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::En => format!("Shift+Tab perm{sep}Ctrl+C stop "),
-            Self::ZhCn => format!("Shift+Tab 权限{sep}Ctrl+C 停止 "),
-            Self::ZhTw => format!("Shift+Tab 權限{sep}Ctrl+C 停止 "),
+            Self::En => &[("Shift+Tab", "perm"), ("Ctrl+C", "stop")],
+            Self::ZhCn => &[("Shift+Tab", "权限"), ("Ctrl+C", "停止")],
+            Self::ZhTw => &[("Shift+Tab", "權限"), ("Ctrl+C", "停止")],
         }
+    }
+
+    pub fn workbar_agents(self, count: usize) -> String {
+        match self {
+            Self::En => format!("agents {count}"),
+            Self::ZhCn => format!("子代理 {count}"),
+            Self::ZhTw => format!("子代理 {count}"),
+        }
+    }
+
+    pub fn workbar_toggle_hint(self) -> &'static str {
+        self.pick("Ctrl+G panel ", "Ctrl+G 面板 ", "Ctrl+G 面板 ")
     }
 
     pub fn popup_commands(self) -> &'static str {

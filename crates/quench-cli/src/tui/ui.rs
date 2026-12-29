@@ -16,11 +16,21 @@ use super::state::{
 };
 use super::theme;
 
-/// Renders the entire TUI frame.
+/// Renders the entire TUI frame and applies the composer cursor position immediately.
+#[cfg(test)]
 pub fn draw(frame: &mut Frame, state: &mut TuiState) {
+    if let Some(pos) = draw_deferred_cursor(frame, state) {
+        frame.set_cursor_position(pos);
+    }
+}
+
+/// Renders the entire TUI frame without calling `frame.set_cursor_position`,
+/// returning the desired composer cursor coordinate so the event loop can write
+/// `Hide -> diff -> MoveTo -> Show` atomically and prevent cursor flicker.
+pub(crate) fn draw_deferred_cursor(frame: &mut Frame, state: &mut TuiState) -> Option<(u16, u16)> {
     let area = frame.area();
     if area.width < 12 || area.height < 5 {
-        return;
+        return None;
     }
 
     // In legacy Windows `conhost.exe`, avoid repainting arbitrary RGB background cells across
@@ -35,9 +45,31 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
     );
 
     let g = state.glyphs;
-    // Legacy Windows `conhost.exe` clips column 0 inside its left frame border on
-    // standard 120-column windows; reserve a 1-column gutter so borders and text stay intact.
-    let layout_area = if g.ascii && area.width >= 20 {
+    // Legacy Windows `conhost.exe` clips column 0 and can leave stale wrap/glyph
+    // artifacts (e.g. from default 9001-line scrollback resizes) in the final column;
+    // reserve a 1-column gutter on both edges and explicitly blank them.
+    let layout_area = if g.ascii && area.width >= 24 {
+        let buf = frame.buffer_mut();
+        let gutter_style = Style::default()
+            .bg(theme::BG_CANVAS)
+            .fg(theme::TEXT_PRIMARY);
+        for y in area.y..area.y.saturating_add(area.height) {
+            if let Some(left) = buf.cell_mut((area.x, y)) {
+                left.set_symbol(" ");
+                left.set_style(gutter_style);
+            }
+            if let Some(right) = buf.cell_mut((area.x + area.width - 1, y)) {
+                right.set_symbol(" ");
+                right.set_style(gutter_style);
+            }
+        }
+        Rect {
+            x: area.x + 1,
+            y: area.y,
+            width: area.width - 2,
+            height: area.height,
+        }
+    } else if g.ascii && area.width >= 20 {
         Rect {
             x: area.x + 1,
             y: area.y,
@@ -48,16 +80,31 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
         area
     };
 
+    let show_workbar =
+        !state.todos.is_empty() || !state.work_runs.is_empty() || state.retry_notice.is_some();
     let input_height = composer_height(state, layout_area.width, layout_area.height);
-    let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(input_height),
-            Constraint::Length(1),
-        ])
-        .split(layout_area);
+    let root = if show_workbar && layout_area.height >= input_height + 5 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(input_height),
+                Constraint::Length(1),
+            ])
+            .split(layout_area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(input_height),
+                Constraint::Length(1),
+            ])
+            .split(layout_area)
+    };
 
     draw_header(frame, root[0], state, g);
 
@@ -73,15 +120,22 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
         draw_transcript(frame, body_area, state, g);
     }
 
-    draw_composer(frame, root[2], state, g);
-    draw_status_bar(frame, root[3], state, g);
+    let (composer_area, status_area) = if root.len() == 5 {
+        draw_workbar(frame, root[2], state, g);
+        (root[3], root[4])
+    } else {
+        (root[2], root[3])
+    };
+
+    let cursor_pos = draw_composer(frame, composer_area, state, g);
+    draw_status_bar(frame, status_area, state, g);
 
     // Floating completion popover anchored immediately above the composer.
     if state.modal.is_none()
         && state.approval.is_none()
         && let Some(popup) = state.popup.clone()
     {
-        draw_popup(frame, root[2], &popup, state, g);
+        draw_popup(frame, composer_area, &popup, state, g);
     }
 
     // Interactive overlays.
@@ -103,6 +157,8 @@ pub fn draw(frame: &mut Frame, state: &mut TuiState) {
     if g.ascii {
         super::glyphs::sanitize_buffer_for_ascii(frame.buffer_mut());
     }
+
+    cursor_pos
 }
 
 pub(crate) fn composer_inner_width(total_width: u16) -> usize {
@@ -294,7 +350,8 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         + markdown::display_width(&perm_badge)
         + think_badge
             .as_ref()
-            .map_or(0, |t| 1 + markdown::display_width(t));
+            .map_or(0, |t| 1 + markdown::display_width(t))
+        + 1;
     let left_budget = (area.width as usize).saturating_sub(right_fixed_w + 2);
 
     let mut left_spans = vec![Span::styled(
@@ -379,13 +436,19 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
             Style::default().fg(theme::INFO).bg(theme::BG_SURFACE),
         ));
     }
+    left_spans.push(Span::styled(" ", Style::default().bg(theme::BG_CHROME)));
 
-    let bar = Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme::BG_CHROME));
-    frame.render_widget(bar, area);
+    let bar = pad_spans_to_width(left_spans, area.width as usize, theme::BG_CHROME);
+    frame.render_widget(
+        Paragraph::new(bar).style(Style::default().bg(theme::BG_CHROME)),
+        area,
+    );
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
-    let content_width = area.width.saturating_sub(2).max(10) as usize;
+    // Reserve right gap + 1-col proportional scrollbar rail so text never slams into the edge
+    // or shifts horizontally once the transcript grows past one viewport.
+    let content_width = area.width.saturating_sub(4).max(10) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if state.transcript.is_empty() {
@@ -428,9 +491,23 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                     } else {
                         g.thought
                     };
+                    let r_mod = if g.ascii {
+                        Modifier::empty()
+                    } else {
+                        Modifier::ITALIC
+                    };
                     if !state.expand_reasoning {
                         let chars = text.chars().count();
-                        let label = if *streaming {
+                        let preview = (*streaming)
+                            .then(|| {
+                                text.lines()
+                                    .rev()
+                                    .map(str::trim)
+                                    .find(|l| !l.is_empty())
+                                    .map(|l| g.clip(l, content_width.saturating_sub(34)))
+                            })
+                            .flatten();
+                        let mut label = if *streaming {
                             format!(
                                 " {glyph} {}{} ({chars} {}{}Ctrl+T)",
                                 state.locale.thinking_hdr(),
@@ -447,11 +524,14 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                                 g.sep
                             )
                         };
+                        if let Some(prev) = preview
+                            && content_width > 42
+                        {
+                            label.push_str(&format!("{}{prev}", g.sep));
+                        }
                         lines.push(Line::from(Span::styled(
                             label,
-                            Style::default()
-                                .fg(theme::TEXT_MUTED)
-                                .add_modifier(Modifier::ITALIC),
+                            Style::default().fg(theme::TEXT_MUTED).add_modifier(r_mod),
                         )));
                         continue;
                     }
@@ -468,7 +548,7 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                     )));
                     let r_style = Style::default()
                         .fg(theme::TEXT_SECONDARY)
-                        .add_modifier(Modifier::ITALIC);
+                        .add_modifier(r_mod);
                     let r_prefix = format!(" {} ", g.vbar);
                     for raw in text.split('\n') {
                         let spans = vec![
@@ -555,7 +635,11 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
                             Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_SURFACE),
                         ),
                     ];
-                    lines.push(Line::from(header_spans));
+                    lines.push(pad_spans_to_width(
+                        header_spans,
+                        content_width.saturating_add(1),
+                        theme::BG_SURFACE,
+                    ));
                     if !output.trim().is_empty() {
                         if state.expand_tool_output {
                             let line_prefix = format!("   {} ", g.vbar);
@@ -676,14 +760,19 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
     let paragraph = Paragraph::new(visible).style(Style::default().bg(theme::BG_CANVAS));
     frame.render_widget(paragraph, area);
 
-    // Subtle scroll indicator when scrolled above bottom.
-    if state.scroll_from_bottom > 0 && area.width > 18 {
+    // Proportional right-edge scrollbar when transcript exceeds one viewport.
+    if total > viewport_h {
+        draw_scrollbar(frame, area, total, viewport_h, start, theme::BG_CANVAS, g);
+    }
+
+    // Subtle scroll indicator when scrolled above bottom (inset left of scrollbar).
+    if state.scroll_from_bottom > 0 && area.width > 20 {
         let label = state
             .locale
             .scroll_badge(g.scroll_up, state.scroll_from_bottom);
-        let badge_w = (markdown::display_width(&label) as u16).min(area.width);
+        let badge_w = (markdown::display_width(&label) as u16).min(area.width.saturating_sub(2));
         let badge_area = Rect {
-            x: area.x + area.width.saturating_sub(badge_w + 1),
+            x: area.x + area.width.saturating_sub(badge_w + 2),
             y: area.y,
             width: badge_w,
             height: 1,
@@ -697,6 +786,89 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
             badge_area,
         );
     }
+}
+
+/// Compact Codewhale-inspired Workbar strip displayed directly above the composer when
+/// todos, subagent runs, or retry notices are active.
+fn draw_workbar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
+    let bg = theme::BG_SURFACE;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+
+    if let Some(retry) = &state.retry_notice {
+        let txt = format!(
+            " {} {} ",
+            g.retry,
+            g.clip(retry, area.width.saturating_sub(4) as usize)
+        );
+        used += markdown::display_width(&txt);
+        spans.push(Span::styled(txt, Style::default().fg(theme::WARN).bg(bg)));
+    } else {
+        spans.push(Span::styled(" ", Style::default().bg(bg)));
+        used += 1;
+    }
+
+    let (done, total) = state.todo_counts();
+    if total > 0 {
+        let active_title = state
+            .todos
+            .iter()
+            .find(|t| t.status == TodoStatus::InProgress)
+            .map(|t| t.content.as_str());
+        let label = format!("{} {done}/{total}", state.locale.status_todos());
+        let mark = if done == total {
+            g.check
+        } else {
+            g.in_progress
+        };
+        let mark_color = if done == total {
+            theme::OK
+        } else {
+            theme::INFO
+        };
+        let lead = format!("{mark} {label}");
+        used += markdown::display_width(&lead);
+        spans.push(Span::styled(lead, Style::default().fg(mark_color).bg(bg)));
+        if let Some(title) = active_title {
+            let room = (area.width as usize).saturating_sub(used + 26);
+            if room >= 8 {
+                let txt = format!("{}{}", g.sep, g.clip(title, room));
+                used += markdown::display_width(&txt);
+                spans.push(Span::styled(
+                    txt,
+                    Style::default().fg(theme::TEXT_SECONDARY).bg(bg),
+                ));
+            }
+        }
+    }
+
+    if !state.work_runs.is_empty() {
+        let prefix = if total > 0 { g.sep } else { "" };
+        let txt = format!(
+            "{prefix}{}",
+            state.locale.workbar_agents(state.work_runs.len())
+        );
+        if used + markdown::display_width(&txt) < area.width.saturating_sub(2) as usize {
+            used += markdown::display_width(&txt);
+            spans.push(Span::styled(txt, Style::default().fg(theme::ACCENT).bg(bg)));
+        }
+    }
+
+    let hint = state.locale.workbar_toggle_hint();
+    let hint_w = markdown::display_width(hint);
+    if used + hint_w + 2 <= area.width as usize {
+        let gap = (area.width as usize).saturating_sub(used + hint_w);
+        if gap > 0 {
+            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bg)));
+        }
+        spans.push(Span::styled(
+            hint.to_string(),
+            Style::default().fg(theme::TEXT_MUTED).bg(bg),
+        ));
+    }
+
+    let line = pad_spans_to_width(spans, area.width as usize, bg);
+    frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), area);
 }
 
 fn welcome_lines(state: &TuiState, width: usize, g: Glyphs) -> Vec<Line<'static>> {
@@ -861,7 +1033,12 @@ fn draw_side_panel(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
+fn draw_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut TuiState,
+    g: Glyphs,
+) -> Option<(u16, u16)> {
     let border_color = if state.approval.is_some() {
         theme::WARN
     } else if state.is_busy() {
@@ -885,7 +1062,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs)
     frame.render_widget(block, area);
 
     if inner.width < 4 || inner.height == 0 {
-        return;
+        return None;
     }
 
     // Reserve 1 space padding left & right so text & IME cursor never touch borders.
@@ -905,7 +1082,12 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs)
     let prompt_w = markdown::display_width(g.prompt);
     let sel = state.composer.selection_range();
     let display_lines: Vec<Line<'static>> = if state.composer.text.is_empty() {
-        let ph = g.clip(state.locale.composer_placeholder(), inner_w);
+        // Leave 1 blank cell right under the hardware cursor so it never overlaps/garbles
+        // the first character of the localized placeholder text.
+        let ph = g.clip(
+            state.locale.composer_placeholder(),
+            inner_w.saturating_sub(1),
+        );
         vec![Line::from(vec![
             Span::raw(" "),
             Span::styled(
@@ -914,6 +1096,7 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs)
                     .fg(theme::ACCENT)
                     .add_modifier(Modifier::BOLD),
             ),
+            Span::raw(" "),
             Span::styled(ph, Style::default().fg(theme::TEXT_MUTED)),
         ])]
     } else {
@@ -985,7 +1168,9 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs)
         let cx = inner.x
             + (1 + prompt_w + cursor_col).min(inner.width.saturating_sub(1) as usize) as u16;
         let cy = inner.y + visible_row.min(inner.height.saturating_sub(1));
-        frame.set_cursor_position((cx, cy));
+        Some((cx, cy))
+    } else {
+        None
     }
 }
 
@@ -1083,19 +1268,32 @@ fn draw_context_menu(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn format_busy_elapsed(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        format!(" {:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        format!(" {secs}s")
+    }
+}
+
 fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     let mut left_spans = Vec::new();
     let mut left_w = 0usize;
+    let bar_bg = theme::BG_CHROME;
 
     if let Some(flash) = state.active_flash() {
         let txt = format!(" {} ", g.clip(flash, area.width.saturating_sub(2) as usize));
         left_w += markdown::display_width(&txt);
-        left_spans.push(Span::styled(txt, Style::default().fg(theme::WARN)));
+        left_spans.push(Span::styled(
+            txt,
+            Style::default().fg(theme::WARN).bg(bar_bg),
+        ));
     } else if state.is_busy() {
         let label = state.locale.agent_state(state.agent_state);
         let elapsed = state
             .turn_started_at
-            .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f64()))
+            .map(|t| format_busy_elapsed(t.elapsed()))
             .unwrap_or_default();
         let txt = format!(" {} {label}{elapsed} ", state.spinner_glyph());
         left_w += markdown::display_width(&txt);
@@ -1103,12 +1301,13 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
             txt,
             Style::default()
                 .fg(theme::ACCENT)
+                .bg(bar_bg)
                 .add_modifier(Modifier::BOLD),
         ));
     } else {
         let txt = format!(" {} {} ", g.dot_ready, state.locale.status_ready());
         left_w += markdown::display_width(&txt);
-        left_spans.push(Span::styled(txt, Style::default().fg(theme::OK)));
+        left_spans.push(Span::styled(txt, Style::default().fg(theme::OK).bg(bar_bg)));
     }
 
     let pct = (state.context_ratio() * 100.0).round() as u32;
@@ -1132,14 +1331,17 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
         format!("{} {ctx_bar} {pct}%", state.locale.status_ctx())
     };
     left_w += markdown::display_width(&ctx_txt);
-    left_spans.push(Span::styled(ctx_txt, Style::default().fg(ctx_color)));
+    left_spans.push(Span::styled(
+        ctx_txt,
+        Style::default().fg(ctx_color).bg(bar_bg),
+    ));
 
     if let Some(cost) = state.estimated_cost() {
         let cost_txt = format!("{}{cost}", g.sep);
         left_w += markdown::display_width(&cost_txt);
         left_spans.push(Span::styled(
             cost_txt,
-            Style::default().fg(theme::TEXT_SECONDARY),
+            Style::default().fg(theme::TEXT_SECONDARY).bg(bar_bg),
         ));
     }
 
@@ -1147,7 +1349,10 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     if total > 0 {
         let todo_txt = format!("{}{} {done}/{total}", g.sep, state.locale.status_todos());
         left_w += markdown::display_width(&todo_txt);
-        left_spans.push(Span::styled(todo_txt, Style::default().fg(theme::INFO)));
+        left_spans.push(Span::styled(
+            todo_txt,
+            Style::default().fg(theme::INFO).bg(bar_bg),
+        ));
     }
     if let Some(snap) = &state.last_snapshot_summary {
         let snap_txt = format!("{}{} {snap}", g.sep, g.delta);
@@ -1155,38 +1360,69 @@ fn draw_status_bar(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
             left_w += markdown::display_width(&snap_txt);
             left_spans.push(Span::styled(
                 snap_txt,
-                Style::default().fg(theme::TEXT_MUTED),
+                Style::default().fg(theme::TEXT_MUTED).bg(bar_bg),
             ));
         }
     }
 
-    let full_hints = [
-        state.locale.status_hints_full(g.sep),
-        state.locale.status_hints_compact(g.sep),
-        "/help ".to_string(),
+    let build_hint_spans = |pairs: &[(&'static str, &'static str)]| -> (Vec<Span<'static>>, usize) {
+        let mut out = Vec::new();
+        let mut w = 0usize;
+        for (idx, &(key, label)) in pairs.iter().enumerate() {
+            if idx > 0 {
+                w += markdown::display_width(g.sep);
+                out.push(Span::styled(
+                    g.sep,
+                    Style::default().fg(theme::BORDER).bg(bar_bg),
+                ));
+            }
+            w += markdown::display_width(key) + 1 + markdown::display_width(label);
+            out.push(Span::styled(
+                key,
+                Style::default()
+                    .fg(theme::TEXT_SECONDARY)
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            out.push(Span::styled(
+                format!(" {label}"),
+                Style::default().fg(theme::TEXT_MUTED).bg(bar_bg),
+            ));
+        }
+        w += 1;
+        out.push(Span::styled(" ", Style::default().bg(bar_bg)));
+        (out, w)
+    };
+
+    let candidates = [
+        build_hint_spans(state.locale.status_hint_pairs_full()),
+        build_hint_spans(state.locale.status_hint_pairs_compact()),
+        (
+            vec![
+                Span::styled(
+                    "/help",
+                    Style::default()
+                        .fg(theme::TEXT_SECONDARY)
+                        .bg(bar_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" ", Style::default().bg(bar_bg)),
+            ],
+            6,
+        ),
     ];
     let room = (area.width as usize).saturating_sub(left_w + 2);
-    if let Some(hints) = full_hints
-        .iter()
-        .find(|h| markdown::display_width(h) <= room)
-    {
-        let gap = (area.width as usize).saturating_sub(left_w + markdown::display_width(hints));
+    if let Some((hint_spans, hint_w)) = candidates.into_iter().find(|(_, w)| *w <= room) {
+        let gap = (area.width as usize).saturating_sub(left_w + hint_w);
         if gap > 0 {
-            left_spans.push(Span::styled(
-                " ".repeat(gap),
-                Style::default().bg(theme::BG_CHROME),
-            ));
+            left_spans.push(Span::styled(" ".repeat(gap), Style::default().bg(bar_bg)));
         }
-        left_spans.push(Span::styled(
-            hints.clone(),
-            Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_CHROME),
-        ));
+        left_spans.extend(hint_spans);
     }
 
-    let bg_fill = Block::default().style(Style::default().bg(theme::BG_CHROME));
-    frame.render_widget(bg_fill, area);
+    let line = pad_spans_to_width(left_spans, area.width as usize, bar_bg);
     frame.render_widget(
-        Paragraph::new(Line::from(left_spans)).style(Style::default().bg(theme::BG_CHROME)),
+        Paragraph::new(line).style(Style::default().bg(bar_bg)),
         area,
     );
 }
@@ -2584,5 +2820,105 @@ mod tests {
         let area = state.last_composer_area.unwrap();
         let cell = &terminal.backend().buffer()[(area.x + 3, area.y)];
         assert_eq!(cell.bg, theme::BORDER_FOCUS);
+    }
+
+    #[test]
+    fn status_bar_busy_uses_stable_seconds_and_full_bg() {
+        assert_eq!(
+            format_busy_elapsed(std::time::Duration::from_millis(9500)),
+            " 9s"
+        );
+        assert_eq!(
+            format_busy_elapsed(std::time::Duration::from_secs(65)),
+            " 01:05"
+        );
+
+        let mut state = sample_state(Glyphs::ascii());
+        state.locale = super::super::i18n::TuiLocale::ZhCn;
+        state.agent_state = quench_core::AgentState::Thinking;
+        state.turn_started_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut cursor_pos = None;
+        terminal
+            .draw(|f| {
+                cursor_pos = draw_deferred_cursor(f, &mut state);
+            })
+            .unwrap();
+        assert!(
+            cursor_pos.is_some(),
+            "composer cursor should be returned for deferred Show"
+        );
+
+        // Verify safe left & right gutters are explicitly blanked in ASCII conhost mode.
+        let buf = terminal.backend().buffer();
+        for y in 0..12u16 {
+            assert_eq!(
+                buf[(0, y)].symbol(),
+                " ",
+                "left gutter col 0 dirty at row {y}"
+            );
+            assert_eq!(
+                buf[(79, y)].symbol(),
+                " ",
+                "right gutter col 79 dirty at row {y}"
+            );
+        }
+
+        let row = 11u16;
+        let line: String = (1..79).map(|x| buf[(x, row)].symbol()).collect();
+        assert!(
+            line.contains(" 9s ") && !line.contains(" 9."),
+            "busy status bar should show whole seconds without sub-second decimals: {line:?}"
+        );
+        let mut skip_next = false;
+        for x in 1..79 {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            assert_eq!(
+                buf[(x, row)].bg,
+                theme::BG_CHROME,
+                "status bar col {x} ({:?}) must have explicit BG_CHROME",
+                buf[(x, row)].symbol()
+            );
+            if markdown::display_width(buf[(x, row)].symbol()) == 2 {
+                skip_next = true;
+            }
+        }
+    }
+
+    #[test]
+    fn workbar_and_transcript_scrollbar_render_cleanly() {
+        let mut state = sample_state(Glyphs::ascii());
+        state.locale = super::super::i18n::TuiLocale::ZhCn;
+        state.todos = vec![quench_core::TodoItem {
+            content: "优化换行与滚动条".into(),
+            status: quench_core::TodoStatus::InProgress,
+        }];
+        for i in 0..30 {
+            state.transcript.push(TranscriptEntry::System {
+                text: format!("line {i}"),
+            });
+        }
+
+        let backend = TestBackend::new(84, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut state)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let all: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(
+            all.contains("0/1") && all.contains("Ctrl+G"),
+            "expected workbar progress and Ctrl+G hint in frame"
+        );
+        // Transcript right-edge scrollbar inside layout_area (col 82) should draw '#' or ':'.
+        let has_bar = (1..10u16).any(|y| matches!(buf[(82, y)].symbol(), "#" | ":"));
+        assert!(
+            has_bar,
+            "expected proportional scrollbar on transcript right edge"
+        );
     }
 }
