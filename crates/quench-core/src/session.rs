@@ -34,14 +34,180 @@ pub const DEFAULT_SESSION_TITLE: &str = "New Session";
 /// Title the desktop shell uses before a session gets its first user message.
 const NEW_SESSION_TITLES: [&str; 2] = ["New Session", "新会话"];
 
-/// Index file name inside the store root.
+/// Legacy JSON index file name (automatically migrated into [`SQLITE_INDEX_FILE`] once).
 const INDEX_FILE: &str = "index.json";
+
+/// Backup copy written once when migrating legacy `index.json` into SQLite.
+const LEGACY_INDEX_BACKUP: &str = "index.json.migrated.bak";
+
+/// SQLite (WAL) index database holding session metadata, execution policy, and model selections.
+const SQLITE_INDEX_FILE: &str = "index.sqlite";
 
 /// Directory holding one `<id>.jsonl` transcript per session.
 const SESSIONS_DIR: &str = "sessions";
 
 /// Sequence used to guarantee uniqueness of generated IDs inside one process.
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn sql_err(err: rusqlite::Error) -> CoreError {
+    CoreError::Session(format!("sqlite index error: {err}"))
+}
+
+fn init_sqlite_index(root: &Path) -> Result<rusqlite::Connection, CoreError> {
+    let db_path = root.join(SQLITE_INDEX_FILE);
+    let mut conn = rusqlite::Connection::open(&db_path).map_err(sql_err)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))
+        .map_err(sql_err)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS store_meta (
+             key   TEXT PRIMARY KEY NOT NULL,
+             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS sessions (
+             id                      TEXT PRIMARY KEY NOT NULL,
+             updated_at_ms           INTEGER NOT NULL,
+             created_at_ms           INTEGER NOT NULL,
+             last_user_message_at_ms INTEGER NOT NULL,
+             primary_workspace       TEXT NOT NULL,
+             parent_session_id       TEXT,
+             archived                INTEGER NOT NULL DEFAULT 0,
+             pinned                  INTEGER NOT NULL DEFAULT 0,
+             meta_json               TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_sessions_updated
+             ON sessions (updated_at_ms DESC, id ASC);
+         CREATE INDEX IF NOT EXISTS idx_sessions_workspace
+             ON sessions (primary_workspace, updated_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS idx_sessions_parent
+             ON sessions (parent_session_id);",
+    )
+    .map_err(sql_err)?;
+
+    let migrated: Option<String> = conn
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = 'migrated_from_json'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if migrated.as_deref() != Some("1") {
+        let legacy_path = root.join(INDEX_FILE);
+        let legacy_sessions: Option<Vec<SessionMeta>> = if legacy_path.is_file() {
+            let raw = fs::read_to_string(&legacy_path).map_err(io_error)?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                let parsed: Vec<SessionMeta> = serde_json::from_str(&raw).map_err(|error| {
+                    CoreError::Session(format!(
+                        "could not parse `{}` during SQLite migration: {error}",
+                        legacy_path.display()
+                    ))
+                })?;
+                let backup_path = root.join(LEGACY_INDEX_BACKUP);
+                if !backup_path.exists() {
+                    let _ = fs::copy(&legacy_path, &backup_path);
+                }
+                Some(parsed)
+            }
+        } else {
+            None
+        };
+
+        let tx = conn.transaction().map_err(sql_err)?;
+        if let Some(items) = legacy_sessions {
+            for meta in &items {
+                upsert_meta_tx(&tx, meta)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('migrated_from_json', '1')
+             ON CONFLICT(key) DO UPDATE SET value = '1'",
+            [],
+        )
+        .map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+    }
+
+    Ok(conn)
+}
+
+fn upsert_meta_tx(conn: &rusqlite::Connection, meta: &SessionMeta) -> Result<(), CoreError> {
+    let json = serde_json::to_string(meta).map_err(|error| {
+        CoreError::Session(format!("could not serialize session metadata: {error}"))
+    })?;
+    conn.execute(
+        "INSERT INTO sessions (
+             id, updated_at_ms, created_at_ms, last_user_message_at_ms,
+             primary_workspace, parent_session_id, archived, pinned, meta_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(id) DO UPDATE SET
+             updated_at_ms = excluded.updated_at_ms,
+             created_at_ms = excluded.created_at_ms,
+             last_user_message_at_ms = excluded.last_user_message_at_ms,
+             primary_workspace = excluded.primary_workspace,
+             parent_session_id = excluded.parent_session_id,
+             archived = excluded.archived,
+             pinned = excluded.pinned,
+             meta_json = excluded.meta_json",
+        rusqlite::params![
+            meta.id.as_str(),
+            meta.updated_at_ms as i64,
+            meta.created_at_ms as i64,
+            meta.last_user_message_at_ms as i64,
+            meta.primary_workspace.to_string_lossy().as_ref(),
+            meta.parent_session_id.as_ref().map(|p| p.as_str()),
+            i64::from(meta.archived),
+            i64::from(meta.pinned),
+            json,
+        ],
+    )
+    .map_err(sql_err)?;
+    Ok(())
+}
+
+fn get_meta_conn(
+    conn: &rusqlite::Connection,
+    id: &SessionId,
+) -> Result<Option<SessionMeta>, CoreError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT meta_json FROM sessions WHERE id = ?1")
+        .map_err(sql_err)?;
+    let mut rows = stmt.query([id.as_str()]).map_err(sql_err)?;
+    let Some(row) = rows.next().map_err(sql_err)? else {
+        return Ok(None);
+    };
+    let raw: String = row.get(0).map_err(sql_err)?;
+    let meta = serde_json::from_str(&raw).map_err(|error| {
+        CoreError::Session(format!("could not parse session `{id}` metadata: {error}"))
+    })?;
+    Ok(Some(meta))
+}
+
+fn all_sessions_conn(conn: &rusqlite::Connection) -> Result<Vec<SessionMeta>, CoreError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT meta_json FROM sessions ORDER BY updated_at_ms DESC, id ASC")
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let raw = row.map_err(sql_err)?;
+        let meta = serde_json::from_str(&raw).map_err(|error| {
+            CoreError::Session(format!("could not parse indexed session metadata: {error}"))
+        })?;
+        out.push(meta);
+    }
+    Ok(out)
+}
+
+fn delete_meta_conn(conn: &rusqlite::Connection, id: &SessionId) -> Result<(), CoreError> {
+    conn.execute("DELETE FROM sessions WHERE id = ?1", [id.as_str()])
+        .map_err(sql_err)?;
+    Ok(())
+}
 
 /// Milliseconds since the Unix epoch, saturating at `u64::MAX`.
 pub(crate) fn now_ms() -> u64 {
@@ -1481,21 +1647,25 @@ pub struct StorageStats {
     pub data_dir: PathBuf,
 }
 
-/// Filesystem-backed store: `<root>/index.json` plus `<root>/sessions/<id>.jsonl`.
+/// Hybrid store: `<root>/index.sqlite` (WAL ACID index) plus `<root>/sessions/<id>.jsonl`.
+///
+/// Legacy `<root>/index.json` files are automatically migrated once on [`Self::open`] inside a
+/// single SQLite transaction, preserving `<root>/index.json.migrated.bak`.
 #[derive(Debug)]
 pub struct FileSessionStore {
     root: PathBuf,
-    lock: Mutex<()>,
+    db: Mutex<rusqlite::Connection>,
 }
 
 impl FileSessionStore {
-    /// Opens (and creates when needed) a store rooted at `root`.
+    /// Opens (and creates or migrates when needed) a store rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, CoreError> {
         let root = root.into();
         fs::create_dir_all(root.join(SESSIONS_DIR)).map_err(io_error)?;
+        let conn = init_sqlite_index(&root)?;
         Ok(Self {
             root,
-            lock: Mutex::new(()),
+            db: Mutex::new(conn),
         })
     }
 
@@ -1516,42 +1686,116 @@ impl FileSessionStore {
             .join(format!("{}.jsonl", id.as_str()))
     }
 
-    fn guard(&self) -> Result<MutexGuard<'_, ()>, CoreError> {
-        self.lock
+    fn guard(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, CoreError> {
+        self.db
             .lock()
             .map_err(|_| CoreError::Session("session store lock was poisoned".to_string()))
     }
 
-    fn read_index(&self) -> Result<Vec<SessionMeta>, CoreError> {
-        let path = self.root.join(INDEX_FILE);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path).map_err(io_error)?;
-        if raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_str(&raw).map_err(|error| {
-            CoreError::Session(format!("could not parse `{}`: {error}", path.display()))
-        })
-    }
-
-    fn write_index(&self, sessions: &[SessionMeta]) -> Result<(), CoreError> {
-        let path = self.root.join(INDEX_FILE);
-        let temp = self.root.join(format!("{INDEX_FILE}.tmp"));
-        let data = serde_json::to_vec_pretty(sessions).map_err(|error| {
-            CoreError::Session(format!("could not serialize session index: {error}"))
-        })?;
-        fs::write(&temp, &data).map_err(io_error)?;
-        #[cfg(windows)]
-        {
-            if path.exists() {
-                fs::remove_file(&path).map_err(io_error)?;
+    /// Scans `sessions/*.jsonl` and restores index rows for any valid transcript files
+    /// missing from `index.sqlite`. Existing rows are never modified, and recovered entries
+    /// leave `execution` unset (`None`, safely defaulting to `Agent + Ask`).
+    pub fn recover_missing_index_entries(
+        &self,
+        default_workspace: &Path,
+    ) -> Result<usize, CoreError> {
+        let mut conn = self.guard()?;
+        let known: HashSet<String> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM sessions")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            let mut set = HashSet::new();
+            for row in rows {
+                set.insert(row.map_err(sql_err)?);
             }
+            set
+        };
+        let sessions_dir = self.root.join(SESSIONS_DIR);
+        if !sessions_dir.exists() {
+            return Ok(0);
         }
-        fs::rename(&temp, &path)
-            .or_else(|_| fs::write(&path, &data))
-            .map_err(io_error)
+        let mut to_insert = Vec::new();
+        let mut entries: Vec<_> = fs::read_dir(&sessions_dir)
+            .map_err(io_error)?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if known.contains(stem) || validate_session_id(stem).is_err() {
+                continue;
+            }
+            let id = SessionId(stem.to_string());
+            let records = self.read_records(&id).unwrap_or_default();
+            if records.is_empty() {
+                continue;
+            }
+            let mut created_at = u64::MAX;
+            let mut updated_at = 0u64;
+            let mut last_user_at = 0u64;
+            let mut title = DEFAULT_SESSION_TITLE.to_string();
+            let mut prompt_tokens = 0u64;
+            let mut completion_tokens = 0u64;
+            for rec in &records {
+                let ts = rec.timestamp_ms();
+                if ts > 0 && ts < created_at {
+                    created_at = ts;
+                }
+                if ts > updated_at {
+                    updated_at = ts;
+                }
+                match rec {
+                    SessionRecord::UserMessage { content, .. } => {
+                        if ts > last_user_at {
+                            last_user_at = ts;
+                        }
+                        if is_placeholder_title(&title) {
+                            title = derive_title(content);
+                        }
+                    }
+                    SessionRecord::Supplement { .. } if ts > last_user_at => {
+                        last_user_at = ts;
+                    }
+                    SessionRecord::UsageUpdated {
+                        prompt_tokens: pt,
+                        completion_tokens: ct,
+                        ..
+                    } => {
+                        prompt_tokens += u64::from(*pt);
+                        completion_tokens += u64::from(*ct);
+                    }
+                    _ => {}
+                }
+            }
+            if created_at == u64::MAX {
+                created_at = updated_at;
+            }
+            let mut meta = SessionMeta::new(id, title, default_workspace, "");
+            meta.created_at_ms = created_at;
+            meta.updated_at_ms = updated_at;
+            meta.last_user_message_at_ms = last_user_at;
+            meta.prompt_tokens = prompt_tokens;
+            meta.completion_tokens = completion_tokens;
+            to_insert.push(meta);
+        }
+        let count = to_insert.len();
+        if count > 0 {
+            let tx = conn.transaction().map_err(sql_err)?;
+            for meta in &to_insert {
+                upsert_meta_tx(&tx, meta)?;
+            }
+            tx.commit().map_err(sql_err)?;
+        }
+        Ok(count)
     }
 
     fn read_records(&self, id: &SessionId) -> Result<Vec<SessionRecord>, CoreError> {
@@ -1617,25 +1861,25 @@ impl SessionStore for FileSessionStore {
         receipt: CompletionReceipt,
     ) -> Result<(), CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut index = self.read_index()?;
-        if let Some(meta) = index.iter_mut().find(|m| &m.id == id)
+        let conn = self.guard()?;
+        if let Some(mut meta) = get_meta_conn(&conn, id)?
             && receipt.revision > meta.completion_receipt.revision
         {
             meta.completion_receipt = receipt;
-            self.write_index(&index)?;
+            upsert_meta_tx(&conn, &meta)?;
         }
         Ok(())
     }
 
     fn list_sessions(&self) -> Result<Vec<SessionMeta>, CoreError> {
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
+        let mut conn = self.guard()?;
+        let mut sessions = all_sessions_conn(&conn)?;
         // An index can contain thousands of sessions sharing the same project. Validate each
         // distinct path once per listing, never cache permissions across requests.
-        let mut revoked = false;
+        let mut dirty_indices = Vec::new();
         let mut physical = HashMap::new();
-        for meta in &mut sessions {
+        for (idx, meta) in sessions.iter_mut().enumerate() {
+            let mut changed = false;
             if meta.last_user_message_at_ms == 0 && meta.updated_at_ms > meta.created_at_ms {
                 let path = self.records_path(&meta.id);
                 if let Ok(text) = fs::read_to_string(&path) {
@@ -1656,7 +1900,7 @@ impl SessionStore for FileSessionStore {
                     }
                     if latest > 0 {
                         meta.last_user_message_at_ms = latest;
-                        revoked = true;
+                        changed = true;
                     }
                 }
             }
@@ -1670,25 +1914,26 @@ impl SessionStore for FileSessionStore {
                 })
             {
                 meta.revoke_execution();
-                revoked = true;
+                changed = true;
+            }
+            if changed {
+                dirty_indices.push(idx);
             }
         }
-        if revoked {
-            self.write_index(&sessions)?;
+        if !dirty_indices.is_empty() {
+            let tx = conn.transaction().map_err(sql_err)?;
+            for idx in dirty_indices {
+                upsert_meta_tx(&tx, &sessions[idx])?;
+            }
+            tx.commit().map_err(sql_err)?;
         }
-        sessions.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-        });
         Ok(sessions)
     }
 
     fn load_meta(&self, id: &SessionId) -> Result<Option<SessionMeta>, CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut index = self.read_index()?;
-        let Some(meta) = index.iter_mut().find(|m| &m.id == id) else {
+        let conn = self.guard()?;
+        let Some(mut meta) = get_meta_conn(&conn, id)? else {
             return Ok(None);
         };
         if meta.execution.is_some()
@@ -1699,26 +1944,24 @@ impl SessionStore for FileSessionStore {
             // Revoke once and bump the revision: a click from before a moved/missing junction
             // cannot reauthorize the new physical directory under the same display path.
             meta.revoke_execution();
-            let copy = meta.clone();
-            self.write_index(&index)?;
-            return Ok(Some(copy));
+            upsert_meta_tx(&conn, &meta)?;
+            return Ok(Some(meta));
         }
-        Ok(Some(meta.clone()))
+        Ok(Some(meta))
     }
 
     fn save_meta(&self, meta: &SessionMeta) -> Result<(), CoreError> {
         validate_session_id(meta.id.as_str())?;
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
-        match sessions.iter_mut().find(|entry| entry.id == meta.id) {
-            Some(entry) => {
+        let conn = self.guard()?;
+        let patched = match get_meta_conn(&conn, &meta.id)? {
+            Some(existing) => {
                 let mut patched = meta.clone();
-                patched.preserve_newer_model(entry);
-                *entry = patched;
+                patched.preserve_newer_model(&existing);
+                patched
             }
-            None => sessions.push(meta.clone()),
-        }
-        self.write_index(&sessions)
+            None => meta.clone(),
+        };
+        upsert_meta_tx(&conn, &patched)
     }
 
     fn set_execution(
@@ -1728,16 +1971,12 @@ impl SessionStore for FileSessionStore {
         choice: SessionExecution,
     ) -> Result<SessionMeta, CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
-        let meta = sessions
-            .iter_mut()
-            .find(|m| &m.id == id)
+        let conn = self.guard()?;
+        let mut meta = get_meta_conn(&conn, id)?
             .ok_or_else(|| CoreError::Session("unknown session".into()))?;
-        apply_execution(meta, expected, choice)?;
-        let out = meta.clone();
-        self.write_index(&sessions)?;
-        Ok(out)
+        apply_execution(&mut meta, expected, choice)?;
+        upsert_meta_tx(&conn, &meta)?;
+        Ok(meta)
     }
 
     fn set_model_selection(
@@ -1746,23 +1985,19 @@ impl SessionStore for FileSessionStore {
         choice: crate::session_model::SessionModel,
     ) -> Result<SessionMeta, CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
-        let meta = sessions
-            .iter_mut()
-            .find(|m| &m.id == id)
+        let conn = self.guard()?;
+        let mut meta = get_meta_conn(&conn, id)?
             .ok_or_else(|| CoreError::Session(format!("unknown session {id}")))?;
         meta.model.clone_from(&choice.model);
         meta.model_selection = Some(choice);
         meta.model_selection_revision = meta.model_selection_revision.saturating_add(1);
-        let result = meta.clone();
-        self.write_index(&sessions)?;
-        Ok(result)
+        upsert_meta_tx(&conn, &meta)?;
+        Ok(meta)
     }
 
     fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
+        let conn = self.guard()?;
         let line = serde_json::to_string(record).map_err(|error| {
             CoreError::Session(format!("could not serialize session record: {error}"))
         })?;
@@ -1787,8 +2022,7 @@ impl SessionStore for FileSessionStore {
             return Ok(());
         }
 
-        let mut sessions = self.read_index()?;
-        if let Some(meta) = sessions.iter_mut().find(|meta| meta.id == *id) {
+        if let Some(mut meta) = get_meta_conn(&conn, id)? {
             let timestamp = record.timestamp_ms();
             if timestamp > meta.updated_at_ms {
                 meta.updated_at_ms = timestamp;
@@ -1815,7 +2049,7 @@ impl SessionStore for FileSessionStore {
             {
                 meta.last_user_message_at_ms = timestamp;
             }
-            self.write_index(&sessions)?;
+            upsert_meta_tx(&conn, &meta)?;
         }
         Ok(())
     }
@@ -1834,7 +2068,7 @@ impl SessionStore for FileSessionStore {
         records: &[SessionRecord],
     ) -> Result<SessionMeta, CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
+        let conn = self.guard()?;
         let path = self.records_path(id);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_error)?;
@@ -1867,10 +2101,7 @@ impl SessionStore for FileSessionStore {
             let _ = acp_store.delete(id);
         }
 
-        let mut sessions = self.read_index()?;
-        let meta = sessions
-            .iter_mut()
-            .find(|meta| meta.id == *id)
+        let mut meta = get_meta_conn(&conn, id)?
             .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
         let mut prompt_tokens = 0u64;
         let mut completion_tokens = 0u64;
@@ -1902,9 +2133,8 @@ impl SessionStore for FileSessionStore {
             meta.title = DEFAULT_SESSION_TITLE.to_string();
         }
         meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
-        let updated = meta.clone();
-        self.write_index(&sessions)?;
-        Ok(updated)
+        upsert_meta_tx(&conn, &meta)?;
+        Ok(meta)
     }
 
     fn reference_tail(&self, id: &SessionId) -> Result<Vec<(String, String)>, CoreError> {
@@ -1976,8 +2206,8 @@ impl SessionStore for FileSessionStore {
     }
     fn prune_pristine_placeholders_except(&self, protected: &[SessionId]) -> Result<(), CoreError> {
         let protected: HashSet<_> = protected.iter().collect();
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
+        let mut conn = self.guard()?;
+        let sessions = all_sessions_conn(&conn)?;
         let parents: HashSet<_> = sessions
             .iter()
             .filter_map(|meta| meta.parent_session_id.clone())
@@ -1992,7 +2222,7 @@ impl SessionStore for FileSessionStore {
                 .then_with(|| a.id.as_str().cmp(b.id.as_str()))
         });
         let mut workspace_seen = HashSet::new();
-        let mut redundant = HashSet::new();
+        let mut redundant = Vec::new();
         for meta in order {
             if !meta.is_pristine_desktop_placeholder()
                 || parents.contains(&meta.id)
@@ -2003,7 +2233,7 @@ impl SessionStore for FileSessionStore {
             if !workspace_seen.insert(meta.primary_workspace.clone())
                 && !protected.contains(&meta.id)
             {
-                redundant.insert(meta.id.clone());
+                redundant.push(meta.id.clone());
             }
         }
         if redundant.is_empty() {
@@ -2011,17 +2241,17 @@ impl SessionStore for FileSessionStore {
         }
         // Remove only index rows under the append/index lock. Never unlink
         // journals, attachments or worktree files during automatic cleanup.
-        sessions.retain(|meta| !redundant.contains(&meta.id));
-        self.write_index(&sessions)
+        let tx = conn.transaction().map_err(sql_err)?;
+        for id in &redundant {
+            delete_meta_conn(&tx, id)?;
+        }
+        tx.commit().map_err(sql_err)
     }
 
     fn rename_session(&self, id: &SessionId, title: &str) -> Result<SessionMeta, CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
-        let meta = sessions
-            .iter_mut()
-            .find(|meta| meta.id == *id)
+        let conn = self.guard()?;
+        let mut meta = get_meta_conn(&conn, id)?
             .ok_or_else(|| CoreError::Session(format!("unknown session `{id}`")))?;
         let trimmed = title.trim();
         meta.title = if trimmed.is_empty() {
@@ -2030,17 +2260,14 @@ impl SessionStore for FileSessionStore {
             trimmed.to_string()
         };
         meta.updated_at_ms = meta.updated_at_ms.max(now_ms());
-        let updated = meta.clone();
-        self.write_index(&sessions)?;
-        Ok(updated)
+        upsert_meta_tx(&conn, &meta)?;
+        Ok(meta)
     }
 
     fn delete_session(&self, id: &SessionId) -> Result<(), CoreError> {
         validate_session_id(id.as_str())?;
-        let _guard = self.guard()?;
-        let mut sessions = self.read_index()?;
-        sessions.retain(|meta| meta.id != *id);
-        self.write_index(&sessions)?;
+        let conn = self.guard()?;
+        delete_meta_conn(&conn, id)?;
         let path = self.records_path(id);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -2050,12 +2277,26 @@ impl SessionStore for FileSessionStore {
     }
 
     fn storage_stats(&self) -> Result<StorageStats, CoreError> {
-        let _guard = self.guard()?;
-        let sessions = self.read_index()?;
-        let archived_count = sessions.iter().filter(|m| m.archived).count();
-        let mut total_bytes = fs::metadata(self.root.join(INDEX_FILE))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let conn = self.guard()?;
+        let (session_count, archived_count): (i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(archived), 0) FROM sessions",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(sql_err)?;
+        let mut total_bytes = [
+            SQLITE_INDEX_FILE.to_string(),
+            format!("{SQLITE_INDEX_FILE}-wal"),
+            format!("{SQLITE_INDEX_FILE}-shm"),
+        ]
+        .iter()
+        .map(|name| {
+            fs::metadata(self.root.join(name))
+                .map(|m| m.len())
+                .unwrap_or(0)
+        })
+        .sum::<u64>();
         if let Ok(entries) = fs::read_dir(self.root.join(SESSIONS_DIR)) {
             for entry in entries.flatten() {
                 if let Ok(meta) = entry.metadata()
@@ -2066,29 +2307,36 @@ impl SessionStore for FileSessionStore {
             }
         }
         Ok(StorageStats {
-            session_count: sessions.len(),
-            archived_count,
+            session_count: session_count.max(0) as usize,
+            archived_count: archived_count.max(0) as usize,
             total_bytes,
             data_dir: self.root.clone(),
         })
     }
 
     fn clear_archived_sessions(&self) -> Result<usize, CoreError> {
-        let _guard = self.guard()?;
-        let sessions = self.read_index()?;
-        let mut kept = Vec::with_capacity(sessions.len());
-        let mut removed_ids = Vec::new();
-        for meta in sessions {
-            if meta.archived {
-                removed_ids.push(meta.id);
-            } else {
-                kept.push(meta);
+        let mut conn = self.guard()?;
+        let removed_ids: Vec<SessionId> = {
+            let mut stmt = conn
+                .prepare_cached("SELECT id FROM sessions WHERE archived = 1")
+                .map_err(sql_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(sql_err)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(SessionId(row.map_err(sql_err)?));
             }
-        }
+            ids
+        };
         if removed_ids.is_empty() {
             return Ok(0);
         }
-        self.write_index(&kept)?;
+        let tx = conn.transaction().map_err(sql_err)?;
+        for id in &removed_ids {
+            delete_meta_conn(&tx, id)?;
+        }
+        tx.commit().map_err(sql_err)?;
         for id in &removed_ids {
             let path = self.records_path(id);
             let _ = fs::remove_file(&path);
@@ -2262,13 +2510,14 @@ mod tests {
         );
         let mut corrupted = serde_json::to_value(&a).unwrap();
         corrupted["execution"]["agent_mode"] = "future".into();
+        let legacy_dir = tempfile::tempdir().unwrap();
         let legacy = serde_json::json!([corrupted, serde_json::to_value(&b).unwrap()]);
         fs::write(
-            root.path().join(INDEX_FILE),
+            legacy_dir.path().join(INDEX_FILE),
             serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
-        let reopened = FileSessionStore::open(root.path()).unwrap();
+        let reopened = FileSessionStore::open(legacy_dir.path()).unwrap();
         assert_eq!(reopened.list_sessions().unwrap().len(), 2);
         assert_eq!(
             reopened
@@ -2280,12 +2529,12 @@ mod tests {
         );
         // Replace with otherwise valid controls bound to a different physical directory.
         let mut wrong = a.clone();
-        wrong.execution.as_mut().unwrap().canonical_workspace = root.path().to_owned();
-        fs::write(
-            root.path().join(INDEX_FILE),
-            serde_json::to_vec(&vec![wrong]).unwrap(),
-        )
-        .unwrap();
+        wrong.execution.as_mut().unwrap().canonical_workspace = legacy_dir.path().to_owned();
+        {
+            let conn =
+                rusqlite::Connection::open(legacy_dir.path().join(SQLITE_INDEX_FILE)).unwrap();
+            upsert_meta_tx(&conn, &wrong).unwrap();
+        }
         assert_eq!(
             reopened
                 .load_meta(&a.id)
@@ -3236,5 +3485,105 @@ mod tests {
         let rewound = store.replace_records(&id, &[first]).unwrap();
         assert_eq!(rewound.last_user_message_at_ms, 1111);
         assert_eq!(rewound.last_sent_at_ms(), 1111);
+    }
+
+    #[test]
+    fn atomic_index_write_and_recover_missing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::open(dir.path()).unwrap();
+        let kept_id = SessionId::new("s-kept").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                kept_id.clone(),
+                "Kept",
+                dir.path(),
+                "model-a",
+            ))
+            .unwrap();
+
+        // Simulate concurrent writers updating separate sessions through separate store handles.
+        let root = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let s = FileSessionStore::open(&root).unwrap();
+                    let id = SessionId::new(format!("s-thr-{i}")).unwrap();
+                    s.save_meta(&SessionMeta::new(id, format!("T{i}"), &root, "m"))
+                        .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(store.list_sessions().unwrap().len(), 7);
+        // No stale temp files left behind.
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+
+        // Verify automatic one-time migration from legacy `index.json` creates `index.sqlite`
+        // and preserves `index.json.migrated.bak`.
+        let mig_dir = tempfile::tempdir().unwrap();
+        let legacy_meta = SessionMeta::new(
+            SessionId::new("s-legacy-mig").unwrap(),
+            "Legacy Session",
+            mig_dir.path(),
+            "legacy-model",
+        );
+        fs::write(
+            mig_dir.path().join(INDEX_FILE),
+            serde_json::to_vec(&vec![legacy_meta.clone()]).unwrap(),
+        )
+        .unwrap();
+        let migrated_store = FileSessionStore::open(mig_dir.path()).unwrap();
+        assert_eq!(
+            migrated_store
+                .load_meta(&legacy_meta.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Legacy Session"
+        );
+        assert!(mig_dir.path().join(SQLITE_INDEX_FILE).is_file());
+        assert!(mig_dir.path().join(LEGACY_INDEX_BACKUP).is_file());
+        // Deleting all rows after migration must NOT re-import legacy `index.json` on reopen.
+        migrated_store.delete_session(&legacy_meta.id).unwrap();
+        drop(migrated_store);
+        let reopened_after_del = FileSessionStore::open(mig_dir.path()).unwrap();
+        assert!(reopened_after_del.list_sessions().unwrap().is_empty());
+
+        // Write an orphaned transcript directly into sessions/ and verify recovery restores it
+        // with safe default execution (`None` -> `Agent + Ask`).
+        let orphan_id = SessionId::new("s-orphan-1").unwrap();
+        store
+            .append_record(
+                &orphan_id,
+                &SessionRecord::UserMessage {
+                    timestamp_ms: 4242,
+                    turn_id: 1,
+                    content: "Recovered conversation title".into(),
+                    images: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert!(store.load_meta(&orphan_id).unwrap().is_none());
+
+        let recovered = store.recover_missing_index_entries(dir.path()).unwrap();
+        assert_eq!(recovered, 1);
+        let meta = store.load_meta(&orphan_id).unwrap().unwrap();
+        assert_eq!(meta.title, "Recovered conversation title");
+        assert_eq!(meta.last_user_message_at_ms, 4242);
+        assert!(meta.execution.is_none());
+        assert_eq!(
+            meta.execution_modes(),
+            (crate::AgentMode::Agent, crate::PermissionMode::Ask)
+        );
+        // Existing entries remain untouched.
+        assert_eq!(store.load_meta(&kept_id).unwrap().unwrap().title, "Kept");
     }
 }

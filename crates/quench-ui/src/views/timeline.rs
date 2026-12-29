@@ -4573,8 +4573,11 @@ fn render_item(
         } => {
             let supplement = matches!(item, TimelineItem::Supplement { .. });
             let id = *id;
-            let (body_text, attached_files) = split_prompt_attachments(text);
+            let (raw_body_text, attached_files) = split_prompt_attachments(text);
+            let (body_cow, conv_refs) = split_conversation_references(raw_body_text, locale);
+            let body_text = body_cow.as_ref();
             let has_files = !attached_files.is_empty();
+            let has_conv_refs = !conv_refs.is_empty();
             let image_count = images.len();
             let has_images = image_count != 0;
             let image_label = format!(
@@ -4749,6 +4752,103 @@ fn render_item(
                         .child(meta_col),
                 );
             }
+            let ref_subtitle = match locale {
+                Locale::ZhCn => "引用会话",
+                Locale::ZhTw => "引用對話",
+                Locale::Ja => "参照した会話",
+                Locale::Ko => "참조된 대화",
+                Locale::De => "Referenzierter Chat",
+                Locale::Es => "Conversación citada",
+                Locale::Fr => "Conversation citée",
+                Locale::PtBr => "Conversa citada",
+                Locale::En => "Referenced chat",
+            };
+            let mut ref_cards = div()
+                .flex()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(6.))
+                .max_w(px(620.));
+            for (ref_idx, chip) in conv_refs.iter().enumerate() {
+                let display_title = if chip.title.is_empty() {
+                    ref_subtitle.to_owned()
+                } else {
+                    chip.title.clone()
+                };
+                let tip_text = SharedString::from(match &chip.id {
+                    Some(ref_id) => format!("{ref_subtitle}: {display_title} · {ref_id}"),
+                    None => format!("{ref_subtitle}: {display_title}"),
+                });
+                let chip_hover = tokens.tile_hover;
+                let border_hover = tokens.accent.opacity(0.45);
+                let meta_col = div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .max_w(px(280.))
+                    .child(
+                        Label::new(SharedString::from(display_title))
+                            .id(SharedString::from(format!(
+                                "user-conv-ref-name-{id}-{ref_idx}"
+                            )))
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .text_size(px(12.5))
+                            .line_height(px(16.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(tokens.text_primary),
+                    )
+                    .child(
+                        Label::new(SharedString::from(ref_subtitle))
+                            .id(SharedString::from(format!(
+                                "user-conv-ref-sub-{id}-{ref_idx}"
+                            )))
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .text_size(px(TEXT_MICRO_PX))
+                            .line_height(px(14.))
+                            .text_color(tokens.text_muted),
+                    );
+                ref_cards = ref_cards.child(
+                    div()
+                        .id(SharedString::from(format!("user-conv-ref-{id}-{ref_idx}")))
+                        .debug_selector(move || format!("user-conv-ref-{id}-{ref_idx}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.))
+                        .max_w(px(340.))
+                        .min_w(px(0.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(11.))
+                        .bg(tokens.surface_deep)
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .hover(move |s| s.bg(chip_hover).border_color(border_hover))
+                        .tooltip(move |w, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
+                                .build(w, cx)
+                        })
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(7.))
+                                .bg(tokens.accent.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icons::layers(14., tokens.accent)),
+                        )
+                        .child(meta_col),
+                );
+            }
             let source_row = ctx
                 .snapshot
                 .row_handle(index)
@@ -4764,7 +4864,7 @@ fn render_item(
             // Treat `Supplement` as a first-class user bubble with identical styling and alignment.
             let base_border = tokens.accent.opacity(0.10);
             let accent_color = tokens.accent;
-            let has_attachments_strip = has_images || has_files;
+            let has_attachments_strip = has_images || has_files || has_conv_refs;
             let has_body = !body_text.is_empty();
             let (user_md, user_doc, _) =
                 ctx.message_markdown_paced_doc(index, id, body_text, window, cx);
@@ -4929,6 +5029,7 @@ fn render_item(
                     })
                 })
                 .when(has_files, |el| el.child(file_cards))
+                .when(has_conv_refs, |el| el.child(ref_cards))
                 .child(bubble)
                 .child(
                     message_actions(index, "user-tools", tokens)
@@ -6982,6 +7083,123 @@ fn render_live_activity(
 
 /// Splits a trailing `[Attached files]\n- <path>...` section produced by
 /// [`crate::state::format_prompt_with_attachments`] from the user's message body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConversationRefChip {
+    title: String,
+    id: Option<String>,
+}
+
+/// Extracts `@"chat:<title> [<id>]"` (and localized `@"会话:..."` / `@"会话：..."`) tokens
+/// from a user message so the bubble displays clean conversation reference cards instead of
+/// raw machine syntax like `@"chat:Title [s-abc123]"`.
+fn split_conversation_references(
+    text: &str,
+    locale: Locale,
+) -> (std::borrow::Cow<'_, str>, Vec<ConversationRefChip>) {
+    if !text.contains("@\"") {
+        return (std::borrow::Cow::Borrowed(text), Vec::new());
+    }
+    let mut chips = Vec::new();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let cjk_quotes = matches!(
+        locale,
+        Locale::ZhCn | Locale::ZhTw | Locale::Ja | Locale::Ko
+    );
+
+    while let Some(at_pos) = rest.find("@\"") {
+        out.push_str(&rest[..at_pos]);
+        let after_open = &rest[at_pos + 2..];
+        let Some(end_quote) = after_open.find('"') else {
+            out.push_str(&rest[at_pos..]);
+            rest = "";
+            break;
+        };
+        let inner = &after_open[..end_quote];
+        let Some(payload) = inner
+            .strip_prefix("chat:")
+            .or_else(|| inner.strip_prefix("会话:"))
+            .or_else(|| inner.strip_prefix("会话："))
+        else {
+            out.push_str(&rest[at_pos..at_pos + 2 + end_quote + 1]);
+            rest = &after_open[end_quote + 1..];
+            continue;
+        };
+
+        let payload = payload.trim();
+        let (title, id) = if let Some(open) = payload.rfind(" [")
+            && payload.ends_with(']')
+            && open + 2 < payload.len() - 1
+        {
+            (
+                payload[..open].trim().to_owned(),
+                Some(payload[open + 2..payload.len() - 1].trim().to_owned()),
+            )
+        } else if payload.starts_with("s-") && !payload.contains(char::is_whitespace) {
+            (String::new(), Some(payload.to_owned()))
+        } else {
+            (payload.to_owned(), None)
+        };
+
+        if !title.is_empty() {
+            if cjk_quotes {
+                out.push('「');
+                out.push_str(&title);
+                out.push('」');
+            } else {
+                out.push('“');
+                out.push_str(&title);
+                out.push('”');
+            }
+        }
+        chips.push(ConversationRefChip { title, id });
+        rest = &after_open[end_quote + 1..];
+    }
+    out.push_str(rest);
+
+    if chips.is_empty() {
+        return (std::borrow::Cow::Borrowed(text), Vec::new());
+    }
+
+    // If the message is purely an import/reference lead-in plus reference chip(s),
+    // hide the redundant empty bubble text so only the sleek reference card(s) appear.
+    let stripped_body = {
+        let mut s = out.trim();
+        for lead in [
+            "导入上下文：",
+            "导入上下文:",
+            "引用会话：",
+            "引用会话:",
+            "匯入上下文：",
+            "匯入上下文:",
+            "Imported context:",
+            "Referenced chat:",
+        ] {
+            if let Some(after) = s.strip_prefix(lead) {
+                s = after.trim();
+                break;
+            }
+        }
+        let only_chips = chips.iter().fold(s.to_owned(), |acc, chip| {
+            let quoted = if cjk_quotes {
+                format!("「{}」", chip.title)
+            } else {
+                format!("“{}”", chip.title)
+            };
+            acc.replace(&quoted, "")
+        });
+        if only_chips
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；'))
+        {
+            String::new()
+        } else {
+            out.trim().to_owned()
+        }
+    };
+    (std::borrow::Cow::Owned(stripped_body), chips)
+}
+
 fn split_prompt_attachments(text: &str) -> (&str, Vec<&str>) {
     const MARKER: &str = "[Attached files]";
     let (body, section) = if let Some(rest) = text.strip_prefix(MARKER) {
@@ -11359,5 +11577,42 @@ pub(crate) mod process_window_test {
         );
         v.update(|w, cx| w.draw(cx).clear(cx));
         assert!(v.debug_bounds("timeline-text-context-menu").is_none());
+    }
+}
+
+#[cfg(test)]
+mod conv_ref_tests {
+    use super::*;
+
+    #[test]
+    fn conversation_references_render_cleanly_without_raw_chat_syntax() {
+        let (body, chips) = split_conversation_references(
+            "导入上下文：@\"chat:扫一扫现状，需要进行什么 [s-my6z65lx0]\"",
+            Locale::ZhCn,
+        );
+        assert_eq!(body.as_ref(), "");
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].title, "扫一扫现状，需要进行什么");
+        assert_eq!(chips[0].id.as_deref(), Some("s-my6z65lx0"));
+
+        let (prose, chips2) =
+            split_conversation_references("结合 @\"chat:Design [s-abc]\" 帮我继续改", Locale::ZhCn);
+        assert_eq!(prose.as_ref(), "结合 「Design」 帮我继续改");
+        assert_eq!(chips2.len(), 1);
+        assert_eq!(chips2[0].id.as_deref(), Some("s-abc"));
+
+        let (en_prose, _) = split_conversation_references(
+            "Based on @\"chat:Design [s-abc]\", continue",
+            Locale::En,
+        );
+        assert_eq!(en_prose.as_ref(), "Based on “Design”, continue");
+        assert!(!en_prose.contains("chat:"));
+        assert!(!en_prose.contains("s-abc"));
+
+        // Non-chat quoted mentions remain untouched.
+        let (file_text, file_chips) =
+            split_conversation_references("check @\"src/my file.rs\"", Locale::En);
+        assert_eq!(file_text.as_ref(), "check @\"src/my file.rs\"");
+        assert!(file_chips.is_empty());
     }
 }

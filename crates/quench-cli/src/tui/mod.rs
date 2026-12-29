@@ -30,6 +30,8 @@ use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use quench_core::session::SessionExecution;
+use quench_core::session_model::SessionModel;
 use quench_core::{
     AgentConfig, AgentEvent, AgentMode, AgentRuntime, ApprovalDecision, Conversation, CoreError,
     DEFAULT_RELEASE_REPO, DownloadedUpdate, FileSessionStore, FileSettingsStore, PermissionMode,
@@ -51,6 +53,9 @@ pub struct TuiLaunchOptions {
     pub session_store: Option<Arc<dyn SessionStore>>,
     pub resume_session_id: Option<SessionId>,
     pub continue_latest: bool,
+    pub explicit_mode: bool,
+    pub explicit_permission: bool,
+    pub explicit_model: bool,
 }
 
 /// Restores terminal state on normal return, error, or panic.
@@ -447,21 +452,32 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
             .map(|s| Arc::new(s) as Arc<dyn SessionStore>)
     });
 
-    let (session_id, session_title, records) = load_or_create_session(
+    let (session_meta, records, resumed) = load_or_create_session(
         &opts.workspace,
         &opts.config,
+        &opts.profiles,
         store.as_ref(),
         opts.resume_session_id,
         opts.continue_latest,
     );
+    let session_id = session_meta.id.clone();
 
     let mut state = TuiState::new(
         opts.workspace.clone(),
         opts.config.clone(),
         opts.profiles,
         session_id.clone(),
-        session_title,
+        session_meta.title.clone(),
     );
+    if resumed {
+        restore_session_preferences(
+            &session_meta,
+            &mut state,
+            !opts.explicit_mode,
+            !opts.explicit_permission,
+            !opts.explicit_model,
+        );
+    }
     state.locale = i18n::TuiLocale::detect(opts.language.as_deref());
     if !records.is_empty() {
         state.load_from_records(&records);
@@ -473,12 +489,17 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     }
 
     let conversation = if records.is_empty() {
-        Conversation::new(opts.config.system_prompt.clone())
+        Conversation::new(state.config.system_prompt.clone())
     } else {
-        rebuild_conversation(opts.config.system_prompt.clone(), &records)
+        rebuild_conversation(state.config.system_prompt.clone(), &records)
     };
 
-    let mut runtime = RuntimeHandle::spawn(opts.config, conversation, session_id, store.clone())?;
+    let mut runtime = RuntimeHandle::spawn(
+        state.config.clone(),
+        conversation,
+        session_id,
+        store.clone(),
+    )?;
 
     // Install panic hook that restores the terminal cleanly before printing the panic.
     let prev_hook = std::panic::take_hook();
@@ -650,19 +671,150 @@ fn draw_frame_atomic(
     terminal.backend_mut().flush()
 }
 
+fn matching_profile_id(config: &AgentConfig, profiles: &[ProviderProfile]) -> Option<String> {
+    profiles
+        .iter()
+        .find(|p| {
+            p.api_base.trim_end_matches('/') == config.api_base.trim_end_matches('/')
+                && (p.model == config.model
+                    || p.available_models.iter().any(|m| m == &config.model))
+        })
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.api_base.trim_end_matches('/') == config.api_base.trim_end_matches('/'))
+        })
+        .map(|p| p.id.clone())
+}
+
+fn persist_session_execution(store: Option<&Arc<dyn SessionStore>>, state: &TuiState) {
+    let Some(s) = store else {
+        return;
+    };
+    let Ok(Some(meta)) = s.load_meta(&state.session_id) else {
+        return;
+    };
+    let mut choice = match meta.scoped_execution() {
+        Some(existing) => existing.clone(),
+        None => match SessionExecution::bind(&meta) {
+            Ok(bound) => bound,
+            Err(err) => {
+                tracing::warn!(session = %meta.id, error = %err, "cannot bind session execution");
+                return;
+            }
+        },
+    };
+    choice.agent_mode = state.config.agent_mode;
+    choice.permission_mode = state.config.permission_mode;
+    if let Err(err) = s.set_execution(&meta.id, meta.execution_revision, choice) {
+        tracing::warn!(session = %meta.id, error = %err, "failed to persist session execution");
+    }
+}
+
+fn persist_session_model(
+    store: Option<&Arc<dyn SessionStore>>,
+    state: &TuiState,
+    explicit_profile_id: Option<&str>,
+) {
+    let Some(s) = store else {
+        return;
+    };
+    let profile_id = explicit_profile_id
+        .map(str::to_string)
+        .or_else(|| matching_profile_id(&state.config, &state.profiles));
+    if let Some(pid) = profile_id {
+        let choice = SessionModel {
+            profile_id: pid,
+            model: state.config.model.clone(),
+            thinking_level: state.config.thinking_level,
+        };
+        if let Err(err) = s.set_model_selection(&state.session_id, choice) {
+            tracing::warn!(session = %state.session_id, error = %err, "failed to persist session model selection");
+        }
+    } else if let Ok(Some(mut meta)) = s.load_meta(&state.session_id) {
+        meta.model = state.config.model.clone();
+        let _ = s.save_meta(&meta);
+    }
+}
+
+fn restore_session_preferences(
+    meta: &SessionMeta,
+    state: &mut TuiState,
+    apply_mode: bool,
+    apply_perm: bool,
+    apply_model: bool,
+) {
+    let (saved_mode, saved_perm) = meta.execution_modes();
+    if apply_mode {
+        state.config.agent_mode = saved_mode;
+    }
+    if apply_perm {
+        state.config.permission_mode = saved_perm;
+    }
+    if apply_model
+        && let Ok(settings_store) = FileSettingsStore::default_location()
+        && let Ok(Some(settings)) = settings_store.load_settings()
+        && let Some(choice) =
+            SessionModel::resolve(&settings, meta.model_selection.as_ref(), &meta.model)
+    {
+        let prev_mode = state.config.agent_mode;
+        let prev_perm = state.config.permission_mode;
+        let mut next = choice
+            .project(&settings)
+            .to_agent_config(state.workspace.clone())
+            .with_thinking_level(choice.thinking_level);
+        next.agent_mode = prev_mode;
+        next.permission_mode = prev_perm;
+        next.web_search_backend = state.config.web_search_backend.clone();
+        let _ = settings_store.apply_cli_web_preferences(&mut next);
+        for (k, v) in &state.config.tool_permissions {
+            next.tool_permissions.entry(k.clone()).or_insert(*v);
+        }
+        next.context_window_tokens = next.effective_context_window_tokens();
+        state.config = next;
+    } else if apply_model && !meta.model.trim().is_empty() {
+        state.config = state.config.clone().with_model(meta.model.clone());
+    }
+}
+
+fn seed_new_session_meta(
+    store: &Arc<dyn SessionStore>,
+    meta: &SessionMeta,
+    config: &AgentConfig,
+    profiles: &[ProviderProfile],
+) {
+    let _ = store.save_meta(meta);
+    if let Ok(mut exec) = SessionExecution::bind(meta) {
+        exec.agent_mode = config.agent_mode;
+        exec.permission_mode = config.permission_mode;
+        let _ = store.set_execution(&meta.id, meta.execution_revision, exec);
+    }
+    if let Some(profile_id) = matching_profile_id(config, profiles) {
+        let _ = store.set_model_selection(
+            &meta.id,
+            SessionModel {
+                profile_id,
+                model: config.model.clone(),
+                thinking_level: config.thinking_level,
+            },
+        );
+    }
+}
+
 fn load_or_create_session(
     workspace: &std::path::Path,
     config: &AgentConfig,
+    profiles: &[ProviderProfile],
     store: Option<&Arc<dyn SessionStore>>,
     explicit_id: Option<SessionId>,
     continue_latest: bool,
-) -> (SessionId, String, Vec<quench_core::SessionRecord>) {
+) -> (SessionMeta, Vec<quench_core::SessionRecord>, bool) {
     if let Some(s) = store {
         if let Some(id) = explicit_id
             && let Ok(Some(meta)) = s.load_meta(&id)
         {
             let records = s.load_records(&id).unwrap_or_default();
-            return (meta.id, meta.title, records);
+            return (meta, records, true);
         }
         if continue_latest && let Ok(sessions) = s.list_sessions() {
             let ws_canon = std::fs::canonicalize(workspace).ok();
@@ -673,15 +825,21 @@ fn load_or_create_session(
                     })
             }) {
                 let records = s.load_records(&meta.id).unwrap_or_default();
-                return (meta.id, meta.title, records);
+                return (meta, records, true);
             }
         }
         let id = SessionId::generate();
-        let meta = SessionMeta::new(id.clone(), "New session", workspace, config.model.clone());
-        let _ = s.save_meta(&meta);
-        return (id, meta.title, Vec::new());
+        let meta = SessionMeta::new(id, "New session", workspace, config.model.clone());
+        seed_new_session_meta(s, &meta, config, profiles);
+        return (meta, Vec::new(), false);
     }
-    (SessionId::generate(), "New session".to_string(), Vec::new())
+    let meta = SessionMeta::new(
+        SessionId::generate(),
+        "New session",
+        workspace,
+        config.model.clone(),
+    );
+    (meta, Vec::new(), false)
 }
 
 fn build_context_menu(state: &TuiState, col: u16, row: u16) -> ContextMenuState {
@@ -1152,6 +1310,7 @@ async fn handle_key(
     if key.code == KeyCode::BackTab {
         let next = state.cycle_permission_mode();
         let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
+        persist_session_execution(store, state);
         state.flash(format!(
             "{} {} {}",
             state.locale.pick("Permission mode", "权限模式", "權限模式"),
@@ -1822,7 +1981,7 @@ fn handle_modal_key(
                 KeyCode::Enter => {
                     if let Some(&idx) = filtered_indices.get(*selected) {
                         let choice = &items[idx];
-                        apply_model_choice(choice, state, command_tx);
+                        apply_model_choice(choice, state, command_tx, store);
                     }
                     state.modal_scroll = 0;
                     state.picker_scroll = 0;
@@ -1941,6 +2100,7 @@ fn apply_model_choice(
     choice: &state::ModelChoice,
     state: &mut TuiState,
     command_tx: &mpsc::UnboundedSender<UserCommand>,
+    store: Option<&Arc<dyn SessionStore>>,
 ) {
     if let Some(pid) = &choice.profile_id
         && let Some(profile) = state.profiles.iter().find(|p| &p.id == pid)
@@ -1966,6 +2126,7 @@ fn apply_model_choice(
             config: state.config.clone(),
         });
     }
+    persist_session_model(store, state, choice.profile_id.as_deref());
     state.flash(format!(
         "{} {} {}",
         state.locale.pick("Model", "模型", "模型"),
@@ -1982,6 +2143,7 @@ fn switch_session(
     let records = store
         .and_then(|s| s.load_records(&target.id).ok())
         .unwrap_or_default();
+    restore_session_preferences(&target, state, true, true, true);
     let conversation = rebuild_conversation(state.config.system_prompt.clone(), &records);
     let rt = RuntimeHandle::spawn(
         state.config.clone(),
@@ -2040,6 +2202,7 @@ fn execute_slash_command(
                 let _ = command_tx.send(UserCommand::UpdateConfig {
                     config: state.config.clone(),
                 });
+                persist_session_model(store, state, None);
                 state.flash(format!(
                     "{} {} {arg}",
                     state.locale.pick("Model", "模型", "模型"),
@@ -2062,6 +2225,7 @@ fn execute_slash_command(
             let _ = command_tx.send(UserCommand::UpdateConfig {
                 config: state.config.clone(),
             });
+            persist_session_execution(store, state);
             state.flash(format!(
                 "{} {} {}",
                 state.locale.pick("Mode", "模式", "模式"),
@@ -2082,6 +2246,7 @@ fn execute_slash_command(
             };
             state.config.permission_mode = next;
             let _ = command_tx.send(UserCommand::SetPermissionMode { mode: next });
+            persist_session_execution(store, state);
             state.flash(format!(
                 "{} {} {}",
                 state.locale.pick("Permission", "权限", "權限"),
@@ -2113,6 +2278,7 @@ fn execute_slash_command(
             let _ = command_tx.send(UserCommand::UpdateConfig {
                 config: state.config.clone(),
             });
+            persist_session_model(store, state, None);
             state.flash(format!(
                 "{} {} {}",
                 state.locale.pick("Thinking", "思考", "思考"),
@@ -2242,7 +2408,7 @@ fn execute_slash_command(
                     &state.workspace,
                     state.config.model.clone(),
                 );
-                let _ = s.save_meta(&meta);
+                seed_new_session_meta(s, &meta, &state.config, &state.profiles);
             }
             let rt = RuntimeHandle::spawn(
                 state.config.clone(),
@@ -2292,4 +2458,94 @@ fn execute_slash_command(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_persists_and_restores_per_session_execution_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let profile = ProviderProfile {
+            id: "p1".into(),
+            name: "Test".into(),
+            kind: quench_core::ProviderKind::default(),
+            api_base: "https://example.invalid/v1".into(),
+            api_key: "k".into(),
+            model: "m1".into(),
+            available_models: vec!["m1".into(), "m2".into()],
+        };
+        let mut cfg = profile.to_agent_config(dir.path());
+        cfg.agent_mode = AgentMode::Agent;
+        cfg.permission_mode = PermissionMode::Auto;
+        cfg.thinking_level = ThinkingLevel::High;
+
+        let (meta_a, _, resumed_a) = load_or_create_session(
+            dir.path(),
+            &cfg,
+            std::slice::from_ref(&profile),
+            Some(&store),
+            None,
+            false,
+        );
+        assert!(!resumed_a);
+        let saved_a = store.load_meta(&meta_a.id).unwrap().unwrap();
+        assert_eq!(
+            saved_a.execution_modes(),
+            (AgentMode::Agent, PermissionMode::Auto)
+        );
+        assert_eq!(
+            saved_a.model_selection.as_ref().map(|m| (
+                m.profile_id.as_str(),
+                m.model.as_str(),
+                m.thinking_level
+            )),
+            Some(("p1", "m1", ThinkingLevel::High))
+        );
+
+        let mut state = TuiState::new(
+            dir.path().to_path_buf(),
+            cfg.clone(),
+            vec![profile],
+            meta_a.id.clone(),
+            meta_a.title.clone(),
+        );
+        state.config.agent_mode = AgentMode::Plan;
+        state.config.permission_mode = PermissionMode::AcceptEdits;
+        state.config.model = "m2".into();
+        state.config.thinking_level = ThinkingLevel::Low;
+        persist_session_execution(Some(&store), &state);
+        persist_session_model(Some(&store), &state, None);
+
+        let reloaded = store.load_meta(&meta_a.id).unwrap().unwrap();
+        assert_eq!(
+            reloaded.execution_modes(),
+            (AgentMode::Plan, PermissionMode::AcceptEdits)
+        );
+        assert_eq!(
+            reloaded.model_selection.as_ref().map(|m| (
+                m.profile_id.as_str(),
+                m.model.as_str(),
+                m.thinking_level
+            )),
+            Some(("p1", "m2", ThinkingLevel::Low))
+        );
+
+        // Restoring into a state with different defaults applies the saved session execution.
+        let mut fresh_state = TuiState::new(
+            dir.path().to_path_buf(),
+            cfg,
+            Vec::new(),
+            meta_a.id,
+            meta_a.title,
+        );
+        restore_session_preferences(&reloaded, &mut fresh_state, true, true, false);
+        assert_eq!(fresh_state.config.agent_mode, AgentMode::Plan);
+        assert_eq!(
+            fresh_state.config.permission_mode,
+            PermissionMode::AcceptEdits
+        );
+    }
 }

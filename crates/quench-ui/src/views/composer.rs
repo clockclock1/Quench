@@ -2308,7 +2308,7 @@ fn render_capsule(
                         };
                         (
                             title.clone(),
-                            Some(format!("{kind} · {}", id.as_str())),
+                            Some(kind.to_string()),
                             format!("{kind}: {title}  ·  {}", id.as_str()),
                         )
                     }

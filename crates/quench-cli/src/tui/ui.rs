@@ -445,6 +445,45 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState, g: Glyphs) {
     );
 }
 
+fn prettify_chat_refs(text: &str, locale: super::i18n::TuiLocale) -> String {
+    if !text.contains("@\"") {
+        return text.to_string();
+    }
+    let tag = locale.pick("Ref", "引用", "引用");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("@\"") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        let Some(end) = after.find('"') else {
+            out.push_str(&rest[pos..]);
+            rest = "";
+            break;
+        };
+        let inner = &after[..end];
+        if let Some(payload) = inner
+            .strip_prefix("chat:")
+            .or_else(|| inner.strip_prefix("会话:"))
+            .or_else(|| inner.strip_prefix("会话："))
+        {
+            let payload = payload.trim();
+            let title = if let Some(open) = payload.rfind(" [")
+                && payload.ends_with(']')
+            {
+                payload[..open].trim()
+            } else {
+                payload
+            };
+            out.push_str(&format!("[{tag}: {title}]"));
+        } else {
+            out.push_str(&rest[pos..pos + 2 + end + 1]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyphs) {
     // Reserve right gap + 1-col proportional scrollbar rail so text never slams into the edge
     // or shifts horizontally once the transcript grows past one viewport.
@@ -457,8 +496,9 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
         for entry in &state.transcript {
             match entry {
                 TranscriptEntry::User { text } => {
+                    let display_text = prettify_chat_refs(text, state.locale);
                     lines.push(Line::default());
-                    for (idx, part) in text.split('\n').enumerate() {
+                    for (idx, part) in display_text.split('\n').enumerate() {
                         let prefix = if idx == 0 {
                             format!("{}{}", g.user_bar, g.prompt)
                         } else {

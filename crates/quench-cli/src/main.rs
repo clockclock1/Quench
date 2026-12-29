@@ -194,6 +194,10 @@ fn build_config(
             profiles = saved.profiles.clone();
             language = saved.language.clone();
             let mut from_saved = saved.to_agent_config(workspace);
+            let (default_mode, default_perm) = saved.new_desktop_session_modes();
+            from_saved = from_saved
+                .with_agent_mode(default_mode)
+                .with_permission_mode(default_perm);
             // Environment variables always override saved desktop values when explicitly set.
             if std::env::var_os(ENV_API_BASE).is_some() {
                 from_saved = from_saved.with_api_base(config.api_base.clone());
@@ -379,6 +383,9 @@ async fn main() -> Result<()> {
             session_store,
             resume_session_id,
             continue_latest: args.continue_latest,
+            explicit_mode: args.mode.is_some(),
+            explicit_permission: args.permission.is_some(),
+            explicit_model: args.model.is_some() || std::env::var_os(ENV_MODEL).is_some(),
         })
         .await;
     }
