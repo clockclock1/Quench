@@ -1754,6 +1754,8 @@ struct TurnRunner {
     system_prompt: String,
     /// Tool names approved for the whole session via [`ApprovalDecision::ApproveForSession`].
     session_approvals: Arc<StdMutex<HashSet<String>>>,
+    /// Deferred/MCP tool names already unlocked in earlier turns of this session.
+    activated_tools: Arc<StdMutex<HashSet<String>>>,
     tools: Arc<ToolRegistry>,
     llm: Arc<dyn LlmProvider>,
     conversation: Arc<Mutex<Conversation>>,
@@ -2251,6 +2253,9 @@ impl TurnRunner {
         }
         let mut lazy_tools =
             crate::tool_budget::LazyToolSelector::new(self.config.tool_budget.clone());
+        if let Ok(saved) = self.activated_tools.lock() {
+            lazy_tools = lazy_tools.with_activated(&saved);
+        }
         // Compact before the first request of the turn, so a single oversized prompt never reaches
         // the provider with a stale budget.
         self.maybe_auto_compact().await;
@@ -3403,6 +3408,9 @@ impl TurnRunner {
                 let outcome = if call.name == crate::tool_budget::ACTIVATE_TOOLS_NAME {
                     let reply =
                         lazy_tools.handle_activate_call(&call.arguments_value(), &step_specs);
+                    if let Ok(mut saved) = self.activated_tools.lock() {
+                        *saved = lazy_tools.activated_set();
+                    }
                     ToolOutcome::Output(ToolOutput {
                         content: reply,
                         is_error: false,
@@ -3466,6 +3474,9 @@ impl TurnRunner {
                     })
                 } else {
                     lazy_tools.mark_active(&call.name);
+                    if let Ok(mut saved) = self.activated_tools.lock() {
+                        saved.insert(call.name.clone());
+                    }
                     let check_ws_fp = call.name == "run_command"
                         && loop_guard.last_verified_epoch.is_some()
                         && classify_shell_command(&call) == ShellCommandKind::Other;
@@ -4440,6 +4451,10 @@ pub struct AgentRuntime {
     session_approvals: Arc<StdMutex<HashSet<String>>>,
     /// Per-session Billion-Context (`acp-kernel`) compression state and CCR store.
     acp_envelope: Arc<Mutex<crate::acp::AcpSessionEnvelope>>,
+    /// Tool names currently installed via [`UserCommand::SyncMcpTools`].
+    mcp_tool_names: Vec<String>,
+    /// Deferred/MCP tool names unlocked across turns in this session.
+    activated_tools: Arc<StdMutex<HashSet<String>>>,
 }
 
 // `Command` carries the full `UserCommand`; this wake-up value crosses a select!
@@ -4576,6 +4591,8 @@ impl AgentRuntime {
             last_usage: Arc::new(Mutex::new(None)),
             session_approvals: Arc::new(StdMutex::new(HashSet::new())),
             acp_envelope: Arc::new(Mutex::new(acp_envelope)),
+            mcp_tool_names: Vec::new(),
+            activated_tools: Arc::new(StdMutex::new(HashSet::new())),
         }
     }
 
@@ -4949,6 +4966,36 @@ impl AgentRuntime {
                 }
             }
             UserCommand::UpdateConfig { config } => self.apply_config(config).await,
+            UserCommand::SyncMcpTools { removed, tools } => {
+                let reg = Arc::make_mut(&mut self.tools);
+                let mut prune: HashSet<String> = HashSet::new();
+                for name in self.mcp_tool_names.drain(..) {
+                    reg.remove(&name);
+                    prune.insert(name);
+                }
+                for name in removed {
+                    reg.remove(&name);
+                    prune.insert(name);
+                }
+                tools.extend_registry(reg);
+                let next_names = tools.names();
+                if let Ok(mut saved) = self.activated_tools.lock() {
+                    for name in prune {
+                        if !next_names.contains(&name) {
+                            saved.remove(&name);
+                        }
+                    }
+                }
+                self.mcp_tool_names = next_names;
+                tracing::debug!(tools = self.mcp_tool_names.len(), "live MCP tools synced");
+            }
+            UserCommand::SetDisabledSkills { disabled_skills } => {
+                self.config.disabled_skills = disabled_skills;
+                tracing::debug!(
+                    disabled = self.config.disabled_skills.len(),
+                    "live disabled skills updated"
+                );
+            }
             UserCommand::Shutdown => self.cancel_active(),
         }
     }
@@ -5208,6 +5255,7 @@ impl AgentRuntime {
                 .config
                 .prompt_with_skill_catalog(skill_catalog.as_deref()),
             session_approvals: Arc::clone(&self.session_approvals),
+            activated_tools: Arc::clone(&self.activated_tools),
             acp_envelope: Arc::clone(&self.acp_envelope),
         };
         let pool = self.delegation_pool.clone();

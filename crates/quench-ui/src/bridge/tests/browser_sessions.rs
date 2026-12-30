@@ -541,6 +541,7 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         reference_picks: HashMap::new(),
         continued_failures: HashMap::new(),
         mcp: McpToolSet::default(),
+        live_mcp_shared: Arc::new(std::sync::Mutex::new(McpToolSet::default())),
         mcp_access: Default::default(),
         mcp_oauth_tx,
         mcp_oauth_seq: 0,

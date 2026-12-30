@@ -4,8 +4,9 @@
 //! connects and how a failure is reported. Three rules matter:
 //!
 //! * **Connecting is asynchronous, so it cannot live in [`AgentConfig`](crate::AgentConfig).**
-//!   The desktop shell connects once, then hands a registry to
-//!   [`crate::AgentRuntime::spawn_with_session_and_tools`] for every session.
+//!   The desktop shell and TUI connect asynchronously, then push updates live into every
+//!   running session via [`crate::UserCommand::SyncMcpTools`], and hand the current registry
+//!   to [`crate::AgentRuntime::spawn_with_session_and_tools`] for newly opened sessions.
 //! * **One connection serves every session.** [`McpToolSet`] holds `Arc`s on the tools, so
 //!   opening a second session reuses the already-running servers instead of spawning a
 //!   duplicate process per session.
@@ -151,6 +152,31 @@ impl McpToolSet {
         for tool in &self.tools {
             registry.register(tool.clone());
         }
+    }
+
+    /// Adds connected tools approved by `filter` (allowing role/permission wrappers) to `registry`.
+    pub fn register_filtered(
+        &self,
+        registry: &mut ToolRegistry,
+        mut filter: impl FnMut(&str, Arc<dyn Tool>) -> Option<Arc<dyn Tool>>,
+    ) {
+        for tool in &self.tools {
+            let name = tool.spec().name;
+            if let Some(wrapped) = filter(&name, tool.clone()) {
+                registry.register(wrapped);
+            }
+        }
+    }
+}
+
+impl PartialEq for McpToolSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.tools.len() == other.tools.len()
+            && self
+                .tools
+                .iter()
+                .zip(&other.tools)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 

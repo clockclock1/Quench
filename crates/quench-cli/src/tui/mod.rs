@@ -643,6 +643,41 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
         spawn_update_check(bg_tx.clone(), false);
     }
 
+    // Asynchronously connect configured MCP servers and keep them synced with `settings.json`
+    // without blocking the first rendered TUI frame.
+    let (mcp_tx, mut mcp_rx) =
+        mpsc::unbounded_channel::<(Vec<quench_core::McpServerConfig>, quench_core::McpToolSet)>();
+    let mut connected_mcp: Vec<quench_core::McpServerConfig> = Vec::new();
+    let mut live_mcp_tools = quench_core::McpToolSet::default();
+    let mut last_mcp_tool_names: Vec<String> = Vec::new();
+    let spawn_mcp_sync = |configs: Vec<quench_core::McpServerConfig>,
+                          tx: mpsc::UnboundedSender<(
+        Vec<quench_core::McpServerConfig>,
+        quench_core::McpToolSet,
+    )>| {
+        tokio::spawn(async move {
+            let set = if configs.iter().any(|m| !m.disabled) {
+                quench_core::McpToolSet::connect_authenticated(
+                    &configs,
+                    &std::collections::HashMap::new(),
+                )
+                .await
+                .0
+            } else {
+                quench_core::McpToolSet::default()
+            };
+            let _ = tx.send((configs, set));
+        });
+    };
+    if let Ok(settings_store) = FileSettingsStore::default_location()
+        && let Ok(Some(saved)) = settings_store.load_settings()
+    {
+        connected_mcp = saved.mcp_servers.clone();
+        if connected_mcp.iter().any(|m| !m.disabled) {
+            spawn_mcp_sync(connected_mcp.clone(), mcp_tx.clone());
+        }
+    }
+
     let mut term_events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -652,6 +687,9 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let mut tick_count: u64 = 0;
     let mut ascii_row_hashes: Vec<u64> = Vec::new();
     let data_root = store.as_ref().and_then(|s| s.acp_data_root());
+    let mut last_settings_stamp = data_root
+        .as_ref()
+        .and_then(|r| quench_core::projects::file_stamp(&r.join("settings.json")));
     let mut last_index_stamp = data_root
         .as_ref()
         .and_then(|r| quench_core::projects::file_stamp(&r.join("index.sqlite")));
@@ -696,6 +734,17 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                     dirty = true;
                 }
             }
+            maybe_mcp = mcp_rx.recv() => {
+                if let Some((_configs, set)) = maybe_mcp {
+                    let removed = std::mem::take(&mut last_mcp_tool_names);
+                    last_mcp_tool_names = set.names();
+                    live_mcp_tools = set.clone();
+                    let _ = runtime.command_tx.send(UserCommand::SyncMcpTools {
+                        removed,
+                        tools: set,
+                    });
+                }
+            }
             maybe_term = term_events.next() => {
                 let Some(Ok(ev)) = maybe_term else { continue };
                 match ev {
@@ -704,6 +753,12 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                         if let Some(next_rt) = handle_key(key, &mut state, &runtime.command_tx, store.as_ref(), &bg_tx).await {
                             runtime.shutdown().await;
                             runtime = next_rt;
+                            if !live_mcp_tools.is_empty() {
+                                let _ = runtime.command_tx.send(UserCommand::SyncMcpTools {
+                                    removed: Vec::new(),
+                                    tools: live_mcp_tools.clone(),
+                                });
+                            }
                             if state.session_id != prev_id {
                                 last_own_activity_ms = now_epoch_ms();
                                 last_jsonl_stamp = data_root.as_ref().and_then(|r| {
@@ -782,6 +837,29 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                 if tick_count % 10 == 0
                     && let (Some(root), Some(s)) = (data_root.as_ref(), store.as_ref())
                 {
+                    let settings_stamp =
+                        quench_core::projects::file_stamp(&root.join("settings.json"));
+                    if settings_stamp != last_settings_stamp {
+                        last_settings_stamp = settings_stamp;
+                        if let Ok(settings_store) = FileSettingsStore::default_location()
+                            && let Ok(Some(saved)) = settings_store.load_settings()
+                        {
+                            let old_disabled = state.config.disabled_skills.clone();
+                            state.apply_app_settings(&saved);
+                            if saved.disabled_skills != old_disabled {
+                                state.config.disabled_skills = saved.disabled_skills.clone();
+                                let _ = runtime.command_tx.send(UserCommand::SetDisabledSkills {
+                                    disabled_skills: saved.disabled_skills.clone(),
+                                });
+                            }
+                            if saved.mcp_servers != connected_mcp {
+                                connected_mcp = saved.mcp_servers.clone();
+                                spawn_mcp_sync(connected_mcp.clone(), mcp_tx.clone());
+                            }
+                            dirty = true;
+                        }
+                    }
+
                     let idx_stamp = quench_core::projects::file_stamp(&root.join("index.sqlite"));
                     let wal_stamp =
                         quench_core::projects::file_stamp(&root.join("index.sqlite-wal"));
@@ -844,6 +922,12 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                                 ) {
                                     runtime.shutdown().await;
                                     runtime = next_rt;
+                                    if !live_mcp_tools.is_empty() {
+                                        let _ = runtime.command_tx.send(UserCommand::SyncMcpTools {
+                                            removed: Vec::new(),
+                                            tools: live_mcp_tools.clone(),
+                                        });
+                                    }
                                     state.load_from_records(&records);
                                     dirty = true;
                                 }
@@ -1258,20 +1342,54 @@ fn load_or_create_session(
     (meta, Vec::new(), false)
 }
 
+fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    let clean = quench_core::browser::explicit_web_link(url)
+        .ok_or_else(|| "invalid or unsupported URL".to_string())?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &clean])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&clean)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 fn build_context_menu(state: &TuiState, col: u16, row: u16) -> ContextMenuState {
     let has_sel = state.composer.selected_text().is_some();
     let has_text = !state.composer.text.is_empty();
     let has_reply = state.last_assistant_text().is_some();
-    let mut items = vec![
-        (ContextAction::Copy, has_sel || has_reply),
-        (ContextAction::Cut, has_sel),
-        (ContextAction::Paste, true),
-        (ContextAction::SelectAll, has_text),
-    ];
+    let mut items = Vec::new();
+    if let Some(url) = state.url_at(col, row).map(str::to_owned) {
+        items.push((ContextAction::OpenUrl(url.clone()), true));
+        items.push((ContextAction::CopyUrl(url), true));
+    }
+    items.push((ContextAction::Copy, has_sel || has_reply));
+    items.push((ContextAction::CopyMarkdown, has_sel || has_reply));
+    items.push((ContextAction::Cut, has_sel));
+    items.push((ContextAction::Paste, true));
+    items.push((ContextAction::SelectAll, has_text));
     if has_sel && has_reply {
         items.push((ContextAction::CopyLastReply, true));
+        items.push((ContextAction::CopyLastReplyMarkdown, true));
     }
-    let selected = items.iter().position(|&(_, en)| en).unwrap_or(0);
+    let selected = items.iter().position(|(_, en)| *en).unwrap_or(0);
     ContextMenuState {
         col,
         row,
@@ -1402,7 +1520,23 @@ fn paste_from_clipboard(state: &mut TuiState) {
 
 fn execute_context_action(action: ContextAction, state: &mut TuiState) {
     match action {
+        ContextAction::OpenUrl(url) => match open_url_in_default_browser(&url) {
+            Ok(()) => state.flash(state.locale.flash_opened_url()),
+            Err(err) => state.flash(state.locale.flash_open_url_failed(&err)),
+        },
+        ContextAction::CopyUrl(url) => {
+            copy_text_with_feedback(&url, state, false);
+        }
         ContextAction::Copy => {
+            if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
+                let plain = markdown::strip_markdown_to_plain(&sel);
+                copy_text_with_feedback(&plain, state, false);
+            } else if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+                let plain = markdown::strip_markdown_to_plain(&reply);
+                copy_text_with_feedback(&plain, state, false);
+            }
+        }
+        ContextAction::CopyMarkdown => {
             if let Some(sel) = state.composer.selected_text().map(str::to_owned) {
                 copy_text_with_feedback(&sel, state, false);
             } else if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
@@ -1424,6 +1558,12 @@ fn execute_context_action(action: ContextAction, state: &mut TuiState) {
             }
         }
         ContextAction::CopyLastReply => {
+            if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
+                let plain = markdown::strip_markdown_to_plain(&reply);
+                copy_text_with_feedback(&plain, state, false);
+            }
+        }
+        ContextAction::CopyLastReplyMarkdown => {
             if let Some(reply) = state.last_assistant_text().map(str::to_owned) {
                 copy_text_with_feedback(&reply, state, false);
             }
@@ -1465,7 +1605,7 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> bool {
                     && mouse.row + 1 < rect.y + rect.height
                 {
                     let idx = (mouse.row - rect.y - 1) as usize;
-                    if let Some(&(action, true)) = menu.items.get(idx) {
+                    if let Some((action, true)) = menu.items.get(idx).cloned() {
                         execute_context_action(action, state);
                     }
                 }
@@ -1721,7 +1861,7 @@ async fn handle_key(
                 return None;
             }
             KeyCode::Enter => {
-                if let Some(&(action, true)) = menu.items.get(menu.selected) {
+                if let Some((action, true)) = menu.items.get(menu.selected).cloned() {
                     execute_context_action(action, state);
                 }
                 return None;
@@ -4011,5 +4151,100 @@ mod tests {
         assert!(state.modal.is_none());
         assert_eq!(state.theme_id, theme::TuiThemeId::TemperedSteel);
         theme::set_active(theme::TuiThemeId::TemperedSteel);
+    }
+
+    #[test]
+    fn right_click_on_rendered_url_offers_open_and_copy_actions() {
+        use ratatui::backend::TestBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = TuiState::new(
+            dir.path().to_path_buf(),
+            AgentConfig::new(dir.path()),
+            Vec::new(),
+            SessionId::new("url-menu-test").unwrap(),
+            "URL Test".into(),
+        );
+        state.transcript.push(TranscriptEntry::Assistant {
+            text: "请访问 https://github.com/clockclock1/Quench 或 [项目主页](https://example.com/quench)。".into(),
+            streaming: false,
+        });
+
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| {
+            let _ = ui::draw_deferred_cursor(f, &mut state);
+        })
+        .unwrap();
+
+        let bare_hit = state
+            .visible_url_hits
+            .iter()
+            .find(|h| h.url == "https://github.com/clockclock1/Quench")
+            .expect("bare URL hit should be recorded")
+            .clone();
+        let md_hit = state
+            .visible_url_hits
+            .iter()
+            .find(|h| h.url == "https://example.com/quench")
+            .expect("markdown link hit should be recorded")
+            .clone();
+
+        // Right-clicking the bare URL puts OpenUrl & CopyUrl at the top of the menu.
+        assert!(handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: bare_hit.x_start,
+                row: bare_hit.row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+        ));
+        let menu = state.context_menu.as_ref().expect("context menu open");
+        assert!(matches!(
+            &menu.items[0],
+            (ContextAction::OpenUrl(u), true) if u == "https://github.com/clockclock1/Quench"
+        ));
+        assert!(matches!(
+            &menu.items[1],
+            (ContextAction::CopyUrl(u), true) if u == "https://github.com/clockclock1/Quench"
+        ));
+
+        // Right-clicking the Markdown link label exposes its target URL too.
+        assert!(handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: md_hit.x_start,
+                row: md_hit.row,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+        ));
+        let menu2 = state.context_menu.as_ref().expect("context menu open");
+        assert!(matches!(
+            &menu2.items[0],
+            (ContextAction::OpenUrl(u), true) if u == "https://example.com/quench"
+        ));
+
+        // Right-clicking blank area does NOT offer URL actions.
+        assert!(handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 0,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            },
+            &mut state,
+        ));
+        let menu3 = state.context_menu.as_ref().expect("context menu open");
+        assert!(
+            !menu3
+                .items
+                .iter()
+                .any(|(a, _)| matches!(a, ContextAction::OpenUrl(_) | ContextAction::CopyUrl(_)))
+        );
+
+        // Unsafe URLs must never be opened.
+        assert!(open_url_in_default_browser("javascript:alert(1)").is_err());
+        assert!(open_url_in_default_browser("file:///C:/Windows/System32/cmd.exe").is_err());
     }
 }

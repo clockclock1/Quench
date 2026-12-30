@@ -157,13 +157,26 @@ pub enum TranscriptEntry {
 }
 
 /// Action entry inside the floating right-click context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextAction {
+    OpenUrl(String),
+    CopyUrl(String),
     Copy,
+    CopyMarkdown,
     Cut,
     Paste,
     SelectAll,
     CopyLastReply,
+    CopyLastReplyMarkdown,
+}
+
+/// Hit-test region for a rendered URL visible in the transcript viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UrlHit {
+    pub row: u16,
+    pub x_start: u16,
+    pub x_end: u16,
+    pub url: String,
 }
 
 /// Floating right-click context menu anchored at terminal coordinates.
@@ -663,6 +676,7 @@ pub struct TuiState {
     pub last_composer_start_line: usize,
     pub last_context_menu_area: Option<ratatui::layout::Rect>,
     pub dragging_composer_selection: bool,
+    pub visible_url_hits: Vec<UrlHit>,
 }
 
 impl TuiState {
@@ -744,6 +758,7 @@ impl TuiState {
             last_composer_start_line: 0,
             last_context_menu_area: None,
             dragging_composer_selection: false,
+            visible_url_hits: Vec::new(),
         }
     }
 
@@ -765,6 +780,14 @@ impl TuiState {
         } else {
             self.pending_images.pop().is_some()
         }
+    }
+
+    /// Returns the validated URL visible under terminal cell `(col, row)`, if any.
+    pub fn url_at(&self, col: u16, row: u16) -> Option<&str> {
+        self.visible_url_hits
+            .iter()
+            .find(|hit| hit.row == row && col >= hit.x_start && col < hit.x_end)
+            .map(|hit| hit.url.as_str())
     }
 
     /// Returns the latest non-empty assistant reply text in the transcript, if any.

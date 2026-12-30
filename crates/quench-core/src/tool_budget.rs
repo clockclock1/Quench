@@ -208,6 +208,17 @@ impl LazyToolSelector {
         }
     }
 
+    /// Pre-seeds tools already unlocked in earlier turns of the same session.
+    pub fn with_activated(mut self, names: &HashSet<String>) -> Self {
+        self.activated.extend(names.iter().cloned());
+        self
+    }
+
+    /// Returns a snapshot of currently unlocked tool names.
+    pub fn activated_set(&self) -> HashSet<String> {
+        self.activated.clone()
+    }
+
     /// Returns whether any tools in `all_specs` are currently deferred.
     pub fn has_deferred(&self, all_specs: &[ToolSpec]) -> bool {
         !self.deferred_specs(all_specs).is_empty()
@@ -263,25 +274,54 @@ impl LazyToolSelector {
 
         if let Some(names) = input.get("names").and_then(Value::as_array) {
             for item in names {
-                if let Some(name) = item.as_str().map(str::trim)
-                    && all_names.contains(name)
-                {
+                let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let mut record = |name: &str| {
                     if self.is_initially_active(name) || self.activated.contains(name) {
                         already_active.push(name.to_string());
                     } else if self.activated.insert(name.to_string()) {
                         matched.push(name.to_string());
                     }
+                };
+                if all_names.contains(raw) {
+                    record(raw);
+                    continue;
+                }
+                // Support trailing wildcard prefixes such as `mcp_clawhunt_*`.
+                if let Some(prefix) = raw.strip_suffix('*') {
+                    let prefix_lc = prefix.to_ascii_lowercase();
+                    for spec in all_specs {
+                        if spec.name.to_ascii_lowercase().starts_with(&prefix_lc) {
+                            record(&spec.name);
+                        }
+                    }
+                    continue;
+                }
+                // Support unambiguous short-name suffixes (e.g. `browse_bounties` -> `mcp_clawhunt_browse_bounties`).
+                let suffix = format!("_{}", raw.to_ascii_lowercase());
+                let suffix_matches: Vec<&str> = all_specs
+                    .iter()
+                    .filter(|s| s.name.to_ascii_lowercase().ends_with(&suffix))
+                    .map(|s| s.name.as_str())
+                    .collect();
+                if suffix_matches.len() == 1 {
+                    record(suffix_matches[0]);
                 }
             }
         }
 
         if let Some(query) = input.get("query").and_then(Value::as_str) {
             let needle = query.trim().to_ascii_lowercase();
-            if !needle.is_empty() {
+            let terms: Vec<&str> = needle.split_whitespace().collect();
+            if !terms.is_empty() {
                 for spec in all_specs {
-                    let hay_name = spec.name.to_ascii_lowercase();
-                    let hay_desc = spec.description.to_ascii_lowercase();
-                    if hay_name.contains(&needle) || hay_desc.contains(&needle) {
+                    let hay = format!(
+                        "{} {}",
+                        spec.name.to_ascii_lowercase(),
+                        spec.description.to_ascii_lowercase()
+                    );
+                    if hay.contains(&needle) || terms.iter().all(|term| hay.contains(term)) {
                         if self.is_initially_active(&spec.name)
                             || self.activated.contains(&spec.name)
                         {
@@ -299,10 +339,35 @@ impl LazyToolSelector {
         already_active.sort();
         already_active.dedup();
         already_active.retain(|name| !matched.contains(name));
+        let describe_activated = |names: &[String]| -> String {
+            let mut details = Vec::new();
+            for name in names.iter().take(12) {
+                let req = all_specs
+                    .iter()
+                    .find(|s| &s.name == name)
+                    .and_then(|s| s.parameters_schema.get("required"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|r| !r.is_empty());
+                match req {
+                    Some(fields) => details.push(format!("{name} (required: {fields})")),
+                    None => details.push(name.clone()),
+                }
+            }
+            if names.len() > 12 {
+                details.push(format!("(+{} more)", names.len() - 12));
+            }
+            details.join(", ")
+        };
         if matched.is_empty() && !already_active.is_empty() {
             format!(
                 "Already active (ready to call now): {}. You can call them directly.",
-                already_active.join(", ")
+                describe_activated(&already_active)
             )
         } else if matched.is_empty() {
             let remaining: Vec<&str> = self
@@ -320,15 +385,15 @@ impl LazyToolSelector {
             }
         } else if already_active.is_empty() {
             format!(
-                "Activated {} tool(s) for this turn: {}. You can call them now.",
+                "Activated {} tool(s) for this session: {}. You can call them now.",
                 matched.len(),
-                matched.join(", ")
+                describe_activated(&matched)
             )
         } else {
             format!(
-                "Activated {} tool(s) for this turn: {}. Already active: {}. You can call them now.",
+                "Activated {} tool(s) for this session: {}. Already active: {}. You can call them now.",
                 matched.len(),
-                matched.join(", "),
+                describe_activated(&matched),
                 already_active.join(", ")
             )
         }
@@ -519,7 +584,71 @@ mod tests {
             &json!({"names": ["list_windows", "mcp__demo__ping"]}),
             &specs,
         );
-        assert!(mixed.contains("Activated 1 tool(s) for this turn: mcp__demo__ping"));
+        assert!(mixed.contains("Activated 1 tool(s) for this session: mcp__demo__ping"));
         assert!(mixed.contains("Already active: list_windows"));
+    }
+
+    #[test]
+    fn supports_wildcards_unambiguous_suffixes_multiword_queries_and_session_persistence() {
+        let mut ping = fake_spec("mcp_clawhunt_browse_bounties", "List open bounties");
+        ping.parameters_schema = json!({
+            "type": "object",
+            "required": ["status"]
+        });
+        let specs = vec![
+            fake_spec("read_file", "read local files"),
+            ping,
+            fake_spec("mcp_clawhunt_check_status", "Check agent status"),
+            fake_spec("mcp_other_ping", "Other ping"),
+            fake_spec("mcp_extra_ping", "Extra ping"),
+        ];
+        let mut selector = LazyToolSelector::new(ToolBudgetPolicy {
+            enabled: true,
+            max_direct_tools: 1,
+            pinned_tools: BTreeSet::new(),
+        });
+
+        // Unambiguous suffix activates the full MCP tool and surfaces required parameter hints.
+        let reply = selector.handle_activate_call(&json!({"names": ["browse_bounties"]}), &specs);
+        assert!(
+            reply.contains("mcp_clawhunt_browse_bounties (required: status)"),
+            "{reply}"
+        );
+
+        // Ambiguous suffix (`ping` matches both `mcp_other_ping` and `mcp_extra_ping`) must not guess.
+        let ambig = selector.handle_activate_call(&json!({"names": ["ping"]}), &specs);
+        assert!(ambig.contains("No deferred tools matched"), "{ambig}");
+        assert!(!selector.activated_set().contains("mcp_other_ping"));
+        assert!(!selector.activated_set().contains("mcp_extra_ping"));
+
+        // Trailing wildcard prefix activates all matching tools under that server.
+        let wild = selector.handle_activate_call(&json!({"names": ["mcp_clawhunt_*"]}), &specs);
+        assert!(wild.contains("mcp_clawhunt_check_status"), "{wild}");
+        assert!(
+            wild.contains("Already active: mcp_clawhunt_browse_bounties"),
+            "{wild}"
+        );
+
+        // Multi-word query matches across name + description regardless of adjacency.
+        let q = selector.handle_activate_call(&json!({"query": "extra ping"}), &specs);
+        assert!(q.contains("mcp_extra_ping"), "{q}");
+
+        // Persisting activated set into a new turn selector keeps tools immediately active.
+        let saved = selector.activated_set();
+        let next_turn = LazyToolSelector::new(ToolBudgetPolicy {
+            enabled: true,
+            max_direct_tools: 1,
+            pinned_tools: BTreeSet::new(),
+        })
+        .with_activated(&saved);
+        let active_names: Vec<String> = next_turn
+            .active_specs(&specs)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(active_names.contains(&"mcp_clawhunt_browse_bounties".to_string()));
+        assert!(active_names.contains(&"mcp_clawhunt_check_status".to_string()));
+        assert!(active_names.contains(&"mcp_extra_ping".to_string()));
+        assert!(!active_names.contains(&"mcp_other_ping".to_string()));
     }
 }

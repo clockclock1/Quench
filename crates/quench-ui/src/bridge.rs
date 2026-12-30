@@ -2369,6 +2369,7 @@ fn run_background_thread(
             reference_picks: HashMap::new(),
             continued_failures: HashMap::new(),
             mcp: McpToolSet::default(),
+            live_mcp_shared: Arc::new(std::sync::Mutex::new(McpToolSet::default())),
             mcp_access: Default::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
@@ -2612,6 +2613,7 @@ struct Worker {
 
     /// MCP tools connected once for the whole app; shared by every session runtime.
     mcp: McpToolSet,
+    live_mcp_shared: Arc<std::sync::Mutex<McpToolSet>>,
     mcp_access: quench_core::mcp::McpSessionAccess,
     mcp_oauth_tx: UnboundedSender<McpOAuthResult>,
     mcp_oauth_seq: u64,
@@ -2677,14 +2679,63 @@ struct ExternalSyncState {
     index_stamp: Option<(u64, u64)>,
     wal_stamp: Option<(u64, u64)>,
     projects_stamp: Option<(u64, u64)>,
+    settings_stamp: Option<(u64, u64)>,
     watched_session: Option<SessionId>,
     watched_jsonl_stamp: Option<(u64, u64)>,
     watched_record_sig: Option<(usize, u64)>,
+    watched_skill_catalog: Option<(PathBuf, SkillScope)>,
+    last_skills_dir_stamp: Option<u64>,
     last_sessions_sig: Option<u64>,
     last_sessions_workspaces: HashSet<String>,
     last_projects_sig: Option<u64>,
     grace_workspaces: HashMap<String, PathBuf>,
     own_activity_ms: Arc<std::sync::Mutex<HashMap<SessionId, u64>>>,
+}
+
+fn dir_stamp_walk(
+    dir: &Path,
+    depth: u8,
+    remaining: &mut usize,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+    if depth == 0 || *remaining == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(std::ffi::OsString, PathBuf, bool)> = Vec::new();
+    for entry in rd.flatten() {
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        entries.push((entry.file_name(), path, is_dir));
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (name, path, is_dir) in entries {
+        name.hash(h);
+        if let Some(stamp) = quench_core::projects::file_stamp(&path) {
+            stamp.hash(h);
+        }
+        if is_dir {
+            dir_stamp_walk(&path, depth - 1, remaining, h);
+        }
+    }
+}
+
+fn skill_dirs_signature(workspace: Option<&Path>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut remaining = 256usize;
+    for root in AgentConfig::skill_root_paths(workspace) {
+        root.hash(&mut h);
+        dir_stamp_walk(&root, 3, &mut remaining, &mut h);
+    }
+    h.finish()
 }
 
 fn sessions_sync_signature(sessions: &[SessionMeta]) -> u64 {
@@ -2998,7 +3049,13 @@ fn map_browser_host_event(
 }
 
 impl Worker {
-    async fn load_skill_catalog(&self, workspace: PathBuf, scope: SkillScope) {
+    async fn load_skill_catalog(&mut self, workspace: PathBuf, scope: SkillScope) {
+        self.sync.watched_skill_catalog = Some((workspace.clone(), scope.clone()));
+        let ws_copy = workspace.clone();
+        self.sync.last_skills_dir_stamp =
+            tokio::task::spawn_blocking(move || skill_dirs_signature(Some(&ws_copy)))
+                .await
+                .ok();
         let (dir, which) = (workspace.clone(), scope.clone());
         let skills = tokio::task::spawn_blocking(move || discover_skill_summaries(&dir, &which))
             .await
@@ -7688,6 +7745,60 @@ impl Worker {
             }
         }
 
+        // Watch `settings.json` so external edits (e.g. adding an MCP server like `clawhunt`
+        // or toggling disabled skills while Quench is already open) take effect live.
+        let settings_stamp = quench_core::projects::file_stamp(&root.join("settings.json"));
+        if settings_stamp.is_some() && settings_stamp != self.sync.settings_stamp {
+            self.sync.settings_stamp = settings_stamp;
+            let sstore = self.settings_store.clone();
+            if let Ok(Some(settings)) = settings_call(sstore, |s| s.load_settings()).await {
+                let mcp_changed = settings.mcp_servers != self.mcp_configs;
+                let skills_changed =
+                    settings.disabled_skills != self.model_settings.disabled_skills;
+                let needs_onboarding = self.apply_settings_to_base(&settings);
+                if mcp_changed {
+                    self.connect_mcp_servers(&settings.mcp_servers).await;
+                }
+                if skills_changed {
+                    for session in self.sessions.values() {
+                        let _ = session.cmd_tx.send(UserCommand::SetDisabledSkills {
+                            disabled_skills: settings.disabled_skills.clone(),
+                        });
+                    }
+                    if let Some((ws, scope)) = self.sync.watched_skill_catalog.clone() {
+                        self.load_skill_catalog(ws, scope).await;
+                    }
+                }
+                if mcp_changed || skills_changed {
+                    self.emit(BridgeEvent::SettingsLoaded {
+                        settings,
+                        needs_onboarding,
+                    });
+                }
+            }
+        }
+
+        // Watch standalone skill directories so newly added/edited/removed `SKILL.md` files
+        // refresh the UI skill list live without restarting. (Runtime turns already re-scan
+        // skills via `AgentConfig::bind_turn_skills`.)
+        if let Some((ws, scope)) = self.sync.watched_skill_catalog.clone() {
+            let ws_probe = ws.clone();
+            if let Ok(stamp) =
+                tokio::task::spawn_blocking(move || skill_dirs_signature(Some(&ws_probe))).await
+            {
+                if self
+                    .sync
+                    .last_skills_dir_stamp
+                    .is_some_and(|prev| prev != stamp)
+                {
+                    self.sync.last_skills_dir_stamp = Some(stamp);
+                    self.load_skill_catalog(ws, scope).await;
+                } else {
+                    self.sync.last_skills_dir_stamp = Some(stamp);
+                }
+            }
+        }
+
         if let Some(id) = self.sync.watched_session.clone() {
             let jsonl_path = root.join("sessions").join(format!("{}.jsonl", id.as_str()));
             let j_stamp = quench_core::projects::file_stamp(&jsonl_path);
@@ -8008,6 +8119,7 @@ impl Worker {
         // Each job is recorded as a worker session under this one, so the sub-agent's
         // actual transcript survives the turn instead of vanishing with it.
         let subagent = quench_core::SubagentTool::from_config(&config, subagent_tools)
+            .with_live_mcp(self.live_mcp_shared.clone())
             .with_workers(self.store.clone(), meta.clone())
             .with_nesting(0, config.max_subagent_depth);
         tools.register(std::sync::Arc::new(subagent));
@@ -8020,6 +8132,7 @@ impl Worker {
                     config.clone(),
                     self.store.clone(),
                 )
+                .with_live_mcp(self.live_mcp_shared.clone())
                 .with_activity(self.detached_workers.clone()),
             );
             for tool in quench_core::orchestrator_tools(orchestrator) {
@@ -8218,6 +8331,10 @@ impl Worker {
 
         self.connect_mcp_servers(&settings.mcp_servers).await;
         let needs_onboarding = self.apply_settings_to_base(&settings);
+        self.sync.settings_stamp = self
+            .store
+            .acp_data_root()
+            .and_then(|r| quench_core::projects::file_stamp(&r.join("settings.json")));
         self.emit(BridgeEvent::SettingsLoaded {
             settings,
             needs_onboarding,
@@ -8406,9 +8523,19 @@ impl Worker {
         if merged == self.connected_mcp {
             return;
         }
+        let previous_names = self.mcp.names();
         self.connected_mcp = merged.clone();
         if merged.is_empty() {
             self.mcp = McpToolSet::default();
+            if let Ok(mut shared) = self.live_mcp_shared.lock() {
+                *shared = McpToolSet::default();
+            }
+            for session in self.sessions.values() {
+                let _ = session.cmd_tx.send(UserCommand::SyncMcpTools {
+                    removed: previous_names.clone(),
+                    tools: self.mcp.clone(),
+                });
+            }
             self.emit(BridgeEvent::McpStatusUpdated {
                 connected_tools: 0,
                 failures: Vec::new(),
@@ -8435,6 +8562,17 @@ impl Worker {
         }
         self.mcp_access.track(&set);
         self.mcp = set;
+        if let Ok(mut shared) = self.live_mcp_shared.lock() {
+            *shared = self.mcp.clone();
+        }
+        // Hot-swap connected MCP tools into every already-open session immediately so
+        // users never need to restart Quench or reopen chats after changing MCP config.
+        for session in self.sessions.values() {
+            let _ = session.cmd_tx.send(UserCommand::SyncMcpTools {
+                removed: previous_names.clone(),
+                tools: self.mcp.clone(),
+            });
+        }
         self.emit(BridgeEvent::McpStatusUpdated {
             connected_tools,
             failures: reported_failures,
@@ -8571,6 +8709,10 @@ impl Worker {
                 // refreshed. The reconnect below is a no-op when the merged set is unchanged.
 
                 self.connect_mcp_servers(&settings.mcp_servers).await;
+                self.sync.settings_stamp = self
+                    .store
+                    .acp_data_root()
+                    .and_then(|r| quench_core::projects::file_stamp(&r.join("settings.json")));
                 self.emit(BridgeEvent::SettingsSaved { settings });
             }
             Err(error) => self.emit(BridgeEvent::SettingsSaveFailed {
@@ -12971,6 +13113,106 @@ mod tests {
                         }) =>
                 {
                     saw_opened = true;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("bridge event channel disconnected");
+                }
+            }
+        }
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn external_settings_and_skill_files_reload_live_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let ws = dir.path().join("live-ws");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let store = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let file_settings = Arc::new(quench_core::FileSettingsStore::open(&data_root));
+        file_settings
+            .save_settings(&AppSettings::default())
+            .unwrap();
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(&ws),
+            store,
+            file_settings.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Prime the skill catalog watcher for `ws`.
+        bridge
+            .send(BridgeCommand::LoadSkills {
+                workspace: ws.clone(),
+                scope: SkillScope::Workspace,
+            })
+            .unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SkillsLoaded { .. })
+        });
+
+        // Wait for the initial sync baseline tick (> 1.1s).
+        std::thread::sleep(Duration::from_millis(1200));
+
+        // 1. Externally mutate `settings.json` to add an MCP server (disabled to stay offline)
+        //    and update `disabled_skills`.
+        let mut srv = McpServerConfig::http(
+            "clawhunt-live-fixture",
+            "http://127.0.0.1:1/mcp",
+            std::iter::empty::<(&str, &str)>(),
+        );
+        srv.disabled = true;
+        let updated = AppSettings {
+            disabled_skills: vec!["old-skill".into()],
+            mcp_servers: vec![srv],
+            ..AppSettings::default()
+        };
+        file_settings.save_settings(&updated).unwrap();
+
+        // 2. Externally drop a new SKILL.md into `<ws>/.quench/skills/live-demo/SKILL.md`.
+        let skill_dir = ws.join(".quench").join("skills").join("live-demo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: live-demo\ndescription: Live reloaded skill\n---\nHello live skill.\n",
+        )
+        .unwrap();
+
+        let mut saw_settings = false;
+        let mut saw_mcp = false;
+        let mut saw_skill = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !(saw_settings && saw_mcp && saw_skill) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for live reload (settings={saw_settings}, mcp={saw_mcp}, skill={saw_skill})"
+            );
+            match events.try_recv() {
+                Ok(BridgeEvent::SettingsLoaded { settings, .. })
+                    if settings
+                        .mcp_servers
+                        .iter()
+                        .any(|m| m.name == "clawhunt-live-fixture")
+                        && settings.disabled_skills == vec!["old-skill".to_string()] =>
+                {
+                    saw_settings = true;
+                }
+                Ok(BridgeEvent::McpStatusUpdated { .. }) => {
+                    saw_mcp = true;
+                }
+                Ok(BridgeEvent::SkillsLoaded { skills, .. })
+                    if skills.iter().any(|s| s.name == "live-demo") =>
+                {
+                    saw_skill = true;
                 }
                 Ok(_) => {}
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {

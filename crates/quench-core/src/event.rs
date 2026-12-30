@@ -331,6 +331,18 @@ pub enum UserCommand {
         /// New configuration to apply.
         config: crate::config::AgentConfig,
     },
+    /// Hot-swap connected MCP tools for subsequent turns without restarting the session.
+    SyncMcpTools {
+        /// Tool names from the previous MCP generation to remove before inserting `tools`.
+        removed: Vec<String>,
+        /// New connected MCP tool set (may be empty when all servers were disabled/removed).
+        tools: crate::mcp::McpToolSet,
+    },
+    /// Update the disabled skill IDs live without clobbering per-session model or permission modes.
+    SetDisabledSkills {
+        /// Complete list of disabled skill identifiers.
+        disabled_skills: Vec<String>,
+    },
     /// Apply an explicit composer permission choice at the next tool decision.
     /// Never resolves an outstanding approval or replaces the running model.
     SetPermissionMode {

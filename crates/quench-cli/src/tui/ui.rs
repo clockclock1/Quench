@@ -854,6 +854,55 @@ fn draw_transcript(frame: &mut Frame, area: Rect, state: &mut TuiState, g: Glyph
     let end = (start + viewport_h).min(total);
     let visible = lines[start..end].to_vec();
 
+    // Collect URL hit-test regions strictly for the currently visible viewport rows so
+    // right-clicking a bare URL or Markdown link opens the browser/copy menu accurately.
+    state.visible_url_hits.clear();
+    let mut md_link_map: Vec<(String, String)> = Vec::new();
+    for entry in state.transcript.iter().rev().take(60) {
+        let raw = match entry {
+            TranscriptEntry::Assistant { text, .. } | TranscriptEntry::User { text } => {
+                text.as_str()
+            }
+            _ => continue,
+        };
+        if raw.contains("](") {
+            for pair in markdown::extract_markdown_links(raw) {
+                if !md_link_map.iter().any(|(l, _)| l == &pair.0) {
+                    md_link_map.push(pair);
+                }
+            }
+        }
+    }
+    for (row_off, line) in visible.iter().enumerate() {
+        let screen_row = area.y + row_off as u16;
+        let mut plain = String::new();
+        let mut col_cursor = 0usize;
+        for span in &line.spans {
+            let text = span.content.as_ref();
+            let span_w = markdown::display_width(text);
+            if span.style.add_modifier.contains(Modifier::UNDERLINED)
+                && let Some((_, url)) = md_link_map.iter().find(|(label, _)| label == text.trim())
+            {
+                state.visible_url_hits.push(super::state::UrlHit {
+                    row: screen_row,
+                    x_start: area.x + col_cursor as u16,
+                    x_end: area.x + (col_cursor + span_w) as u16,
+                    url: url.clone(),
+                });
+            }
+            plain.push_str(text);
+            col_cursor += span_w;
+        }
+        for (c_start, c_end, url) in markdown::find_urls_in_line(&plain) {
+            state.visible_url_hits.push(super::state::UrlHit {
+                row: screen_row,
+                x_start: area.x + c_start as u16,
+                x_end: area.x + c_end as u16,
+                url,
+            });
+        }
+    }
+
     let paragraph = Paragraph::new(visible).style(Style::default().bg(theme::bg_canvas()));
     frame.render_widget(paragraph, area);
 
@@ -1389,12 +1438,16 @@ fn draw_context_menu(
     let labels: Vec<(&str, &str, bool)> = menu
         .items
         .iter()
-        .map(|&(action, enabled)| match action {
-            ContextAction::Copy => (loc.ctx_copy(), "Ctrl+C", enabled),
-            ContextAction::Cut => (loc.ctx_cut(), "Ctrl+X", enabled),
-            ContextAction::Paste => (loc.ctx_paste(), "Ctrl+V", enabled),
-            ContextAction::SelectAll => (loc.ctx_select_all(), "Ctrl+A", enabled),
-            ContextAction::CopyLastReply => (loc.ctx_copy_last_reply(), "", enabled),
+        .map(|(action, enabled)| match action {
+            ContextAction::OpenUrl(_) => (loc.ctx_open_url(), "", *enabled),
+            ContextAction::CopyUrl(_) => (loc.ctx_copy_url(), "", *enabled),
+            ContextAction::Copy => (loc.ctx_copy(), "Ctrl+C", *enabled),
+            ContextAction::CopyMarkdown => (loc.ctx_copy_markdown(), "", *enabled),
+            ContextAction::Cut => (loc.ctx_cut(), "Ctrl+X", *enabled),
+            ContextAction::Paste => (loc.ctx_paste(), "Ctrl+V", *enabled),
+            ContextAction::SelectAll => (loc.ctx_select_all(), "Ctrl+A", *enabled),
+            ContextAction::CopyLastReply => (loc.ctx_copy_last_reply(), "", *enabled),
+            ContextAction::CopyLastReplyMarkdown => (loc.ctx_copy_last_reply_md(), "", *enabled),
         })
         .collect();
     if labels.is_empty() {

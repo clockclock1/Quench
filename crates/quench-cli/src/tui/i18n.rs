@@ -1105,7 +1105,19 @@ impl TuiLocale {
     }
 
     pub fn ctx_copy(self) -> &'static str {
-        self.pick("Copy", "复制", "複製")
+        self.pick("Copy (plain text)", "复制（纯文本）", "複製（純文字）")
+    }
+
+    pub fn ctx_copy_markdown(self) -> &'static str {
+        self.pick("Copy as Markdown", "复制为 Markdown", "複製為 Markdown")
+    }
+
+    pub fn ctx_copy_last_reply_md(self) -> &'static str {
+        self.pick(
+            "Copy Last Reply (Markdown)",
+            "复制最新回复（Markdown）",
+            "複製最新回覆（Markdown）",
+        )
     }
 
     pub fn ctx_cut(self) -> &'static str {
@@ -1122,6 +1134,34 @@ impl TuiLocale {
 
     pub fn ctx_copy_last_reply(self) -> &'static str {
         self.pick("Copy Last Reply", "复制最新回复", "複製最新回覆")
+    }
+
+    pub fn ctx_open_url(self) -> &'static str {
+        self.pick(
+            "Open link in browser",
+            "在默认浏览器中打开",
+            "在預設瀏覽器中開啟",
+        )
+    }
+
+    pub fn ctx_copy_url(self) -> &'static str {
+        self.pick("Copy link", "复制链接", "複製連結")
+    }
+
+    pub fn flash_opened_url(self) -> &'static str {
+        self.pick(
+            "Opened link in default browser",
+            "已在默认浏览器中打开链接",
+            "已在預設瀏覽器中開啟連結",
+        )
+    }
+
+    pub fn flash_open_url_failed(self, err: &str) -> String {
+        match self {
+            Self::En => format!("Could not open link: {err}"),
+            Self::ZhCn => format!("无法打开链接：{err}"),
+            Self::ZhTw => format!("無法開啟連結：{err}"),
+        }
     }
 
     pub fn flash_copied(self) -> &'static str {

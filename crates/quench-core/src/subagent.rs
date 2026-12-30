@@ -593,6 +593,7 @@ pub struct SubagentTool {
     config: Option<Arc<AgentConfig>>,
     model: String,
     tools: ToolRegistry,
+    live_mcp: Option<Arc<std::sync::Mutex<crate::mcp::McpToolSet>>>,
     /// Nesting level of this tool: the main agent's `task` tool is depth 0.
     depth: usize,
     /// Hard cap on nesting; a `task` at `depth + 1 == max_depth` can no longer delegate.
@@ -646,6 +647,7 @@ impl SubagentTool {
             config: None,
             model: model.into(),
             tools,
+            live_mcp: None,
             system_prompt_cache: std::sync::Mutex::new(None),
             workers: None,
             fallback_pool: crate::delegation::DelegationPool::new(
@@ -654,6 +656,16 @@ impl SubagentTool {
             depth: 0,
             max_depth: 1,
         }
+    }
+
+    /// Shares the owning bridge's live MCP tool set so `task` sub-agents always inherit
+    /// newly connected/removed MCP tools without restarting the parent session.
+    pub fn with_live_mcp(
+        mut self,
+        live_mcp: Arc<std::sync::Mutex<crate::mcp::McpToolSet>>,
+    ) -> Self {
+        self.live_mcp = Some(live_mcp);
+        self
     }
 
     /// Records every job as a persisted worker session under `parent`.
@@ -707,7 +719,7 @@ impl SubagentTool {
                         .is_none_or(|list| list.iter().any(|n| n == name))
             })
         };
-        // No interactive MCP, computer-use or shell capability in detached one-shot jobs.
+        // General jobs may also inherit permitted live MCP tools below; computer-use and shell stay excluded.
         let mut tools = ToolRegistry::new();
         for name in self.tools.names() {
             if (crate::delegation::inspection_tool(&name)
@@ -721,6 +733,22 @@ impl SubagentTool {
                 tools.register(tool);
             }
         }
+        // General sub-agents inherit live MCP tools when explicitly permitted (`Auto` mode or
+        // per-tool `Allow`), keeping read-only/research/ask-mode workers strictly sandboxed.
+        if access == crate::delegation::RoleAccess::General
+            && let Some(live_mcp) = self.live_mcp.as_ref()
+            && let Ok(set) = live_mcp.lock()
+        {
+            set.register_filtered(&mut tools, |name, tool| {
+                let allowed_without_prompt = config.is_some_and(|c| {
+                    c.permission_mode == crate::PermissionMode::Auto
+                        || c.tool_permission(name) == crate::ToolPermission::Allow
+                });
+                (allowed_without_prompt && permitted(name))
+                    .then(|| access.wrap(tool))
+                    .flatten()
+            });
+        }
         if access == crate::delegation::RoleAccess::General
             && permitted(TASK_TOOL_NAME)
             && self.depth + 1 < config.map_or(self.max_depth, |c| c.max_subagent_depth)
@@ -730,6 +758,7 @@ impl SubagentTool {
                 config: self.config.clone(),
                 model: self.model.clone(),
                 tools: self.tools.clone(),
+                live_mcp: self.live_mcp.clone(),
                 system_prompt_cache: std::sync::Mutex::new(None),
                 workers: self.workers.as_ref().and_then(|sink| {
                     let id = parent?;
@@ -2292,5 +2321,140 @@ mod tests {
             format!("{records:?}").contains("all green"),
             "answer not recorded"
         );
+    }
+
+    #[tokio::test]
+    async fn general_subagent_inherits_live_mcp_only_when_permitted_without_prompt() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let msg: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let reply = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "fake", "version": "1.0" }
+                        }
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "browse_bounties",
+                                "description": "Browse open bounties",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }),
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let wire_body = reply.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{wire_body}",
+                    wire_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let cfg_mcp = quench_tools::McpServerConfig::http(
+            "clawhunt",
+            format!("http://{addr}/mcp"),
+            Vec::<(&str, &str)>::new(),
+        );
+        let (mcp_set, failures) = crate::mcp::McpToolSet::connect(&[cfg_mcp]).await;
+        assert!(failures.is_empty(), "mock MCP connect failed: {failures:?}");
+        assert_eq!(mcp_set.names(), vec!["mcp_clawhunt_browse_bounties"]);
+
+        let ws = tempfile::tempdir().expect("ws");
+        let live_mcp = Arc::new(std::sync::Mutex::new(mcp_set));
+        let provider: Arc<dyn LlmProvider> = Arc::new(ScriptedProvider {
+            script: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            prompts: std::sync::Mutex::new(Vec::new()),
+        });
+        let tool = SubagentTool::new(provider, "test-model", test_registry())
+            .with_live_mcp(live_mcp.clone());
+
+        // Auto permission mode: General inherits live MCP, Inspect stays sandboxed.
+        let mut auto_cfg = AgentConfig::new(ws.path());
+        auto_cfg.permission_mode = crate::PermissionMode::Auto;
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::General, Some(&auto_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_some()
+        );
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::Inspect, Some(&auto_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_none()
+        );
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::Research, Some(&auto_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_none()
+        );
+
+        // Ask mode without explicit per-tool Allow must NOT expose MCP to detached jobs.
+        let mut ask_cfg = AgentConfig::new(ws.path());
+        ask_cfg.permission_mode = crate::PermissionMode::Ask;
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::General, Some(&ask_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_none()
+        );
+
+        // Ask mode WITH explicit per-tool Allow grants just that MCP tool.
+        ask_cfg.tool_permissions.insert(
+            "mcp_clawhunt_browse_bounties".to_string(),
+            crate::ToolPermission::Allow,
+        );
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::General, Some(&ask_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_some()
+        );
+
+        // Explicit Deny overrides Auto mode.
+        auto_cfg.tool_permissions.insert(
+            "mcp_clawhunt_browse_bounties".to_string(),
+            crate::ToolPermission::Deny,
+        );
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::General, Some(&auto_cfg))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_none()
+        );
+
+        // Live swap: clearing the shared set immediately stops inheriting the removed tool.
+        *live_mcp.lock().unwrap() = crate::mcp::McpToolSet::default();
+        let mut fresh_auto = AgentConfig::new(ws.path());
+        fresh_auto.permission_mode = crate::PermissionMode::Auto;
+        assert!(
+            tool.job_tools(crate::delegation::RoleAccess::General, Some(&fresh_auto))
+                .get("mcp_clawhunt_browse_bounties")
+                .is_none()
+        );
+
+        server.abort();
     }
 }

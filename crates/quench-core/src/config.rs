@@ -911,6 +911,15 @@ impl AgentConfig {
         }
     }
 
+    /// Returns candidate standalone skill directories for lightweight change polling.
+    pub fn skill_root_paths(workspace: Option<&std::path::Path>) -> Vec<PathBuf> {
+        let root = workspace.and_then(|p| quench_tools::WorkspaceRoot::new(p).ok());
+        quench_tools::SkillSet::skill_roots(root.as_ref())
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect()
+    }
+
     /// Default CLI/desktop tools, plus a read-only loader for enabled standalone skills.
     /// Caller-supplied registries (e.g., role-restricted workers) are never widened.
     pub fn builtin_registry_with_skills(&self) -> quench_tools::ToolRegistry {

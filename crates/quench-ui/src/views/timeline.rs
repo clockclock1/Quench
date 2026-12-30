@@ -368,6 +368,7 @@ type OpenLinkFn = Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>;
 type OpenFileLinkFn = Arc<dyn Fn(String, Option<u32>, &mut Window, &mut App) + Send + Sync>;
 type FileLinkContextFn =
     Arc<dyn Fn(String, Option<u32>, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
+type WebLinkContextFn = Arc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App) + Send + Sync>;
 type CodeCopyFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 #[derive(Clone)]
@@ -440,6 +441,287 @@ fn attach_text_copy_handlers(
     })
 }
 
+/// Strips Markdown syntax into clean readable plain text while tracking a mapping from each
+/// output character back to its `(src_byte_start, src_byte_end)` range inside `md`.
+fn strip_markdown_with_map(md: &str) -> (String, Vec<(usize, usize)>) {
+    let mut plain = String::with_capacity(md.len());
+    let mut map: Vec<(usize, usize)> = Vec::with_capacity(md.len());
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut offset = 0usize;
+
+    let push_slice = |out: &mut String, m: &mut Vec<(usize, usize)>, s: &str, base: usize| {
+        for (rel, ch) in s.char_indices() {
+            out.push(ch);
+            m.push((base + rel, base + rel + ch.len_utf8()));
+        }
+    };
+
+    for segment in md.split_inclusive('\n') {
+        let seg_base = offset;
+        offset += segment.len();
+        let has_nl = segment.ends_with('\n');
+        let line_no_nl = segment
+            .strip_suffix("\r\n")
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        let trimmed = line_no_nl.trim_start();
+        let leading_ws = line_no_nl.len() - trimmed.len();
+
+        let fence = trimmed.chars().next().and_then(|c| {
+            if c == '`' || c == '~' {
+                let n = trimmed.chars().take_while(|&ch| ch == c).count();
+                (n >= 3).then_some((c, n))
+            } else {
+                None
+            }
+        });
+        if let Some((ch, n)) = fence {
+            match in_fence {
+                None => {
+                    in_fence = Some((ch, n));
+                    continue;
+                }
+                Some((och, on)) if och == ch && n >= on && trimmed[n..].trim().is_empty() => {
+                    in_fence = None;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if in_fence.is_some() {
+            push_slice(&mut plain, &mut map, line_no_nl, seg_base);
+            if has_nl {
+                plain.push('\n');
+                map.push((seg_base + line_no_nl.len(), offset));
+            }
+            continue;
+        }
+
+        // Skip Markdown horizontal rules and table separator rows.
+        if (trimmed.len() >= 3
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '*' | '_' | ' ' | '\t'))
+            && trimmed.chars().any(|c| matches!(c, '-' | '*' | '_')))
+            || (trimmed.starts_with('|')
+                && trimmed.ends_with('|')
+                && trimmed
+                    .chars()
+                    .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t')))
+        {
+            continue;
+        }
+
+        let mut content = trimmed;
+        let mut content_base = seg_base + leading_ws;
+
+        // Strip blockquote marker (`> `).
+        while let Some(after) = content.strip_prefix('>') {
+            let after_ws = after.strip_prefix(' ').unwrap_or(after);
+            content_base += content.len() - after_ws.len();
+            content = after_ws;
+        }
+        // Strip ATX heading markers (`### `).
+        let hash_n = content.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_n) && content.as_bytes().get(hash_n) == Some(&b' ') {
+            content_base += hash_n + 1;
+            content = &content[hash_n + 1..];
+        }
+
+        // Inline Markdown stripping preserving source byte ranges.
+        let mut i = 0usize;
+        let bytes = content.as_bytes();
+        while i < bytes.len() {
+            // Image `![alt](url)` -> `alt` (full `![alt](url)` span on boundary chars)
+            if bytes[i] == b'!'
+                && bytes.get(i + 1) == Some(&b'[')
+                && let Some(close_br) = content[i + 2..].find(']')
+            {
+                let alt_start = i + 2;
+                let alt_end = alt_start + close_br;
+                if bytes.get(alt_end + 1) == Some(&b'(')
+                    && let Some(close_p) = content[alt_end + 2..].find(')')
+                {
+                    let node_start = content_base + i;
+                    let node_end = content_base + alt_end + 2 + close_p + 1;
+                    let inner = &content[alt_start..alt_end];
+                    let char_count = inner.chars().count();
+                    for (ci, (rel, ch)) in inner.char_indices().enumerate() {
+                        plain.push(ch);
+                        let s = if ci == 0 {
+                            node_start
+                        } else {
+                            content_base + alt_start + rel
+                        };
+                        let e = if ci + 1 == char_count {
+                            node_end
+                        } else {
+                            content_base + alt_start + rel + ch.len_utf8()
+                        };
+                        map.push((s, e));
+                    }
+                    i = alt_end + 2 + close_p + 1;
+                    continue;
+                }
+            }
+            // Link `[label](url)` -> `label` (stripping inline backticks inside label;
+            // boundary chars carry the full `[label](url)` span for Markdown slice copy).
+            if bytes[i] == b'['
+                && let Some(close_br) = content[i + 1..].find(']')
+            {
+                let label_start = i + 1;
+                let label_end = label_start + close_br;
+                if bytes.get(label_end + 1) == Some(&b'(')
+                    && let Some(close_p) = content[label_end + 2..].find(')')
+                {
+                    let node_start = content_base + i;
+                    let node_end = content_base + label_end + 2 + close_p + 1;
+                    let inner = &content[label_start..label_end];
+                    let kept: Vec<(usize, char)> =
+                        inner.char_indices().filter(|&(_, ch)| ch != '`').collect();
+                    let char_count = kept.len();
+                    for (ci, &(rel, ch)) in kept.iter().enumerate() {
+                        plain.push(ch);
+                        let s = if ci == 0 {
+                            node_start
+                        } else {
+                            content_base + label_start + rel
+                        };
+                        let e = if ci + 1 == char_count {
+                            node_end
+                        } else {
+                            content_base + label_start + rel + ch.len_utf8()
+                        };
+                        map.push((s, e));
+                    }
+                    i = label_end + 2 + close_p + 1;
+                    continue;
+                }
+            }
+            // Inline emphasis/strikethrough/backtick delimiters.
+            if bytes[i] == b'`' {
+                i += 1;
+                continue;
+            }
+            if (bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'*'))
+                || (bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_'))
+                || (bytes[i] == b'~' && bytes.get(i + 1) == Some(&b'~'))
+            {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'*' {
+                i += 1;
+                continue;
+            }
+            let Some(ch) = content[i..].chars().next() else {
+                break;
+            };
+            let len = ch.len_utf8();
+            plain.push(ch);
+            map.push((content_base + i, content_base + i + len));
+            i += len;
+        }
+
+        if has_nl {
+            plain.push('\n');
+            map.push((seg_base + line_no_nl.len(), offset));
+        }
+    }
+
+    (plain, map)
+}
+
+/// Converts Markdown text into clean plain text (preserving code content and readable labels).
+pub(crate) fn strip_markdown_to_plain(md: &str) -> String {
+    strip_markdown_with_map(md).0.trim().to_string()
+}
+
+/// Maps a plain-text selection back to its corresponding raw Markdown source slice.
+pub(crate) fn extract_selected_markdown(full_md: &str, selected_plain: &str) -> String {
+    let trimmed_sel = selected_plain.trim();
+    if trimmed_sel.is_empty() {
+        return String::new();
+    }
+    let (plain, map) = strip_markdown_with_map(full_md);
+    // Normalize runs of whitespace in both strings while keeping source byte spans.
+    let normalize = |text: &str, src_map: Option<&[(usize, usize)]>| {
+        let mut norm = String::with_capacity(text.len());
+        let mut norm_map: Vec<(usize, usize)> = Vec::new();
+        let mut prev_ws = false;
+        for (idx, ch) in text.chars().enumerate() {
+            if ch.is_whitespace() {
+                if !norm.is_empty() && !prev_ws {
+                    norm.push(' ');
+                    if let Some(m) = src_map
+                        && let Some(&span) = m.get(idx)
+                    {
+                        norm_map.push(span);
+                    }
+                }
+                prev_ws = true;
+            } else {
+                norm.push(ch);
+                if let Some(m) = src_map
+                    && let Some(&span) = m.get(idx)
+                {
+                    norm_map.push(span);
+                }
+                prev_ws = false;
+            }
+        }
+        if norm.ends_with(' ') {
+            norm.pop();
+            norm_map.pop();
+        }
+        (norm, norm_map)
+    };
+
+    let (sel_norm, _) = normalize(trimmed_sel, None);
+    let (plain_norm, norm_map) = normalize(&plain, Some(&map));
+    if !sel_norm.is_empty()
+        && let Some(byte_pos) = plain_norm.find(&sel_norm)
+    {
+        let start_char = plain_norm[..byte_pos].chars().count();
+        let end_char = start_char + sel_norm.chars().count();
+        if start_char < norm_map.len() && end_char > start_char && end_char <= norm_map.len() {
+            let mut src_start = norm_map[start_char].0;
+            let mut src_end = norm_map[end_char - 1].1;
+            // Expand inline wrappers (`**`, `__`, `~~`, `` ` ``, `*`) when the selection
+            // covers a wrapped phrase symmetrically or includes its unmatched partner half.
+            for delim in ["**", "__", "~~", "`", "*"] {
+                let dlen = delim.len();
+                let before_has = src_start >= dlen
+                    && full_md.is_char_boundary(src_start - dlen)
+                    && &full_md[src_start - dlen..src_start] == delim;
+                let after_has = src_end + dlen <= full_md.len()
+                    && full_md.is_char_boundary(src_end + dlen)
+                    && &full_md[src_end..src_end + dlen] == delim;
+                if before_has && after_has {
+                    src_start -= dlen;
+                    src_end += dlen;
+                } else if before_has
+                    && full_md
+                        .get(src_start..src_end)
+                        .is_some_and(|s| s.matches(delim).count() % 2 == 1)
+                {
+                    src_start -= dlen;
+                } else if after_has
+                    && full_md
+                        .get(src_start..src_end)
+                        .is_some_and(|s| s.matches(delim).count() % 2 == 1)
+                {
+                    src_end += dlen;
+                }
+            }
+            if let Some(slice) = full_md.get(src_start..src_end) {
+                return slice.trim().to_string();
+            }
+        }
+    }
+    trimmed_sel.to_string()
+}
+
 fn render_text_context_menu(
     text_menu: &Entity<TextContextMenuState>,
     locale: Locale,
@@ -454,7 +736,7 @@ fn render_text_context_menu(
         .use_keyed_state("timeline-text-menu-focus", cx, |_, cx| cx.focus_handle())
         .read(cx)
         .clone();
-    let menu_w = 196.0_f32;
+    let menu_w = 236.0_f32;
     let vp = window.viewport_size();
     let click_pos = gpui_kit::point(px(entry.position.0), px(entry.position.1));
 
@@ -539,26 +821,52 @@ fn render_text_context_menu(
     };
 
     if let Some(selected) = entry.selected.clone() {
-        let state_ref = text_menu.clone();
-        let copy_cb = copy.clone();
-        let notify_cb = on_code_copied.clone();
-        let key = entry.copy_key.clone();
-        card = card.child(menu_row(
-            "tcm-copy-selection",
-            Icons::copy(13.0, tokens.accent).into_any_element(),
-            match locale {
-                Locale::ZhCn => "复制",
-                Locale::ZhTw => "複製",
-                _ => "Copy",
-            },
-            Some(copy_key_hint),
-            Box::new(move |window, cx| {
-                copy_cb(selected.clone(), cx);
-                notify_cb(format!("{key}-sel"), cx);
-                state_ref.update(cx, |s, _| s.open = None);
-                window.refresh();
-            }),
-        ));
+        let plain_sel = strip_markdown_to_plain(&selected);
+        let md_sel = extract_selected_markdown(&entry.full_text, &selected);
+        {
+            let state_ref = text_menu.clone();
+            let copy_cb = copy.clone();
+            let notify_cb = on_code_copied.clone();
+            let key = entry.copy_key.clone();
+            card = card.child(menu_row(
+                "tcm-copy-selection-plain",
+                Icons::copy(13.0, tokens.accent).into_any_element(),
+                match locale {
+                    Locale::ZhCn => "复制（纯文本）",
+                    Locale::ZhTw => "複製（純文字）",
+                    _ => "Copy (plain text)",
+                },
+                Some(copy_key_hint),
+                Box::new(move |window, cx| {
+                    copy_cb(plain_sel.clone(), cx);
+                    notify_cb(format!("{key}-sel"), cx);
+                    state_ref.update(cx, |s, _| s.open = None);
+                    window.refresh();
+                }),
+            ));
+        }
+        {
+            let state_ref = text_menu.clone();
+            let copy_cb = copy.clone();
+            let notify_cb = on_code_copied.clone();
+            let key = entry.copy_key.clone();
+            card = card.child(menu_row(
+                "tcm-copy-selection-md",
+                Icons::file(13.0, tokens.accent).into_any_element(),
+                match locale {
+                    Locale::ZhCn => "复制为 Markdown",
+                    Locale::ZhTw => "複製為 Markdown",
+                    _ => "Copy as Markdown",
+                },
+                None,
+                Box::new(move |window, cx| {
+                    copy_cb(md_sel.clone(), cx);
+                    notify_cb(format!("{key}-sel-md"), cx);
+                    state_ref.update(cx, |s, _| s.open = None);
+                    window.refresh();
+                }),
+            ));
+        }
         card = card.child(
             div()
                 .w_full()
@@ -575,17 +883,40 @@ fn render_text_context_menu(
         let full = entry.full_text.clone();
         let key = entry.copy_key.clone();
         card = card.child(menu_row(
-            "tcm-copy-all",
-            Icons::copy(13.0, text_muted).into_any_element(),
+            "tcm-copy-all-md",
+            Icons::file(13.0, text_muted).into_any_element(),
             match locale {
-                Locale::ZhCn => "复制全部内容",
-                Locale::ZhTw => "複製全部內容",
-                _ => "Copy all text",
+                Locale::ZhCn => "复制全部（Markdown）",
+                Locale::ZhTw => "複製全部（Markdown）",
+                _ => "Copy all (Markdown)",
             },
             None,
             Box::new(move |window, cx| {
                 copy_cb(full.clone(), cx);
                 notify_cb(key.clone(), cx);
+                state_ref.update(cx, |s, _| s.open = None);
+                window.refresh();
+            }),
+        ));
+    }
+    {
+        let state_ref = text_menu.clone();
+        let copy_cb = copy.clone();
+        let notify_cb = on_code_copied.clone();
+        let plain_all = strip_markdown_to_plain(&entry.full_text);
+        let key = entry.copy_key.clone();
+        card = card.child(menu_row(
+            "tcm-copy-all-plain",
+            Icons::copy(13.0, text_muted).into_any_element(),
+            match locale {
+                Locale::ZhCn => "复制全部（纯文本）",
+                Locale::ZhTw => "複製全部（純文字）",
+                _ => "Copy all (plain text)",
+            },
+            None,
+            Box::new(move |window, cx| {
+                copy_cb(plain_all.clone(), cx);
+                notify_cb(format!("{key}-plain"), cx);
                 state_ref.update(cx, |s, _| s.open = None);
                 window.refresh();
             }),
@@ -1086,14 +1417,26 @@ fn linkify_artifact_markdown<'a>(
             continue;
         }
 
-        if in_fence.is_some() || !segment.contains('`') {
+        if in_fence.is_some() || (!segment.contains('`') && !segment.contains("://")) {
             if changed {
                 out.push_str(segment);
             }
             continue;
         }
 
-        let rewritten = linkify_line_inline_code(segment, index);
+        let after_code = if segment.contains('`') {
+            linkify_line_inline_code(segment, index)
+        } else {
+            std::borrow::Cow::Borrowed(segment)
+        };
+        let rewritten = if after_code.contains("://") {
+            match linkify_line_bare_urls(&after_code) {
+                std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
+                std::borrow::Cow::Borrowed(_) => after_code,
+            }
+        } else {
+            after_code
+        };
         if let std::borrow::Cow::Owned(line_owned) = rewritten {
             if !changed {
                 let prefix_len = segment.as_ptr() as usize - markdown.as_ptr() as usize;
@@ -1111,6 +1454,115 @@ fn linkify_artifact_markdown<'a>(
         std::borrow::Cow::Owned(out)
     } else {
         std::borrow::Cow::Borrowed(markdown)
+    }
+}
+
+fn linkify_line_bare_urls(line: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    let mut out: Option<String> = None;
+    let mut in_backticks: Option<usize> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let ticks = i - run_start;
+            match in_backticks {
+                None => in_backticks = Some(ticks),
+                Some(open) if open == ticks => in_backticks = None,
+                Some(_) => {}
+            }
+            continue;
+        }
+        if in_backticks.is_some() {
+            i += 1;
+            continue;
+        }
+        let rest = &line[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            i += ch.len_utf8();
+            continue;
+        };
+        // Skip URLs already inside Markdown link targets `](url)`, autolinks `<url>`,
+        // or HTML attributes `="url"`.
+        let prev = line[..i].chars().next_back();
+        if matches!(prev, Some('(' | '<' | '"' | '\'')) {
+            i += scheme_len;
+            continue;
+        }
+        // Skip URLs that appear right inside `[label](...)` link text.
+        if line[..i].rfind('[').is_some_and(|open| {
+            let between = &line[open + 1..i];
+            !between.contains(']')
+        }) {
+            i += scheme_len;
+            continue;
+        }
+        let end_rel = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '<' | '"' | '\'' | '`' | '，' | '。' | '；' | '）')
+            })
+            .unwrap_or(rest.len());
+        let mut raw_url = &rest[..end_rel];
+        while let Some(last) = raw_url.chars().next_back() {
+            let strip = matches!(
+                last,
+                '.' | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '。'
+                    | '，'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '》'
+                    | '」'
+                    | '】'
+                    | '>'
+            ) || (last == ')'
+                && raw_url.matches('(').count() < raw_url.matches(')').count())
+                || (last == ']' && raw_url.matches('[').count() < raw_url.matches(']').count());
+            if strip {
+                raw_url = &raw_url[..raw_url.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        if let Some(valid) = quench_core::browser::explicit_web_link(raw_url) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(line.len() + 32));
+            buf.push_str(&line[last_copied..i]);
+            buf.push('[');
+            buf.push_str(raw_url);
+            buf.push_str("](");
+            buf.push_str(&valid);
+            buf.push(')');
+            i += raw_url.len();
+            last_copied = i;
+        } else {
+            i += scheme_len;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&line[last_copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(line),
     }
 }
 
@@ -1845,6 +2297,7 @@ struct TimelineRenderCtx<'a> {
     artifact_index: &'a Arc<ArtifactLinkIndex>,
     on_open_file_link: &'a OpenFileLinkFn,
     on_file_link_context: &'a FileLinkContextFn,
+    on_web_link_context: &'a WebLinkContextFn,
     text_menu: &'a Entity<TextContextMenuState>,
     process_running: bool,
     embedded_assistant: bool,
@@ -1961,10 +2414,10 @@ impl TimelineRenderCtx<'_> {
 
     fn route_message_links(&self, view: TextView) -> TextView {
         let open_web = self.open_embedded_link.cloned();
-        let allow_web = open_web.is_some();
         let artifacts = self.artifact_index.clone();
         let open_file = self.on_open_file_link.clone();
         let context_menu = self.on_file_link_context.clone();
+        let web_context_menu = self.on_web_link_context.clone();
         let text_menu = self.text_menu.clone();
         let locale = self.locale;
         view.link(move |link, _| {
@@ -1976,7 +2429,7 @@ impl TimelineRenderCtx<'_> {
                 rewritten.url = SharedString::from(encode_file_link_url(&rel_path, line));
                 return Some(rewritten);
             }
-            if allow_web && quench_core::browser::explicit_web_link(&link.url).is_some() {
+            if quench_core::browser::explicit_web_link(&link.url).is_some() {
                 return Some(link.clone());
             }
             None
@@ -1991,6 +2444,12 @@ impl TimelineRenderCtx<'_> {
                     Locale::ZhCn => format!("{target} · 左键在右侧打开 · 右键更多操作"),
                     Locale::ZhTw => format!("{target} · 左鍵在右側開啟 · 右鍵更多操作"),
                     _ => format!("{target} · Click to open on right · Right-click for more"),
+                }
+            } else if let Some(web) = quench_core::browser::explicit_web_link(url) {
+                match locale {
+                    Locale::ZhCn => format!("{web} · 左键打开 · 右键更多操作"),
+                    Locale::ZhTw => format!("{web} · 左鍵開啟 · 右鍵更多操作"),
+                    _ => format!("{web} · Click to open · Right-click for more"),
                 }
             } else {
                 url.to_string()
@@ -2019,16 +2478,36 @@ impl TimelineRenderCtx<'_> {
                 }
                 return;
             }
-            if let Some(open) = &open_web {
-                let activated = match event {
-                    gpui_kit::ClickEvent::Mouse(click) => {
-                        matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+            if let Some(web) = quench_core::browser::explicit_web_link(url) {
+                match event {
+                    gpui_kit::ClickEvent::Mouse(click) if click.up.button == MouseButton::Right => {
+                        text_menu.update(cx, |s, _| s.open = None);
+                        web_context_menu(web, click.up.position, window, cx);
                     }
-                    gpui_kit::ClickEvent::Keyboard(_) => true,
-                    gpui_kit::ClickEvent::Touch(click) => !click.long_press,
-                };
-                if activated && let Some(url) = quench_core::browser::explicit_web_link(url) {
-                    open(url, window, cx);
+                    gpui_kit::ClickEvent::Mouse(click)
+                        if matches!(click.up.button, MouseButton::Left | MouseButton::Middle) =>
+                    {
+                        if let Some(open) = &open_web {
+                            open(web, window, cx);
+                        } else {
+                            cx.open_url(&web);
+                        }
+                    }
+                    gpui_kit::ClickEvent::Keyboard(_) => {
+                        if let Some(open) = &open_web {
+                            open(web, window, cx);
+                        } else {
+                            cx.open_url(&web);
+                        }
+                    }
+                    gpui_kit::ClickEvent::Touch(click) if !click.long_press => {
+                        if let Some(open) = &open_web {
+                            open(web, window, cx);
+                        } else {
+                            cx.open_url(&web);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -2063,6 +2542,7 @@ pub(crate) fn render(
     + Send
     + Sync
     + 'static,
+    on_web_link_context: impl Fn(String, Point<Pixels>, &mut Window, &mut App) + Send + Sync + 'static,
     turn_presentation: Arc<HashMap<quench_core::TurnId, TurnPresentation>>,
     retry: Option<crate::state::RetryNotice>,
     turn_started_at: Option<std::time::Instant>,
@@ -2131,6 +2611,7 @@ pub(crate) fn render(
     };
     let on_open_file_link: OpenFileLinkFn = Arc::new(on_open_file_link);
     let on_file_link_context: FileLinkContextFn = Arc::new(on_file_link_context);
+    let on_web_link_context: WebLinkContextFn = Arc::new(on_web_link_context);
     let blocks = snapshot.blocks();
     let block_count = blocks.len();
     let live_block = live.as_ref().map(|_| block_count);
@@ -2255,6 +2736,7 @@ pub(crate) fn render(
                         artifact_index: &artifact_index,
                         on_open_file_link: &on_open_file_link,
                         on_file_link_context: &on_file_link_context,
+                        on_web_link_context: &on_web_link_context,
                         text_menu: &text_menu_render,
                         process_running: false,
                         embedded_assistant: false,
@@ -2317,6 +2799,7 @@ pub(crate) fn render(
                     artifact_index: &artifact_index,
                     on_open_file_link: &on_open_file_link,
                     on_file_link_context: &on_file_link_context,
+                    on_web_link_context: &on_web_link_context,
                     text_menu: &text_menu_render,
                     process_running: false,
                     embedded_assistant: false,
@@ -8168,6 +8651,35 @@ mod tests {
         assert!(deploy_out.contains(
             "[`D:\\code\\bishe\\2026116\\job_analysis_deploy.zip`](quench-file://job_analysis_deploy.zip)"
         ));
+
+        let url_md = "请访问 https://github.com/clockclock1/Quench，不要改 `https://code.example` 或 [官网](https://example.com)。";
+        let url_out = linkify_artifact_markdown(url_md, &index);
+        assert!(url_out.contains(
+            "[https://github.com/clockclock1/Quench](https://github.com/clockclock1/Quench)"
+        ));
+        assert!(url_out.contains("`https://code.example`"));
+        assert!(url_out.contains("[官网](https://example.com)"));
+
+        // Verify plain text stripping & Markdown slice extraction for copy menu.
+        let sample = "## 总结\n请查看 **关键改动** 和 [官网](https://example.com)，执行 `cargo test`。\n```rust\nlet x = 1;\n```";
+        let plain = strip_markdown_to_plain(sample);
+        assert!(plain.contains("总结"));
+        assert!(!plain.contains("##"));
+        assert!(plain.contains("关键改动"));
+        assert!(!plain.contains("**"));
+        assert!(plain.contains("官网"));
+        assert!(!plain.contains("https://example.com"));
+        assert!(plain.contains("let x = 1;"));
+        assert!(!plain.contains("```"));
+
+        assert_eq!(
+            extract_selected_markdown(sample, "关键改动 和 官网"),
+            "**关键改动** 和 [官网](https://example.com)"
+        );
+        assert_eq!(
+            extract_selected_markdown(sample, "关键改动"),
+            "**关键改动**"
+        );
         assert!(
             deploy_out
                 .contains("[`deploy/serve_frontend.py`](quench-file://deploy/serve_frontend.py)")

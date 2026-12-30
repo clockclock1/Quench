@@ -394,6 +394,243 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
+/// Trims trailing sentence punctuation from a bare URL token.
+fn trim_url_trailing(raw: &str) -> &str {
+    let mut s = raw;
+    while let Some(last) = s.chars().next_back() {
+        let strip = matches!(
+            last,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '。'
+                | '，'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '》'
+                | '」'
+                | '】'
+                | '）'
+                | '"'
+                | '\''
+                | '`'
+                | '>'
+        ) || (last == ')' && s.matches('(').count() < s.matches(')').count())
+            || (last == ']' && s.matches('[').count() < s.matches(']').count());
+        if strip {
+            s = &s[..s.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Finds bare `http://` / `https://` URLs inside `text` as `(col_start, col_end, validated_url)`.
+pub fn find_urls_in_line(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    while search < text.len() {
+        let rest = &text[search..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let byte_start = search + rel;
+        let tail = &text[byte_start..];
+        let byte_end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '<' | '"' | '\'' | '`' | '，' | '。' | '；' | '）')
+            })
+            .unwrap_or(tail.len());
+        let cleaned = trim_url_trailing(&tail[..byte_end_rel]);
+        if let Some(valid) = quench_core::browser::explicit_web_link(cleaned) {
+            let col_start = display_width(&text[..byte_start]);
+            let col_end = col_start + display_width(cleaned);
+            out.push((col_start, col_end, valid));
+        }
+        search = byte_start + cleaned.len().max(7);
+    }
+    out
+}
+
+/// Extracts `(label, validated_url)` pairs from inline Markdown `[label](url)` links.
+pub fn extract_markdown_links(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '[' {
+            continue;
+        }
+        let mut look = chars.clone();
+        let mut label = String::new();
+        let mut found_close = false;
+        for c in look.by_ref() {
+            if c == ']' {
+                found_close = true;
+                break;
+            }
+            if c == '\n' {
+                break;
+            }
+            label.push(c);
+        }
+        if !found_close || look.peek() != Some(&'(') {
+            continue;
+        }
+        look.next();
+        let mut url = String::new();
+        let mut depth = 1usize;
+        let mut url_closed = false;
+        for c in look.by_ref() {
+            if c == '(' {
+                depth += 1;
+                url.push(c);
+            } else if c == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    url_closed = true;
+                    break;
+                }
+                url.push(c);
+            } else if c == '\n' {
+                break;
+            } else {
+                url.push(c);
+            }
+        }
+        if url_closed
+            && !label.is_empty()
+            && let Some(valid) = quench_core::browser::explicit_web_link(url.trim())
+        {
+            out.push((label, valid));
+            chars = look;
+        }
+    }
+    out
+}
+
+/// Converts Markdown text into clean readable plain text (preserving code content and labels).
+pub fn strip_markdown_to_plain(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for segment in md.split_inclusive('\n') {
+        let has_nl = segment.ends_with('\n');
+        let line_no_nl = segment
+            .strip_suffix("\r\n")
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        let trimmed = line_no_nl.trim_start();
+        let fence = trimmed.chars().next().and_then(|c| {
+            if c == '`' || c == '~' {
+                let n = trimmed.chars().take_while(|&ch| ch == c).count();
+                (n >= 3).then_some((c, n))
+            } else {
+                None
+            }
+        });
+        if let Some((ch, n)) = fence {
+            match in_fence {
+                None => {
+                    in_fence = Some((ch, n));
+                    continue;
+                }
+                Some((och, on)) if och == ch && n >= on && trimmed[n..].trim().is_empty() => {
+                    in_fence = None;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if in_fence.is_some() {
+            out.push_str(line_no_nl);
+            if has_nl {
+                out.push('\n');
+            }
+            continue;
+        }
+        if trimmed.len() >= 3
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '*' | '_' | ' ' | '\t'))
+            && trimmed.chars().any(|c| matches!(c, '-' | '*' | '_'))
+        {
+            continue;
+        }
+        let mut content = trimmed;
+        while let Some(after) = content.strip_prefix('>') {
+            content = after.strip_prefix(' ').unwrap_or(after);
+        }
+        let hash_n = content.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_n) && content.as_bytes().get(hash_n) == Some(&b' ') {
+            content = &content[hash_n + 1..];
+        }
+        let bytes = content.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'!'
+                && bytes.get(i + 1) == Some(&b'[')
+                && let Some(close_br) = content[i + 2..].find(']')
+            {
+                let alt_start = i + 2;
+                let alt_end = alt_start + close_br;
+                if bytes.get(alt_end + 1) == Some(&b'(')
+                    && let Some(close_p) = content[alt_end + 2..].find(')')
+                {
+                    out.push_str(&content[alt_start..alt_end]);
+                    i = alt_end + 2 + close_p + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'['
+                && let Some(close_br) = content[i + 1..].find(']')
+            {
+                let label_start = i + 1;
+                let label_end = label_start + close_br;
+                if bytes.get(label_end + 1) == Some(&b'(')
+                    && let Some(close_p) = content[label_end + 2..].find(')')
+                {
+                    for ch in content[label_start..label_end].chars() {
+                        if ch != '`' {
+                            out.push(ch);
+                        }
+                    }
+                    i = label_end + 2 + close_p + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'`' || bytes[i] == b'*' {
+                i += 1;
+                continue;
+            }
+            if (bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_'))
+                || (bytes[i] == b'~' && bytes.get(i + 1) == Some(&b'~'))
+            {
+                i += 2;
+                continue;
+            }
+            let Some(ch) = content[i..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
 /// Wraps styled spans into lines fitting within `max_width` terminal cells.
 ///
 /// Keeps ASCII/Latin words, numbers, and punctuation intact across line breaks whenever a
@@ -620,5 +857,35 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "demo_run.mp4" && s.style.fg == Some(theme::info()))
         );
+    }
+
+    #[test]
+    fn finds_bare_urls_and_markdown_links_safely() {
+        let line = "访问 https://github.com/clockclock1/Quench，或 http://localhost:8080/api)。";
+        let hits = find_urls_in_line(line);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].2, "https://github.com/clockclock1/Quench");
+        assert_eq!(hits[1].2, "http://localhost:8080/api");
+
+        // Unsafe schemes must be rejected.
+        assert!(find_urls_in_line("javascript:alert(1) file:///etc/passwd").is_empty());
+
+        let md = "查看 [官网](https://example.com/docs) 和 [坏链接](javascript:alert(1))";
+        let links = extract_markdown_links(md);
+        assert_eq!(
+            links,
+            vec![("官网".to_string(), "https://example.com/docs".to_string())]
+        );
+    }
+
+    #[test]
+    fn strip_markdown_to_plain_cleans_syntax_and_keeps_code_lines() {
+        let md = "## 标题\n这是 **加粗** 和 `code`，详见 [文档](https://example.com)。\n```rust\nlet x = 1;\n```";
+        let plain = strip_markdown_to_plain(md);
+        assert!(plain.contains("标题"));
+        assert!(!plain.contains("##"));
+        assert!(plain.contains("这是 加粗 和 code，详见 文档。"));
+        assert!(plain.contains("let x = 1;"));
+        assert!(!plain.contains("```"));
     }
 }

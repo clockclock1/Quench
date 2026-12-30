@@ -171,6 +171,7 @@ pub struct SessionOrchestrator {
     store: Arc<dyn SessionStore>,
     provider_factory: Option<WorkerProviderFactory>,
     activity: WorkerActivity,
+    live_mcp: Option<Arc<std::sync::Mutex<crate::mcp::McpToolSet>>>,
     fallback_pool: Arc<crate::delegation::DelegationPool>,
     shutdown: CancellationToken,
     workers: Arc<Mutex<HashMap<SessionId, ManagedWorker>>>,
@@ -192,8 +193,18 @@ impl SessionOrchestrator {
             store,
             provider_factory: None,
             activity: WorkerActivity::default(),
+            live_mcp: None,
             workers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Shares the owning bridge's live MCP tool set with spawned worker sessions.
+    pub fn with_live_mcp(
+        mut self,
+        live_mcp: Arc<std::sync::Mutex<crate::mcp::McpToolSet>>,
+    ) -> Self {
+        self.live_mcp = Some(live_mcp);
+        self
     }
 
     /// Shares the owning bridge's activity indicator with this orchestrator.
@@ -310,6 +321,25 @@ impl SessionOrchestrator {
             .filter_map(|t| access.wrap(t))
         {
             tools.register(tool);
+        }
+        // Enable managed standalone Skills on persistent workers (`bind_turn_skills` refreshes per turn).
+        tools.enable_managed_skills();
+        // General workers inherit live MCP tools when explicitly permitted (`Auto` mode or per-tool `Allow`).
+        if access == crate::delegation::RoleAccess::General
+            && let Some(live_mcp) = self.live_mcp.as_ref()
+            && let Ok(set) = live_mcp.lock()
+        {
+            set.register_filtered(&mut tools, |name, tool| {
+                let allowed_without_prompt = config.permission_mode == crate::PermissionMode::Auto
+                    || config.tool_permission(name) == crate::ToolPermission::Allow;
+                let permitted = config.tool_permission(name) != crate::ToolPermission::Deny
+                    && config
+                        .effective_tool_allowlist()
+                        .is_none_or(|list| list.iter().any(|n| n == name));
+                (allowed_without_prompt && permitted)
+                    .then(|| access.wrap(tool))
+                    .flatten()
+            });
         }
         // Workers have no human approval UI; only explicit per-tool grants may send network data.
         let tools = crate::network_tools::bind(&tools, &config, true);
@@ -1819,5 +1849,154 @@ mod tests {
         assert_eq!(children.len(), 2);
 
         orch.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn general_worker_receives_managed_skills_and_permitted_live_mcp_tools() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let msg: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(serde_json::json!(1));
+                let reply = match method {
+                    "initialize" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "fake", "version": "1.0" }
+                        }
+                    }),
+                    "tools/list" => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "browse_bounties",
+                                "description": "Browse open bounties",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }),
+                    _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                };
+                let wire_body = reply.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{wire_body}",
+                    wire_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        struct CaptureToolsProvider(Arc<std::sync::Mutex<Vec<Vec<String>>>>);
+        #[async_trait]
+        impl LlmProvider for CaptureToolsProvider {
+            async fn stream(
+                &self,
+                request: LlmRequest,
+                _cancel: CancellationToken,
+                sink: mpsc::UnboundedSender<LlmStreamEvent>,
+            ) -> Result<(), LlmError> {
+                let mut names: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
+                names.sort();
+                self.0.lock().unwrap().push(names);
+                let _ = sink.send(LlmStreamEvent::TextDelta("ok".into()));
+                let _ = sink.send(LlmStreamEvent::Done);
+                Ok(())
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let skill_dir = ws.path().join(".quench/skills/demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo worker skill\n---\nInstructions.\n",
+        )
+        .unwrap();
+
+        let cfg_mcp = quench_tools::McpServerConfig::http(
+            "clawhunt",
+            format!("http://{addr}/mcp"),
+            Vec::<(&str, &str)>::new(),
+        );
+        let (mcp_set, failures) = crate::mcp::McpToolSet::connect(&[cfg_mcp]).await;
+        assert!(failures.is_empty(), "mock MCP connect failed: {failures:?}");
+
+        let db = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(db.path()).unwrap());
+        let parent_id = SessionId::generate();
+        let mut config = AgentConfig::new(ws.path());
+        config.permission_mode = crate::PermissionMode::Auto;
+
+        let seen_tools: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_tools);
+        let orch = SessionOrchestrator::new(parent_id, config, store)
+            .with_live_mcp(Arc::new(std::sync::Mutex::new(mcp_set)))
+            .with_provider_factory(Arc::new(move |_| {
+                Arc::new(CaptureToolsProvider(Arc::clone(&seen_clone)))
+            }));
+
+        let cancel = CancellationToken::new();
+        let w = orch
+            .spawn_worker("builtin:worker".into(), "check tools".into(), None, None)
+            .await
+            .unwrap();
+        orch.collect_result(&w.session_id, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+
+        let w_ro = orch
+            .spawn_worker("builtin:explorer".into(), "inspect only".into(), None, None)
+            .await
+            .unwrap();
+        orch.collect_result(&w_ro.session_id, Duration::from_secs(5), &cancel)
+            .await
+            .unwrap();
+
+        orch.shutdown_all().await;
+        server.abort();
+
+        let captured = seen_tools.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[0]
+                .iter()
+                .any(|n| n == "mcp_clawhunt_browse_bounties"),
+            "general worker missing MCP tool: {:?}",
+            captured[0]
+        );
+        assert!(
+            captured[0]
+                .iter()
+                .any(|n| n == quench_tools::SKILL_TOOL_NAME),
+            "general worker missing managed Skill tool: {:?}",
+            captured[0]
+        );
+        assert!(
+            !captured[1]
+                .iter()
+                .any(|n| n == "mcp_clawhunt_browse_bounties"),
+            "read-only explorer must not receive MCP tool: {:?}",
+            captured[1]
+        );
     }
 }

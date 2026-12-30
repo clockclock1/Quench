@@ -4665,7 +4665,9 @@ impl QuenchApp {
             cx.notify();
             return;
         }
-        if self.workbench.file_link_menu.take().is_some() {
+        if self.workbench.file_link_menu.take().is_some()
+            || self.workbench.web_link_menu.take().is_some()
+        {
             cx.notify();
             return;
         }
@@ -9876,6 +9878,7 @@ impl QuenchApp {
             && !self.workbench.model_menu_open
             && !self.workbench.mode_menu_open
             && self.workbench.file_link_menu.is_none()
+            && self.workbench.web_link_menu.is_none()
             && !self.workbench.settings_open
             && !self.workbench.search_open
             && !self.workbench.shortcuts_open
@@ -15614,6 +15617,7 @@ impl Render for QuenchApp {
             let open_transcript_link = weak.clone();
             let open_artifact_link = weak.clone();
             let context_artifact_link = weak.clone();
+            let context_web_link = weak.clone();
             let mermaid_handle = weak.clone();
             let inspect_sub_handle = weak.clone();
             let timeline_session = self.workbench.active_session_id.clone();
@@ -15761,6 +15765,19 @@ impl Render for QuenchApp {
                         app.workbench.file_link_menu = Some(crate::state::FileLinkContextMenu {
                             rel_path,
                             line,
+                            position: (f32::from(pos.x), f32::from(pos.y)),
+                        });
+                        cx.notify();
+                    });
+                },
+                move |url: String,
+                      pos: gpui_kit::Point<gpui_kit::Pixels>,
+                      _window: &mut Window,
+                      cx: &mut App| {
+                    let _ = context_web_link.update(cx, |app, cx| {
+                        app.workbench.close_transient_overlays();
+                        app.workbench.web_link_menu = Some(crate::state::WebLinkContextMenu {
+                            url,
                             position: (f32::from(pos.x), f32::from(pos.y)),
                         });
                         cx.notify();
@@ -16586,6 +16603,215 @@ impl Render for QuenchApp {
                 )
                 .with_priority(2)
             });
+        let web_link_menu_overlay = self.workbench.web_link_menu.as_ref().map(|menu| {
+            let url = menu.url.clone();
+            let (raw_x, raw_y) = menu.position;
+            let menu_w = 248.0_f32;
+            let vp = window.viewport_size();
+            let click_pos = gpui_kit::point(px(raw_x), px(raw_y));
+            let close_bg = weak.clone();
+            let close_bg_r = weak.clone();
+            let row_hover = tokens.tile_hover;
+            let text_primary = tokens.text_primary;
+            let text_muted = tokens.text_muted;
+            let accent = tokens.accent;
+            let locale = self.workbench.locale;
+
+            type MenuPressFn = Box<dyn Fn(&mut Window, &mut App)>;
+            let menu_item = |id: &'static str,
+                             icon: gpui_kit::AnyElement,
+                             label: &'static str,
+                             on_press: MenuPressFn| {
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(row_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_press(window, cx);
+                    })
+                    .child(icon)
+                    .child(
+                        Label::new(label)
+                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                            .text_color(text_primary),
+                    )
+            };
+
+            let display_url: String = if url.chars().count() > 42 {
+                let prefix: String = url.chars().take(39).collect();
+                format!("{prefix}…")
+            } else {
+                url.clone()
+            };
+
+            let mut card = div()
+                .id("web-link-context-menu-card")
+                .w(px(menu_w))
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .rounded(px(10.0))
+                .bg(tokens.surface)
+                .border_1()
+                .border_color(tokens.border)
+                .shadow(tokens.shadow_popover())
+                .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .mb(px(2.0))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle)
+                        .child(
+                            Label::new(display_url)
+                                .text_size(tokens.ui_text(crate::theme::TEXT_MICRO_PX))
+                                .text_color(text_muted)
+                                .truncate(),
+                        ),
+                );
+
+            // 1. Open in OS default browser.
+            {
+                let target = url.clone();
+                let h = weak.clone();
+                card = card.child(menu_item(
+                    "wlm-open-external",
+                    Icons::globe(13.0, accent).into_any_element(),
+                    match locale {
+                        Locale::ZhCn => "在默认浏览器中打开",
+                        Locale::ZhTw => "在預設瀏覽器中開啟",
+                        _ => "Open in default browser",
+                    },
+                    Box::new(move |_, cx| {
+                        let _ = h.update(cx, |app, cx| {
+                            app.workbench.web_link_menu = None;
+                            cx.notify();
+                        });
+                        cx.open_url(&target);
+                    }),
+                ));
+            }
+
+            // 2. Open in built-in browser panel (Windows WebView2).
+            #[cfg(windows)]
+            {
+                let target = url.clone();
+                let h = weak.clone();
+                card = card.child(menu_item(
+                    "wlm-open-embedded",
+                    Icons::external_link(13.0, text_muted).into_any_element(),
+                    match locale {
+                        Locale::ZhCn => "在内置浏览器中打开",
+                        Locale::ZhTw => "在內建瀏覽器中開啟",
+                        _ => "Open in built-in browser",
+                    },
+                    Box::new(move |window, cx| {
+                        let _ = h.update(cx, |app, cx| {
+                            app.workbench.web_link_menu = None;
+                            let parent = window_parent_hwnd(window);
+                            app.navigate_browser(&target, parent, cx);
+                        });
+                    }),
+                ));
+            }
+
+            // 3. Copy link.
+            {
+                let target = url.clone();
+                let h = weak.clone();
+                let toast_msg = match locale {
+                    Locale::ZhCn => "已复制链接",
+                    Locale::ZhTw => "已複製連結",
+                    _ => "Copied link",
+                };
+                card = card.child(menu_item(
+                    "wlm-copy-url",
+                    Icons::copy(13.0, text_muted).into_any_element(),
+                    match locale {
+                        Locale::ZhCn => "复制链接",
+                        Locale::ZhTw => "複製連結",
+                        _ => "Copy link",
+                    },
+                    Box::new(move |_, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(target.clone()));
+                        let _ = h.update(cx, |app, cx| {
+                            app.workbench.web_link_menu = None;
+                            app.show_toast(toast_msg, cx);
+                        });
+                    }),
+                ));
+            }
+
+            let menu_anim_id = gpui_kit::ElementId::Name(
+                format!("web-link-menu-in-{}-{}", raw_x as i32, raw_y as i32).into(),
+            );
+            gpui_kit::deferred(
+                div()
+                    .id("web-link-context-menu-layer")
+                    .child(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                            .position(gpui_kit::point(px(0.0), px(0.0)))
+                            .child(
+                                div()
+                                    .id("web-link-context-menu-backdrop")
+                                    .w(vp.width)
+                                    .h(vp.height)
+                                    .occlude()
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = close_bg.update(cx, |app, cx| {
+                                            app.workbench.web_link_menu = None;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = close_bg_r.update(cx, |app, cx| {
+                                            app.workbench.web_link_menu = None;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_up(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                            ),
+                    )
+                    .child(
+                        gpui_kit::anchored()
+                            .position_mode(gpui_kit::AnchoredPositionMode::Window)
+                            .position(click_pos)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(card.with_animation(
+                                menu_anim_id,
+                                crate::motion::pop_in(),
+                                |el, p| el.opacity(crate::motion::settle_opacity(p)),
+                            )),
+                    ),
+            )
+            .with_priority(3)
+        });
         let file_link_menu_overlay = self.workbench.file_link_menu.as_ref().map(|menu| {
             let rel_path = menu.rel_path.clone();
             let line = menu.line;
@@ -17041,6 +17267,7 @@ impl Render for QuenchApp {
             })
             .children(permission_backdrop)
             .children(file_link_menu_overlay)
+            .children(web_link_menu_overlay)
             .children(search_modal)
             .children(shortcuts_overlay)
             .children(rewind_modal)

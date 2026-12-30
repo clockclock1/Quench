@@ -5490,6 +5490,15 @@ pub struct FileLinkContextMenu {
     pub position: (f32, f32),
 }
 
+/// Active right-click context menu anchored to an HTTP(S) web hyperlink in the timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebLinkContextMenu {
+    /// Validated `http://` or `https://` URL.
+    pub url: String,
+    /// Window-local anchor coordinates `(x, y)` in logical pixels.
+    pub position: (f32, f32),
+}
+
 /// Maximum number of concurrent tabs kept open in the embedded browser.
 pub const MAX_BROWSER_TABS: usize = 16;
 
@@ -5934,6 +5943,8 @@ pub struct WorkbenchState {
     workspace_tree_files_shared: std::sync::Arc<[String]>,
     /// Active right-click context menu for an artifact hyperlink in the timeline.
     pub file_link_menu: Option<FileLinkContextMenu>,
+    /// Active right-click context menu for an HTTP(S) web link in the timeline.
+    pub web_link_menu: Option<WebLinkContextMenu>,
     /// Total connected MCP tools across healthy servers.
     pub mcp_connected_tools: usize,
     /// MCP server connection failures as `(server_name, error)`.
@@ -6219,6 +6230,7 @@ impl WorkbenchState {
             workspace_tree_files: Vec::new(),
             workspace_tree_files_shared: std::sync::Arc::from([]),
             file_link_menu: None,
+            web_link_menu: None,
             mcp_connected_tools: 0,
             mcp_failures: Vec::new(),
             mcp_oauth_status: std::collections::HashMap::new(),
@@ -6887,6 +6899,7 @@ impl WorkbenchState {
             || self.session_menu.is_some()
             || self.sidebar_project_menu.is_some()
             || self.file_link_menu.is_some()
+            || self.web_link_menu.is_some()
     }
 
     /// Closes every transient popover, dropdown, and context menu in one step.
@@ -6896,6 +6909,7 @@ impl WorkbenchState {
         self.sidebar_project_menu = None;
         self.project_feedback = None;
         self.file_link_menu = None;
+        self.web_link_menu = None;
     }
 
     /// Updates the reading text scale used in the conversation timeline.
