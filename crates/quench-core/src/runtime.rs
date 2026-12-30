@@ -2354,11 +2354,9 @@ impl TurnRunner {
             // Pre-flight serialized budget check (messages + tool schemas + images + overhead +
             // output reservation) before dispatching every step — prevents mid-turn context overruns.
             let context_window = self.config.effective_context_window_tokens();
-            let usage_anchor = if self.config.acp.enabled {
-                None
-            } else {
-                *self.last_usage.lock().await
-            };
+            // Always anchor pre-flight budget checks on the last real provider usage reading
+            // (already cleared right after any ACP `compress` or hard compaction).
+            let usage_anchor = *self.last_usage.lock().await;
             let mut preflight = estimate_request_budget(
                 &request,
                 usage_anchor,
@@ -3619,7 +3617,8 @@ impl TurnRunner {
             let mut acp_cfg = self.config.acp.clone();
             acp_cfg.model_context_limit = self.config.effective_context_window_tokens() as usize;
             let cores = crate::acp::quench_messages_to_core(&raw_messages);
-            let reported_tokens = (*self.last_usage.lock().await).and_then(|(tok, len)| {
+            let estimated_visible: usize = cores.iter().map(crate::acp::count_message_tokens).sum();
+            let raw_reported_tokens = (*self.last_usage.lock().await).and_then(|(tok, len)| {
                 if len <= raw_messages.len() {
                     let delta: u64 = raw_messages[len..]
                         .iter()
@@ -3630,15 +3629,25 @@ impl TurnRunner {
                     None
                 }
             });
+            // Guard against upstream proxies returning implausibly tiny prompt counts
+            // (e.g. uncached-only tokens during a cache glitch).
+            let reported_tokens = raw_reported_tokens
+                .filter(|&rep| !(estimated_visible >= 16_000 && rep < estimated_visible / 4));
+            let token_count_source = Some(if reported_tokens.is_some() {
+                "usage"
+            } else {
+                "estimate"
+            });
             let processed = {
                 let mut env_guard = self.acp_envelope.lock().await;
                 let env = &mut *env_guard;
-                let result = crate::acp::AcpKernel::process_turn(
+                let result = crate::acp::AcpKernel::process_turn_with_source(
                     &cores,
                     &mut env.state,
                     &mut env.content_store,
                     &acp_cfg,
                     reported_tokens,
+                    token_count_source,
                     crate::acp::RenderStrategy::TextPlusToolResult,
                 );
                 if let Some(p) = &self.persistence

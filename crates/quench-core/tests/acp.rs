@@ -614,8 +614,10 @@ async fn runtime_t1_nudge_deduplicates_only_when_full_standing_section_is_on_wir
     acp_cfg.preserve_recent_tokens = 10;
     acp_cfg.compress.min_compress_range = 500;
     // Deterministic pressure with old consumed output, far below fallback compaction.
+    // This test asserts nudge wording on a single estimate-only request (guard tested separately).
     acp_cfg.nudge.min_context_limit_pct = 0.05;
     acp_cfg.nudge.max_context_limit_pct = 0.10;
+    acp_cfg.nudge.require_usage_sample_for_pressure = false;
     acp_cfg.ccr.enabled = false;
     let config = AgentConfig::new(dir.path())
         .with_context_window_tokens(20_000)

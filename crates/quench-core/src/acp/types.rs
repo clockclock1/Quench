@@ -500,6 +500,17 @@ pub struct NudgeConfig {
     /// Multiplier on growth step for T2/T3 token-mass distillation triggers (default `1.5`).
     #[serde(default = "default_tier2_mult")]
     pub tier2_growth_multiplier: f64,
+    /// Upstream phantom-pressure guard: defer pressure-band nudges on estimate-only readings
+    /// until a provider billing sample arrives or `max_estimate_hold_rounds` elapses.
+    #[serde(default = "default_true")]
+    pub require_usage_sample_for_pressure: bool,
+    /// Backstop bound on consecutive estimate-only rounds before pressure nudges fire anyway.
+    #[serde(default = "default_max_estimate_hold_rounds")]
+    pub max_estimate_hold_rounds: u32,
+}
+
+fn default_max_estimate_hold_rounds() -> u32 {
+    2
 }
 
 impl Default for NudgeConfig {
@@ -514,6 +525,8 @@ impl Default for NudgeConfig {
             min_growth_floor: default_min_growth_floor(),
             min_growth_ratio: default_min_growth_ratio(),
             tier2_growth_multiplier: default_tier2_mult(),
+            require_usage_sample_for_pressure: true,
+            max_estimate_hold_rounds: default_max_estimate_hold_rounds(),
         }
     }
 }

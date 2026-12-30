@@ -23,7 +23,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const ACP_SUBDIR: &str = "acp";
 
 /// Persisted per-session envelope combining [`CompressionState`] and [`MessageContentStore`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSessionEnvelope {
     /// Envelope schema version (`1`).
     #[serde(default = "default_version")]
@@ -34,6 +34,16 @@ pub struct AcpSessionEnvelope {
     /// Content-addressed CCR offload store.
     #[serde(default)]
     pub content_store: MessageContentStore,
+}
+
+impl Default for AcpSessionEnvelope {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            state: CompressionState::default(),
+            content_store: MessageContentStore::default(),
+        }
+    }
 }
 
 fn default_version() -> u32 {
@@ -153,7 +163,16 @@ impl AcpStore {
 
         // Preserve the existing primary file into `.bak` only when it parses cleanly, so a
         // valid backup is never clobbered by a damaged file.
-        if path.exists() && Self::read_valid_envelope(&path).is_ok() {
+        if path.exists()
+            && let Ok(existing) = Self::read_valid_envelope(&path)
+        {
+            if !existing.state.blocks.is_empty() && envelope.state.blocks.is_empty() {
+                tracing::warn!(
+                    session_id = %session_id,
+                    previous_blocks = existing.state.blocks.len(),
+                    "ACP save would replace non-empty compression blocks with empty state; preserving .bak"
+                );
+            }
             let bak_tmp = self.dir.join(format!(
                 ".{}.{}.{seq}.acp.bak.tmp",
                 session_id.as_str(),
@@ -219,6 +238,7 @@ mod tests {
         // Corrupt primary; load must recover backup and preserve `.corrupt`.
         fs::write(store.session_path(&sid), b"{truncated").unwrap();
         let recovered = store.load(&sid).unwrap();
+        assert!(recovered.version == 1);
         assert_eq!(recovered.state.next_block_id, 5);
         assert_eq!(recovered.state.stats.compression_count, 3);
         assert_eq!(recovered.state.stats.tokens_compressed, 50_000);

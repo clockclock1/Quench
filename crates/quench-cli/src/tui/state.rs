@@ -616,6 +616,7 @@ pub struct TuiState {
     pub total_completion_tokens: u64,
     pub last_context_prompt_tokens: u64,
     pub request_context: Option<quench_core::metrics::RequestContext>,
+    pub request_context_key: Option<(quench_core::TurnId, u64)>,
     pub estimated_context_chars: usize,
     pub session_metrics: quench_core::metrics::SessionMetrics,
     pub context_compacted_since_request: bool,
@@ -693,6 +694,7 @@ impl TuiState {
             total_completion_tokens: 0,
             last_context_prompt_tokens: 0,
             request_context: None,
+            request_context_key: None,
             estimated_context_chars: 0,
             session_metrics: quench_core::metrics::SessionMetrics::default(),
             context_compacted_since_request: false,
@@ -793,6 +795,7 @@ impl TuiState {
         self.total_completion_tokens = 0;
         self.last_context_prompt_tokens = 0;
         self.request_context = None;
+        self.request_context_key = None;
         self.estimated_context_chars = 0;
         self.session_metrics = quench_core::metrics::SessionMetrics::default();
         self.context_compacted_since_request = false;
@@ -802,14 +805,53 @@ impl TuiState {
         self.approval = None;
     }
 
+    /// Mirrors Desktop UI's `observe_request_context`: resets stale `reported_prompt`
+    /// whenever a new `(turn_id, request)` arrives so failed/unbilled requests immediately
+    /// reflect their actual outbound estimate instead of clinging to the previous turn's count.
+    fn observe_request_context(
+        &mut self,
+        turn_id: quench_core::TurnId,
+        incoming: Option<quench_core::metrics::RequestContext>,
+    ) {
+        let Some(ctx) = incoming else {
+            return;
+        };
+        let key = (turn_id, ctx.request);
+        if self.request_context_key.is_some_and(|old| old > key) {
+            return;
+        }
+        if self.request_context_key != Some(key) {
+            self.request_context_key = Some(key);
+            self.last_context_prompt_tokens = ctx.reported_prompt.map_or(0, u64::from);
+            self.estimated_context_chars = 0;
+            self.context_compacted_since_request = false;
+        } else if self.context_compacted_since_request {
+            return;
+        } else if let Some(p) = ctx.reported_prompt {
+            self.last_context_prompt_tokens = u64::from(p);
+        }
+        self.request_context = Some(ctx);
+    }
+
     /// Estimated prompt tokens currently occupying the active model's context window.
     /// Mirrors Desktop UI: authoritative `prompt_tokens` (or latest request estimate)
-    /// plus streaming incremental text estimated at ~4 characters per token.
+    /// plus streaming incremental text estimated at ~4 characters per token, guarding
+    /// against absurd `<25%` upstream proxy plunges (`>= 16k` local estimate).
     pub fn context_tokens_used(&self) -> u64 {
         let base = if self.last_context_prompt_tokens > 0 {
-            self.last_context_prompt_tokens
+            if let Some(ctx) = self.request_context {
+                let est = ctx.estimated_tokens();
+                if est >= 16_000 && self.last_context_prompt_tokens < est / 4 {
+                    est
+                } else {
+                    self.last_context_prompt_tokens
+                }
+            } else {
+                self.last_context_prompt_tokens
+            }
         } else {
-            self.request_context.map_or(0, |ctx| ctx.estimated_tokens())
+            self.request_context
+                .map_or(0, quench_core::metrics::RequestContext::display_tokens)
         };
         base.saturating_add((self.estimated_context_chars / 4) as u64)
     }
@@ -976,19 +1018,10 @@ impl TuiState {
                     self.estimated_context_chars = 0;
                     self.context_compacted_since_request = false;
                 }
-                SessionRecord::TurnMetrics { metrics, .. } => {
-                    if let Some(ctx) = metrics.context {
-                        let is_fresh_estimate = ctx.reported_prompt.is_none();
-                        if self.context_compacted_since_request && !is_fresh_estimate {
-                            continue;
-                        }
-                        if is_fresh_estimate {
-                            self.context_compacted_since_request = false;
-                        } else if let Some(p) = ctx.reported_prompt {
-                            self.last_context_prompt_tokens = u64::from(p);
-                        }
-                        self.request_context = Some(ctx);
-                    }
+                SessionRecord::TurnMetrics {
+                    turn_id, metrics, ..
+                } => {
+                    self.observe_request_context(*turn_id, metrics.context);
                 }
                 SessionRecord::TurnCancelled { .. } => {
                     self.transcript.push(TranscriptEntry::System {
@@ -1249,19 +1282,12 @@ impl TuiState {
                     deletions,
                 ));
             }
-            AgentEvent::TurnMetrics { ref metrics, .. } => {
+            AgentEvent::TurnMetrics {
+                turn_id,
+                ref metrics,
+            } => {
                 self.session_metrics.observe_event(&event);
-                if let Some(ctx) = metrics.context {
-                    let is_fresh_estimate = ctx.reported_prompt.is_none();
-                    if !(self.context_compacted_since_request && !is_fresh_estimate) {
-                        if is_fresh_estimate {
-                            self.context_compacted_since_request = false;
-                        } else if let Some(p) = ctx.reported_prompt {
-                            self.last_context_prompt_tokens = u64::from(p);
-                        }
-                        self.request_context = Some(ctx);
-                    }
-                }
+                self.observe_request_context(turn_id, metrics.context);
             }
             AgentEvent::GenerationPulse { .. } => {}
         }
@@ -2006,6 +2032,70 @@ mod tests {
 
         state.load_from_records(&records);
         assert_eq!(state.context_tokens_used(), 0);
+    }
+
+    #[test]
+    fn unbilled_new_request_replaces_stale_prompt_and_guards_plunge() {
+        let mut state = test_state();
+        let mut m4 = quench_core::metrics::TurnMetrics::default();
+        m4.context = Some(quench_core::metrics::RequestContext {
+            request: 151,
+            system: 2_228,
+            conversation: 816,
+            tool_schemas: 6_360,
+            tool_calls: 16_737,
+            tool_results: 15_520,
+            reasoning: 0,
+            images: 0,
+            reported_prompt: Some(53_154),
+        });
+        let mut m5 = quench_core::metrics::TurnMetrics::default();
+        m5.context = Some(quench_core::metrics::RequestContext {
+            request: 1,
+            system: 2_236,
+            conversation: 5_122,
+            tool_schemas: 6_360,
+            tool_calls: 55_842,
+            tool_results: 126_319,
+            reasoning: 0,
+            images: 0,
+            reported_prompt: None,
+        });
+        let mut glitch = quench_core::metrics::TurnMetrics::default();
+        glitch.context = Some(quench_core::metrics::RequestContext {
+            request: 1,
+            system: 2_228,
+            conversation: 19_114,
+            tool_schemas: 6_360,
+            tool_calls: 81_755,
+            tool_results: 99_004,
+            reasoning: 68_543,
+            images: 0,
+            reported_prompt: Some(8_416),
+        });
+
+        // New unbilled request (turn 5 req 1) must replace stale 53,154 with 195,879.
+        state.load_from_records(&[
+            SessionRecord::TurnMetrics {
+                timestamp_ms: 1,
+                turn_id: 4,
+                metrics: m4,
+            },
+            SessionRecord::TurnMetrics {
+                timestamp_ms: 2,
+                turn_id: 5,
+                metrics: m5,
+            },
+        ]);
+        assert_eq!(state.context_tokens_used(), 195_879);
+
+        // Upstream plunge (277,004 est vs 8,416 reported) falls back to 277,004.
+        state.load_from_records(&[SessionRecord::TurnMetrics {
+            timestamp_ms: 3,
+            turn_id: 21,
+            metrics: glitch,
+        }]);
+        assert_eq!(state.context_tokens_used(), 277_004);
     }
 
     #[test]

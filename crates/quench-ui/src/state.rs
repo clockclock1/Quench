@@ -2795,11 +2795,27 @@ impl AppState {
     }
 
     /// Estimated prompt tokens currently in context (reported prompt tokens plus incremental text).
+    ///
+    /// Guards against implausibly tiny upstream `prompt_tokens` readings (`< 25%` of a
+    /// substantial local estimate `>= 16_000`) by falling back to `request_context.display_tokens()`.
     pub fn context_tokens_used(&self) -> u64 {
-        self.last_prompt_tokens
-            .map(u64::from)
-            .unwrap_or_else(|| self.request_context.map_or(0, |s| s.estimated_tokens()))
-            .saturating_add((self.estimated_context_chars / 4) as u64)
+        let base = if let Some(rep) = self.last_prompt_tokens {
+            let rep_u64 = u64::from(rep);
+            if let Some(ctx) = self.request_context {
+                let est = ctx.estimated_tokens();
+                if est >= 16_000 && rep_u64 < est / 4 {
+                    est
+                } else {
+                    rep_u64
+                }
+            } else {
+                rep_u64
+            }
+        } else {
+            self.request_context
+                .map_or(0, quench_core::metrics::RequestContext::display_tokens)
+        };
+        base.saturating_add((self.estimated_context_chars / 4) as u64)
     }
 
     /// Fraction of the context window the conversation occupies, clamped to `0..=1`.

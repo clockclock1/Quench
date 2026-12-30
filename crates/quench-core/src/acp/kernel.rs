@@ -16,7 +16,7 @@ use super::ccr::{
     MessageContentStore, apply_retrieve, is_retrieved_message_id, store_large_results,
 };
 use super::decompress::execute_decompress;
-use super::nudge::{STALL_HARVEST_RATIO, decide_nudge};
+use super::nudge::STALL_HARVEST_RATIO;
 use super::parse::parse_compress_args;
 use super::prune::{base_id_of, is_rendered_summary_message, prune};
 use super::recommend::{build_recommendation, compute_protected_refs};
@@ -62,6 +62,28 @@ impl AcpKernel {
         reported_token_count: Option<usize>,
         render_strategy: RenderStrategy,
     ) -> ProcessTurnResult {
+        Self::process_turn_with_source(
+            messages,
+            state,
+            content_store,
+            config,
+            reported_token_count,
+            None,
+            render_strategy,
+        )
+    }
+
+    /// Runs the canonical per-turn pipeline with an explicit token-meter provenance
+    /// (`Some("usage")` vs `Some("estimate")`) for upstream's phantom-pressure guard.
+    pub fn process_turn_with_source(
+        messages: &[CoreMessage],
+        state: &mut CompressionState,
+        content_store: &mut MessageContentStore,
+        config: &AcpConfig,
+        reported_token_count: Option<usize>,
+        token_count_source: Option<&str>,
+        render_strategy: RenderStrategy,
+    ) -> ProcessTurnResult {
         // 1. assign-refs (monotonic, never re-issued; skips synthetic summaries & retrievals).
         assign_refs(
             messages,
@@ -96,7 +118,13 @@ impl AcpKernel {
         let recommendation = build_recommendation(&after_ccr, state, config, growth);
 
         // 6. decide-nudge: growth-gated 3-tier nudge scheduler.
-        let nudge = decide_nudge(state, config, token_count, &recommendation);
+        let nudge = super::nudge::decide_nudge_with_source(
+            state,
+            config,
+            token_count,
+            &recommendation,
+            token_count_source,
+        );
 
         // 7. emergency-truncate: last-resort safety valve + prefix-cache latch.
         let trunc = apply_emergency_truncate(&after_ccr, token_count, state, config);

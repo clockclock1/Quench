@@ -35,6 +35,21 @@ impl RequestContext {
         .fold(0u64, u64::saturating_add)
     }
 
+    /// Returns the prompt token count suitable for UI/TUI context occupancy gauges.
+    ///
+    /// Normally prefers the provider-reported `prompt_tokens`. If the provider reports an
+    /// implausibly tiny value (`< 25%` of a substantial local estimate `>= 16_000`, e.g. an
+    /// upstream proxy returning uncached-only input during a cache glitch), falls back to
+    /// [`Self::estimated_tokens`] so the context meter never collapses to `<1%`.
+    pub fn display_tokens(self) -> u64 {
+        let est = self.estimated_tokens();
+        match self.reported_prompt.map(u64::from) {
+            Some(rep) if est >= 16_000 && rep < est / 4 => est,
+            Some(rep) => rep,
+            None => est,
+        }
+    }
+
     pub(crate) fn measure(request: &crate::llm::LlmRequest) -> Self {
         use crate::conversation::Role;
         let mut result = Self::default();

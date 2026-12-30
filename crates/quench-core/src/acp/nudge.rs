@@ -26,6 +26,20 @@ pub fn decide_nudge(
     token_count: usize,
     recommendation: &Recommendation,
 ) -> NudgeDecision {
+    decide_nudge_with_source(state, config, token_count, recommendation, None)
+}
+
+/// Same as [`decide_nudge`], with upstream `billion-context` phantom-pressure guard support.
+///
+/// Pass `Some("usage")` when `token_count` is anchored on a provider-reported usage sample,
+/// `Some("estimate")` when it is purely local-estimated, or `None` for legacy callers (guard off).
+pub fn decide_nudge_with_source(
+    state: &mut CompressionState,
+    config: &AcpConfig,
+    token_count: usize,
+    recommendation: &Recommendation,
+    token_count_source: Option<&str>,
+) -> NudgeDecision {
     let limit = config.model_context_limit.max(1);
     let usage = token_count as f64 / limit as f64;
     let growth_step = ((limit as f64 * config.nudge.growth_ratio).round() as usize)
@@ -43,6 +57,31 @@ pub fn decide_nudge(
     let over_limit = usage >= config.nudge.max_context_limit_pct;
     let emergency_override = usage >= config.nudge.emergency_threshold_pct;
     let pressure = over_limit || emergency_override;
+
+    // Upstream phantom-pressure guard (#5865): hold pressure-band nudges on estimate-only
+    // readings until a usage-grade reading lands or `max_estimate_hold_rounds` elapses.
+    let estimate_hold_streak = if token_count_source == Some("estimate") {
+        state.nudge.estimate_hold_streak.saturating_add(1)
+    } else {
+        0
+    };
+    state.nudge.estimate_hold_streak = estimate_hold_streak;
+    let pressure_deferred_no_sample = pressure
+        && token_count_source == Some("estimate")
+        && config.nudge.require_usage_sample_for_pressure
+        && estimate_hold_streak <= config.nudge.max_estimate_hold_rounds;
+
+    // Upstream #478: ride baselines down when context shrinks so a stale-high baseline
+    // never creates a dead-zone.
+    if state.nudge.last_per_message_nudge_tokens > 0
+        && token_count < state.nudge.last_per_message_nudge_tokens
+    {
+        state.nudge.last_per_message_nudge_tokens = token_count;
+    }
+    if state.nudge.last_nudge_shown_tokens > 0 && token_count < state.nudge.last_nudge_shown_tokens
+    {
+        state.nudge.last_nudge_shown_tokens = token_count;
+    }
 
     let baseline = state.nudge.last_per_message_nudge_tokens;
     let growth_reference = if state.nudge.last_nudge_shown_tokens > 0 {
@@ -111,7 +150,18 @@ pub fn decide_nudge(
     let mut injected_tier: Option<CompressionTier> = None;
     let mut reason = String::new();
 
-    if pressure {
+    if pressure && pressure_deferred_no_sample {
+        let label = if emergency_override {
+            "EMERGENCY"
+        } else {
+            "OVER-LIMIT"
+        };
+        reason = format!(
+            "{label}: usage {}% deferred (estimate round {estimate_hold_streak} of {}) awaiting usage sample",
+            (usage * 100.0).round() as u32,
+            config.nudge.max_estimate_hold_rounds
+        );
+    } else if pressure {
         let mut candidates: Vec<(CompressionTier, usize)> = Vec::new();
         if !(t1_stall && t2_pending.max(t3_pending) >= min_pressure_benefit) {
             candidates.push((CompressionTier::T1, t1_pending));
@@ -570,5 +620,35 @@ mod standing_rule_tests {
         absent.should_inject = false;
         absent.rendered_text = None;
         assert!(render_nudge_for_system(&absent, &system, true).is_none());
+    }
+
+    #[test]
+    fn phantom_pressure_guard_holds_estimate_until_usage_or_backstop() {
+        let cfg = AcpConfig::default_for_window(100_000);
+        let mut state = CompressionState::default();
+        let rec = Recommendation {
+            total_compressible_tokens: 20_000,
+            ..Default::default()
+        };
+
+        // Estimate rounds 1 and 2 are held (upstream maxEstimateHoldRounds = 2).
+        let d1 = decide_nudge_with_source(&mut state, &cfg, 80_000, &rec, Some("estimate"));
+        assert!(!d1.should_inject);
+        assert_eq!(state.nudge.estimate_hold_streak, 1);
+
+        let d2 = decide_nudge_with_source(&mut state, &cfg, 80_000, &rec, Some("estimate"));
+        assert!(!d2.should_inject);
+        assert_eq!(state.nudge.estimate_hold_streak, 2);
+
+        // Estimate round 3 exceeds backstop and fires.
+        let d3 = decide_nudge_with_source(&mut state, &cfg, 80_000, &rec, Some("estimate"));
+        assert!(d3.should_inject);
+        assert_eq!(state.nudge.estimate_hold_streak, 3);
+
+        // A usage-grade reading resets the streak and rides baseline down when context shrinks.
+        let _ = decide_nudge_with_source(&mut state, &cfg, 30_000, &rec, Some("usage"));
+        assert_eq!(state.nudge.estimate_hold_streak, 0);
+        assert_eq!(state.nudge.last_per_message_nudge_tokens, 30_000);
+        assert_eq!(state.nudge.last_nudge_shown_tokens, 30_000);
     }
 }
