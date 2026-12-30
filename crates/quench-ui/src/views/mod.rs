@@ -51,6 +51,8 @@ pub mod approval;
 pub mod composer;
 pub mod context_popover;
 pub(crate) mod controls;
+pub(crate) mod home;
+pub(crate) mod mist;
 mod nav_motion;
 #[cfg(all(test, feature = "ui-test-support"))]
 mod permission_default_window_tests;

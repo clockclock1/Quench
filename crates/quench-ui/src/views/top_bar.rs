@@ -257,11 +257,58 @@ fn short_tokens(tokens: u64) -> String {
 /// The left segment seamlessly matches the sidebar background with **no bottom hairline**,
 /// eliminating the boxed cross-grid look; context occupancy is owned solely by the composer
 /// toolbar so `• 0%` never duplicates across the screen.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     locale: Locale,
     viewport_width: f32,
     session_title: &str,
+    has_messages: bool,
+    agent_state: AgentState,
+    sidebar_collapsed: bool,
+    sidebar_width: f32,
+    drawer_open: bool,
+    focus_progress: f32,
+    drawer_title_lane: Option<(f32, gpui_kit::AnyElement)>,
+    worktree_branch: Option<&str>,
+    worktree_diff_counts: Option<(usize, usize)>,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_sidebar: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_worktree: impl Fn(&mut Window, &mut App) + 'static,
+    on_open_search: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_drawer: impl Fn(&mut Window, &mut App) + 'static,
+    tokens: &ThemeTokens,
+) -> impl IntoElement {
+    render_titled(
+        locale,
+        viewport_width,
+        session_title,
+        None,
+        has_messages,
+        agent_state,
+        sidebar_collapsed,
+        sidebar_width,
+        drawer_open,
+        focus_progress,
+        drawer_title_lane,
+        worktree_branch,
+        worktree_diff_counts,
+        on_close,
+        on_toggle_sidebar,
+        on_open_worktree,
+        on_open_search,
+        on_toggle_drawer,
+        tokens,
+    )
+}
+
+/// Renders the title bar; Mist also names the project beside the session title.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_titled(
+    locale: Locale,
+    viewport_width: f32,
+    session_title: &str,
+    project: Option<&str>,
     has_messages: bool,
     agent_state: AgentState,
     sidebar_collapsed: bool,
@@ -289,13 +336,17 @@ pub fn render(
     let extra_chrome = drawer_title_lane
         .as_ref()
         .map_or(0., |(width, _)| *width + ACTION_GAP);
+    let mist = tokens.is_mist();
+    // Mist reports the running step on the composer instead of repeating it here.
     let show_status_pill =
-        !drawer_maximized && agent_state != AgentState::Idle && viewport_width >= 760.;
+        !mist && !drawer_maximized && agent_state != AgentState::Idle && viewport_width >= 760.;
     let status_reserved = if show_status_pill { 108.0 } else { 0.0 };
     let title_budget =
         (viewport_width - left_reserved - branch_reserved - status_reserved - 220.0 - extra_chrome)
             .clamp(0.0, 460.0);
-    let visible_title = (!drawer_maximized && title_budget >= 48.0).then(|| {
+    // The Mist home screen greets the user itself, so its caption row stays empty.
+    let untitled = mist && !has_messages;
+    let visible_title = (!untitled && !drawer_maximized && title_budget >= 48.0).then(|| {
         display_session_title(session_title, has_messages)
             .unwrap_or(new_task)
             .to_owned()
@@ -307,11 +358,7 @@ pub fn render(
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(Icons::brand_mark(if tokens.is_steel() {
-            24.0
-        } else {
-            20.0
-        }))
+        .children((!mist).then(|| Icons::brand_mark(if tokens.is_steel() { 24.0 } else { 20.0 })))
         .child(
             Label::new(if tokens.is_steel() {
                 "QUENCH"
@@ -323,9 +370,26 @@ pub fn render(
             } else {
                 FontWeight::SEMIBOLD
             })
-            .text_size(tokens.ui_text(TEXT_UI_PX))
+            .text_size(tokens.ui_text(if mist { 15. } else { TEXT_UI_PX }))
             .text_color(tokens.text_primary),
         );
+    let mut search = Some(titlebar_interactive(
+        Button::new("open-search")
+            .debug_selector(|| "topbar-search".into())
+            .icon(Icons::search(14., tokens.text_secondary))
+            .small()
+            .ghost()
+            .w(px(if tokens.is_steel() { 30. } else { 28. }))
+            .h(px(if tokens.is_steel() { 30. } else { 28. }))
+            .rounded(px(ITEM_RADIUS))
+            .tooltip(t(locale, TextKey::SearchCommandsTip))
+            .accessibility_label(t(locale, TextKey::SearchCommandsTip))
+            .tab_stop(true)
+            .on_click(move |_, window, cx| on_open_search(window, cx))
+            .keyboard_focus_ring(),
+    ));
+    // The Mist rail owns the toggle while the list is folded away.
+    let rail_owns_toggle = mist && sidebar_collapsed;
     let show_brand = !sidebar_collapsed && sidebar_width >= 124.;
     let left_header = div()
         .flex_none()
@@ -334,33 +398,47 @@ pub fn render(
         .items_center()
         .justify_end()
         .when(show_brand, |left| left.justify_between())
-        .w(px(left_reserved))
+        .w(px(if rail_owns_toggle { 0. } else { left_reserved }))
         .h_full()
         .overflow_hidden()
+        .when(mist, |left| left.pb(px(16.)))
         .pl(px(if show_brand { 12. } else { 0. }))
-        .pr(px(if sidebar_collapsed { 0. } else { 8. }))
-        .bg(if sidebar_collapsed {
-            tokens.canvas
+        .pr(px(if sidebar_collapsed {
+            0.
+        } else if mist {
+            15.
         } else {
-            tokens.workbench_rail()
+            8.
+        }))
+        .when(!mist, |left| {
+            left.bg(if sidebar_collapsed {
+                tokens.canvas
+            } else {
+                tokens.workbench_rail()
+            })
         })
-        .when(!sidebar_collapsed, |left| {
+        .when(!sidebar_collapsed && !tokens.is_mist(), |left| {
             left.border_r_1().border_color(tokens.border_subtle)
         })
         .children(show_brand.then_some(brand))
-        .child(titlebar_interactive(
-            Button::new("toggle-sidebar")
-                .icon(Icons::sidebar(15.0, tokens.text_secondary))
-                .small()
-                .ghost()
-                .w(px(28.0))
-                .h(px(28.0))
-                .tooltip(t(locale, TextKey::ToggleSidebarTip))
-                .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
-                .tab_stop(true)
-                .on_click(move |_, window, cx| on_toggle_sidebar(window, cx))
-                .keyboard_focus_ring(),
-        ));
+        .when(mist && show_brand, |left| {
+            left.child(div().flex_1()).children(search.take())
+        })
+        .children((!rail_owns_toggle).then(|| {
+            titlebar_interactive(
+                Button::new("toggle-sidebar")
+                    .icon(Icons::sidebar(15.0, tokens.text_secondary))
+                    .small()
+                    .ghost()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .tooltip(t(locale, TextKey::ToggleSidebarTip))
+                    .accessibility_label(t(locale, TextKey::ToggleSidebarTip))
+                    .tab_stop(true)
+                    .on_click(move |_, window, cx| on_toggle_sidebar(window, cx))
+                    .keyboard_focus_ring(),
+            )
+        }));
 
     let center_cluster = div()
         .opacity(1. - focus_progress.clamp(0., 1.))
@@ -371,7 +449,7 @@ pub fn render(
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
-        .pl(px(12.0))
+        .pl(px(if mist { 20. } else { 12. }))
         .pr(px(8.0))
         .children(visible_title.map(|title| {
             let anim_id = SharedString::from(format!("topbar-title-in-{title}"));
@@ -385,8 +463,12 @@ pub fn render(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(tokens.ui_text(TEXT_UI_PX))
+                        .font_weight(if mist {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_size(tokens.ui_text(if mist { 14. } else { TEXT_UI_PX }))
                         .text_color(tokens.text_primary),
                 )
                 .with_animation(anim_id, crate::motion::pop_in(), |el, p| {
@@ -394,6 +476,20 @@ pub fn render(
                         .opacity(crate::motion::settle_opacity(p))
                 })
         }))
+        .children(
+            project
+                .filter(|_| mist && has_messages && !drawer_maximized)
+                .map(|name| {
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(tokens.ui_text(12.5))
+                        .text_color(tokens.text_muted)
+                        .child(name.to_owned())
+                }),
+        )
         .children(show_status_pill.then(|| {
             let color = state_color(agent_state, tokens);
             let label = state_label(locale, agent_state);
@@ -503,26 +599,14 @@ pub fn render(
         .items_center()
         .gap(px(ACTION_GAP))
         .pr(px(CAPTION_INSET))
-        .child(titlebar_interactive(
-            Button::new("open-search")
-                .debug_selector(|| "topbar-search".into())
-                .icon(Icons::search(14., tokens.text_secondary))
-                .small()
-                .ghost()
-                .w(px(if tokens.is_steel() { 30. } else { 28. }))
-                .h(px(if tokens.is_steel() { 30. } else { 28. }))
-                .rounded(px(ITEM_RADIUS))
-                .tooltip(t(locale, TextKey::SearchCommandsTip))
-                .accessibility_label(t(locale, TextKey::SearchCommandsTip))
-                .tab_stop(true)
-                .on_click(move |_, window, cx| on_open_search(window, cx))
-                .keyboard_focus_ring(),
-        ))
+        .children(search.take())
         .children(drawer_title_lane.map(|(width, strip)| {
             // Only tab and action hitboxes intercept the titlebar's native drag.
             // Leave the spare lane itself transparent to native caption gestures.
             div()
                 .id("workspace-titlebar-tab-lane")
+                // Clears the gap between the two Mist panes.
+                .when(mist, |lane| lane.ml(px(18.)))
                 .debug_selector(|| "titlebar-dock-lane".into())
                 .overflow_hidden()
                 .flex_none()
@@ -530,54 +614,62 @@ pub fn render(
                 .h_full()
                 .child(strip)
         }))
-        .child(titlebar_interactive(
-            div()
-                .id("titlebar-drawer-toggle-slot")
-                .size(px(TOGGLE_HIT_SIZE + 2.))
-                .rounded(px(ITEM_RADIUS))
-                .border_1()
-                .border_color(if drawer_open {
-                    tokens.border
-                } else {
-                    tokens.canvas.opacity(0.0)
-                })
-                .bg(if drawer_open {
-                    tokens.tile_hover
-                } else {
-                    tokens.canvas.opacity(0.0)
-                })
-                .child(
-                    Button::new("toggle-work-drawer")
-                        .debug_selector(|| "topbar-drawer-toggle".into())
-                        .icon(Icons::panel_right(14.0, drawer_icon_color))
-                        .small()
-                        .size(px(TOGGLE_HIT_SIZE))
-                        .ghost()
-                        .rounded(px(ITEM_RADIUS))
-                        .tooltip(t(locale, TextKey::ToggleDrawerTip))
-                        .accessibility_label(t(locale, TextKey::ToggleDrawerTip))
-                        .tab_stop(true)
-                        .on_click(move |_, window, cx| on_toggle_drawer(window, cx))
-                        .keyboard_focus_ring(),
-                ),
-        ));
+        .children((!untitled || drawer_open).then(|| {
+            titlebar_interactive(
+                div()
+                    .id("titlebar-drawer-toggle-slot")
+                    .size(px(TOGGLE_HIT_SIZE + 2.))
+                    .rounded(px(ITEM_RADIUS))
+                    .border_1()
+                    .border_color(if drawer_open {
+                        tokens.border
+                    } else {
+                        tokens.canvas.opacity(0.0)
+                    })
+                    .bg(if drawer_open {
+                        tokens.tile_hover
+                    } else {
+                        tokens.canvas.opacity(0.0)
+                    })
+                    .child(
+                        Button::new("toggle-work-drawer")
+                            .debug_selector(|| "topbar-drawer-toggle".into())
+                            .icon(Icons::panel_right(14.0, drawer_icon_color))
+                            .small()
+                            .size(px(TOGGLE_HIT_SIZE))
+                            .ghost()
+                            .rounded(px(ITEM_RADIUS))
+                            .tooltip(t(locale, TextKey::ToggleDrawerTip))
+                            .accessibility_label(t(locale, TextKey::ToggleDrawerTip))
+                            .tab_stop(true)
+                            .on_click(move |_, window, cx| on_toggle_drawer(window, cx))
+                            .keyboard_focus_ring(),
+                    ),
+            )
+        }));
 
     TitleBar::new()
         .on_close_window(move |_, window, cx| on_close(window, cx))
         .h(px(if tokens.is_steel() {
             46.0
+        } else if mist {
+            crate::theme::MIST_PANE_GAP + super::mist::CAPTION_HEIGHT
         } else {
             TOP_BAR_HEIGHT
         }))
+        .when(mist, |bar| {
+            bar.pt(px(crate::theme::MIST_PANE_GAP)).pr(px(11.))
+        })
         .pl(px(0.0))
         .border_b_0()
         .when(tokens.is_steel(), |bar| {
             bar.border_b_1().border_color(tokens.border)
         })
-        .bg(if tokens.is_steel() {
-            tokens.sidebar
+        .bg(if mist {
+            // The bar floats over the panes and only paints its own controls.
+            tokens.canvas.opacity(0.)
         } else {
-            tokens.canvas
+            tokens.window_chrome()
         })
         .child(
             div()

@@ -130,6 +130,8 @@ struct CachedRailGroup {
 }
 
 struct SidebarGroupCache {
+    /// Last index stamp these groups were validated against.
+    stamp: Option<crate::state::IndexStamp>,
     projects_len: usize,
     sessions_len: usize,
     data_sig: u64,
@@ -162,6 +164,7 @@ fn sidebar_data_signature(projects: &[ProjectRecord], sessions: &[SessionMeta]) 
     hasher.finish()
 }
 
+#[cfg(test)]
 fn cached_rail_projects<'a>(
     cache: &'a mut Option<SidebarGroupCache>,
     projects: &'a [ProjectRecord],
@@ -170,7 +173,32 @@ fn cached_rail_projects<'a>(
     filter: &str,
     show_archived: bool,
 ) -> Vec<RailProject<'a>> {
-    let data_sig = sidebar_data_signature(projects, sessions);
+    stamped_rail_projects(
+        cache,
+        None,
+        projects,
+        sessions,
+        active,
+        filter,
+        show_archived,
+    )
+}
+
+/// Same projection, but an unchanged `stamp` skips hashing the whole history on a repaint.
+fn stamped_rail_projects<'a>(
+    cache: &'a mut Option<SidebarGroupCache>,
+    stamp: Option<crate::state::IndexStamp>,
+    projects: &'a [ProjectRecord],
+    sessions: &'a [SessionMeta],
+    active: Option<&SessionId>,
+    filter: &str,
+    show_archived: bool,
+) -> Vec<RailProject<'a>> {
+    let known = cache
+        .as_ref()
+        .filter(|c| stamp.is_some() && c.stamp == stamp)
+        .map(|c| c.data_sig);
+    let data_sig = known.unwrap_or_else(|| sidebar_data_signature(projects, sessions));
     let hit = cache.as_ref().is_some_and(|c| {
         c.projects_len == projects.len()
             && c.sessions_len == sessions.len()
@@ -206,6 +234,7 @@ fn cached_rail_projects<'a>(
             })
             .collect();
         *cache = Some(SidebarGroupCache {
+            stamp,
             projects_len: projects.len(),
             sessions_len: sessions.len(),
             data_sig,
@@ -214,6 +243,9 @@ fn cached_rail_projects<'a>(
             show_archived,
             groups: stored,
         });
+    }
+    if let Some(c) = cache.as_mut() {
+        c.stamp = stamp;
     }
     cache
         .as_ref()
@@ -430,6 +462,63 @@ pub(super) fn relative_session_time(locale: Locale, now_ms: u64, then_ms: u64) -
     format!("{amount}{unit}")
 }
 
+/// Pixels kept mounted beyond each edge of the list. The offset is applied before the frame is
+/// built, so this only has to cover estimate errors, not a frame of scrolling.
+const RAIL_OVERSCAN: f32 = 120.;
+
+/// What the list last measured. Off-screen groups and rows become spacers of these heights, so a
+/// frame only builds what can be seen, however many projects and sessions exist.
+#[derive(Default)]
+struct RailExtents {
+    /// Layout inputs the measurements belong to.
+    key: Option<(u32, u32, crate::state::UiStyle)>,
+    /// Outer height of one ordinary session row.
+    row: std::cell::Cell<f32>,
+    /// Height of each group, with the row count and fold state it was measured for.
+    groups: std::cell::RefCell<std::collections::HashMap<PathBuf, (usize, bool, f32)>>,
+}
+
+impl RailExtents {
+    fn begin(&mut self, key: (u32, u32, crate::state::UiStyle)) {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.row.set(0.);
+            self.groups.borrow_mut().clear();
+        }
+    }
+
+    fn row(&self) -> f32 {
+        let measured = self.row.get();
+        if measured > 0. { measured } else { 38. }
+    }
+
+    /// Measured height when it still applies, otherwise an estimate good enough to skip far groups.
+    fn group(&self, workspace: &Path, shown: usize, folded: bool, more: bool) -> f32 {
+        match self.groups.borrow().get(workspace) {
+            Some(&(rows, was_folded, height)) if rows == shown && was_folded == folded => height,
+            _ if folded => 34.,
+            _ => 40. + shown as f32 * (self.row() + SESSION_ROW_GAP) + if more { 26. } else { 0. },
+        }
+    }
+}
+
+/// Rows of a group whose first row starts at `top` that intersect `visible`.
+fn mounted_rows(
+    top: f32,
+    count: usize,
+    pitch: f32,
+    visible: &std::ops::Range<f32>,
+) -> std::ops::Range<usize> {
+    let at = |y: f32| (((y - top) / pitch).floor().max(0.) as usize).min(count);
+    let first = at(visible.start);
+    first..(at(visible.end) + 1).clamp(first, count.max(first))
+}
+
+/// Height of `rows` skipped rows including the gaps between them.
+fn skipped_height(rows: usize, extent: f32) -> f32 {
+    rows as f32 * extent + rows.saturating_sub(1) as f32 * SESSION_ROW_GAP
+}
+
 const SESSION_STATUS_SIZE: f32 = 16.;
 
 fn sidebar_status_tooltip(
@@ -611,11 +700,13 @@ fn section_header(label: impl Into<SharedString>, tokens: &ThemeTokens) -> impl 
 }
 
 /// Renders the heading that introduces one repository's sessions.
+#[allow(clippy::too_many_arguments)]
 fn workspace_header(
     group: &RailProject<'_>,
     expansion: f32,
     folded: bool,
     compact: bool,
+    workspace_missing: bool,
     locale: Locale,
     actions: &SidebarActions,
     tokens: &ThemeTokens,
@@ -644,13 +735,20 @@ fn workspace_header(
     let ctx_actions = actions.clone();
     let session_count = group.sessions.len();
     let archived = project.is_some_and(|p| p.archived);
-    let workspace_missing = !workspace.is_dir();
     let icon_muted = tokens.text_secondary;
     let icon_accent = tokens.accent;
     let icon_danger = tokens.status_error;
     let hover_bg = tokens.tile_hover;
-    let row_h = if compact { 28. } else { 30. };
+    let mist = tokens.is_mist();
+    let row_h = if mist {
+        26.
+    } else if compact {
+        28.
+    } else {
+        30.
+    };
     div()
+        .when(mist, |row| row.mt(px(13.)))
         .id(SharedString::from(format!(
             "sidebar-workspace-{}",
             workspace.display()
@@ -676,7 +774,13 @@ fn workspace_header(
             .flex_1()
             .min_w(px(0.))
             .h(px(row_h))
-            .px(px(if compact { 3. } else { 6. }))
+            .px(px(if mist {
+                12.
+            } else if compact {
+                3.
+            } else {
+                6.
+            }))
             .accessibility_label(toggle_label)
             .tooltip(SharedString::from(if workspace_missing {
                 format!(
@@ -709,11 +813,12 @@ fn workspace_header(
                     .gap(px(if compact { 4. } else { 6. }))
                     .w_full()
                     .min_w_0()
-                    .child(
+                    // Mist headings are plain captions; a chevron only marks a folded group.
+                    .children((!mist || folded).then(|| {
                         Icons::chevron_right(11., tokens.text_muted)
-                            .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion)),
-                    )
-                    .child(
+                            .rotate(gpui_kit::radians(std::f32::consts::FRAC_PI_2 * expansion))
+                    }))
+                    .children((!mist || workspace_missing || archived).then(|| {
                         div()
                             .flex_none()
                             .flex()
@@ -737,8 +842,8 @@ fn workspace_header(
                                         tokens.text_secondary
                                     },
                                 )
-                            }),
-                    )
+                            })
+                    }))
                     .child(
                         div()
                             .debug_selector({
@@ -751,8 +856,11 @@ fn workspace_header(
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(tokens.ui_text(TEXT_UI_PX))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if workspace_missing {
+                            .when(!mist, |name| name.font_weight(FontWeight::MEDIUM))
+                            .when(mist, |name| name.text_size(tokens.ui_text(12.5)))
+                            .text_color(if mist {
+                                tokens.text_muted
+                            } else if workspace_missing {
                                 tokens.text_secondary
                             } else {
                                 tokens.text_primary
@@ -772,7 +880,7 @@ fn workspace_header(
                                 .child(rail_label(locale, "Missing", "已删除", "已刪除")),
                         )
                     })
-                    .when(!compact && session_count > 0, |row| {
+                    .when(!compact && !mist && session_count > 0, |row| {
                         row.child(
                             div()
                                 .flex_none()
@@ -1490,8 +1598,9 @@ pub fn render(
         .read(cx)
         .clone();
     let mut group_cache_guard = group_cache.borrow_mut();
-    let groups = cached_rail_projects(
+    let groups = stamped_rail_projects(
         &mut group_cache_guard,
+        Some(workbench.index_stamp()),
         &workbench.projects,
         &workbench.sessions,
         active.as_ref(),
@@ -1578,18 +1687,48 @@ pub fn render(
             .settings
             .sidebar_running_indicators
             .unwrap_or(true);
-    let render_rows = |rows: &[&SessionMeta], place: &str| {
+    let extents = window
+        .use_keyed_state("sidebar-rail-extents", cx, |_, _| {
+            std::rc::Rc::new(std::cell::RefCell::new(RailExtents::default()))
+        })
+        .read(cx)
+        .clone();
+    extents.borrow_mut().begin((
+        rail_width.to_bits(),
+        tokens.ui_font_scale.to_bits(),
+        tokens.style,
+    ));
+    let viewport = {
+        let known = f32::from(session_list_scroll.bounds().size.height);
+        if known > 0. {
+            known
+        } else {
+            f32::from(window.viewport_size().height)
+        }
+    };
+    let scrolled = -f32::from(session_list_scroll.offset().y);
+    let on_screen = scrolled - RAIL_OVERSCAN..scrolled + viewport + RAIL_OVERSCAN;
+    let render_rows = |rows: &[&SessionMeta], place: &str, mounted: std::ops::Range<usize>| {
+        let extent = extents.borrow().row();
         let mut body = div()
             .id(SharedString::from(place.to_owned()))
             .flex()
             .flex_col()
             .w_full()
-            .gap(px(1.));
-        for meta in rows {
+            .gap(px(SESSION_ROW_GAP))
+            .when(mounted.start > 0, |body| {
+                body.child(div().h(px(skipped_height(mounted.start, extent))))
+            });
+        for (position, meta) in rows[mounted.clone()].iter().enumerate() {
             let row_view = RowView {
                 row_height: session_row_height(rail_width),
                 stack_metadata: stack_metadata(rail_width, tokens.ui_font_scale),
                 active: active.as_ref() == Some(&meta.id),
+                steps: tokens
+                    .is_mist()
+                    .then(|| workbench.states.get(&meta.id))
+                    .flatten()
+                    .and_then(|state| super::mist::progress(&state.todos)),
                 animate_running,
                 show_updated: workbench
                     .settings
@@ -1639,9 +1778,33 @@ pub fn render(
                 } else {
                     row_el.into_any_element()
                 };
-            body = body.child(child);
+            let ordinary =
+                position == 0 && renaming.is_none() && menu_session.is_none() && dirty.is_none();
+            body = body.child(if ordinary {
+                let extents = extents.clone();
+                div()
+                    .relative()
+                    .w_full()
+                    .child(child)
+                    .child(
+                        gpui_kit::canvas(
+                            move |bounds, _, _| {
+                                extents.borrow().row.set(f32::from(bounds.size.height));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .into_any_element()
+            } else {
+                child
+            });
         }
-        body
+        let after = rows.len() - mounted.end;
+        body.when(after > 0, |body| {
+            body.child(div().h(px(skipped_height(after, extent))))
+        })
     };
 
     let page_size = workbench.settings.recent_session_page_size();
@@ -1655,85 +1818,130 @@ pub fn render(
             rail_label(locale, "Show archived", "显示已归档", "顯示已封存")
         };
         let add_project_label = rail_label(locale, "Add project", "添加项目", "新增專案");
-        list = list.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(if tokens.is_steel() { 8.0 } else { 0.0 }))
-                .px(px(6.))
-                .pt(px(8.))
-                .pb(px(3.))
-                .child(
-                    Label::new(rail_label(locale, "Projects", "项目", "專案"))
-                        .id("sidebar-sec-projects")
-                        .text_size(tokens.ui_text(if tokens.is_steel() {
-                            10.5
-                        } else {
-                            TEXT_MICRO_PX
-                        }))
-                        .font_weight(if tokens.is_steel() {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(tokens.text_muted),
-                )
-                .when(tokens.is_steel(), |row| {
-                    row.child(div().flex_1().h(px(1.0)).bg(tokens.border))
-                })
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            Button::new("show-archived")
-                                .xsmall()
-                                .ghost()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .tab_stop(true)
-                                .icon(Icon::new(IconName::Archive).size(px(13.0)).text_color(
-                                    if show_archived {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_muted
-                                    },
-                                ))
-                                .tooltip(archive_label)
-                                .accessibility_label(archive_label)
-                                .selected(show_archived)
-                                .on_click(move |_, _, cx| toggle(cx))
-                                .keyboard_focus_ring(),
-                        )
-                        .child(
-                            Button::new("sidebar-project-add")
-                                .xsmall()
-                                .ghost()
-                                .w(px(22.0))
-                                .h(px(22.0))
-                                .rounded(px(6.0))
-                                .tab_stop(true)
-                                .icon(Icons::folder_plus(13.0, tokens.text_secondary))
-                                .tooltip(add_project_label)
-                                .accessibility_label(add_project_label)
-                                .on_click(move |_, window, cx| projects(window, cx))
-                                .keyboard_focus_ring(),
-                        ),
-                ),
-        );
+        list = list.when(!tokens.is_mist(), |list| {
+            list.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(if tokens.is_steel() { 8.0 } else { 0.0 }))
+                    .px(px(6.))
+                    .pt(px(8.))
+                    .pb(px(3.))
+                    .child(
+                        Label::new(rail_label(locale, "Projects", "项目", "專案"))
+                            .id("sidebar-sec-projects")
+                            .text_size(tokens.ui_text(if tokens.is_steel() {
+                                10.5
+                            } else {
+                                TEXT_MICRO_PX
+                            }))
+                            .font_weight(if tokens.is_steel() {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(tokens.text_muted),
+                    )
+                    .when(tokens.is_steel(), |row| {
+                        row.child(div().flex_1().h(px(1.0)).bg(tokens.border))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                Button::new("show-archived")
+                                    .xsmall()
+                                    .ghost()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .tab_stop(true)
+                                    .icon(Icon::new(IconName::Archive).size(px(13.0)).text_color(
+                                        if show_archived {
+                                            tokens.accent
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    ))
+                                    .tooltip(archive_label)
+                                    .accessibility_label(archive_label)
+                                    .selected(show_archived)
+                                    .on_click(move |_, _, cx| toggle(cx))
+                                    .keyboard_focus_ring(),
+                            )
+                            .child(
+                                Button::new("sidebar-project-add")
+                                    .xsmall()
+                                    .ghost()
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .tab_stop(true)
+                                    .icon(Icons::folder_plus(13.0, tokens.text_secondary))
+                                    .tooltip(add_project_label)
+                                    .accessibility_label(add_project_label)
+                                    .on_click(move |_, window, cx| projects(window, cx))
+                                    .keyboard_focus_ring(),
+                            ),
+                    ),
+            )
+        });
+        // Content offset of the next group, and the height of the skipped run before it.
+        let mut cursor = if tokens.is_mist() { 0. } else { 34. };
+        let mut skipped = 0.;
         for group in &groups {
             let folded = workbench
                 .settings
                 .collapsed_projects
                 .iter()
                 .any(|p| p == group.workspace);
+            let shown = if folded {
+                0
+            } else {
+                let pages = workbench
+                    .sidebar_recent_pages
+                    .get(group.workspace)
+                    .copied()
+                    .unwrap_or(1);
+                group.sessions.len().min(page_size.saturating_mul(pages))
+            };
+            let height = extents.borrow().group(
+                group.workspace,
+                shown,
+                folded,
+                group.sessions.len() > page_size,
+            );
+            // A row or heading being edited stays mounted wherever it is.
+            let pinned = workbench.sidebar_project_menu.as_deref() == Some(group.workspace)
+                || [renaming.as_ref(), menu_session.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .chain(dirty.as_ref().map(|prompt| &prompt.session_id))
+                    .any(|id| group.sessions.iter().any(|meta| &meta.id == id));
+            let group_top = cursor;
+            cursor += height + SESSION_ROW_GAP;
+            if !pinned && (cursor < on_screen.start || group_top > on_screen.end) {
+                skipped += height + if skipped > 0. { SESSION_ROW_GAP } else { 0. };
+                continue;
+            }
+            if skipped > 0. {
+                list = list.child(div().flex_none().h(px(skipped)));
+                skipped = 0.;
+            }
+            let mut block = div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(SESSION_ROW_GAP));
             let group_motion = crate::motion::DisclosureMotion::sample(
                 gpui_kit::ElementId::Name(
                     format!("sidebar-project-disc:{}", group.workspace.display()).into(),
@@ -1748,6 +1956,7 @@ pub fn render(
                 group_motion.fraction,
                 folded,
                 rail_width < 304. * tokens.ui_font_scale.max(1.),
+                workbench.missing_workspaces.contains(group.workspace),
                 locale,
                 &actions,
                 tokens,
@@ -1759,7 +1968,7 @@ pub fn render(
                 let owner = group.workspace.to_owned();
                 // Capture outside mouse-down even when the target stops bubbling.
                 // Keep both the owner trigger and the editable inline panel inside.
-                list = list.child(
+                block = block.child(
                     div()
                         .id(SharedString::from(format!(
                             "project-menu-owner:{}",
@@ -1776,7 +1985,7 @@ pub fn render(
                         )),
                 );
             } else {
-                list = list.child(header);
+                block = block.child(header);
             }
             let section = (!folded).then(|| {
                 let rows = &group.sessions;
@@ -1790,14 +1999,29 @@ pub fn render(
                 let place = format!("sidebar-project:{}", group.workspace.display());
                 let mut container = div()
                     .min_w_0()
-                    .ml(px(if rail_width >= 240. { 11. } else { 4. }))
-                    .border_l_1()
-                    .border_color(tokens.border_subtle.opacity(0.45))
-                    .pl(px(if rail_width >= 240. { 6. } else { 2. }))
+                    .when(!tokens.is_mist(), |rows| {
+                        rows.ml(px(if rail_width >= 240. { 11. } else { 4. }))
+                            .border_l_1()
+                            .border_color(tokens.border_subtle.opacity(0.45))
+                            .pl(px(if rail_width >= 240. { 6. } else { 2. }))
+                    })
                     .flex()
                     .flex_col()
                     .pb(px(4.))
-                    .child(render_rows(&rows[..rows.len().min(limit)], &place));
+                    .child({
+                        let rows = &rows[..rows.len().min(limit)];
+                        let mounted = if pinned {
+                            0..rows.len()
+                        } else {
+                            mounted_rows(
+                                group_top + 32.,
+                                rows.len(),
+                                extents.borrow().row() + SESSION_ROW_GAP,
+                                &on_screen,
+                            )
+                        };
+                        render_rows(rows, &place, mounted)
+                    });
                 if rows.len() > page_size {
                     let callback = actions.load_more.clone();
                     let workspace = group.workspace.to_path_buf();
@@ -1853,7 +2077,33 @@ pub fn render(
                 }
                 container.into_any_element()
             });
-            list = list.children(group_motion.body(section, 0.0, None, 0.0));
+            let settled = !group_motion.moving && !pinned;
+            let owner = group.workspace.to_path_buf();
+            let measured = extents.clone();
+            list = list.child(
+                block
+                    .children(group_motion.body(section, 0.0, None, 0.0))
+                    .child(
+                        gpui_kit::canvas(
+                            move |bounds, _, _| {
+                                if settled {
+                                    let height = f32::from(bounds.size.height);
+                                    measured
+                                        .borrow()
+                                        .groups
+                                        .borrow_mut()
+                                        .insert(owner, (shown, folded, height));
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
+            );
+        }
+        if skipped > 0. {
+            list = list.child(div().flex_none().h(px(skipped)));
         }
         if groups.is_empty() {
             if searching {
@@ -1957,6 +2207,7 @@ pub fn render(
     let scheduled_label = rail_label(locale, "Scheduled tasks", "定时任务", "定時任務");
     // Native buttons give mouse, keyboard, and assistive navigation the same action.
     let steel = tokens.is_steel();
+    let mist = tokens.is_mist();
     let destination = |id: &'static str,
                        label: &'static str,
                        icon: gpui_kit::AnyElement,
@@ -1973,17 +2224,22 @@ pub fn render(
             .min_w_0()
             .h(px(if steel_primary {
                 36.
+            } else if mist && emphasized {
+                38.
             } else if emphasized {
                 32.
             } else {
                 30.
             }))
-            .px(px(if steel_primary { 11. } else { 9. }))
-            .rounded(px(if steel_primary { 10. } else { 8. }))
+            .px(px(if steel_primary || mist { 11. } else { 9. }))
+            .rounded(px(if steel_primary || mist { 10. } else { 8. }))
             .accessibility_label(label)
             .selected(selected)
             .when(steel_primary, |b| b.shadow(tokens.shadow_card()))
-            .when(emphasized && !selected && !steel_primary, |b| {
+            .when(emphasized && !selected && mist, |b| {
+                b.bg(tokens.canvas).shadow(tokens.shadow_pane())
+            })
+            .when(emphasized && !selected && !steel_primary && !mist, |b| {
                 b.bg(tokens.surface.opacity(0.75))
                     .border_1()
                     .border_color(tokens.border_subtle.opacity(0.8))
@@ -2041,7 +2297,11 @@ pub fn render(
                             })
                             .when(steel_primary, |l| l.font_weight(FontWeight::BOLD))
                             .when(!steel_primary && (emphasized || selected), |l| {
-                                l.font_weight(FontWeight::MEDIUM)
+                                l.font_weight(if mist {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
                             })
                             .child(label),
                     )
@@ -2086,9 +2346,8 @@ pub fn render(
     let top_nav = div()
         .flex_none()
         .w_full()
-        .px(px(8.))
-        .pt(px(8.))
-        .pb(px(4.))
+        .when(mist, |nav| nav.pl(px(2.)).pr(px(12.)).pb(px(6.)))
+        .when(!mist, |nav| nav.px(px(8.)).pt(px(8.)).pb(px(4.)))
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -2096,14 +2355,18 @@ pub fn render(
             destination(
                 "sidebar-nav-new-task",
                 new_task_label(locale),
-                Icons::new_task(
-                    15.,
-                    if steel {
-                        tokens.accent_fg
-                    } else {
-                        tokens.accent
-                    },
-                )
+                if mist {
+                    Icons::plus(16., tokens.text_primary)
+                } else {
+                    Icons::new_task(
+                        15.,
+                        if steel {
+                            tokens.accent_fg
+                        } else {
+                            tokens.accent
+                        },
+                    )
+                }
                 .into_any_element(),
                 true,
                 false,
@@ -2112,7 +2375,8 @@ pub fn render(
             .on_click(move |_, window, cx| new_task_action(window, cx))
             .keyboard_focus_ring(),
         )
-        .child(
+        // Mist keeps scheduled tasks and settings on the icon rail.
+        .children((!mist).then(|| {
             destination(
                 "sidebar-nav-scheduled",
                 scheduled_label,
@@ -2130,8 +2394,8 @@ pub fn render(
                 enabled_scheduled,
             )
             .on_click(move |_, window, cx| open_scheduled_action(window, cx))
-            .keyboard_focus_ring(),
-        );
+            .keyboard_focus_ring()
+        }));
     let filter_focused = window.last_input_was_keyboard()
         && filter_input.read(cx).focus_handle(cx).is_focused(window);
     let filter_focus_t = gpui_kit::base::motion::transition(
@@ -2164,7 +2428,8 @@ pub fn render(
         .w(px(rail_width))
         .h_full()
         .bg(tokens.workbench_rail())
-        .border_r_1()
+        .group("mist-sidebar")
+        .when(!tokens.is_mist(), |rail| rail.border_r_1())
         .border_color(if steel {
             tokens.border
         } else {
@@ -2178,6 +2443,8 @@ pub fn render(
                 .px(px(8.))
                 .pt(px(2.))
                 .pb(px(6.))
+                // Search lives in the caption row; an active filter always stays visible.
+                .when(mist && !has_filter_text, |field| field.hidden())
                 .child(
                     div()
                         .flex()
@@ -2247,7 +2514,8 @@ pub fn render(
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .px(px(8.0))
+                .when(mist, |pane| pane.pl(px(2.)).pr(px(12.)))
+                .when(!mist, |pane| pane.px(px(8.0)))
                 .pb(px(6.0))
                 .child(list)
                 .child(crate::motion::smooth_wheel_overlay(
@@ -2276,9 +2544,64 @@ pub fn render(
                 .w_full()
                 .px(px(8.0))
                 .py(px(6.))
-                .border_t_1()
+                .when(!tokens.is_mist(), |footer| footer.border_t_1())
+                // Housekeeping stays out of sight until the pointer or focus is in the sidebar.
+                .when(mist, |footer| {
+                    footer
+                        .opacity(0.)
+                        .group_hover("mist-sidebar", |footer| footer.opacity(1.))
+                        .in_focus(|footer| footer.opacity(1.))
+                })
                 .border_color(tokens.border_subtle)
-                .child(
+                .children(mist.then(|| {
+                    let projects = actions.projects.clone();
+                    let toggle = actions.toggle_archived.clone();
+                    let archive = if show_archived {
+                        rail_label(locale, "Hide archived", "隐藏已归档", "隱藏已封存")
+                    } else {
+                        rail_label(locale, "Show archived", "显示已归档", "顯示已封存")
+                    };
+                    let add = rail_label(locale, "Add project", "添加项目", "新增專案");
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            Button::new("mist-add-project")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .icon(Icons::folder_plus(15., tokens.text_muted))
+                                .tooltip(add)
+                                .accessibility_label(add)
+                                .on_click(move |_, window, cx| projects(window, cx))
+                                .keyboard_focus_ring(),
+                        )
+                        .child(
+                            Button::new("mist-show-archived")
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .size(px(28.))
+                                .rounded(px(8.))
+                                .icon(Icon::new(IconName::Archive).size(px(15.)).text_color(
+                                    if show_archived {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_muted
+                                    },
+                                ))
+                                .tooltip(archive)
+                                .accessibility_label(archive)
+                                .selected(show_archived)
+                                .on_click(move |_, _, cx| toggle(cx))
+                                .keyboard_focus_ring(),
+                        )
+                }))
+                .children((!mist).then(|| {
                     navigation_button(
                         "sidebar-settings-footer",
                         t(locale, TextKey::Settings),
@@ -2288,8 +2611,8 @@ pub fn render(
                     .selected(workbench.settings_open)
                     .flex_1()
                     .on_click(move |_, window, cx| open_settings(window, cx))
-                    .keyboard_focus_ring(),
-                )
+                    .keyboard_focus_ring()
+                }))
                 .child(
                     div()
                         .flex_none()
@@ -2297,13 +2620,20 @@ pub fn render(
                         .flex_row()
                         .items_center()
                         .gap(px(2.0))
-                        .when(visible(SidebarModule::Version), |bar| {
+                        // Mist announces updates on the icon rail and never shows a version.
+                        .when(!mist && visible(SidebarModule::Version), |bar| {
                             bar.child(render_version_badge(
                                 locale, workbench, &actions, tokens, cx,
                             ))
                         }),
                 ),
         )
+}
+
+/// Tooltip and readiness of a verified pending update, for the Mist rail.
+pub(crate) fn pending_update(locale: Locale, workbench: &WorkbenchState) -> Option<(String, bool)> {
+    let notice = sidebar_update_notice(workbench)?;
+    Some((format_sidebar_update_tooltip(locale, &notice), notice.ready))
 }
 
 struct SidebarUpdateNotice {
@@ -2407,27 +2737,14 @@ fn render_version_badge(
             tokens.accent
         };
         let tooltip = format_sidebar_update_tooltip(locale, &notice);
-        let dot = {
-            let base = div()
-                .debug_selector(|| "rail-update-dot".into())
-                .size(px(6.))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(tone);
-            if cx.reduce_motion() {
-                base.into_any_element()
-            } else {
-                base.with_animation(
-                    "sidebar-update-dot-pulse",
-                    gpui_kit::Animation::new(std::time::Duration::from_millis(1600)).repeat(),
-                    |el, p| {
-                        let wave = 0.5 - 0.5 * (p * std::f32::consts::TAU).cos();
-                        el.opacity(0.45 + 0.55 * wave)
-                    },
-                )
-                .into_any_element()
-            }
-        };
+        // Static on purpose: an update can stay pending for days, and a breathing dot would redraw
+        // the whole window at the display rate for all of them.
+        let dot = div()
+            .debug_selector(|| "rail-update-dot".into())
+            .size(px(6.))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(tone);
         let pill = div()
             .debug_selector(|| "rail-version-label".into())
             .flex()
@@ -2495,6 +2812,8 @@ struct RowView {
     row_height: f32,
     stack_metadata: bool,
     active: bool,
+    /// Finished and total checklist steps, when the session is loaded and has a checklist.
+    steps: Option<(usize, usize)>,
     animate_running: bool,
     show_updated: bool,
     status: SidebarStatus,
@@ -2559,6 +2878,40 @@ fn session_menu_item(
         .keyboard_focus_ring()
 }
 
+/// Trailing text of a Mist row: what needs you, then progress, then when it was last used.
+fn mist_row_label(
+    locale: Locale,
+    meta: &SessionMeta,
+    status: SidebarStatus,
+    steps: Option<(usize, usize)>,
+    tokens: &ThemeTokens,
+) -> (SharedString, Hsla) {
+    match (status, steps) {
+        (SidebarStatus::AwaitingApproval, _) => (
+            rail_label(locale, "Needs you", "等你处理", "等你處理").into(),
+            tokens.status_approval,
+        ),
+        (SidebarStatus::Running, Some((done, total))) => {
+            (format!("{done}/{total}").into(), tokens.text_muted)
+        }
+        (SidebarStatus::Running, None) => (
+            rail_label(locale, "Running", "运行中", "執行中").into(),
+            tokens.text_muted,
+        ),
+        (SidebarStatus::Error, _) => (
+            rail_label(locale, "Failed", "出错", "出錯").into(),
+            tokens.status_error,
+        ),
+        _ => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            let age = super::mist::age_label(locale, now, meta.last_sent_at_ms(), false);
+            (age.into(), tokens.text_muted)
+        }
+    }
+}
+
 fn session_row(
     locale: Locale,
     meta: &SessionMeta,
@@ -2572,6 +2925,7 @@ fn session_row(
         row_height,
         stack_metadata,
         active,
+        steps,
         status,
         renaming,
         menu_open,
@@ -2588,9 +2942,11 @@ fn session_row(
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
         relative_session_time(locale, now, last_sent)
     });
+    let mist = tokens.is_mist();
+    let time = if mist { None } else { time };
     let text_height = TEXT_UI_PX * tokens.ui_font_scale * 1.5;
     let stacked_time = stack_metadata && time.is_some();
-    let row_height = row_height.max(
+    let row_height = if mist { 35. } else { row_height }.max(
         text_height
             + 8.
             + if stacked_time {
@@ -2607,10 +2963,10 @@ fn session_row(
         .clone()
         .unwrap_or_else(|| meta.workspace.clone());
 
-    let background = if status == SidebarStatus::AwaitingApproval {
+    let background = if status == SidebarStatus::AwaitingApproval && !mist {
         tokens.status_approval.opacity(0.12)
     } else if active {
-        if tokens.is_steel() {
+        if tokens.is_steel() || tokens.is_mist() {
             tokens.active
         } else {
             tokens.accent_tint
@@ -2620,7 +2976,7 @@ fn session_row(
     } else {
         tokens.sidebar
     };
-    let active_border = if active && !tokens.is_steel() {
+    let active_border = if active && !tokens.is_steel() && !tokens.is_mist() {
         tokens.accent.opacity(0.20)
     } else {
         tokens.sidebar.opacity(0.)
@@ -2664,7 +3020,7 @@ fn session_row(
         .flex_col()
         .gap(px(4.0))
         .w_full()
-        .rounded(px(7.))
+        .rounded(px(if mist { 9. } else { 7. }))
         .bg(background)
         .border_1()
         .border_color(active_border)
@@ -2681,11 +3037,13 @@ fn session_row(
                 select(select_id.clone(), window, cx);
             }
         })
-        .child(super::nav_motion::RowMark {
-            key: format!("session-mark-{}", meta.id.as_str()).into(),
-            selected: active,
-            color: tokens.accent,
-            center_y: row_height * 0.5,
+        .when(!mist, |row| {
+            row.child(super::nav_motion::RowMark {
+                key: format!("session-mark-{}", meta.id.as_str()).into(),
+                selected: active,
+                color: tokens.accent,
+                center_y: row_height * 0.5,
+            })
         });
 
     let mut line = div()
@@ -2693,19 +3051,25 @@ fn session_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(if mist { 10. } else { 8. }))
         .w_full()
         .h(px(row_height))
-        .pl(px(12.))
-        .pr(px(6.))
-        .overflow_hidden()
-        .children(session_status_badge(
+        .pl(px(if mist { 11. } else { 12. }))
+        .pr(px(if mist { 11. } else { 6. }))
+        .overflow_hidden();
+    line = if mist {
+        let untouched = meta.last_user_message_at_ms == 0
+            && crate::i18n::session_title(locale, &meta.title) != meta.title.as_str();
+        line.child(super::mist::session_mark(status, steps, untouched, tokens))
+    } else {
+        line.children(session_status_badge(
             locale,
             &meta.id,
             status,
             animate_running,
             tokens,
-        ));
+        ))
+    };
 
     if renaming {
         line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
@@ -2804,9 +3168,15 @@ fn session_row(
                     .whitespace_nowrap()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .text_size(tokens.ui_text(TEXT_UI_PX))
+                    .text_size(tokens.ui_text(if mist { 13.5 } else { TEXT_UI_PX }))
                     .text_color(title_color)
-                    .when(active, |label| label.font_weight(FontWeight::MEDIUM)),
+                    .when(active, |label| {
+                        label.font_weight(if mist {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                    }),
                 )
                 .when(stacked_time, |title| {
                     title.child(
@@ -2826,7 +3196,9 @@ fn session_row(
                 }),
         );
 
-        line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
+        if !mist {
+            line = line.children(session_diagnostic(locale, &meta.id, status, tokens));
+        }
         if pinned_now {
             line = line.child(Icons::pin(11.0, tokens.accent));
         }
@@ -2834,16 +3206,34 @@ fn session_row(
             line = line.child(Icons::branch(12.0, tokens.text_muted));
         }
         let inline_time = time.filter(|_| !stacked_time);
+        let mist_label = mist.then(|| mist_row_label(locale, meta, status, steps, tokens));
         let mut trailing = div()
+            .relative()
             .flex_none()
             .flex()
             .items_center()
             .justify_end()
             .gap(px(4.0))
-            .w(px(if inline_time.is_some() {
-                68. * tokens.ui_font_scale.max(1.)
-            } else {
-                SESSION_ACTION_SIZE
+            .when(mist, |slot| {
+                slot.min_w(px(SESSION_ACTION_SIZE))
+                    .h(px(SESSION_ACTION_SIZE))
+            })
+            .when(!mist, |slot| {
+                slot.w(px(if inline_time.is_some() {
+                    68. * tokens.ui_font_scale.max(1.)
+                } else {
+                    SESSION_ACTION_SIZE
+                }))
+            })
+            .children(mist_label.map(|(label, ink)| {
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                    .text_color(ink)
+                    .when(menu_open, |label| label.opacity(0.))
+                    .group_hover("sidebar-row", |label| label.opacity(0.))
+                    .child(label)
             }));
         if let Some(time) = inline_time {
             trailing = trailing.child(
@@ -2871,7 +3261,7 @@ fn session_row(
                 rail_label(locale, "Session actions", "会话操作", "會話操作"),
                 meta.title
             ));
-            let always_show_more = active || menu_open;
+            let always_show_more = (active && !mist) || menu_open;
             trailing = trailing.child(
                 div()
                     .id(SharedString::from(format!(
@@ -2879,6 +3269,8 @@ fn session_row(
                         meta.id.as_str()
                     )))
                     .flex_none()
+                    // The menu takes the label's place on hover instead of reserving a column.
+                    .when(mist, |el| el.absolute().right_0().top_0())
                     .focusable()
                     .tab_stop(false)
                     .when(!always_show_more, |el| {
@@ -3786,6 +4178,103 @@ mod tests {
         assert_eq!(groups[0].sessions[0].id.as_str(), "s-pinned");
         assert_eq!(groups[0].sessions[1].id.as_str(), "s-newer");
         assert_eq!(groups[1].workspace, Path::new("labs/recent"));
+    }
+
+    #[test]
+    fn only_rows_near_the_viewport_are_mounted() {
+        let visible = 0.0..100.0;
+        assert_eq!(mounted_rows(0., 3, 39., &visible), 0..3);
+        assert_eq!(mounted_rows(0., 1_000, 39., &visible), 0..3);
+        assert_eq!(mounted_rows(500., 1_000, 39., &visible), 0..1);
+        assert_eq!(mounted_rows(0., 1_000, 39., &(390.0..468.0)), 10..13);
+        assert_eq!(mounted_rows(0., 5, 39., &(9_000.0..9_100.0)), 5..5);
+        assert_eq!(mounted_rows(0., 0, 39., &visible), 0..0);
+        // Skipped and mounted rows always add up to the untouched height.
+        let (count, extent) = (40usize, 38.);
+        for start in [0., 200., 900.] {
+            let range = mounted_rows(0., count, extent + SESSION_ROW_GAP, &(start..start + 300.));
+            let runs = [range.start, range.len(), count - range.end];
+            let total: f32 = runs.iter().map(|&n| skipped_height(n, extent)).sum::<f32>()
+                + SESSION_ROW_GAP * (runs.iter().filter(|&&n| n > 0).count() - 1) as f32;
+            assert!((total - skipped_height(count, extent)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn unchanged_index_stamp_skips_the_history_walk_and_a_new_one_refreshes() {
+        let mut wb = WorkbenchState::new("ws/0", "model");
+        wb.sessions = (0..500)
+            .map(|i| fixture_session(&format!("s-{i}"), "ws/0", &format!("T{i}"), i as u64, false))
+            .collect();
+        let mut cache = None;
+        let stamp = Some(wb.index_stamp());
+        let read = |cache: &mut Option<SidebarGroupCache>, stamp, wb: &WorkbenchState| {
+            stamped_rail_projects(cache, stamp, &wb.projects, &wb.sessions, None, "", false)[0]
+                .sessions[0]
+                .id
+                .clone()
+        };
+        assert_eq!(read(&mut cache, stamp, &wb).as_str(), "s-499");
+        // An unannounced in-place edit is invisible, which proves the repaint did not re-hash.
+        wb.sessions[0].pinned = true;
+        assert_eq!(read(&mut cache, stamp, &wb).as_str(), "s-499");
+        // The real path announces every edit through the revision.
+        wb.index_revision += 1;
+        let stamp = Some(wb.index_stamp());
+        assert_eq!(read(&mut cache, stamp, &wb).as_str(), "s-0");
+    }
+
+    #[test]
+    #[ignore = "opt-in CPU cost of one sidebar projection on a long history; prints timings only"]
+    fn long_history_projection_cost() {
+        let mut wb = WorkbenchState::new("ws/0", "model");
+        wb.sessions = (0..5_000)
+            .map(|i| {
+                fixture_session(
+                    &format!("s-{i}"),
+                    &format!("C:/work/project-{}", i % 20),
+                    &format!("Task {i}"),
+                    i as u64,
+                    false,
+                )
+            })
+            .collect();
+        let measure = |stamp| {
+            let mut cache = None;
+            let mut samples: Vec<_> = (0..400)
+                .map(|_| {
+                    let begin = std::time::Instant::now();
+                    let groups = stamped_rail_projects(
+                        &mut cache,
+                        stamp,
+                        &wb.projects,
+                        &wb.sessions,
+                        None,
+                        "",
+                        false,
+                    );
+                    std::hint::black_box(groups.len());
+                    begin.elapsed()
+                })
+                .skip(20)
+                .collect();
+            samples.sort_unstable();
+            (
+                samples[samples.len() / 2],
+                samples[samples.len() * 95 / 100],
+            )
+        };
+        let (hash_mid, hash_p95) = measure(None);
+        let (stamp_mid, stamp_p95) = measure(Some(wb.index_stamp()));
+        let begin = std::time::Instant::now();
+        for i in 0..20 {
+            std::hint::black_box(Path::new(&format!("C:/work/project-{i}")).is_dir());
+        }
+        eprintln!(
+            "5000 sessions: hashed median={hash_mid:?} p95={hash_p95:?}; \
+             stamped median={stamp_mid:?} p95={stamp_p95:?}; 20 is_dir calls={:?}",
+            begin.elapsed()
+        );
     }
 
     #[test]

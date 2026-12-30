@@ -2642,6 +2642,7 @@ pub fn render(
                     .pr(px(48.))
                     .py(px(8.))
                     .bg(rail_fill)
+                    .rounded_t(px(SETTINGS_RADIUS - 1.))
                     .border_b_1()
                     .border_color(tokens.border_subtle)
                     .child(
@@ -2693,6 +2694,8 @@ pub fn render(
                     .w(px(rail_width))
                     .h_full()
                     .bg(rail_fill)
+                    // Clipping is rectangular, so each half rounds its own outer corners.
+                    .rounded_l(px(SETTINGS_RADIUS - 1.))
                     .border_r_1()
                     .border_color(if tokens.is_steel() {
                         tokens.border
@@ -2731,6 +2734,12 @@ pub fn render(
                     tokens.surface
                 } else {
                     tokens.canvas
+                })
+                .when(top_navigation, |pane| {
+                    pane.rounded_b(px(SETTINGS_RADIUS - 1.))
+                })
+                .when(!top_navigation, |pane| {
+                    pane.rounded_r(px(SETTINGS_RADIUS - 1.))
                 })
                 .child(crate::motion::smooth_wheel_canvas(
                     inputs.body_wheel.clone(),
@@ -8242,6 +8251,16 @@ fn theme_label(locale: Locale, mode: UiThemeMode) -> &'static str {
         UiThemeMode::TemperedSteelLight => t(locale, TextKey::TemperedSteelLightName),
         UiThemeMode::PureBlack => t(locale, TextKey::PureBlackName),
         UiThemeMode::PureWhite => t(locale, TextKey::PureWhiteName),
+        UiThemeMode::MistLight => match locale {
+            Locale::ZhCn => "雾白",
+            Locale::ZhTw => "霧白",
+            _ => mode.label(),
+        },
+        UiThemeMode::MistDark => match locale {
+            Locale::ZhCn => "夜雾",
+            Locale::ZhTw => "夜霧",
+            _ => mode.label(),
+        },
         _ => mode.label(),
     }
 }
@@ -8464,6 +8483,8 @@ fn render_appearance_tab(
     let active_style = tokens.style;
     let active_modes: &[UiThemeMode] = if active_style.is_steel() {
         &UiThemeMode::STEEL_ALL
+    } else if active_style.is_mist() {
+        &UiThemeMode::MIST_ALL
     } else {
         &UiThemeMode::CLASSIC_ALL
     };
@@ -8710,6 +8731,16 @@ fn render_appearance_tab(
         Locale::ZhTw => "原型 v5 獨立介面 · 12 套主題",
         _ => "Prototype v5 shell · 12 themes",
     };
+    let mist_title = match locale {
+        Locale::ZhCn => "雾白风格",
+        Locale::ZhTw => "霧白風格",
+        _ => "Mist Style",
+    };
+    let mist_desc = match locale {
+        Locale::ZhCn => "悬浮面板 · 浅色与深色",
+        Locale::ZhTw => "懸浮面板 · 淺色與深色",
+        _ => "Floating panes · light and dark",
+    };
     let style_card = |style: UiStyle,
                       title: &'static str,
                       desc: &'static str,
@@ -8745,7 +8776,10 @@ fn render_appearance_tab(
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(mini_theme_mockup(preview_hex, style.is_steel(), 84.))
+                    // Stacked cards drop the preview so the palettes stay reachable without scrolling.
+                    .when(tokens.column_width >= 430., |card| {
+                        card.child(mini_theme_mockup(preview_hex, style.is_steel(), 84.))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -8829,6 +8863,13 @@ fn render_appearance_tab(
                     steel_desc,
                     crate::theme::steel_palette_hex(UiThemeMode::TemperedSteelDark),
                     "settings-ui-style-steel",
+                ))
+                .child(style_card(
+                    UiStyle::Mist,
+                    mist_title,
+                    mist_desc,
+                    crate::theme::palette_hex(UiThemeMode::MistLight),
+                    "settings-ui-style-mist",
                 )),
         )
         .border_b_1()
@@ -8960,7 +9001,7 @@ fn render_appearance_tab(
             .gap(px(6.));
         let palette_row = || div().w_full().min_w_0().flex().gap(px(6.));
         let mut row = palette_row();
-        for (idx, mode) in UiThemeMode::CLASSIC_ALL.into_iter().enumerate() {
+        for (idx, mode) in active_modes.iter().copied().enumerate() {
             let chosen = mode == theme_mode;
             let ink = crate::theme::palette_hex(mode);
             let cb = actions.set_theme.clone();

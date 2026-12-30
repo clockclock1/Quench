@@ -3182,6 +3182,8 @@ pub enum UiStyle {
     /// Tempered Steel prototype v5 interface with 12 dedicated themes.
     #[default]
     TemperedSteel,
+    /// Mist: quiet neutral window with floating rounded panes; orange only marks work that needs you.
+    Mist,
 }
 
 impl UiStyle {
@@ -3190,7 +3192,14 @@ impl UiStyle {
         match style_raw.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("classic") => Self::Classic,
             Some(s) if s.eq_ignore_ascii_case("tempered-steel") => Self::TemperedSteel,
+            Some(s) if s.eq_ignore_ascii_case("mist") => Self::Mist,
             _ => match theme_raw.map(str::trim) {
+                Some(t)
+                    if t.eq_ignore_ascii_case("mist-light")
+                        || t.eq_ignore_ascii_case("mist-dark") =>
+                {
+                    Self::Mist
+                }
                 Some(t)
                     if t.eq_ignore_ascii_case("tempered-steel-dark")
                         || t.eq_ignore_ascii_case("tempered-steel-light") =>
@@ -3208,12 +3217,18 @@ impl UiStyle {
         match self {
             Self::Classic => "classic",
             Self::TemperedSteel => "tempered-steel",
+            Self::Mist => "mist",
         }
     }
 
     /// Whether this style is the Tempered Steel prototype v5 interface.
     pub const fn is_steel(self) -> bool {
         matches!(self, Self::TemperedSteel)
+    }
+
+    /// Whether this style is the floating-pane Mist interface.
+    pub const fn is_mist(self) -> bool {
+        matches!(self, Self::Mist)
     }
 }
 
@@ -3261,6 +3276,10 @@ pub enum UiThemeMode {
     PureBlack,
     /// Pure white workbench with neutral elevated fills.
     PureWhite,
+    /// Mist daylight: white panes on a cool grey window with ink actions.
+    MistLight,
+    /// Mist night: the same layout on neutral charcoal.
+    MistDark,
 }
 
 impl UiThemeMode {
@@ -3302,8 +3321,13 @@ impl UiThemeMode {
         Self::PureWhite,
     ];
 
+    /// The two palettes of the Mist style.
+    pub const MIST_ALL: [Self; 2] = [Self::MistLight, Self::MistDark];
+
     /// All shipped theme presets in display order (every dark palette pairs with a light twin).
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
+        Self::MistLight,
+        Self::MistDark,
         Self::TemperedSteelDark,
         Self::TemperedSteelLight,
         Self::PiDark,
@@ -3353,6 +3377,8 @@ impl UiThemeMode {
             Some(s) if s.eq_ignore_ascii_case("everforest-light") => Self::EverforestLight,
             Some(s) if s.eq_ignore_ascii_case("pure-black") => Self::PureBlack,
             Some(s) if s.eq_ignore_ascii_case("pure-white") => Self::PureWhite,
+            Some(s) if s.eq_ignore_ascii_case("mist-light") => Self::MistLight,
+            Some(s) if s.eq_ignore_ascii_case("mist-dark") => Self::MistDark,
             _ => Self::TemperedSteelDark,
         }
     }
@@ -3380,6 +3406,8 @@ impl UiThemeMode {
             Self::EverforestLight => "everforest-light",
             Self::PureBlack => "pure-black",
             Self::PureWhite => "pure-white",
+            Self::MistLight => "mist-light",
+            Self::MistDark => "mist-dark",
         }
     }
 
@@ -3406,12 +3434,19 @@ impl UiThemeMode {
             Self::EverforestLight => Self::EverforestDark,
             Self::PureBlack => Self::PureWhite,
             Self::PureWhite => Self::PureBlack,
+            Self::MistLight => Self::MistDark,
+            Self::MistDark => Self::MistLight,
         }
     }
 
     /// Whether this theme uses the Tempered Steel palette & styling tokens.
     pub const fn is_tempered_steel(self) -> bool {
         matches!(self, Self::TemperedSteelDark | Self::TemperedSteelLight)
+    }
+
+    /// Whether this theme belongs to the Mist style.
+    pub const fn is_mist(self) -> bool {
+        matches!(self, Self::MistLight | Self::MistDark)
     }
 
     /// Human-readable label shown in Settings -> Appearance.
@@ -3437,6 +3472,8 @@ impl UiThemeMode {
             Self::EverforestLight => "Everforest Light",
             Self::PureBlack => "Pure Black",
             Self::PureWhite => "Pure White",
+            Self::MistLight => "Mist Light",
+            Self::MistDark => "Mist Dark",
         }
     }
 
@@ -3467,6 +3504,8 @@ impl UiThemeMode {
             Self::EverforestLight => "Soft botanical paper surfaces with deep pine green accents",
             Self::PureBlack => "Pure black canvas (#000000) with neutral surfaces",
             Self::PureWhite => "Pure white canvas (#FFFFFF) with neutral surfaces",
+            Self::MistLight => "White panes on cool grey with ink actions",
+            Self::MistDark => "Charcoal panes with light ink actions",
         }
     }
 
@@ -3484,6 +3523,7 @@ impl UiThemeMode {
                 | Self::GruvboxDark
                 | Self::EverforestDark
                 | Self::PureBlack
+                | Self::MistDark
         )
     }
 }
@@ -5613,10 +5653,23 @@ struct PendingContinuation {
     recorded: bool,
 }
 
+/// Cheap change marker for projections derived from the session/project index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IndexStamp {
+    revision: u64,
+    sessions: (usize, usize),
+    projects: (usize, usize),
+}
+
 #[derive(Debug)]
 pub struct WorkbenchState {
     /// Persisted metadata, newest first.
     pub sessions: Vec<SessionMeta>,
+    /// Bumped whenever session or project identity, title or order changes, so frame-time
+    /// projections can validate in O(1) instead of walking the whole history.
+    pub(crate) index_revision: u64,
+    /// Workspaces a background check found missing. Render only reads this set.
+    pub(crate) missing_workspaces: std::collections::HashSet<PathBuf>,
     pending_completion_receipts: Vec<(SessionId, quench_core::CompletionReceipt)>,
     /// Session whose timeline is displayed.
     pub active_session_id: Option<SessionId>,
@@ -6024,6 +6077,8 @@ impl WorkbenchState {
             sessions: Vec::new(),
             active_session_id: None,
             states: HashMap::new(),
+            index_revision: 0,
+            missing_workspaces: Default::default(),
             pending_completion_receipts: Vec::new(),
             browsed_transcripts: Vec::new(),
             parked_disclosures: HashMap::new(),
@@ -6749,6 +6804,15 @@ impl WorkbenchState {
                     };
                 }
             }
+            UiStyle::Mist => {
+                if !Self::theme_in(style, self.theme_mode) {
+                    self.theme_mode = if self.theme_mode.is_dark() {
+                        UiThemeMode::MistDark
+                    } else {
+                        UiThemeMode::MistLight
+                    };
+                }
+            }
         }
     }
 
@@ -6756,6 +6820,7 @@ impl WorkbenchState {
         match style {
             UiStyle::Classic => UiThemeMode::CLASSIC_ALL.contains(&mode),
             UiStyle::TemperedSteel => UiThemeMode::STEEL_ALL.contains(&mode),
+            UiStyle::Mist => UiThemeMode::MIST_ALL.contains(&mode),
         }
     }
 
@@ -8165,6 +8230,19 @@ impl WorkbenchState {
                 } else {
                     WorkDrawerTab::Files
                 }
+    }
+
+    /// O(1) identity of the session/project index. Length and address also catch direct pushes.
+    pub(crate) fn index_stamp(&self) -> IndexStamp {
+        IndexStamp {
+            revision: self.index_revision,
+            sessions: (self.sessions.as_ptr() as usize, self.sessions.len()),
+            projects: (self.projects.as_ptr() as usize, self.projects.len()),
+        }
+    }
+
+    fn touch_index(&mut self) {
+        self.index_revision = self.index_revision.wrapping_add(1);
     }
 
     fn update_completion_receipt(&mut self, id: &SessionId, unread: bool) {
@@ -9769,6 +9847,7 @@ impl WorkbenchState {
                     }
                 }
                 self.sessions = sessions;
+                self.touch_index();
                 if let Some(id) = self.active_session_id.clone() {
                     self.update_completion_receipt(&id, false);
                 }
@@ -9948,6 +10027,7 @@ impl WorkbenchState {
                 self.parked_browser_tabs.remove(&session_id);
                 self.browser_archive.set(&session_id, None);
                 self.sessions.retain(|meta| meta.id != session_id);
+                self.touch_index();
                 self.states.remove(&session_id);
                 self.parked_disclosures.remove(&session_id);
                 self.keep_live_transcript(&session_id);
@@ -10851,6 +10931,7 @@ impl WorkbenchState {
             } => {
                 if !projects.is_empty() || feedback.as_ref().is_none_or(|(ok, _)| *ok) {
                     self.projects = projects;
+                    self.touch_index();
                 }
                 if feedback.is_some() {
                     self.project_feedback = feedback;
@@ -11150,6 +11231,7 @@ impl WorkbenchState {
             meta.last_user_message_at_ms = meta.last_user_message_at_ms.max(sent_ms);
             meta.updated_at_ms = meta.updated_at_ms.max(sent_ms);
         }
+        self.touch_index();
         // The store, not a global profile currently shown in another chat, is the
         // authoritative source even for a legacy transcript with only a model name.
         Some(BridgeCommand::SendAgentCommand {
@@ -11228,6 +11310,7 @@ impl WorkbenchState {
             }
             None => self.sessions.insert(0, meta),
         }
+        self.touch_index();
         if let Some(id) = viewed {
             self.update_completion_receipt(&id, false);
         }
@@ -11258,6 +11341,7 @@ impl WorkbenchState {
         };
         if meta.title == DEFAULT_SESSION_TITLE {
             meta.title = derive_session_title(text);
+            self.touch_index();
         }
     }
 }

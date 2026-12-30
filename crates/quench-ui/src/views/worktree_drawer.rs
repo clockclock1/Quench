@@ -407,6 +407,9 @@ pub fn render(
     };
 
     let body = match active_tab {
+        WorkDrawerTab::Home if tokens.is_mist() => {
+            super::mist::progress_panel(locale, session_state, tokens).into_any_element()
+        }
         WorkDrawerTab::Home => drawer_home(
             locale,
             launcher_focus,
@@ -548,10 +551,12 @@ fn dock_shell(
         .h_full()
         .bg(if tokens.is_steel() {
             tokens.surface
+        } else if tokens.is_mist() {
+            tokens.canvas
         } else {
             tokens.workbench_rail()
         })
-        .border_l_1()
+        .when(!tokens.is_mist(), |dock| dock.border_l_1())
         .border_color(if tokens.is_steel() {
             tokens.border
         } else {

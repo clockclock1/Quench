@@ -50,7 +50,7 @@ quench-ui   ──► quench-core ──► quench-tools
   - 保留根 `Cargo.toml` 的 `[profile.dev.package."*"] opt-level = 2`（保证 dev 构建下 GPUI/taffy/syntect/image 跑满高刷）。
   - 严禁在 `render()` 热路径每帧做全量克隆、小写化、哈希、排序或重建 `HashMap`；派生索引/分组必须用 `window.use_keyed_state(...)`、`Arc<[T]>` 与零分配签名缓存，缓存查找与淘汰必须为 `O(1)`（`HashMap` + `VecDeque`）。
   - 主题切换与弹层动画走 VSync 驱动的 `crate::motion`；涉及缓存/分组改动需补充大规模回归测试（如 `20 项目 × 500 会话`）。
-- **双风格与防穿透**：`Claude Code` 与 `淬钢 (Tempered Steel)` 两套风格独立切换且互不影响；已彻底移除 IDE 模式，不得重新引入。所有弹窗、下拉栏、右键菜单与 popover 必须 `.occlude()` 防鼠标穿透。
+- **多风格与防穿透**：`Claude Code`、`淬钢 (Tempered Steel)` 与 `雾白 (Mist)` 三套风格独立切换且互不影响；已彻底移除 IDE 模式，不得重新引入。所有弹窗、下拉栏、右键菜单与 popover 必须 `.occlude()` 防鼠标穿透。
 - **侧栏、引用与设置同步**：左侧栏项目会话默认折叠显示最新 5 条并支持删除整项目会话及已删除目录兜底；右侧栏全部关闭时自动收起且不得无故自展开；文件管理器打开文件不得布局漂移；会话引用在 UI 显示为圆角卡片、在 TUI 显示为 `[引用: 标题]`；`AppSettings` 与模型元数据需同步至 TUI（含 `/settings [reload]`）。
 - **多语言**：面向用户的 UI/TUI 文案需同时维护 `En` / `ZhCn` / `ZhTw`。
 

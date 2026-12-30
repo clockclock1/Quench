@@ -46,10 +46,10 @@ use crate::state::{
 };
 use crate::theme::ProcessStatus;
 use crate::theme::{
-    ASSISTANT_LINE_HEIGHT_REMS, AppearanceTypography, CARD_RADIUS, FontScale, ITEM_RADIUS,
-    MESSAGE_GAP, MONO_LINE_HEIGHT_REMS, PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX,
-    TEXT_SMALL_PX, TOOL_CONSOLE_MAX_HEIGHT, TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT,
-    TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS, text_view_style,
+    AppearanceTypography, CARD_RADIUS, FontScale, ITEM_RADIUS, MESSAGE_GAP, MONO_LINE_HEIGHT_REMS,
+    PILL_RADIUS, STEP_RADIUS, TEXT_BODY_PX, TEXT_MICRO_PX, TEXT_SMALL_PX, TOOL_CONSOLE_MAX_HEIGHT,
+    TOOL_DRAWER_MAX_HEIGHT, TOOL_ROW_HEIGHT, TOOL_STACK_GAP, ThemeTokens, USER_BUBBLE_RADIUS,
+    text_view_style,
 };
 use crate::views::status_color;
 
@@ -95,28 +95,32 @@ pub fn tool_status_glyph(status: ToolCardStatus) -> &'static str {
 
 /// The leading mark describes the operation; the independent trailing badge describes its outcome.
 fn operation_mark(name: &str, t: &ThemeTokens) -> impl IntoElement {
+    let mist = t.is_mist();
+    let size = if mist { 15. } else { 13. };
     let ink = if name == "task" {
         t.accent
     } else {
         t.text_secondary
     };
     let icon = match name {
-        "run_command" => Icons::terminal(13., ink),
-        "read_file" => Icons::file(13., ink),
-        "edit_file" | "write_file" => Icons::pencil(13., ink),
-        "list_dir" | "list_files" => Icons::folder(13., ink),
-        "search" | "grep" | "glob" | "web_search" => Icons::search(13., ink),
-        "task" => Icons::bot(13., ink),
-        _ => Icons::command(13., ink),
+        "run_command" => Icons::terminal(size, ink),
+        "read_file" => Icons::file(size, ink),
+        "edit_file" | "write_file" => Icons::pencil(size, ink),
+        "list_dir" | "list_files" => Icons::folder(size, ink),
+        "search" | "grep" | "grep_search" | "glob" | "web_search" => Icons::search(size, ink),
+        "task" => Icons::bot(size, ink),
+        _ => Icons::command(size, ink),
     };
     div()
         .flex_none()
-        .size(px(20.))
+        .size(px(if mist { 16. } else { 20. }))
         .rounded(px(6.))
-        .bg(if name == "task" {
-            t.accent_tint
-        } else {
-            t.tile_deep
+        .when(!mist, |tile| {
+            tile.bg(if name == "task" {
+                t.accent_tint
+            } else {
+                t.tile_deep
+            })
         })
         .flex()
         .items_center()
@@ -2668,6 +2672,17 @@ fn render_assistant_turn(
             title.push_str(" · ");
             title.push_str(&duration);
         }
+        let mist = ctx.tokens.is_mist();
+        if mist && label == ProcessStatus::Completed && !turn_tool_indices.is_empty() {
+            title = work_account(
+                ctx.locale,
+                ctx.snapshot,
+                &turn_tool_indices,
+                known.elapsed_ms,
+            );
+        }
+        // A live Mist turn reads as plain conversation: its steps are lines, not a boxed group.
+        let bare = mist && active && open;
         let header_id = format!("turn-process-{turn_id}");
         let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
         let motion = ctx.sample_disclosure(&header_id, open, window, cx);
@@ -2689,20 +2704,22 @@ fn render_assistant_turn(
                 let limit = r.max_attempts.saturating_sub(1).max(attempt);
                 el.debug_selector(move || format!("model-retry-{turn_id}-{attempt}-of-{limit}"))
             })
-            .child(process_header(
-                ctx.tokens,
-                header_id,
-                focus,
-                title,
-                None,
-                clock,
-                label,
-                cx.reduce_motion(),
-                open,
-                motion.fraction,
-                key,
-                ctx.toggle_group.clone(),
-            ));
+            .children((!bare).then(|| {
+                process_header(
+                    ctx.tokens,
+                    header_id,
+                    focus,
+                    title,
+                    None,
+                    clock,
+                    label,
+                    cx.reduce_motion(),
+                    open,
+                    motion.fraction,
+                    key,
+                    ctx.toggle_group.clone(),
+                )
+            }));
         let raw_parts = collect_process_parts(
             ctx.snapshot,
             indices,
@@ -2720,12 +2737,27 @@ fn render_assistant_turn(
         );
         let preview_rows = parts.len().max(1);
         let body = open.then(|| {
-            let mut body = process_indented(ctx.tokens);
+            let mut body = if mist {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .self_stretch()
+                    .min_w(px(0.))
+                    .overflow_x_hidden()
+                    .when(!bare, |el| el.pl(px(20.)))
+            } else {
+                process_indented(ctx.tokens)
+            };
             for part in &parts {
                 if let [ProcessPart::Narration(i)] = part.as_slice() {
                     body = body.child(render_item(&ctx.snapshot[*i], *i, &ctx, window, cx));
                 } else {
-                    body = body.child(render_activity_group(
+                    // A step still in progress stands a little apart from the prose above it.
+                    let apart = bare
+                        && part_group_status(part, ctx.snapshot, None, phase)
+                            != ProcessStatus::Completed;
+                    let group = render_activity_group(
                         part,
                         phase,
                         thinking_now.then_some(tail),
@@ -2733,15 +2765,16 @@ fn render_assistant_turn(
                         &ctx,
                         window,
                         cx,
-                    ));
+                    );
+                    body = body.child(div().w_full().when(apart, |el| el.mt(px(9.))).child(group));
                 }
             }
             body.into_any_element()
         });
         process = process.children(motion.body_with_rows(
             body,
-            6.,
-            Some(ctx.tokens.border_subtle),
+            if bare { 0. } else { 6. },
+            (!mist).then_some(ctx.tokens.border_subtle),
             8.,
             preview_rows,
         ));
@@ -3280,6 +3313,18 @@ fn process_header(
     } else {
         dot.into_any_element()
     };
+    let mist = tokens.is_mist();
+    // Mist keeps settled work to one quiet line; only an unusual outcome earns a mark.
+    let marked = !mist
+        || matches!(
+            status,
+            ProcessStatus::Failed
+                | ProcessStatus::Denied
+                | ProcessStatus::Retrying
+                | ProcessStatus::Approval
+                | ProcessStatus::Stopped
+                | ProcessStatus::Unsettled
+        );
     let name = SharedString::from(title);
     let selector = format!("{id}-{status:?}");
     Button::new(SharedString::from(id))
@@ -3292,16 +3337,19 @@ fn process_header(
         .debug_selector(move || selector.clone())
         .w_full()
         .h(px(crate::theme::CONTROL_COMPACT_PX))
-        .px(px(7.))
+        .px(px(if mist { 0. } else { 7. }))
         .rounded(px(ITEM_RADIUS))
         .when(tokens.is_steel(), |b| b.bg(tokens.hover))
-        .border_1()
-        .border_color(if open {
-            tokens.border_subtle.opacity(0.65)
-        } else {
-            tokens.border_subtle.opacity(0.)
+        .when(!mist, |b| {
+            b.border_1().border_color(if open {
+                tokens.border_subtle.opacity(0.65)
+            } else {
+                tokens.border_subtle.opacity(0.)
+            })
         })
-        .when(open, |button| button.bg(tokens.surface.opacity(0.75)))
+        .when(open && !mist, |button| {
+            button.bg(tokens.surface.opacity(0.75))
+        })
         .on_click(move |_, window, cx| {
             window.focus(&focus, cx);
             toggle(key, !open, cx);
@@ -3314,7 +3362,8 @@ fn process_header(
                 .flex()
                 .items_center()
                 .gap(px(7.))
-                .child(
+                .children(mist.then(|| caret_fraction(fraction, tokens.text_muted)))
+                .children(marked.then(|| {
                     div()
                         .flex_none()
                         .size(px(18.))
@@ -3323,8 +3372,8 @@ fn process_header(
                         .justify_center()
                         .rounded(px(5.))
                         .bg(color.opacity(0.11))
-                        .child(dot),
-                )
+                        .child(dot)
+                }))
                 .child(
                     div()
                         .when(preview.is_some(), |el| el.flex_none().max_w(px(260.)))
@@ -3333,8 +3382,8 @@ fn process_header(
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_size(tokens.ui_text(if mist { 13.5 } else { TEXT_SMALL_PX }))
+                        .when(!mist, |el| el.font_weight(gpui_kit::FontWeight::MEDIUM))
                         .text_color(tokens.text_secondary)
                         .child(name),
                 )
@@ -3358,9 +3407,103 @@ fn process_header(
                         .text_color(tokens.text_secondary)
                         .child(clock)
                 }))
-                .child(caret_fraction(fraction, tokens.text_muted)),
+                .children((!mist).then(|| caret_fraction(fraction, tokens.text_muted))),
         )
         .keyboard_focus_ring()
+}
+
+/// Plain-language account of finished tool calls, e.g. `查看了 3 个文件，搜索 1 次，用时 18 秒`.
+fn work_account(
+    locale: Locale,
+    snapshot: &TimelineItems,
+    indices: &[usize],
+    elapsed_ms: Option<u128>,
+) -> String {
+    let mut read = std::collections::HashSet::new();
+    let mut edited = std::collections::HashSet::new();
+    let (mut searches, mut commands, mut others, mut spent) = (0usize, 0usize, 0usize, 0u128);
+    for &index in indices {
+        let TimelineItem::ToolCallCard {
+            tool_name,
+            summary,
+            file_path,
+            duration_ms,
+            ..
+        } = &snapshot[index]
+        else {
+            continue;
+        };
+        spent += duration_ms.unwrap_or(0);
+        let target = file_path.as_deref().unwrap_or(summary.as_str());
+        match tool_name.as_str() {
+            "read_file" => {
+                read.insert(target);
+            }
+            "edit_file" | "write_file" => {
+                edited.insert(target);
+            }
+            "grep_search" | "glob" | "search" | "grep" | "web_search" => searches += 1,
+            "run_command" => commands += 1,
+            _ => others += 1,
+        }
+    }
+    let (zh, tw) = (locale == Locale::ZhCn, locale == Locale::ZhTw);
+    let mut parts = Vec::new();
+    let mut push = |count: usize, cn: [&str; 2], hant: [&str; 2], en: [&str; 2]| {
+        if count > 0 {
+            parts.push(if zh {
+                format!("{}{count}{}", cn[0], cn[1])
+            } else if tw {
+                format!("{}{count}{}", hant[0], hant[1])
+            } else {
+                format!("{count} {}", en[usize::from(count > 1)])
+            });
+        }
+    };
+    push(
+        read.len(),
+        ["查看了 ", " 个文件"],
+        ["查看了 ", " 個檔案"],
+        ["file read", "files read"],
+    );
+    push(
+        searches,
+        ["搜索 ", " 次"],
+        ["搜尋 ", " 次"],
+        ["search", "searches"],
+    );
+    push(
+        edited.len(),
+        ["修改了 ", " 个文件"],
+        ["修改了 ", " 個檔案"],
+        ["file edited", "files edited"],
+    );
+    push(
+        commands,
+        ["运行 ", " 条命令"],
+        ["執行 ", " 條命令"],
+        ["command run", "commands run"],
+    );
+    push(
+        others,
+        ["其他操作 ", " 次"],
+        ["其他操作 ", " 次"],
+        ["other step", "other steps"],
+    );
+    let seconds = elapsed_ms.unwrap_or(spent) / 1000;
+    if seconds > 0 {
+        let (minutes, rest) = (seconds / 60, seconds % 60);
+        parts.push(match (zh || tw, minutes) {
+            (true, 0) => format!("用时 {rest} 秒"),
+            (true, _) => format!("用时 {minutes} 分 {rest} 秒"),
+            (false, 0) => format!("{rest}s"),
+            (false, _) => format!("{minutes}m {rest}s"),
+        });
+        if tw && let Some(last) = parts.last_mut() {
+            *last = last.replace('时', "時");
+        }
+    }
+    parts.join(if zh || tw { "，" } else { ", " })
 }
 
 /// Only the visible clock entity repaints during a quiet model/tool wait. Its
@@ -4370,6 +4513,63 @@ fn render_activity_group(
             }
         })
         .collect();
+    // While a Mist turn runs, finished steps shrink to one line that opens on demand.
+    if tokens.is_mist()
+        && ctx.process_running
+        && !indices.is_empty()
+        && active_thinking.is_none()
+        && !parts[0].is_delegation(snapshot)
+        && part_group_status(parts, snapshot, None, _phase) == ProcessStatus::Completed
+    {
+        let key = ProcessDisclosure::Activity(first_id);
+        let open = ctx.disclosure_open(key, false);
+        let header_id = format!("mist-work-{first_id}");
+        let focus = process_header_focus(ctx.motion_scope, &header_id, window, cx);
+        let motion = ctx.sample_disclosure(&header_id, open, window, cx);
+        let rows = open.then(|| {
+            let mut rows = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .pl(px(20.))
+                .gap(px(TOOL_STACK_GAP));
+            for part in parts {
+                rows = rows.child(match *part {
+                    ProcessPart::Thinking(i) => {
+                        render_thinking_row(&snapshot[i], i, false, ctx, window, cx)
+                            .into_any_element()
+                    }
+                    ProcessPart::Tool(i) => {
+                        render_tool_step(&snapshot[i], i, ctx, window, cx).into_any_element()
+                    }
+                    ProcessPart::Narration(i) | ProcessPart::Compacted(i) => {
+                        render_item(&snapshot[i], i, ctx, window, cx).into_any_element()
+                    }
+                });
+            }
+            rows.into_any_element()
+        });
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(process_header(
+                tokens,
+                header_id,
+                focus,
+                work_account(locale, snapshot, &indices, None),
+                None,
+                None,
+                ProcessStatus::Completed,
+                cx.reduce_motion(),
+                open,
+                motion.fraction,
+                key,
+                ctx.toggle_group.clone(),
+            ))
+            .children(motion.body_with_rows(rows, 2., None, 0., parts.len()))
+            .into_any_element();
+    }
     // Layer 2 in-turn activity group folding has been removed: every thinking,
     // tool, compaction, and subagent row renders directly inside Layer 1's turn fold.
     let mut body = div().w_full().flex().flex_col().gap(px(TOOL_STACK_GAP));
@@ -4859,7 +5059,7 @@ fn render_item(
             let fold = ProcessDisclosure::UserPrompt(id);
             let expanded = ctx.disclosure_open(fold, false);
             let toggle = ctx.toggle_group.clone();
-            let line_height = px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.prompt);
+            let line_height = px(16. * tokens.reading_line() * ctx.typography.prompt);
             let animate_send = !cx.reduce_motion() && ctx.fresh_sent_item_id == Some(id);
             // Treat `Supplement` as a first-class user bubble with identical styling and alignment.
             let base_border = tokens.accent.opacity(0.10);
@@ -4883,8 +5083,20 @@ fn render_item(
             .max_w(px(620.0))
             .min_w_0()
             .when(preview.is_some(), |el| el.w_full())
-            .px(px(if tokens.column_width < 440. { 10. } else { 14. }))
-            .py(px(if tokens.column_width < 440. { 6. } else { 8. }))
+            .px(px(if tokens.column_width < 440. {
+                10.
+            } else if tokens.is_mist() {
+                15.
+            } else {
+                14.
+            }))
+            .py(px(if tokens.column_width < 440. {
+                6.
+            } else if tokens.is_mist() {
+                9.
+            } else {
+                8.
+            }))
             .rounded(px(if preview.is_some() {
                 CARD_RADIUS
             } else if tokens.is_steel() {
@@ -4892,9 +5104,16 @@ fn render_item(
             } else {
                 USER_BUBBLE_RADIUS
             }))
-            .rounded_br(px(if tokens.is_steel() { 5. } else { 6. }))
+            .when(tokens.is_mist(), |bubble| bubble.rounded(px(16.)))
+            .when(!tokens.is_mist(), |bubble| {
+                bubble.rounded_br(px(if tokens.is_steel() { 5. } else { 6. }))
+            })
             .border_1()
-            .border_color(base_border)
+            .border_color(if tokens.is_mist() {
+                tokens.user_bubble
+            } else {
+                base_border
+            })
             .bg(tokens.user_bubble)
             .when(preview.is_some(), |el| {
                 let label = i18n::t(
@@ -5034,6 +5253,16 @@ fn render_item(
                 .child(
                     message_actions(index, "user-tools", tokens)
                         .debug_selector(move || format!("user-actions-{index}"))
+                        // Actions wait for the pointer beside the bubble and take no height.
+                        .when(tokens.is_mist() && !supplement, |el| {
+                            el.absolute()
+                                .bottom(px(8.))
+                                .right(gpui_kit::relative(1.))
+                                .mr(px(6.))
+                                .opacity(0.)
+                                .group_hover("mist-user-row", |el| el.opacity(1.))
+                                .in_focus(|el| el.opacity(1.))
+                        })
                         .when(supplement, |el| {
                             el.child(
                                 div()
@@ -5113,17 +5342,33 @@ fn render_item(
                 block.into_any_element()
             };
 
-            let row = div().w_full().flex().flex_col().items_end().child(block);
+            let row = div()
+                .w_full()
+                .group("mist-user-row")
+                .flex()
+                .flex_col()
+                .items_end()
+                .child(block);
             if ctx.embedded_assistant {
                 row.py(px(MESSAGE_GAP / 2.0)).into_any_element()
             } else {
                 centered_row(
                     tokens,
                     index,
-                    px(MESSAGE_GAP / 2.0),
-                    px(MESSAGE_GAP / 2.0),
+                    px(if tokens.is_mist() {
+                        5.
+                    } else {
+                        MESSAGE_GAP / 2.0
+                    }),
+                    px(if tokens.is_mist() {
+                        0.
+                    } else {
+                        MESSAGE_GAP / 2.0
+                    }),
                     row,
                 )
+                // The list spaces every row evenly; a Mist answer sits closer to its question.
+                .when(tokens.is_mist(), |row| row.mb(px(-20.)))
                 .into_any_element()
             }
         }
@@ -5337,7 +5582,7 @@ fn render_item(
                 body.font_family(SharedString::from(family.to_owned()))
             })
             .text_size(px(TEXT_BODY_PX * ctx.typography.reply))
-            .line_height(px(16. * ASSISTANT_LINE_HEIGHT_REMS * ctx.typography.reply))
+            .line_height(px(16. * tokens.reading_line() * ctx.typography.reply))
             .text_color(text_tone)
             .children(view_el);
 
@@ -5831,6 +6076,39 @@ fn render_tool_step(
     } else {
         tool_state_label(locale, shown).to_string()
     };
+    let mist = tokens.is_mist();
+    let running = mist && !stale && shown == ToolCardStatus::Running;
+    // Success needs no label in Mist; problems and open details keep theirs.
+    let quiet_row = mist
+        && !expanded
+        && !stale
+        && matches!(
+            shown,
+            ToolCardStatus::Succeeded | ToolCardStatus::Running | ToolCardStatus::PendingApproval
+        );
+    // Mist names files by their workspace path, set like code.
+    let path_target = mist
+        .then_some(match tool_name.as_str() {
+            "read_file" | "edit_file" | "write_file" => file_path.as_deref(),
+            _ => None,
+        })
+        .flatten()
+        .filter(|path| !Path::new(path).is_absolute())
+        .map(|path| path.replace('\\', "/"));
+    let mono_target = path_target.is_some() || (mist && tool_name == "run_command");
+    let target = path_target.unwrap_or(target);
+    let mono_family = gpui_kit::component::ActiveTheme::theme(cx)
+        .mono_font_family
+        .clone();
+    let verb = match running.then_some(locale) {
+        Some(Locale::ZhCn | Locale::ZhTw)
+            if matches!(tool_name.as_str(), "edit_file" | "write_file") =>
+        {
+            "正在修改".into()
+        }
+        Some(Locale::ZhCn | Locale::ZhTw) => format!("正在{verb}").into(),
+        _ => SharedString::from(verb),
+    };
     let color = if stale {
         tokens.text_muted
     } else if let Some((_, tone)) = web_status {
@@ -5840,7 +6118,8 @@ fn render_tool_step(
     };
     let duration = format_duration(duration_ms.filter(|_| ctx.display.tool_durations));
     let marker = div().size(px(4.)).rounded_full().bg(color);
-    let marker = if !stale && shown == ToolCardStatus::Running && !cx.reduce_motion() {
+    // Mist keeps this mark hidden until hover, so it must not hold the frame clock open.
+    let marker = if !mist && !stale && shown == ToolCardStatus::Running && !cx.reduce_motion() {
         marker
             .with_animation(
                 SharedString::from(format!("tool-pulse-{id}")),
@@ -5887,6 +6166,7 @@ fn render_tool_step(
     let step_bar = div()
         .id(SharedString::from(format!("step-{id}")))
         .debug_selector(|| format!("timeline-step-{call_id}"))
+        .group("mist-step")
         .flex()
         .flex_row()
         .items_center()
@@ -5898,7 +6178,7 @@ fn render_tool_step(
         .h(px(TOOL_ROW_HEIGHT))
         .flex_none()
         .overflow_hidden()
-        .px(px(8.0))
+        .px(px(if mist { 0. } else { 8. }))
         .rounded(px(STEP_RADIUS))
         .bg(if is_subagent {
             tokens.tile
@@ -5914,6 +6194,7 @@ fn render_tool_step(
             )
             .ghost()
             .small()
+            .when(mist, |button| button.px(px(0.)))
             .toggled(expanded)
             .aria_expanded(expanded)
             .accessibility_label(step_description.clone())
@@ -5931,13 +6212,17 @@ fn render_tool_step(
             .child(
                 Label::new(verb)
                     .id(SharedString::from(format!("tool-verb-{card_id}")))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .when(!mist, |label| {
+                        label.font_weight(gpui_kit::FontWeight::MEDIUM)
+                    })
                     .flex_none()
                     .whitespace_nowrap()
                     .line_height(px(18.))
-                    .text_size(px(TEXT_SMALL_PX))
+                    .text_size(px(if mist { 13.5 } else { TEXT_SMALL_PX }))
                     .text_color(if is_subagent {
                         tokens.accent
+                    } else if mist {
+                        tokens.text_secondary
                     } else {
                         tokens.text_primary
                     }),
@@ -5958,6 +6243,7 @@ fn render_tool_step(
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
+                            .when(mono_target, |label| label.font_family(mono_family))
                             .text_size(px(mono_px))
                             .text_color(tokens.text_secondary),
                     ),
@@ -5966,6 +6252,10 @@ fn render_tool_step(
         .child(
             div()
                 .debug_selector(|| format!("timeline-trailing-{card_id}"))
+                .when(quiet_row, |tail| {
+                    tail.opacity(0.)
+                        .group_hover("mist-step", |tail| tail.opacity(1.))
+                })
                 .flex_none()
                 .h_full()
                 .flex()
@@ -7974,7 +8264,7 @@ pub(crate) mod process_window_test {
                     false,
                     |_, _, _| {},
                     "C:/fixture".into(),
-                    vec![],
+                    vec![].into(),
                     |_, _, _, _| {},
                     |_, _, _, _, _| {},
                     self.state.turn_presentation.clone(),
@@ -8544,7 +8834,7 @@ pub(crate) mod process_window_test {
         let actions = vcx.debug_bounds("user-actions-0").unwrap();
         assert!((bubble.right() - actions.right()).abs() < px(1.));
         assert!(
-            collapsed.size.height <= px(4. * 16. * ASSISTANT_LINE_HEIGHT_REMS + 1.)
+            collapsed.size.height <= px(4. * 16. * crate::theme::ASSISTANT_LINE_HEIGHT_REMS + 1.)
                 && collapsed.size.width <= px(410.),
             "preview exceeds four configured lines or viewport: {collapsed:?}"
         );
@@ -10127,7 +10417,7 @@ pub(crate) mod process_window_test {
                         false,
                         |_, _, _| {},
                         std::path::PathBuf::from("C:/fixture"),
-                        Vec::new(),
+                        Vec::new().into(),
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         self.state.turn_presentation.clone(),
@@ -10268,7 +10558,7 @@ pub(crate) mod process_window_test {
                         false,
                         |_, _, _| {},
                         std::path::PathBuf::from("C:/fixture"),
-                        Vec::new(),
+                        Vec::new().into(),
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         self.state.turn_presentation.clone(),
@@ -10537,7 +10827,7 @@ pub(crate) mod process_window_test {
                         false,
                         |_, _, _| {},
                         std::path::PathBuf::from("C:/fixture"),
-                        Vec::new(),
+                        Vec::new().into(),
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         self.state.turn_presentation.clone(),
@@ -10903,7 +11193,7 @@ pub(crate) mod process_window_test {
                         false,
                         |_, _, _| {},
                         std::path::PathBuf::from("C:/fixture"),
-                        Vec::new(),
+                        Vec::new().into(),
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         self.state.turn_presentation.clone(),
@@ -11216,7 +11506,7 @@ pub(crate) mod process_window_test {
                         false,
                         |_, _, _| {},
                         std::path::PathBuf::from("C:/fixture"),
-                        Vec::new(),
+                        Vec::new().into(),
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         self.state.turn_presentation.clone(),

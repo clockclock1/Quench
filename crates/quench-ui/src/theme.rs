@@ -827,6 +827,88 @@ pub const WARM_LIGHT_HEX: PaletteHex = PaletteHex {
     stop_fg: 0x1F1E1D,
 };
 
+/// Mist daylight. `canvas` is the floating pane, `sidebar` the window behind it.
+pub const MIST_LIGHT_HEX: PaletteHex = PaletteHex {
+    canvas: 0xFFFFFF,
+    sidebar: 0xE9EBEE,
+    surface: 0xFCFCFD,
+    surface_deep: 0xF4F5F7,
+    user_bubble: 0xF0F1F4,
+    hover: 0xF2F3F5,
+    active: 0xDADDE2,
+    border: 0xD9DCE1,
+    border_focus: 0x6F7A8C,
+    text_primary: 0x1C1E22,
+    text_secondary: 0x4F545D,
+    text_muted: 0x5F6570,
+    accent: 0x1C1E22,
+    accent_hover: 0x34373E,
+    accent_fg: 0xFFFFFF,
+    diff_surface: 0xFFFFFF,
+    diff_add_bg: 0xE8F5EC,
+    diff_add_fg: 0x1D6B3A,
+    diff_del_bg: 0xFCECEC,
+    diff_del_fg: 0xA83232,
+    diff_hunk_fg: 0x5F6570,
+    status_running: 0x2F6FDE,
+    status_approval: 0xC2500F,
+    status_error: 0xB3282D,
+    status_idle: 0x8A909B,
+    status_ok: 0x1D6B3A,
+    stop_bg: 0x1C1E22,
+    stop_fg: 0xFFFFFF,
+};
+
+/// Mist night: identical hierarchy on neutral charcoal.
+pub const MIST_DARK_HEX: PaletteHex = PaletteHex {
+    canvas: 0x1C1E22,
+    sidebar: 0x121316,
+    surface: 0x222429,
+    surface_deep: 0x17191D,
+    user_bubble: 0x2A2D33,
+    hover: 0x292C32,
+    active: 0x31353C,
+    border: 0x353941,
+    border_focus: 0x8FA0B8,
+    text_primary: 0xE6E8EB,
+    text_secondary: 0xB4B9C2,
+    text_muted: 0x9298A3,
+    accent: 0xE6E8EB,
+    accent_hover: 0xFFFFFF,
+    accent_fg: 0x17181B,
+    diff_surface: 0x17191D,
+    diff_add_bg: 0x1C3227,
+    diff_add_fg: 0x8FD6A8,
+    diff_del_bg: 0x3A2225,
+    diff_del_fg: 0xF0A0A0,
+    diff_hunk_fg: 0x9298A3,
+    status_running: 0x8AB0FF,
+    status_approval: 0xF2955C,
+    status_error: 0xFF8088,
+    status_idle: 0x6C7582,
+    status_ok: 0x8FD6A8,
+    stop_bg: 0xE6E8EB,
+    stop_fg: 0x17181B,
+};
+
+/// Gap between the floating Mist panes and the window edge.
+pub const MIST_PANE_GAP: f32 = 10.;
+/// Corner radius of a floating Mist pane.
+pub const MIST_PANE_RADIUS: f32 = 14.;
+
+/// Corner radius of the Mist composer once it is taller than its one-line capsule.
+pub const MIST_COMPOSER_RADIUS: f32 = 20.;
+
+/// Left and right breathing room around the conversation pane. It shrinks continuously as a
+/// dock slides in, so opening one never adds a layout jump to the animation.
+pub fn mist_pane_insets(style: UiStyle, left_dock: f32, right_dock: f32) -> (f32, f32) {
+    if !style.is_mist() {
+        return (0., 0.);
+    }
+    let inset = |dock: f32| (MIST_PANE_GAP - dock).clamp(0., MIST_PANE_GAP);
+    (inset(left_dock), inset(right_dock))
+}
+
 /// Resolved `Hsla` design tokens for a [`UiStyle`] + [`UiThemeMode`].
 #[derive(Debug, Clone)]
 pub struct ThemeTokens {
@@ -922,6 +1004,29 @@ impl ThemeTokens {
         self.style.is_steel()
     }
 
+    /// Whether the active UI style is the floating-pane Mist interface.
+    pub const fn is_mist(&self) -> bool {
+        self.style.is_mist()
+    }
+
+    /// Line height of prose, relative to a 16px root.
+    pub fn reading_line(&self) -> f32 {
+        if self.is_mist() {
+            1.4
+        } else {
+            ASSISTANT_LINE_HEIGHT_REMS
+        }
+    }
+
+    /// Colour of the window behind the panes, shared with the title bar.
+    pub fn window_chrome(&self) -> Hsla {
+        if self.is_steel() || self.is_mist() {
+            self.sidebar
+        } else {
+            self.canvas
+        }
+    }
+
     /// Smoothly blends every semantic colour token between `self` and `other` at `t` in `[0, 1]`.
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
         let p = t.clamp(0.0, 1.0);
@@ -984,6 +1089,8 @@ impl ThemeTokens {
     pub fn for_mode(mode: UiThemeMode) -> Self {
         let style = if mode.is_tempered_steel() {
             UiStyle::TemperedSteel
+        } else if mode.is_mist() {
+            UiStyle::Mist
         } else {
             UiStyle::Classic
         };
@@ -1097,6 +1204,18 @@ impl ThemeTokens {
                 inset: false,
             },
         ]
+    }
+
+    /// Barely visible lift of a Mist pane or tile over the window colour.
+    pub fn shadow_pane(&self) -> Vec<BoxShadow> {
+        let black: Hsla = rgb(0x000000).into();
+        vec![BoxShadow {
+            color: black.opacity(if self.mode.is_dark() { 0.30 } else { 0.08 }),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(3.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 
     /// Subtle elevation shadow for inline cards, starter chips, and floating toasts.
@@ -1523,7 +1642,7 @@ pub const fn steel_palette_hex(mode: UiThemeMode) -> PaletteHex {
 /// Returns the palette hex values for the given UI style and theme preset.
 pub const fn palette_hex_for_style(style: UiStyle, mode: UiThemeMode) -> PaletteHex {
     match style {
-        UiStyle::Classic => palette_hex(mode),
+        UiStyle::Classic | UiStyle::Mist => palette_hex(mode),
         UiStyle::TemperedSteel => steel_palette_hex(mode),
     }
 }
@@ -1551,6 +1670,8 @@ pub const fn palette_hex(mode: UiThemeMode) -> PaletteHex {
         UiThemeMode::EverforestLight => EVERFOREST_LIGHT_HEX,
         UiThemeMode::PureBlack => PURE_BLACK_HEX,
         UiThemeMode::PureWhite => PURE_WHITE_HEX,
+        UiThemeMode::MistLight => MIST_LIGHT_HEX,
+        UiThemeMode::MistDark => MIST_DARK_HEX,
     }
 }
 
@@ -1727,6 +1848,8 @@ pub fn apply_native_type_scale(scale: f32, cx: &mut App) {
 pub fn apply_to_gpui(mode: UiThemeMode, cx: &mut App) {
     let style = if mode.is_tempered_steel() {
         UiStyle::TemperedSteel
+    } else if mode.is_mist() {
+        UiStyle::Mist
     } else {
         UiStyle::Classic
     };
@@ -1787,6 +1910,9 @@ pub fn apply_tokens_to_gpui_ext(
         c.switch = tokens.border;
         c.switch_thumb = if tokens.is_steel() {
             tokens.text_primary
+        } else if tokens.is_mist() && tokens.mode.is_dark() {
+            // The checked track is near-white here, so a white thumb would vanish.
+            tokens.text_muted
         } else {
             rgb(0xFFFFFF).into()
         };
@@ -1850,11 +1976,7 @@ pub fn apply_tokens_to_gpui_ext(
         c.scrollbar_thumb = tokens.border;
         c.scrollbar_thumb_hover = tokens.text_muted;
         c.overlay = tokens.scrim;
-        c.title_bar = if tokens.is_steel() {
-            tokens.sidebar
-        } else {
-            tokens.canvas
-        };
+        c.title_bar = tokens.window_chrome();
         c.title_bar_border = tokens.border;
 
         // Markdown / data tables: high-contrast header text over a tonal band,
@@ -2121,6 +2243,8 @@ mod tests {
             UiThemeMode::EverforestLight,
             UiThemeMode::PureBlack,
             UiThemeMode::PureWhite,
+            UiThemeMode::MistLight,
+            UiThemeMode::MistDark,
         ] {
             let p = palette_hex(mode);
             if matches!(mode, UiThemeMode::PureBlack | UiThemeMode::PureWhite) {
@@ -2148,6 +2272,23 @@ mod tests {
             }
             assert!(contrast(p.accent, p.accent_fg) >= 4.5, "steel {mode:?}");
         }
+    }
+
+    #[test]
+    fn mist_insets_shrink_continuously_and_leave_other_styles_untouched() {
+        assert_eq!(mist_pane_insets(UiStyle::Classic, 0., 0.), (0., 0.));
+        assert_eq!(mist_pane_insets(UiStyle::TemperedSteel, 0., 0.), (0., 0.));
+        assert_eq!(
+            mist_pane_insets(UiStyle::Mist, 0., 275.),
+            (MIST_PANE_GAP, 0.)
+        );
+        let mut previous = MIST_PANE_GAP;
+        for step in 0..=40 {
+            let (inset, _) = mist_pane_insets(UiStyle::Mist, step as f32 * 0.5, 0.);
+            assert!(inset <= previous && previous - inset <= 0.5 + f32::EPSILON);
+            previous = inset;
+        }
+        assert_eq!(previous, 0.);
     }
 
     #[test]

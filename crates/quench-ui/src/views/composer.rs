@@ -1045,7 +1045,32 @@ pub fn render(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::AnyElement {
-    render_capsule(props, actions, tokens, window, cx).into_any_element()
+    render_with_dock(props, ComposerDock::default(), actions, tokens, window, cx)
+}
+
+/// What the Mist shell attaches to the composer. Other styles leave it at the default.
+#[derive(Default)]
+pub(crate) struct ComposerDock {
+    /// Checklist header drawn inside the top of the capsule.
+    pub header: Option<gpui_kit::AnyElement>,
+    /// A card directly above already draws the top edge.
+    pub joined: bool,
+    /// The home screen always offers the roomy form.
+    pub roomy: bool,
+    /// Project picker of the home form.
+    pub project: Option<gpui_kit::AnyElement>,
+}
+
+/// Same as [`render`], with the surfaces Mist docks onto the capsule.
+pub(crate) fn render_with_dock(
+    props: ComposerProps<'_>,
+    dock: ComposerDock,
+    actions: ComposerActions,
+    tokens: &ThemeTokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui_kit::AnyElement {
+    render_capsule(props, dock, actions, tokens, window, cx).into_any_element()
 }
 
 // The body assembles a deeply nested GPUI element tree; its frame is dominated by the concrete
@@ -1056,6 +1081,7 @@ pub fn render(
 // registered so neither toolchain reports it as an unknown lint.
 fn render_capsule(
     props: ComposerProps<'_>,
+    dock: ComposerDock,
     actions: ComposerActions,
     tokens: &ThemeTokens,
     window: &mut Window,
@@ -1146,13 +1172,36 @@ fn render_capsule(
     let row_height = control_height;
     // The native editor supplies its own text inset; avoid doubling the outer margin.
     let composer_inset = if compact_surface { 3. } else { 4. };
-    let show_action_label = split_toolbar || toolbar_width >= 460.;
-    let show_left_chevrons = if split_toolbar {
+    let mist = tokens.is_mist();
+    let ComposerDock {
+        header: dock_header,
+        joined,
+        roomy,
+        project,
+    } = dock;
+    // One line holds the editor and every control; anything longer opens the roomy form.
+    let inline = mist
+        && !roomy
+        && content_width >= 520.
+        && attachments.is_empty()
+        && image_count == 0
+        && !(voice_recording || voice_transcribing)
+        && super::mist::fits_one_line(
+            draft_text,
+            content_width - if busy { 400. } else { 330. },
+            tokens.ui_font_scale,
+        );
+    let show_action_label = !mist && (split_toolbar || toolbar_width >= 460.);
+    let show_left_chevrons = if mist {
+        false
+    } else if split_toolbar {
         toolbar_width >= 390.
     } else {
         toolbar_width >= 730.
     };
-    let show_model_badge = if split_toolbar {
+    let show_model_badge = if mist {
+        false
+    } else if split_toolbar {
         toolbar_width >= 340.
     } else {
         toolbar_width >= 712.
@@ -1178,8 +1227,17 @@ fn render_capsule(
     } else {
         textarea.read(cx).display_map().wrap_row_count()
     };
-    let textarea_h = field_height(hard_rows.max(measured_rows), tokens.ui_font_scale)
-        .min((viewport_height * 0.36).clamp(64., 180.));
+    let textarea_h = if inline {
+        field_height(1, tokens.ui_font_scale)
+    } else {
+        field_height(
+            hard_rows.max(measured_rows).max(if roomy { 2 } else { 1 }),
+            tokens.ui_font_scale,
+        )
+        .min((viewport_height * 0.36).clamp(64., 180.))
+    };
+    // Menus open above the capsule, whichever form it has.
+    let menu_lift = if inline { 18. } else { textarea_h + 26. };
     let model_menu_open = model_menu_open && !needs_model_setup;
     let any_picker_open = model_menu_open || mode_menu_open || permission_menu_open;
     let slash_matches: Vec<SlashCommand> = if !busy && !any_picker_open && !completion_dismissed {
@@ -3157,7 +3215,14 @@ fn render_capsule(
         } else {
             accessible.clone()
         };
-        let tint = if can_submit {
+        // With nothing typed yet, the Mist button stays inked and brings the caret back.
+        let resting = mist
+            && !can_submit
+            && !busy
+            && !has_payload
+            && !needs_model_setup
+            && !session_preview_pending;
+        let tint = if can_submit || resting {
             tokens.accent_fg
         } else {
             tokens.text_muted
@@ -3189,8 +3254,11 @@ fn render_capsule(
         .debug_selector(|| "composer-submit-trigger".into())
         .small()
         .primary()
-        .disabled(!can_submit)
-        .when(tokens.is_steel() && !can_submit, |b| b.opacity(0.45))
+        .disabled(!can_submit && !resting)
+        .when(
+            (tokens.is_steel() || mist) && !can_submit && !resting,
+            |b| b.opacity(0.45),
+        )
         .rounded(px(crate::theme::PILL_RADIUS))
         .h(px(if tokens.is_steel() {
             36.0_f32.max(action_height)
@@ -3210,7 +3278,13 @@ fn render_capsule(
         .tooltip(tip.clone())
         .tab_stop(can_submit)
         .accessibility_label(tip)
-        .on_click(move |_, window, cx| call(&actions_ref.primary, window, cx))
+        .on_click(move |_, window, cx| {
+            if resting {
+                call(&actions_ref.focus_editor, window, cx);
+            } else {
+                call(&actions_ref.primary, window, cx);
+            }
+        })
         .child(
             div()
                 .flex()
@@ -3310,11 +3384,19 @@ fn render_capsule(
         .then(|| {
             let stop_actions = actions.clone();
             super::controls::action_button(keyboard_controls, "stop")
-                .secondary()
-                .outline()
-                .icon(Icons::stop(11.0, tokens.stop_fg))
+                .when(!mist, |b| b.secondary().outline())
+                .when(mist, |b| b.primary())
+                .when(!mist, |b| b.icon(Icons::stop(11.0, tokens.stop_fg)))
+                .when(mist, |b| {
+                    b.p(px(0.))
+                        .child(div().size(px(9.)).rounded(px(2.)).bg(tokens.stop_fg))
+                })
                 .when(tokens.is_steel(), |b| b.bg(tokens.stop_bg))
-                .rounded(px(if tokens.is_steel() { 999. } else { ITEM_RADIUS }))
+                .rounded(px(if tokens.is_steel() || mist {
+                    999.
+                } else {
+                    ITEM_RADIUS
+                }))
                 .w(px(action_height))
                 .h(px(action_height))
                 .tooltip(t(locale, TextKey::StopTip))
@@ -3458,7 +3540,8 @@ fn render_capsule(
         .items_center()
         .gap(px(5.))
         .children(steer)
-        .child(submit)
+        // With nothing typed, the only useful action during a turn is stopping it.
+        .children((!(mist && busy && !has_payload)).then_some(submit))
         .children(stop);
 
     // ── Attachment pills inside shell ────────────────────────────────────
@@ -3665,18 +3748,20 @@ fn render_capsule(
         strip
     });
 
-    let context_chip = show_context_pill.then(|| {
-        context_inspector_trigger(
-            locale,
-            context_ratio,
-            settings.context_usage_remaining.unwrap_or(false),
-            compact_toolbar,
-            context_compaction_policy,
-            actions.toggle_context_inspector.clone(),
-            tokens,
-        )
-        .keyboard_focus_ring()
-    });
+    // The one-line capsule only mentions context once it starts to matter.
+    let context_chip =
+        (show_context_pill && (!(inline || roomy) || context_ratio >= 0.5)).then(|| {
+            context_inspector_trigger(
+                locale,
+                context_ratio,
+                settings.context_usage_remaining.unwrap_or(false),
+                compact_toolbar,
+                context_compaction_policy,
+                actions.toggle_context_inspector.clone(),
+                tokens,
+            )
+            .keyboard_focus_ring()
+        });
 
     // ── Main composer capsule ────────────────────────────────────────────
     let mode_color = if agent_mode == AgentMode::Agent {
@@ -3718,15 +3803,125 @@ fn render_capsule(
         cx,
     );
 
-    let capsule_border =
-        gpui_kit::base::animation::Lerp::lerp(&tokens.border, &tokens.border_focus, 0.58 * focus_t);
+    let capsule_border = gpui_kit::base::animation::Lerp::lerp(
+        &tokens.border,
+        &tokens.border_focus,
+        if mist { 0.18 } else { 0.58 } * focus_t,
+    );
 
     let dropped = actions.drop_paths.clone();
     let tint = tokens.accent;
     let paste_cb = actions.paste_clipboard.clone();
+    // The default mode only shows its picker on hover in the one-line form.
+    let mode_on_hover = mist && agent_mode == AgentMode::Agent && !mode_menu_open;
+    let mut attach_chip = Some({
+        let actions_ref = actions.clone();
+        super::controls::action_button(keyboard_controls, "composer-attach-files")
+            .debug_selector(|| "composer-attach-trigger".into())
+            .tab_stop(true)
+            .small()
+            .ghost()
+            .w(px(control_height))
+            .h(px(control_height))
+            .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
+            .when(tokens.is_steel(), |b| {
+                b.bg(tokens.surface_deep)
+                    .border_1()
+                    .border_color(tokens.border)
+            })
+            .icon(Icons::paperclip(14.0, tokens.text_secondary))
+            .accessibility_label(t(locale, TextKey::AttachFilesTip))
+            .tooltip(t(locale, TextKey::AttachFilesTip))
+            .on_click(move |_, window, cx| call(&actions_ref.attach_files, window, cx))
+    });
+    let mut mode_chip = Some(
+        div()
+            .flex_none()
+            .when(mode_on_hover, |chip| {
+                chip.opacity(0.)
+                    .group_hover("mist-composer", |chip| chip.opacity(1.))
+            })
+            .child({
+                let pill_px = if compact_toolbar { 5.0 } else { 7.0 };
+                let show_chip_text = if mist {
+                    // The default mode needs no caption; a special one does.
+                    roomy || agent_mode != AgentMode::Agent
+                } else {
+                    split_toolbar || toolbar_width >= 500.
+                };
+                let show_chip_chevron = show_left_chevrons;
+                let actions_ref = actions.clone();
+                div()
+                    .relative()
+                    .flex_none()
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation()
+                    })
+                    .child(
+                        super::controls::action_button(keyboard_controls, "composer-mode-picker")
+                            .tab_stop(true)
+                            .track_focus(&mode_picker_focus)
+                            .debug_selector(|| "composer-mode-trigger".into())
+                            .accessibility_label(SharedString::from(format!(
+                                "{}: {}",
+                                t(locale, TextKey::ModeLabel),
+                                agent_mode_label(locale, agent_mode)
+                            )))
+                            .selected(mode_menu_open)
+                            .disabled(selections_locked)
+                            .bg(if mode_menu_open {
+                                tokens.active
+                            } else if tokens.is_steel() {
+                                tokens.surface_deep
+                            } else {
+                                tokens.surface.opacity(0.)
+                            })
+                            .when(tokens.is_steel(), |b| {
+                                b.border_1().border_color(tokens.border)
+                            })
+                            .small()
+                            .ghost()
+                            .h(px(control_height))
+                            .px(px(pill_px))
+                            .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
+                            .tooltip(SharedString::from(format!(
+                                "{}: {}",
+                                t(locale, TextKey::ModeLabel),
+                                agent_mode_label(locale, agent_mode)
+                            )))
+                            .on_click(move |_, window, cx| {
+                                call(&actions_ref.toggle_mode_menu, window, cx)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(mode_icon(agent_mode, mode_color))
+                                    .children(show_chip_text.then(|| {
+                                        Label::new(agent_mode_label(locale, agent_mode))
+                                            .id("composer-mode-chip-label")
+                                            .whitespace_nowrap()
+                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
+                                            .text_color(tokens.text_secondary)
+                                    }))
+                                    .children(show_chip_chevron.then(|| {
+                                        Icons::chevron_down(11.0, tokens.text_muted).rotate(
+                                            gpui_kit::radians(
+                                                std::f32::consts::PI * mode_chevron_t,
+                                            ),
+                                        )
+                                    })),
+                            ),
+                    )
+                    .children(mode_popover.map(|menu| popup_anchor(menu, false, menu_lift)))
+            }),
+    );
     let capsule =
         div()
-            .id("composer-drop-zone").debug_selector(||"chat-composer-capsule".into())
+            .id("composer-drop-zone")
+            .group("mist-composer").debug_selector(||"chat-composer-capsule".into())
             .key_context("QuenchComposer")
             .drag_over::<gpui_kit::ExternalPaths>(move |s, _, _, _| {
                 s.border_color(tint).bg(tint.opacity(0.12))
@@ -3739,30 +3934,45 @@ fn render_capsule(
             })
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(if mist { 0. } else { 2. }))
             .w_full()
-            .pt(px(10.))
+            .pt(px(if mist { 0. } else { 10. }))
             .rounded(px(if tokens.is_steel() {
                 16.0
+            } else if inline && dock_header.is_none() && !joined {
+                27.
+            } else if mist {
+                crate::theme::MIST_COMPOSER_RADIUS
             } else {
                 crate::theme::COMPOSER_RADIUS
             }))
-            .bg(tokens.surface)
+            .when(joined, |el| el.rounded_t(px(0.)).border_t_0())
+            .bg(if mist { tokens.canvas } else { tokens.surface })
             .when(tokens.is_steel(), |el| el.border(px(1.5)))
-            .when(!tokens.is_steel(), |el| el.border_1())
+            .when(!tokens.is_steel() && !joined, |el| el.border_1())
+            .when(joined, |el| el.border_l_1().border_r_1().border_b_1())
             .border_color(if tokens.is_steel() && focused {
                 tokens.border_focus
             } else {
                 capsule_border
             })
-            .shadow(tokens.shadow_composer_focus(focus_t))
+            .when(!mist, |el| el.shadow(tokens.shadow_composer_focus(focus_t)))
+            .children(dock_header)
+            .when(mist && (!attachments.is_empty() || image_count > 0), |el| {
+                el.child(div().h(px(10.)))
+            })
             .children(attachment_strip)
             .children(image_chip)
             .child(div().debug_selector(|| "composer-command-dock".into())
-                .w_full().flex().flex_col().gap(px(4.))
+                .w_full().flex()
+                .when(!inline, |dock| dock.flex_col().gap(px(4.)))
+                .when(mist && !inline, |dock| dock.pt(px(8.)).pb(px(4.)))
+                .when(inline, |dock| dock.items_center().h(px(52.)).pl(px(5.)))
             .child(
                 div().debug_selector(||"composer-text-field".into()).min_w(px(0.))
-                    .w_full().px(px(composer_inset))
+                    .when(!inline, |field| field.w_full())
+                    .when(inline, |field| field.flex_1())
+                    .px(px(if mist && !inline { 10. } else { composer_inset }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, {
                         let actions = actions.clone();
                         move |_, window, cx| call(&actions.focus_editor, window, cx)
@@ -3786,7 +3996,9 @@ fn render_capsule(
                     .justify_between()
                     .gap(px(4.0))
                     .debug_selector(|| "composer-command-toolbar".into())
-                    .w_full().px(px(9.)).py(px(4.))
+                    .when(!inline, |bar| bar.w_full())
+                    .when(inline, |bar| bar.flex_none())
+                    .px(px(9.)).py(px(4.))
                     .when(split_toolbar, |bar| bar.flex_col())
                     .child(
                         div()
@@ -3797,29 +4009,10 @@ fn render_capsule(
                             .min_w(px(0.0))
                             .h(px(row_height))
                             .when(split_toolbar, |bar| bar.w_full())
-                            .when(!split_toolbar, |bar| bar.flex_1())
-                            .child({
-                                let actions_ref = actions.clone();
-                                super::controls::action_button(keyboard_controls, "composer-attach-files")
-                                    .debug_selector(||"composer-attach-trigger".into())
-                                    .tab_stop(true)
-                                    .small()
-                                    .ghost()
-                                    .w(px(control_height))
-                                    .h(px(control_height))
-                                    .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
-                                    .when(tokens.is_steel(), |b| {
-                                        b.bg(tokens.surface_deep)
-                                            .border_1()
-                                            .border_color(tokens.border)
-                                    })
-                                    .icon(Icons::paperclip(14.0, tokens.text_secondary))
-                                    .accessibility_label(t(locale, TextKey::AttachFilesTip))
-                                    .tooltip(t(locale, TextKey::AttachFilesTip))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.attach_files, window, cx)
-                                    })
-                            })
+                            .when(!split_toolbar && !inline, |bar| bar.flex_1())
+                            .children(if inline { mode_chip.take() } else { None })
+                            .children(project)
+                            .children(if mist && !inline { None } else { attach_chip.take() })
                             .when(voice_enabled || voice_recording || voice_transcribing, |bar| {
                                 bar.child({
                                     let actions_ref = actions.clone();
@@ -3886,66 +4079,7 @@ fn render_capsule(
                                       .on_click(move|_,w,cx|call(&a.cancel_voice,w,cx)))
                                 })
                             })
-                            .child({
-                                let pill_px = if compact_toolbar { 5.0 } else { 7.0 };
-                                let show_chip_text = split_toolbar || toolbar_width >= 500.;
-                                let show_chip_chevron = show_left_chevrons;
-                                let actions_ref = actions.clone();
-                                div().relative().flex_none()
-                                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .child(super::controls::action_button(keyboard_controls, "composer-mode-picker")
-                                    .tab_stop(true)
-                                    .track_focus(&mode_picker_focus).debug_selector(||"composer-mode-trigger".into())
-                                    .accessibility_label(SharedString::from(format!(
-                                        "{}: {}",
-                                        t(locale, TextKey::ModeLabel),
-                                        agent_mode_label(locale, agent_mode)
-                                    )))
-                                    .selected(mode_menu_open).disabled(selections_locked)
-                                    .bg(if mode_menu_open {
-                                        tokens.active
-                                    } else if tokens.is_steel() {
-                                        tokens.surface_deep
-                                    } else {
-                                        tokens.surface.opacity(0.)
-                                    })
-                                    .when(tokens.is_steel(), |b| b.border_1().border_color(tokens.border))
-                                    .small()
-                                    .ghost()
-                                    .h(px(control_height))
-                                    .px(px(pill_px))
-                                    .rounded(px(if tokens.is_steel() { 9. } else { ITEM_RADIUS }))
-                                    .tooltip(SharedString::from(format!(
-                                        "{}: {}",
-                                        t(locale, TextKey::ModeLabel),
-                                        agent_mode_label(locale, agent_mode)
-                                    )))
-                                    .on_click(move |_, window, cx| {
-                                        call(&actions_ref.toggle_mode_menu, window, cx)
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(mode_icon(agent_mode, mode_color))
-                                            .children(show_chip_text.then(|| {
-                                                Label::new(agent_mode_label(locale, agent_mode))
-                                                    .id("composer-mode-chip-label")
-                                                    .whitespace_nowrap()
-                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                                    .text_color(tokens.text_secondary)
-                                            }))
-                                            .children(show_chip_chevron.then(|| {
-                                                Icons::chevron_down(11.0, tokens.text_muted)
-                                                    .rotate(gpui_kit::radians(
-                                                        std::f32::consts::PI * mode_chevron_t,
-                                                    ))
-                                            })),
-                                    ))
-                                    .children(mode_popover.map(|menu| popup_anchor(menu, false, textarea_h + 26.)))
-                            })
+                            .children(if mist { None } else { mode_chip.take() })
                             .child({
                                 let actions_ref = actions.clone();
                                 let (label, tooltip) = permission_chip_copy(locale, agent_mode, permission_mode);
@@ -3968,7 +4102,7 @@ fn render_capsule(
                                         .tooltip(tooltip)
                                         .on_click(move |_, window, cx| call(&actions_ref.toggle_permission_menu, window, cx))
                                         .child(div().flex().items_center().gap(px(if compact_toolbar { 4. } else { 6. }))
-                                            .child(permission_icon(effective_perm, tokens.text_secondary))
+                                            .children((!mist).then(|| permission_icon(effective_perm, tokens.text_secondary)))
                                             .children((content_width >= 272.).then(|| {
                                                 Label::new(label).id("composer-perm-chip-label").max_w(px(76.))
                                                     .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(tokens.text_secondary)
@@ -3978,8 +4112,9 @@ fn render_capsule(
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * perm_chevron_t))
                                             }))),
                                     )
-                                    .children(permission_popover.map(|menu| popup_anchor(menu, false, textarea_h + 26.)))
+                                    .children(permission_popover.map(|menu| popup_anchor(menu, false, menu_lift)))
                             })
+                            .children(mode_chip.take())
                     )
                     .child(
                         div()
@@ -3990,6 +4125,7 @@ fn render_capsule(
                             .gap(px(4.0))
                             .h(px(row_height))
                             .when(split_toolbar, |bar| bar.w_full())
+                            .children(attach_chip.take())
                             .children(context_chip)
                             .child({
                                 let actions_ref = actions.clone();
@@ -4011,10 +4147,12 @@ fn render_capsule(
                                             tokens.active
                                         } else if tokens.is_steel() {
                                             tokens.surface_deep
+                                        } else if mist {
+                                            tokens.canvas
                                         } else {
                                             tokens.surface
                                         })
-                                        .border_1()
+                                        .when(!mist || needs_model_setup, |b| b.border_1())
                                         .border_color(if needs_model_setup {
                                             tokens.accent.opacity(0.32)
                                         } else if tokens.is_steel() {
@@ -4029,11 +4167,11 @@ fn render_capsule(
                                             call(action, window, cx);
                                         })
                                         .child(div().flex().items_center().gap(px(5.))
-                                            .child(if needs_model_setup { Icons::plus(13., tokens.accent) } else { Icons::bot(14., tokens.text_secondary) })
+                                            .children((needs_model_setup || !mist).then(|| if needs_model_setup { Icons::plus(13., tokens.accent) } else { Icons::bot(14., tokens.text_secondary) }))
                                             .child(div().max_w(px(model_label_width)).overflow_hidden()
                                                 .child(Label::new(SharedString::from(if needs_model_setup { configure_model } else if compact_toolbar && display_model_name == model_name { compact_model_name(model_name) } else { display_model_name }))
                                                     .id("composer-model-label").whitespace_nowrap().text_ellipsis()
-                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(if needs_model_setup { tokens.accent } else { tokens.text_primary })))
+                                                    .text_size(tokens.ui_text(TEXT_SMALL_PX)).text_color(if needs_model_setup { tokens.accent } else if mist { tokens.text_secondary } else { tokens.text_primary })))
                                             .children((!needs_model_setup && show_model_badge && levels.contains(&thinking_level) && thinking_level != ThinkingLevel::Off).then(|| {
                                                 if tokens.is_steel() {
                                                     div().flex_none().child(
@@ -4053,12 +4191,12 @@ fn render_capsule(
                                                             .whitespace_nowrap().overflow_hidden().text_ellipsis().text_size(tokens.ui_text(TEXT_MICRO_PX)).text_color(tokens.accent))
                                                 }
                                             }))
-                                            .children((!needs_model_setup).then(|| {
+                                            .children((!needs_model_setup && !mist).then(|| {
                                                 Icons::chevron_down(12., tokens.text_muted)
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * model_chevron_t))
                                             }))),
                                     )
-                                    .children(model_popover.map(|menu| popup_anchor(menu, true, textarea_h + 26.)))
+                                    .children(model_popover.map(|menu| popup_anchor(menu, true, menu_lift)))
                             })
                             .child(
                                 div()
@@ -4076,8 +4214,12 @@ fn render_capsule(
     super::composer_lane(tokens)
         .relative()
         .flex_none()
-        .pt(px(6.0))
-        .pb(px(footer_height + 2.0))
+        .pt(px(if joined { 0. } else { 6. }))
+        .pb(px(if roomy {
+            2.
+        } else {
+            footer_height + if mist { 4. } else { 2. }
+        }))
         .child(
             super::composer_column(tokens)
                 .flex()

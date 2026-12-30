@@ -9373,6 +9373,19 @@ fn local_ymd_hm(timestamp_ms: u64) -> Option<(i32, u32, u32, u32, u32)> {
     }
 }
 
+/// Days since 1970-01-01 of a timestamp's local calendar date.
+pub(crate) fn local_day_number(timestamp_ms: u64) -> Option<i64> {
+    let (year, month, day, _, _) = local_ymd_hm(timestamp_ms)?;
+    // Civil-date arithmetic with March as the first month, so leap days fall at year end.
+    let year = i64::from(year) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let shifted = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * shifted + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}
+
 /// Formats a turn's local completion timestamp (`16:52` today, `12-29 16:52` on other days).
 pub fn format_completion_time(timestamp_ms: u64, now_ms: u64) -> Option<String> {
     if timestamp_ms == 0 {

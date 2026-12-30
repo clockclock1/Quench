@@ -39,6 +39,9 @@ mod browser_diagnostic_probe;
 mod drawer_resize_probe;
 
 #[cfg(all(test, windows, feature = "ui-test-support"))]
+#[path = "app_mist_preview.rs"]
+mod mist_preview;
+#[cfg(all(test, windows, feature = "ui-test-support"))]
 #[path = "app_sidebar_polish_gallery.rs"]
 mod sidebar_polish_gallery;
 
@@ -514,6 +517,18 @@ fn take_matching_project_add(
 /// Wraps a closure that needs the app entity again, so panels can report intents.
 type AppCallback = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Tracks the off-thread check for deleted project folders.
+///
+/// `is_dir` can block for seconds on a sleeping disk or a dead network share, so it never runs
+/// inside a frame. Render starts at most one check and reads the last finished answer.
+#[derive(Default)]
+struct WorkspacePresence {
+    stamp: Option<crate::state::IndexStamp>,
+    checked: Option<std::time::Instant>,
+    in_flight: bool,
+    paths: std::sync::Arc<Vec<PathBuf>>,
+}
+
 fn callback(
     weak: WeakEntity<QuenchApp>,
     run: impl Fn(&mut QuenchApp, &mut Window, &mut Context<QuenchApp>) + 'static,
@@ -673,6 +688,12 @@ pub struct QuenchApp {
     composer_send_epoch: u64,
     approval_motion: crate::motion::ApprovalMotion,
     motion_trace: Option<crate::motion::DockRenderTrace>,
+    home_recents: crate::views::home::HomeRecents,
+    workspace_presence: WorkspacePresence,
+    /// Width of the Mist icon rail; zero in every other style.
+    rail_width: f32,
+    /// Locale, style and turn state the composer placeholder was last written for.
+    placeholder_key: Option<(Locale, bool, u8)>,
     approval_trace: Option<crate::motion::DockRenderTrace>,
     palette_scroll: gpui_kit::ScrollHandle,
     lookup_task: Option<Task<()>>,
@@ -1372,6 +1393,10 @@ impl QuenchApp {
             composer_send_epoch: 0,
             approval_motion: Default::default(),
             motion_trace: crate::motion::DockRenderTrace::from_env(),
+            home_recents: Default::default(),
+            workspace_presence: Default::default(),
+            rail_width: 0.,
+            placeholder_key: None,
             approval_trace: crate::motion::DockRenderTrace::for_surface("approval"),
             palette_scroll: Default::default(),
             lookup_task: None,
@@ -5588,6 +5613,87 @@ impl QuenchApp {
         cx.notify();
     }
 
+    /// Handles one click on the Mist icon rail.
+    fn run_rail_action(
+        &mut self,
+        action: crate::views::mist::RailAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::views::mist::RailAction;
+        match action {
+            RailAction::ToggleSidebar => self.toggle_sidebar(cx),
+            RailAction::NewTask => self.start_new_task_or_pick_project(window, cx),
+            RailAction::Chat => {
+                if self.workbench.scheduled_page_open {
+                    self.workbench.scheduled_page_open = false;
+                    cx.notify();
+                } else {
+                    self.toggle_sidebar(cx);
+                }
+            }
+            // A second click on the open tool folds it away again.
+            RailAction::Tool(tab)
+                if self.workbench.drawer_open && self.workbench.drawer_tab == tab =>
+            {
+                self.toggle_drawer(cx);
+            }
+            RailAction::Tool(tab) => self.open_dock_tool(tab, window, cx),
+            RailAction::Update => {
+                let open = self.sidebar_actions(cx.weak_entity()).updates;
+                window.defer(cx, move |window, cx| open(window, cx));
+            }
+            RailAction::Scheduled => {
+                let open = self.sidebar_actions(cx.weak_entity()).open_scheduled_tasks;
+                window.defer(cx, move |window, cx| open(window, cx));
+            }
+            RailAction::Settings => {
+                let open = self.sidebar_actions(cx.weak_entity()).open_settings;
+                window.defer(cx, move |window, cx| open(window, cx));
+            }
+        }
+    }
+
+    /// Words the composer for the current turn. Writes only when the wording actually changes.
+    fn sync_mist_placeholder(&mut self, mist: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let locale = self.workbench.locale;
+        let phase = self.workbench.active_state().map_or(0, |state| {
+            if state.pending_approval.is_some() {
+                2
+            } else {
+                u8::from(state.is_busy())
+            }
+        });
+        let key = (locale, mist, if mist { phase } else { 0 });
+        if self.placeholder_key == Some(key) || (!mist && self.placeholder_key.is_none()) {
+            return;
+        }
+        self.placeholder_key = Some(key);
+        let text = match (mist, phase) {
+            (true, 2) => crate::views::mist::copy(
+                locale,
+                "不满意？说说想怎么改",
+                "不滿意？說說想怎麼改",
+                "Not right? Say what to change",
+            ),
+            (true, 1) => crate::views::mist::copy(
+                locale,
+                "补充一句，下一步会读到",
+                "補充一句，下一步會讀到",
+                "Add a note for the next step",
+            ),
+            (true, _) => crate::views::mist::copy(
+                locale,
+                "描述任务，@ 引用文件，/ 使用命令",
+                "描述任務，@ 引用檔案，/ 使用命令",
+                "Describe a task, @ for files, / for commands",
+            ),
+            _ => t(locale, TextKey::ComposerPlaceholder),
+        };
+        self.textarea
+            .update(cx, |state, cx| state.set_placeholder(text, window, cx));
+    }
+
     /// Re-applies every input placeholder for the active locale.
     ///
     /// `InputState` freezes its placeholder at construction time, so the initial values are
@@ -5599,6 +5705,7 @@ impl QuenchApp {
         textarea.update(cx, |state, cx| {
             state.set_placeholder(t(locale, TextKey::ComposerPlaceholder), window, cx);
         });
+        self.placeholder_key = None;
         let filter_input = self.filter_input.clone();
         filter_input.update(cx, |state, cx| {
             state.set_placeholder(t(locale, TextKey::FilterProjectsPlaceholder), window, cx);
@@ -9589,7 +9696,7 @@ impl QuenchApp {
         let Some(pane) = self.dragging_pane else {
             return;
         };
-        let x = f32::from(event.position.x);
+        let x = f32::from(event.position.x) - self.rail_width;
         match pane {
             ResizePane::Reading => {
                 let desired = ((x - self.layout.center()).abs() * 2. - 12.
@@ -9599,7 +9706,7 @@ impl QuenchApp {
             }
             ResizePane::Sidebar => self.workbench.set_sidebar_width(x),
             ResizePane::Drawer => {
-                let win_w = f32::from(window.viewport_size().width);
+                let win_w = f32::from(window.viewport_size().width) - self.rail_width;
                 self.workbench
                     .set_drawer_width_for_viewport(win_w - x + self.drawer_grab_inset, win_w);
             }
@@ -9623,6 +9730,61 @@ impl QuenchApp {
             self.persist_layout(cx);
         }
         cx.notify();
+    }
+
+    /// Starts a background check when the index changed or the last answer is stale.
+    /// Only an already scheduled frame can trigger it, so an idle window stays idle.
+    fn refresh_workspace_presence(&mut self, cx: &mut Context<Self>) {
+        const STALE: Duration = Duration::from_secs(10);
+        let stamp = self.workbench.index_stamp();
+        let changed = self.workspace_presence.stamp != Some(stamp);
+        let stale = self
+            .workspace_presence
+            .checked
+            .is_none_or(|at| at.elapsed() >= STALE);
+        if self.workspace_presence.in_flight || !(changed || stale) {
+            return;
+        }
+        if changed {
+            let paths: std::collections::BTreeSet<&std::path::Path> = self
+                .workbench
+                .projects
+                .iter()
+                .map(|project| project.path.as_path())
+                .chain(
+                    self.workbench
+                        .sessions
+                        .iter()
+                        .map(|meta| meta.primary_workspace.as_path()),
+                )
+                .collect();
+            self.workspace_presence.paths =
+                std::sync::Arc::new(paths.into_iter().map(PathBuf::from).collect());
+            self.workspace_presence.stamp = Some(stamp);
+        }
+        self.workspace_presence.in_flight = true;
+        let paths = self.workspace_presence.paths.clone();
+        cx.spawn(async move |this, cx| {
+            let missing = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .iter()
+                        .filter(|path| !path.is_dir())
+                        .cloned()
+                        .collect::<std::collections::HashSet<PathBuf>>()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.workspace_presence.in_flight = false;
+                app.workspace_presence.checked = Some(std::time::Instant::now());
+                if app.workbench.missing_workspaces != missing {
+                    app.workbench.missing_workspaces = missing;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn drawer_grip_width(&self) -> f32 {
@@ -9724,16 +9886,26 @@ impl QuenchApp {
             && self.workbench.lightbox_image.is_none()
             && !self.exit_confirmation.pending;
         let viewport = window.viewport_size();
+        // Mist insets the panel from the window's right and bottom edges and starts it lower.
+        let (inset, lower) = if self.workbench.ui_style.is_mist() {
+            (
+                crate::theme::MIST_PANE_GAP,
+                crate::theme::MIST_PANE_GAP + crate::views::mist::CAPTION_HEIGHT
+                    - crate::theme::TOP_BAR_HEIGHT,
+            )
+        } else {
+            (0., 0.)
+        };
         let rect = showing
             .then(|| {
                 crate::motion::browser_host_rect(
-                    f32::from(viewport.width),
+                    f32::from(viewport.width) - inset,
                     f32::from(viewport.height),
-                    self.layout.right - self.drawer_grip_width(),
+                    self.layout.right - self.drawer_grip_width() - inset,
                     [
-                        crate::views::worktree_drawer::browser_panel_top(tab_in_titlebar),
+                        crate::views::worktree_drawer::browser_panel_top(tab_in_titlebar) + lower,
                         crate::views::worktree_drawer::BROWSER_PANEL_SIDE,
-                        crate::views::worktree_drawer::BROWSER_PANEL_BOTTOM,
+                        crate::views::worktree_drawer::BROWSER_PANEL_BOTTOM + inset,
                     ],
                     window.scale_factor(),
                 )
@@ -13802,7 +13974,12 @@ impl QuenchApp {
             WorkDrawerTab::Browser | WorkDrawerTab::Terminal => self.layout.right,
             _ => self.right_dock.render_width(),
         };
-        let rendered_width = (rendered_width - self.drawer_grip_width()).max(0.);
+        let inset = if tokens.is_mist() {
+            crate::theme::MIST_PANE_GAP
+        } else {
+            0.
+        };
+        let rendered_width = (rendered_width - self.drawer_grip_width() - inset).max(0.);
         let worktree_view = self.workbench.active_meta().and_then(|meta| {
             let branch = meta.worktree_branch.clone()?;
             let base_branch = meta
@@ -14248,6 +14425,7 @@ impl Render for QuenchApp {
             return self.render_update_handoff(cx);
         }
         self.show_pending_prompts(window, cx);
+        self.refresh_workspace_presence(cx);
         self.workbench.sync_preview_scope();
         self.sync_composer_editor(window, cx);
         if std::mem::take(&mut self.composer_focus_after_picker)
@@ -14306,8 +14484,22 @@ impl Render for QuenchApp {
                 .settings_search
                 .update(cx, |input, cx| input.focus(window, cx));
         }
-        let width = f32::from(window.viewport_size().width);
+        let viewport_width = f32::from(window.viewport_size().width);
+        let mist = self.workbench.ui_style.is_mist();
+        self.rail_width = if mist {
+            crate::views::mist::RAIL_WIDTH
+        } else {
+            0.
+        };
+        self.sync_mist_placeholder(mist, window, cx);
+        // Everything right of the rail is laid out as if it were the whole window.
+        let width = (viewport_width - self.rail_width).max(0.);
         let height = f32::from(window.viewport_size().height);
+        let welcome_spacer = if mist && height >= 560. {
+            crate::views::mist::home_bottom_spacer(height)
+        } else {
+            crate::motion::welcome_composer_bottom_spacer(height)
+        };
         if self.workbench.drawer_open
             && self.workbench.drawer_tab == WorkDrawerTab::Subagents
             && !self.agent_run_tick_pending
@@ -14369,8 +14561,17 @@ impl Render for QuenchApp {
         );
         let (drawer_title_lane, caption_left) =
             crate::views::top_bar::workspace_caption_layout_phase(
-                width,
-                unmasked,
+                if mist {
+                    width - crate::theme::MIST_PANE_GAP
+                } else {
+                    width
+                },
+                if mist {
+                    // Leave the grip and the pane's own inset free of tabs.
+                    (unmasked - 3. * crate::theme::MIST_PANE_GAP).max(0.)
+                } else {
+                    unmasked
+                },
                 left,
                 focus_progress,
             );
@@ -14471,7 +14672,12 @@ impl Render for QuenchApp {
             .map(f32::from)
             .unwrap_or(crate::theme::CONTENT_MAX_WIDTH)
             .clamp(480., 1400.);
-        tokens.column_width = layout.column();
+        let (pane_left, pane_right) = if layout.overlay {
+            crate::theme::mist_pane_insets(tokens.style, 0., 0.)
+        } else {
+            crate::theme::mist_pane_insets(tokens.style, left, right)
+        };
+        tokens.column_width = (layout.column() - pane_left - pane_right).max(0.);
         let weak = cx.weak_entity();
         self.sync_preview_editor(window, cx);
 
@@ -14518,10 +14724,18 @@ impl Render for QuenchApp {
             && !session_preview_pending
             && items.is_empty()
             && approval_frame.is_none();
+        // A reading width the user chose always wins over the design default.
+        if mist && self.workbench.settings.reading_width.is_none() {
+            tokens.reading_width = if is_empty_welcome {
+                crate::views::mist::HOME_WIDTH
+            } else {
+                crate::views::mist::READING_WIDTH
+            };
+        }
         let composer_bottom_spacer = self.composer_dock.sample(
             self.session_epoch,
             is_empty_welcome && !self.workbench.scheduled_page_open,
-            crate::motion::welcome_composer_bottom_spacer(height),
+            welcome_spacer,
             now,
             instant,
         );
@@ -14553,6 +14767,7 @@ impl Render for QuenchApp {
 
         let dock_actions = (self.right_dock.width > 0.)
             .then(|| std::rc::Rc::new(self.worktree_actions(weak.clone())));
+        let project_name = workspace_name.to_string();
         let top_bar = {
             let toggle_handle = weak.clone();
             let worktree_handle = weak.clone();
@@ -14562,10 +14777,15 @@ impl Render for QuenchApp {
             let agent_state = active_state
                 .map(|state| state.agent_state)
                 .unwrap_or(quench_core::AgentState::Idle);
-            crate::views::top_bar::render(
+            crate::views::top_bar::render_titled(
                 locale,
-                width,
+                if mist {
+                    width - crate::theme::MIST_PANE_GAP
+                } else {
+                    width
+                },
                 &session_title,
+                Some(project_name.as_str()),
                 !is_empty_welcome,
                 agent_state,
                 !sidebar_visible,
@@ -14639,7 +14859,9 @@ impl Render for QuenchApp {
             );
         // The todo strip sits directly above the composer so a long plan never pushes the
         // conversation out of view the way a full timeline card would.
-        let todo_strip = {
+        let todo_strip = if mist {
+            None
+        } else {
             use crate::views::todo_strip::{TodoStrip, render};
             let owner = self.workbench.active_session_id.clone();
             let plan = self.workbench.active_state();
@@ -14694,7 +14916,36 @@ impl Render for QuenchApp {
         } else {
             let actions = self.composer_actions(weak.clone());
             let pending_supplements = self.workbench.active_pending_supplements();
-            crate::views::composer::render(
+            let queue_idle = self.workbench.active_queued_prompts().is_empty()
+                && pending_supplements.is_empty()
+                && retry_text.is_none()
+                && self.workbench.background_tasks.is_empty()
+                && self.workbench.bg_task_error.is_none();
+            let reviewing = approval_frame.is_some();
+            let dock_header = (mist && !reviewing && !is_empty_welcome)
+                .then(|| self.workbench.active_state())
+                .flatten()
+                .and_then(|state| {
+                    let owner = self.workbench.active_session_id.clone();
+                    let view = weak.clone();
+                    crate::views::mist::docked_progress(
+                        locale,
+                        state,
+                        move |_, cx| {
+                            let _ = view.update(cx, |app, cx| {
+                                if owner == app.workbench.active_session_id
+                                    && let Some(state) = app.workbench.active_state_mut()
+                                {
+                                    state.toggle_checklist();
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        &tokens,
+                        window,
+                    )
+                });
+            crate::views::composer::render_with_dock(
                 ComposerProps {
                     locale,
                     textarea: self.textarea.clone(),
@@ -14774,6 +15025,42 @@ impl Render for QuenchApp {
                     voice_transcribing: self.workbench.voice_transcribing,
                     send_epoch: self.composer_send_epoch,
                 },
+                crate::views::composer::ComposerDock {
+                    header: dock_header,
+                    joined: mist && reviewing && queue_idle,
+                    roomy: mist && is_empty_welcome,
+                    project: (mist && is_empty_welcome).then(|| {
+                        let projects = self
+                            .workbench
+                            .projects
+                            .iter()
+                            .filter(|project| !project.archived)
+                            .map(|project| {
+                                (
+                                    SharedString::from(project.name.clone()),
+                                    project.path.clone(),
+                                )
+                            })
+                            .collect();
+                        let current = self.workbench.active_workspace_path();
+                        let shown = current.clone();
+                        let view = weak.clone();
+                        crate::views::mist::project_picker(
+                            locale,
+                            SharedString::from(workspace_name.to_string()),
+                            current,
+                            projects,
+                            Rc::new(move |choice, window, cx| {
+                                let _ = view.update(cx, |app, cx| match choice {
+                                    Some(path) if path == shown => {}
+                                    Some(path) => app.create_session(path, false, cx),
+                                    None => app.prompt_add_project_and_start(window, cx),
+                                });
+                            }),
+                            &tokens,
+                        )
+                    }),
+                },
                 actions,
                 &tokens,
                 window,
@@ -14797,8 +15084,14 @@ impl Render for QuenchApp {
             )
         });
 
-        let settings_panel =
-            self.render_settings(width, height, weak.clone(), window.focused(cx), &tokens, cx);
+        let settings_panel = self.render_settings(
+            viewport_width,
+            height,
+            weak.clone(),
+            window.focused(cx),
+            &tokens,
+            cx,
+        );
         let settings_backdrop_opacity = gpui_kit::base::motion::transition(
             ("settings-backdrop", "dismiss"),
             if self.workbench.settings_open { 1. } else { 0. },
@@ -15038,12 +15331,18 @@ impl Render for QuenchApp {
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .justify_center()
+                    .when(!tokens.is_mist(), |chips| chips.justify_center())
                     .gap(px(8.0));
-                for (idx, prompt) in welcome_suggestions_for_locale(locale)
-                    .into_iter()
-                    .enumerate()
-                {
+                let prompts = if mist && locale == Locale::ZhCn {
+                    [
+                        "解释这个代码库的结构",
+                        "运行测试并修复失败项",
+                        "审查当前改动",
+                    ]
+                } else {
+                    welcome_suggestions_for_locale(locale)
+                };
+                for (idx, prompt) in prompts.into_iter().enumerate() {
                     let fill_h = weak.clone();
                     let mark = match idx {
                         0 => Icons::folder(13., tokens.text_muted),
@@ -15057,7 +15356,7 @@ impl Render for QuenchApp {
                         let base = div()
                             .relative()
                             .rounded(px(if is_steel { 12. } else { 999. }))
-                            .border_1()
+                            .when(!mist, |chip| chip.border_1())
                             .border_color(if is_steel {
                                 tokens.border
                             } else {
@@ -15065,6 +15364,8 @@ impl Render for QuenchApp {
                             })
                             .bg(if is_steel {
                                 tokens.surface
+                            } else if mist {
+                                tokens.user_bubble
                             } else {
                                 tokens.surface.opacity(0.55)
                             })
@@ -15089,17 +15390,38 @@ impl Render for QuenchApp {
                                     t(locale, TextKey::WelcomeDraftInProgress)
                                 })
                                 .disabled(!can_insert)
-                                .h(px(if is_steel { 44. } else { 30. }))
-                                .px(px(if is_steel { 16. } else { 12. }))
+                                .h(px(if is_steel {
+                                    44.
+                                } else if mist {
+                                    32.
+                                } else {
+                                    30.
+                                }))
+                                .px(px(if is_steel {
+                                    16.
+                                } else if mist {
+                                    14.
+                                } else {
+                                    12.
+                                }))
                                 .rounded(px(if is_steel { 12. } else { 999. }))
                                 .child(
-                                    div().flex().items_center().gap(px(6.)).child(mark).child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(tokens.ui_text(TEXT_SMALL_PX))
-                                            .text_color(tokens.text_secondary)
-                                            .child(prompt),
-                                    ),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .children((!mist).then_some(mark))
+                                        .child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(tokens.ui_text(if mist {
+                                                    12.5
+                                                } else {
+                                                    TEXT_SMALL_PX
+                                                }))
+                                                .text_color(tokens.text_secondary)
+                                                .child(prompt),
+                                        ),
                                 )
                                 .on_click(move |_, window, cx| {
                                     let _ = fill_h.update(cx, |app, cx| {
@@ -15130,19 +15452,47 @@ impl Render for QuenchApp {
                     };
                     chips = chips.child(chip);
                 }
+                let recents = tokens
+                    .is_mist()
+                    .then(|| {
+                        let room = welcome_spacer - 44.;
+                        let open = weak.clone();
+                        crate::views::home::render_recents(
+                            locale,
+                            &self.workbench,
+                            self.home_recents.sync(&self.workbench),
+                            crate::views::home::rows_that_fit(room),
+                            Rc::new(move |id, _, cx| {
+                                let _ = open.update(cx, |app, cx| app.select_session(id, cx));
+                            }),
+                            &tokens,
+                            window.last_input_was_keyboard(),
+                        )
+                    })
+                    .flatten();
                 welcome_starters_below = Some(
                     div()
                         .w_full()
                         .px(px(content_padding))
                         .pt(px(12.0))
                         .flex()
-                        .justify_center()
+                        .flex_col()
+                        .items_center()
                         .child(chips)
+                        .children(recents.map(|list| {
+                            div()
+                                .w_full()
+                                .max_w(px(crate::theme::conversation_content_cap(
+                                    tokens.column_width,
+                                    tokens.reading_width,
+                                )))
+                                .child(list)
+                        }))
                         .into_any_element(),
                 );
             }
 
-            let workspace_chip = has_any_project.then(|| {
+            let workspace_chip = (has_any_project && !mist).then(|| {
                 div()
                     .id("welcome-workspace-pill")
                     .min_w(px(0.))
@@ -15187,7 +15537,7 @@ impl Render for QuenchApp {
                         .items_center()
                         .justify_end()
                         .px(px(content_padding))
-                        .pb(px(if height >= 570. { 26. } else { 16. }))
+                        .pb(px(if height >= 570. && !mist { 26. } else { 16. }))
                         .child(
                             div()
                                 .id("welcome-workspace")
@@ -15198,36 +15548,40 @@ impl Render for QuenchApp {
                                 )))
                                 .flex()
                                 .flex_col()
-                                .items_center()
+                                .when(tokens.is_mist(), |hero| hero.items_start())
+                                .when(!tokens.is_mist(), |hero| hero.items_center())
                                 .gap(px(12.))
-                                .child(if tokens.is_steel() {
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(56.))
-                                        .rounded(px(15.))
-                                        .shadow(tokens.shadow_card())
-                                        .child(Icons::brand_mark(56.))
-                                } else {
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_center()
-                                        .size(px(40.))
-                                        .rounded(px(12.))
-                                        .bg(tokens.accent_tint)
-                                        .border_1()
-                                        .border_color(tokens.accent.opacity(0.24))
-                                        .shadow(tokens.shadow_card())
-                                        .child(Icons::sparkles(20., tokens.accent))
-                                })
+                                .children((!tokens.is_mist()).then(|| {
+                                    if tokens.is_steel() {
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(56.))
+                                            .rounded(px(15.))
+                                            .shadow(tokens.shadow_card())
+                                            .child(Icons::brand_mark(56.))
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(40.))
+                                            .rounded(px(12.))
+                                            .bg(tokens.accent_tint)
+                                            .border_1()
+                                            .border_color(tokens.accent.opacity(0.24))
+                                            .shadow(tokens.shadow_card())
+                                            .child(Icons::sparkles(20., tokens.accent))
+                                    }
+                                }))
                                 .child(
                                     Label::new(t(locale, TextKey::WelcomeTitle))
                                         .id("welcome-title")
                                         .text_center()
+                                        .when(mist, |title| title.line_height(px(36.)))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_size(tokens.ui_text(if wide_starters {
                                             TEXT_WELCOME_PX + 4.
@@ -15417,11 +15771,12 @@ impl Render for QuenchApp {
                     .active_state()
                     .and_then(|s| s.retry_status.clone()),
                 turn_started_at,
-                if layout.overlay {
+                (if layout.overlay {
                     width
                 } else {
                     width - left - right
-                },
+                }) - pane_left
+                    - pane_right,
                 self.workbench
                     .active_state()
                     .map_or(quench_core::AgentState::Idle, |state| state.agent_state),
@@ -15870,8 +16225,7 @@ impl Render for QuenchApp {
                 .child(composer)
                 .children(context_popover)
                 .when(composer_bottom_spacer > 0.5, |shell| {
-                    let target_spacer =
-                        crate::motion::welcome_composer_bottom_spacer(height).max(1.0);
+                    let target_spacer = welcome_spacer.max(1.0);
                     let chips_opacity = (composer_bottom_spacer / target_spacer).clamp(0.0, 1.0);
                     shell.child(
                         div()
@@ -15930,6 +16284,9 @@ impl Render for QuenchApp {
                 .h_full()
                 .overflow_hidden()
                 .bg(tokens.workbench_rail())
+                .when(mist, |shell| {
+                    shell.pt(px(crate::views::mist::SIDEBAR_CAPTION))
+                })
                 .child(rail);
             if layout.overlay {
                 shell
@@ -16000,8 +16357,9 @@ impl Render for QuenchApp {
                             cx.notify();
                             return;
                         }
-                        app.drawer_grab_inset =
-                            f32::from(event.position.x) - (app.layout.width - app.layout.right);
+                        app.drawer_grab_inset = f32::from(event.position.x)
+                            - app.rail_width
+                            - (app.layout.width - app.layout.right);
                         app.scroller.read(cx).begin_divider_drag();
                         app.dragging_pane = Some(ResizePane::Drawer);
                         app.set_browser_mouse_passthrough(true, cx);
@@ -16018,6 +16376,7 @@ impl Render for QuenchApp {
         });
 
         let worktree_panel = worktree_panel.map(|panel| {
+            let mut panel = Some(panel);
             let shell = div()
                 .relative()
                 .pl(px(self.drawer_grip_width()))
@@ -16027,7 +16386,26 @@ impl Render for QuenchApp {
                 .overflow_hidden()
                 .bg(tokens.workbench_rail())
                 .opacity(self.right_dock.fraction())
-                .child(panel)
+                .when(!mist, |shell| {
+                    shell.child(panel.take().unwrap_or_else(|| div().into_any_element()))
+                })
+                .when(mist, |shell| {
+                    shell
+                        .pt(px(crate::theme::MIST_PANE_GAP))
+                        .pr(px(crate::theme::MIST_PANE_GAP))
+                        .pb(px(crate::theme::MIST_PANE_GAP))
+                        .child(
+                            div()
+                                .debug_selector(|| "mist-tool-pane".into())
+                                .size_full()
+                                .pt(px(crate::views::mist::CAPTION_HEIGHT))
+                                .rounded(px(crate::theme::MIST_PANE_RADIUS))
+                                .overflow_hidden()
+                                .bg(tokens.canvas)
+                                .shadow(tokens.shadow_pane())
+                                .children(panel.take()),
+                        )
+                })
                 .children(drawer_resize_handle);
             if layout.overlay {
                 shell
@@ -16039,6 +16417,32 @@ impl Render for QuenchApp {
             } else {
                 shell
             }
+        });
+        let mist_rail = mist.then(|| {
+            let state = crate::views::mist::RailState {
+                sidebar_collapsed: !sidebar_visible,
+                attention: self.workbench.states.values().any(|state| {
+                    state.pending_approval.is_some()
+                        || state.agent_state == quench_core::AgentState::AwaitingApproval
+                }),
+                tool: self
+                    .workbench
+                    .drawer_open
+                    .then_some(self.workbench.drawer_tab),
+                scheduled: self.workbench.scheduled_page_open,
+                settings: self.workbench.settings_open,
+                update: crate::views::sidebar::pending_update(locale, &self.workbench),
+            };
+            let handle = weak.clone();
+            crate::views::mist::render_rail(
+                locale,
+                &state,
+                window.last_input_was_keyboard(),
+                Rc::new(move |action, window, cx| {
+                    let _ = handle.update(cx, |app, cx| app.run_rail_action(action, window, cx));
+                }),
+                &tokens,
+            )
         });
         let mut handles = Vec::new();
         if !self.workbench.drawer_is_maximized()
@@ -16052,10 +16456,8 @@ impl Render for QuenchApp {
                     * 0.5
                     + 6.;
             let dragging_reading = self.dragging_pane == Some(ResizePane::Reading);
-            for (idx, x) in [layout.center() - reach, layout.center() + reach]
-                .into_iter()
-                .enumerate()
-            {
+            let center = layout.center() + (pane_left - pane_right) / 2.;
+            for (idx, x) in [center - reach, center + reach].into_iter().enumerate() {
                 let drag = weak.clone();
                 let tint = tokens.accent.opacity(0.42);
                 handles.push(
@@ -16088,16 +16490,37 @@ impl Render for QuenchApp {
             .children(if layout.overlay { None } else { sidebar.take() })
             .children(sidebar_resize_handle)
             .when(!layout.drawer_maximized, |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h_full()
-                        .bg(tokens.canvas)
-                        .child(main_area),
-                )
+                let pane = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .bg(tokens.canvas);
+                if tokens.is_mist() {
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .pl(px(pane_left))
+                            .pr(px(pane_right))
+                            .pt(px(crate::theme::MIST_PANE_GAP))
+                            .pb(px(crate::theme::MIST_PANE_GAP))
+                            .bg(tokens.window_chrome())
+                            .child(
+                                pane.debug_selector(|| "mist-conversation-pane".into())
+                                    .pt(px(crate::views::mist::CAPTION_HEIGHT))
+                                    .rounded(px(crate::theme::MIST_PANE_RADIUS))
+                                    .overflow_hidden()
+                                    .shadow(tokens.shadow_pane())
+                                    .child(main_area),
+                            ),
+                    )
+                } else {
+                    row.child(pane.child(main_area))
+                }
             })
             .children(handles)
             .children(overlay_scrim)
@@ -16579,10 +17002,43 @@ impl Render for QuenchApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(tokens.canvas)
+            .bg(if mist {
+                tokens.window_chrome()
+            } else {
+                tokens.canvas
+            })
             .text_color(tokens.text_primary)
-            .child(top_bar)
-            .child(body_row)
+            .map(|root| match mist_rail {
+                None => root.child(top_bar).child(body_row),
+                // The panes reach the top edge, so the bar floats above their caption rows.
+                Some(rail) => root.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(rail)
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h_full()
+                                .child(body_row)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right(px(crate::theme::MIST_PANE_GAP))
+                                        .child(top_bar),
+                                ),
+                        ),
+                ),
+            })
             .children(permission_backdrop)
             .children(file_link_menu_overlay)
             .children(search_modal)

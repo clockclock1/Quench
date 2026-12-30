@@ -59,6 +59,11 @@ impl Icons {
         Self::build(IconName::Plus, size, color)
     }
 
+    /// Conversation bubble icon.
+    pub fn chat(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::MessageSquare, size, color)
+    }
+
     /// Message bubble with a plus for starting a new task.
     pub fn new_task(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::MessageSquarePlus, size, color)
@@ -152,6 +157,11 @@ impl Icons {
     /// Touched-files tab icon.
     pub fn files(size: f32, color: Hsla) -> Icon {
         Self::build(IconName::Files, size, color)
+    }
+
+    /// Plain page icon without text lines.
+    pub fn page(size: f32, color: Hsla) -> Icon {
+        Self::build(IconName::File, size, color)
     }
 
     /// Single-file icon.

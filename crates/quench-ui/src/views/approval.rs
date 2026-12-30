@@ -379,7 +379,18 @@ pub(crate) fn render(
                 .rounded(px(ITEM_RADIUS))
                 .bg(tokens.diff_surface)
                 .text_size(px(TEXT_MONO_PX));
+            let mist = tokens.is_mist();
+            if mist {
+                list = list.font_family(gpui_theme.mono_font_family.clone());
+            }
             for (index, line) in numbered.iter().take(MAX_RENDERED_DIFF_LINES).enumerate() {
+                // The card header already names the file, and the gutter carries line numbers.
+                if mist && line.kind == DiffLineKind::Header {
+                    continue;
+                }
+                if mist && line.kind == DiffLineKind::Hunk && index < 4 {
+                    continue;
+                }
                 list = list.child(render_diff_line(line, index, tokens));
             }
             if total > MAX_RENDERED_DIFF_LINES {
@@ -395,7 +406,21 @@ pub(crate) fn render(
                 );
             }
 
-            let op_label = if tool_name == "write_file" {
+            let op_label = if mist && tool_name == "write_file" {
+                super::mist::copy(
+                    locale,
+                    "允许写入这个文件吗？",
+                    "允許寫入這個檔案嗎？",
+                    "Allow writing this file?",
+                )
+            } else if mist {
+                super::mist::copy(
+                    locale,
+                    "允许修改这个文件吗？",
+                    "允許修改這個檔案嗎？",
+                    "Allow editing this file?",
+                )
+            } else if tool_name == "write_file" {
                 i18n::t(locale, TextKey::CreateFileTitle)
             } else {
                 i18n::t(locale, TextKey::EditFileTitle)
@@ -530,21 +555,28 @@ pub(crate) fn render(
     } else {
         tokens.status_approval
     };
+    // Mist joins the card to the composer below it, so both read as one question.
+    let mist = tokens.is_mist();
     let card = div()
         .flex()
         .flex_row()
         .w_full()
         .overflow_hidden()
-        .rounded(px(if steel { 14. } else { CARD_RADIUS }))
+        .when(!mist, |el| {
+            el.rounded(px(if steel { 14. } else { CARD_RADIUS }))
+        })
+        .when(mist, |el| {
+            el.rounded_t(px(crate::theme::MIST_COMPOSER_RADIUS))
+        })
         .bg(tokens.surface)
         .when(steel, |el| el.border(px(1.5)))
         .when(!steel, |el| el.border_1())
         .border_color(if steel { steel_border } else { tokens.border })
-        .shadow(tokens.shadow_card())
+        .when(!mist, |el| el.shadow(tokens.shadow_card()))
         .child(
             div()
                 .flex_none()
-                .w(px(APPROVAL_ACCENT_BAR_WIDTH))
+                .w(px(if mist { 0. } else { APPROVAL_ACCENT_BAR_WIDTH }))
                 .bg(if steel {
                     steel_border
                 } else {
@@ -564,7 +596,7 @@ pub(crate) fn render(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .min_h(px(58.))
+                        .min_h(px(if mist { 46. } else { 58. }))
                         .px(px(14.))
                         .py(px(8.))
                         .border_b_1()
@@ -572,27 +604,30 @@ pub(crate) fn render(
                         .child(
                             div()
                                 .flex_none()
-                                .size(px(34.))
+                                .size(px(if mist { 9. } else { 34. }))
                                 .rounded(px(10.))
-                                .bg(tokens.status_approval.opacity(0.13))
+                                .bg(tokens.status_approval.opacity(if mist { 1. } else { 0.13 }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(Icons::shield(19., tokens.status_approval)),
+                                .children(
+                                    (!mist).then(|| Icons::shield(19., tokens.status_approval)),
+                                ),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.))
+                                .when(!mist, |el| el.flex_col().gap(px(2.)))
+                                .when(mist, |el| el.items_center().gap(px(10.)))
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .whitespace_normal()
+                                        .when(!mist, |el| el.whitespace_normal())
+                                        .when(mist, |el| el.flex_none().whitespace_nowrap())
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_size(tokens.ui_text(15.))
+                                        .text_size(tokens.ui_text(if mist { 14. } else { 15. }))
                                         .text_color(tokens.text_primary)
                                         .child(action_kind_label),
                                 )
@@ -654,7 +689,8 @@ pub(crate) fn render(
                                         })
                                         .keyboard_focus_ring()
                                 }))
-                                .child(
+                                // Mist already has a stop button on the composer below.
+                                .children((!mist).then(|| {
                                     Button::new("cancel-turn")
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
@@ -664,21 +700,24 @@ pub(crate) fn render(
                                         .accessibility_label(i18n::t(locale, TextKey::StopTurnTip))
                                         .tooltip(i18n::t(locale, TextKey::StopTurnTip))
                                         .on_click(move |_, window, cx| on_cancel(window, cx))
-                                        .keyboard_focus_ring(),
-                                ),
+                                        .keyboard_focus_ring()
+                                })),
                         ),
                 )
                 .child(
                     div()
-                        .px(px(crate::theme::FORM_CARD_PADDING))
-                        .py(px(crate::theme::FORM_ROW_GAP))
+                        .when(!mist, |el| {
+                            el.px(px(crate::theme::FORM_CARD_PADDING))
+                                .py(px(crate::theme::FORM_ROW_GAP))
+                        })
+                        .when(mist, |el| el.py(px(4.)))
                         .child(body),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .items_start()
+                        .when(!mist, |el| el.flex_col().items_start())
+                        .when(mist, |el| el.items_center())
                         .gap_2()
                         .w_full()
                         .min_h(px(48.0))
@@ -689,11 +728,16 @@ pub(crate) fn render(
                         } else {
                             tokens.border_subtle
                         })
-                        .py(px(12.0))
-                        .px(px(crate::theme::FORM_CARD_PADDING))
+                        .py(px(if mist { 7. } else { 12. }))
+                        .px(px(if mist {
+                            10.
+                        } else {
+                            crate::theme::FORM_CARD_PADDING
+                        }))
                         .child(
                             div()
-                                .w_full()
+                                .when(!mist, |el| el.w_full())
+                                .when(mist, |el| el.flex_1())
                                 .min_w_0()
                                 .flex()
                                 .items_center()
@@ -735,7 +779,8 @@ pub(crate) fn render(
                                         .disabled(!interactive)
                                         .tab_stop(interactive)
                                         .label(i18n::t(locale, TextKey::Deny))
-                                        .outline()
+                                        .when(!mist, |b| b.outline())
+                                        .when(mist, |b| b.ghost())
                                         .on_click(move |_, window, cx| on_reject(window, cx))
                                         .keyboard_focus_ring(),
                                 )
@@ -755,7 +800,8 @@ pub(crate) fn render(
                                             .disabled(!interactive)
                                             .tab_stop(interactive)
                                             .label(i18n::t(locale, TextKey::AllowForSession))
-                                            .outline()
+                                            .when(!mist, |b| b.outline())
+                                            .when(mist, |b| b.ghost())
                                             .on_click(move |_, window, cx| {
                                                 on_approve_for_session(window, cx)
                                             })
@@ -785,7 +831,7 @@ pub(crate) fn render(
         .flex_col()
         .items_center()
         .w_full()
-        .pb(px(10.0))
+        .pb(px(if mist { 0. } else { 10. }))
         .child(
             gpui_kit::canvas(
                 move |bounds, _, _| measured.set(f32::from(bounds.size.height)),

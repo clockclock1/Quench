@@ -22,6 +22,7 @@ impl Render for Sessions {
                 meta,
                 "fixture",
                 RowView {
+                    steps: None,
                     row_height: session_row_height(self.width),
                     stack_metadata: stack_metadata(self.width, 1.),
                     active,
@@ -417,6 +418,7 @@ fn switching_sessions_restores_saved_pane_geometry_in_a_mounted_window(cx: &mut 
                     meta,
                     "fixture",
                     RowView {
+                        steps: None,
                         row_height: session_row_height(self.0.width),
                         stack_metadata: stack_metadata(self.0.width, 1.),
                         active: self.0.workbench.active_session_id.as_ref() == Some(&meta.id),
