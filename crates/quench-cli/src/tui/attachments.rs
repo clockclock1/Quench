@@ -343,14 +343,10 @@ fn looks_like_filesystem_path(s: &str) -> bool {
     }
     let bytes = s.as_bytes();
     // Windows drive letter path (`C:\...` or `C:/...`).
-    if bytes.len() >= 3
+    bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        return true;
-    }
-    false
 }
 
 /// Tokenizes shell/terminal-pasted path text (quotes, PowerShell `& '...'`, `file://`,

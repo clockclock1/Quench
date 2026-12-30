@@ -445,13 +445,12 @@ mod tests {
         assert_eq!(store.load_all().unwrap().len(), 2);
 
         // Pass a dot-suffixed variant (and uppercase on Windows) to verify normalization.
-        let mut active_variant = active_dir.join(".");
         #[cfg(windows)]
-        {
-            active_variant = PathBuf::from(active_variant.to_string_lossy().to_uppercase());
-        }
+        let active_variant = PathBuf::from(active_dir.join(".").to_string_lossy().to_uppercase());
+        #[cfg(not(windows))]
+        let active_variant = active_dir.join(".");
         let pruned = store
-            .prune_empty(&[active_variant.clone()])
+            .prune_empty(std::slice::from_ref(&active_variant))
             .unwrap()
             .expect("empty project should be pruned");
         assert_eq!(pruned.len(), 1);
@@ -461,7 +460,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not delete");
 
         // Second call with no change returns None without rewriting.
-        assert!(store.prune_empty(&[active_variant]).unwrap().is_none());
+        assert!(
+            store
+                .prune_empty(std::slice::from_ref(&active_variant))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
