@@ -610,6 +610,19 @@ impl ManualRerun {
     }
 }
 
+/// Returns `true` when a window-anchored context menu (snapped within an 8px margin)
+/// extends into the right docked browser pane starting at `browser_left`.
+fn floating_menu_overlaps_browser(
+    raw_x: f32,
+    menu_w: f32,
+    viewport_w: f32,
+    browser_left: f32,
+) -> bool {
+    let max_x = (viewport_w - menu_w - 8.0).max(8.0);
+    let left = raw_x.clamp(8.0, max_x);
+    left + menu_w > browser_left
+}
+
 #[cfg(test)]
 mod manual_rerun_tests {
     use super::*;
@@ -632,6 +645,23 @@ mod manual_rerun_tests {
         assert!(gate.finish(&a, Some(first), 3).is_none());
         assert_eq!(gate.finish(&a, Some(next), 3), Some(17));
         assert!(gate.finish(&a, Some(next), 3).is_none());
+    }
+
+    #[test]
+    fn floating_menu_hides_browser_only_when_it_actually_overlaps() {
+        // 1440px window with a 560px docked browser pane starting at x=880.
+        assert!(!super::floating_menu_overlaps_browser(
+            180., 248., 1440., 880.
+        ));
+        assert!(!super::floating_menu_overlaps_browser(
+            631., 248., 1440., 880.
+        ));
+        assert!(super::floating_menu_overlaps_browser(
+            640., 248., 1440., 880.
+        ));
+        assert!(super::floating_menu_overlaps_browser(
+            1400., 228., 1440., 880.
+        ));
     }
 }
 
@@ -847,6 +877,8 @@ pub struct QuenchApp {
     pending_images: Vec<String>,
     /// Session currently awaiting a `TurnRewound` response so the failed turn can be auto-retried.
     manual_rerun: ManualRerun,
+    /// Sessions currently awaiting a `ForkTurn` / `ForkUserEntry` / `RewindTurn` reply (blocks double-clicks).
+    turn_action_inflight: std::collections::HashSet<SessionId>,
     image_drafts: std::collections::HashMap<SessionId, Vec<String>>,
     attachment_jobs: std::collections::HashMap<SessionId, usize>,
     attachment_pickers: usize,
@@ -1508,6 +1540,7 @@ impl QuenchApp {
             pending_preview_url: None,
             pending_images: Vec::new(),
             manual_rerun: Default::default(),
+            turn_action_inflight: Default::default(),
             image_drafts: Default::default(),
             attachment_jobs: Default::default(),
             attachment_pickers: 0,
@@ -2058,6 +2091,7 @@ impl QuenchApp {
                 images,
             } => {
                 use crate::bridge::TurnAction;
+                self.turn_action_inflight.remove(&source);
                 if self.workbench.active_session_id.as_ref() != Some(&source) {
                     return;
                 }
@@ -2089,9 +2123,11 @@ impl QuenchApp {
                 prompt,
                 images,
                 restore_draft,
+                resend,
                 rollback_outcome,
                 snapshots,
             } => {
+                self.turn_action_inflight.remove(&session_id);
                 let locale = self.workbench.locale;
                 let replay = self
                     .manual_rerun
@@ -2110,12 +2146,13 @@ impl QuenchApp {
                     prompt: prompt.clone(),
                     images: images.clone(),
                     restore_draft,
+                    resend,
                     rollback_outcome: rollback_outcome.clone(),
                     snapshots,
                 });
                 if self.workbench.active_session_id.as_ref() == Some(&session_id) {
                     self.sync_scroller(effect, cx);
-                    if replay {
+                    if replay || resend {
                         if !images.is_empty() && !self.active_profile_accepts_images() {
                             // Never overwrite a separate unsent composer draft after rewinding.
                             if self.workbench.draft_text_for(&session_id).is_empty() {
@@ -2133,10 +2170,13 @@ impl QuenchApp {
                             };
                             self.dispatch(command, cx);
                             self.sync_scroller(APPENDED, cx);
-                            let retry_toast = match locale {
-                                Locale::ZhCn => "正在重试本轮任务…",
-                                Locale::ZhTw => "正在重試本輪任務…",
-                                _ => "Retrying turn…",
+                            let retry_toast = match (locale, resend) {
+                                (Locale::ZhCn, true) => "正在重新生成…",
+                                (Locale::ZhTw, true) => "正在重新產生…",
+                                (_, true) => "Regenerating response…",
+                                (Locale::ZhCn, false) => "正在重试本轮任务…",
+                                (Locale::ZhTw, false) => "正在重試本輪任務…",
+                                (_, false) => "Retrying turn…",
                             };
                             self.show_toast(retry_toast, cx);
                         }
@@ -2360,6 +2400,7 @@ impl QuenchApp {
                 ref session_id,
                 ticket,
             } => {
+                self.turn_action_inflight.remove(session_id);
                 self.manual_rerun
                     .finish(session_id, Some(ticket), self.session_epoch);
                 cx.notify();
@@ -2575,6 +2616,13 @@ impl QuenchApp {
             } if self.execute_plan_after_save.as_ref() == Some(id) => Some(false),
             _ => None,
         };
+        if let BridgeEvent::Error {
+            session_id: Some(id),
+            ..
+        } = &event
+        {
+            self.turn_action_inflight.remove(id);
+        }
         let inspect_update = matches!(&event, BridgeEvent::UpdateCheckFinished { release:Some(release),.. } if release.verified_metadata)
             || matches!(
                 &event,
@@ -3001,7 +3049,16 @@ impl QuenchApp {
                 retry_ticket: Some(ticket),
                 ..
             } => Some((session_id.clone(), *ticket)),
-            BridgeCommand::RewindTurn { .. } if self.manual_rerun.pending.is_some() => return,
+            BridgeCommand::RewindTurn { session_id, .. } if self.manual_rerun.pending.is_some() => {
+                self.turn_action_inflight.remove(session_id);
+                return;
+            }
+            _ => None,
+        };
+        let turn_action_owner = match &command {
+            BridgeCommand::ForkTurn { session_id, .. }
+            | BridgeCommand::ForkUserEntry { session_id, .. }
+            | BridgeCommand::RewindTurn { session_id, .. } => Some(session_id.clone()),
             _ => None,
         };
         let execution_owner = match &command {
@@ -3024,6 +3081,9 @@ impl QuenchApp {
             }
             if let Some(id) = execution_owner {
                 self.workbench.cancel_execution_save(&id);
+            }
+            if let Some(id) = turn_action_owner {
+                self.turn_action_inflight.remove(&id);
             }
             let locale = self.workbench.locale;
             if let Some(state) = self.workbench.active_state_mut() {
@@ -3054,6 +3114,9 @@ impl QuenchApp {
             }
             if let Some(id) = execution_owner {
                 self.workbench.cancel_execution_save(&id);
+            }
+            if let Some(id) = turn_action_owner {
+                self.turn_action_inflight.remove(&id);
             }
             if let Some(state) = self.workbench.active_state_mut() {
                 state.push_notice(NoticeLevel::Error, error);
@@ -3331,6 +3394,8 @@ impl QuenchApp {
                             turn,
                             rollback_files: false,
                             restore_draft: false,
+                            resend: false,
+                            user_entry: false,
                         },
                         cx,
                     );
@@ -9870,24 +9935,6 @@ impl QuenchApp {
             self.workbench.browser_loading,
             self.workbench.browser_error.as_deref(),
         );
-        let showing = (self.workbench.browser_panel_visible() || retiring)
-            && !blank_placeholder
-            && self.workbench.browser_error.is_none()
-            && self.layout.right > 2. * crate::views::worktree_drawer::BROWSER_PANEL_SIDE
-            && !self.workbench.permission_menu_open
-            && !self.workbench.model_menu_open
-            && !self.workbench.mode_menu_open
-            && self.workbench.file_link_menu.is_none()
-            && self.workbench.web_link_menu.is_none()
-            && !self.workbench.settings_open
-            && !self.workbench.search_open
-            && !self.workbench.shortcuts_open
-            // The inspector occupies only the conversation column. A docked native
-            // browser never overlaps it; keep that neighboring pane alive and visible.
-            && !(self.layout.overlay && self.workbench.context_inspector_open)
-            && self.workbench.pending_rewind.is_none()
-            && self.workbench.lightbox_image.is_none()
-            && !self.exit_confirmation.pending;
         let viewport = window.viewport_size();
         // Mist insets the panel from the window's right and bottom edges and starts it lower.
         let (inset, lower) = if self.workbench.ui_style.is_mist() {
@@ -9899,6 +9946,34 @@ impl QuenchApp {
         } else {
             (0., 0.)
         };
+        let vp_w = f32::from(viewport.width);
+        let browser_left = vp_w - self.layout.right - inset;
+        let composer_popover_open = self.workbench.permission_menu_open
+            || self.workbench.model_menu_open
+            || self.workbench.mode_menu_open;
+        let popover_overlaps_browser =
+            self.layout.overlay && (composer_popover_open || self.workbench.context_inspector_open);
+        let file_menu_overlaps = self.workbench.file_link_menu.as_ref().is_some_and(|menu| {
+            self.layout.overlay
+                || floating_menu_overlaps_browser(menu.position.0, 228.0, vp_w, browser_left)
+        });
+        let web_menu_overlaps = self.workbench.web_link_menu.as_ref().is_some_and(|menu| {
+            self.layout.overlay
+                || floating_menu_overlaps_browser(menu.position.0, 248.0, vp_w, browser_left)
+        });
+        let showing = (self.workbench.browser_panel_visible() || retiring)
+            && !blank_placeholder
+            && self.workbench.browser_error.is_none()
+            && self.layout.right > 2. * crate::views::worktree_drawer::BROWSER_PANEL_SIDE
+            && !popover_overlaps_browser
+            && !file_menu_overlaps
+            && !web_menu_overlaps
+            && !self.workbench.settings_open
+            && !self.workbench.search_open
+            && !self.workbench.shortcuts_open
+            && self.workbench.pending_rewind.is_none()
+            && self.workbench.lightbox_image.is_none()
+            && !self.exit_confirmation.pending;
         let rect = showing
             .then(|| {
                 crate::motion::browser_host_rect(
@@ -15120,6 +15195,8 @@ impl Render for QuenchApp {
             let target_session = pending.session_id.clone();
             let target_turn = pending.turn;
             let rollback_files = pending.rollback_files && !affected.is_empty();
+            let regenerate = pending.regenerate;
+            let user_entry = pending.user_entry;
             crate::views::rewind_modal::render(
                 locale,
                 pending,
@@ -15144,6 +15221,9 @@ impl Render for QuenchApp {
                     confirm: Some(std::rc::Rc::new(move |restore_draft, window, cx| {
                         let _ = confirm_h.update(cx, |app, cx| {
                             app.workbench.close_rewind_prompt();
+                            if !app.turn_action_inflight.insert(target_session.clone()) {
+                                return;
+                            }
                             app.dispatch(
                                 BridgeCommand::RewindTurn {
                                     retry_ticket: None,
@@ -15152,6 +15232,8 @@ impl Render for QuenchApp {
                                     turn: target_turn,
                                     rollback_files,
                                     restore_draft,
+                                    resend: regenerate,
+                                    user_entry,
                                 },
                                 cx,
                             );
@@ -15828,6 +15910,7 @@ impl Render for QuenchApp {
                         if app.workbench.active_worker_parent().is_none()
                             && let Some(session_id) = app.workbench.active_session_id.clone()
                             && app.workbench.active_state().is_some_and(|s| !s.is_busy())
+                            && !app.turn_action_inflight.contains(&session_id)
                         {
                             match target {
                                 crate::views::timeline::TurnActionTarget::Turn(turn) => {
@@ -15841,7 +15924,71 @@ impl Render for QuenchApp {
                                             );
                                             cx.notify();
                                         }
+                                    } else if action == crate::bridge::TurnAction::Regenerate {
+                                        let has_images = app
+                                            .workbench
+                                            .active_state()
+                                            .and_then(|state| {
+                                                state
+                                                    .items
+                                                    .iter()
+                                                    .filter_map(|item| {
+                                                        match item {
+                                                        crate::state::TimelineItem::UserMessage {
+                                                            images,
+                                                            ..
+                                                        } => Some(!images.is_empty()),
+                                                        _ => None,
+                                                    }
+                                                    })
+                                                    .nth(turn)
+                                            })
+                                            .unwrap_or(false);
+                                        if has_images && !app.active_profile_accepts_images() {
+                                            app.notify_error(TextKey::AttachImageUnsupported, cx);
+                                            return;
+                                        }
+                                        if let Some(sid) =
+                                            app.workbench.open_regenerate_prompt(turn)
+                                        {
+                                            let needs_confirm =
+                                                app.workbench.pending_rewind.as_ref().is_some_and(
+                                                    |p| {
+                                                        p.turns_removed > 1
+                                                            || !app
+                                                                .workbench
+                                                                .rewind_affected_files(p)
+                                                                .is_empty()
+                                                    },
+                                                );
+                                            if needs_confirm {
+                                                app.dispatch(
+                                                    BridgeCommand::LoadTurnSnapshots {
+                                                        session_id: sid,
+                                                    },
+                                                    cx,
+                                                );
+                                            } else {
+                                                app.workbench.close_rewind_prompt();
+                                                app.turn_action_inflight.insert(session_id.clone());
+                                                app.dispatch(
+                                                    BridgeCommand::RewindTurn {
+                                                        session_id,
+                                                        retry_ticket: None,
+                                                        expected_failure_turn: None,
+                                                        turn,
+                                                        rollback_files: false,
+                                                        restore_draft: false,
+                                                        resend: true,
+                                                        user_entry: false,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }
                                     } else {
+                                        app.turn_action_inflight.insert(session_id.clone());
                                         app.dispatch(
                                             BridgeCommand::ForkTurn {
                                                 session_id,
@@ -15853,14 +16000,96 @@ impl Render for QuenchApp {
                                     }
                                 }
                                 crate::views::timeline::TurnActionTarget::UserEntry(entry) => {
-                                    app.dispatch(
-                                        BridgeCommand::ForkUserEntry {
-                                            session_id,
-                                            entry,
-                                            action,
-                                        },
-                                        cx,
-                                    );
+                                    if action == crate::bridge::TurnAction::Edit {
+                                        if let Some(sid) =
+                                            app.workbench.open_user_entry_rewind_prompt(entry)
+                                        {
+                                            app.dispatch(
+                                                BridgeCommand::LoadTurnSnapshots {
+                                                    session_id: sid,
+                                                },
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    } else if action == crate::bridge::TurnAction::Regenerate {
+                                        let has_images = app
+                                            .workbench
+                                            .active_state()
+                                            .and_then(|state| {
+                                                state
+                                                    .items
+                                                    .iter()
+                                                    .filter_map(|item| {
+                                                        match item {
+                                                        crate::state::TimelineItem::UserMessage {
+                                                            images,
+                                                            ..
+                                                        }
+                                                        | crate::state::TimelineItem::Supplement {
+                                                            images,
+                                                            ..
+                                                        } => Some(!images.is_empty()),
+                                                        _ => None,
+                                                    }
+                                                    })
+                                                    .nth(entry)
+                                            })
+                                            .unwrap_or(false);
+                                        if has_images && !app.active_profile_accepts_images() {
+                                            app.notify_error(TextKey::AttachImageUnsupported, cx);
+                                            return;
+                                        }
+                                        if let Some(sid) =
+                                            app.workbench.open_user_entry_regenerate_prompt(entry)
+                                        {
+                                            let needs_confirm =
+                                                app.workbench.pending_rewind.as_ref().is_some_and(
+                                                    |p| {
+                                                        p.turns_removed > 1
+                                                            || !app
+                                                                .workbench
+                                                                .rewind_affected_files(p)
+                                                                .is_empty()
+                                                    },
+                                                );
+                                            if needs_confirm {
+                                                app.dispatch(
+                                                    BridgeCommand::LoadTurnSnapshots {
+                                                        session_id: sid,
+                                                    },
+                                                    cx,
+                                                );
+                                            } else {
+                                                app.workbench.close_rewind_prompt();
+                                                app.turn_action_inflight.insert(session_id.clone());
+                                                app.dispatch(
+                                                    BridgeCommand::RewindTurn {
+                                                        session_id,
+                                                        retry_ticket: None,
+                                                        expected_failure_turn: None,
+                                                        turn: entry,
+                                                        rollback_files: false,
+                                                        restore_draft: false,
+                                                        resend: true,
+                                                        user_entry: true,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }
+                                    } else {
+                                        app.turn_action_inflight.insert(session_id.clone());
+                                        app.dispatch(
+                                            BridgeCommand::ForkUserEntry {
+                                                session_id,
+                                                entry,
+                                                action,
+                                            },
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                         }

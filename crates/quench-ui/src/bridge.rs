@@ -399,6 +399,10 @@ pub enum BridgeCommand {
         rollback_files: bool,
         /// When `true`, load the rewound prompt & images into the composer for editing.
         restore_draft: bool,
+        /// When `true`, immediately re-submit the rewound prompt & images in-place (Regenerate).
+        resend: bool,
+        /// When `true`, `turn` counts both `UserMessage` and `Supplement` entries equally.
+        user_entry: bool,
     },
     /// Read explicitly selected files on a blocking worker, never on the render thread.
     PrepareAttachments {
@@ -1279,6 +1283,7 @@ pub enum BridgeEvent {
         prompt: String,
         images: Vec<String>,
         restore_draft: bool,
+        resend: bool,
         rollback_outcome: Option<RollbackOutcome>,
         snapshots: Vec<TurnSnapshot>,
     },
@@ -4052,9 +4057,9 @@ impl Worker {
                         },
                     )) => {
                         let fork = meta.id.clone();
-                        self.emit(BridgeEvent::SessionUpdated { meta });
                         self.open_session(fork.clone()).await;
                         if self.sessions.contains_key(&fork) {
+                            self.emit(BridgeEvent::SessionUpdated { meta });
                             self.emit(BridgeEvent::TurnForked {
                                 source: session_id,
                                 session_id: fork,
@@ -4062,6 +4067,12 @@ impl Worker {
                                 prompt: content,
                                 images,
                             });
+                        } else {
+                            let orphan = fork.clone();
+                            let _ = store_call(self.store.clone(), move |store| {
+                                store.delete_session(&orphan)
+                            })
+                            .await;
                         }
                     }
                     Ok(_) => self.report(Some(session_id), "missing user prompt"),
@@ -4102,9 +4113,9 @@ impl Worker {
                         },
                     )) => {
                         let fork = meta.id.clone();
-                        self.emit(BridgeEvent::SessionUpdated { meta });
                         self.open_session(fork.clone()).await;
                         if self.sessions.contains_key(&fork) {
+                            self.emit(BridgeEvent::SessionUpdated { meta });
                             self.emit(BridgeEvent::TurnForked {
                                 source: session_id,
                                 session_id: fork,
@@ -4112,6 +4123,12 @@ impl Worker {
                                 prompt: content,
                                 images,
                             });
+                        } else {
+                            let orphan = fork.clone();
+                            let _ = store_call(self.store.clone(), move |store| {
+                                store.delete_session(&orphan)
+                            })
+                            .await;
                         }
                     }
                     Ok(_) => self.report(Some(session_id), "missing user prompt"),
@@ -4125,6 +4142,8 @@ impl Worker {
                 turn,
                 rollback_files,
                 restore_draft,
+                resend,
+                user_entry,
             } => {
                 let cancel_rerun = |worker: &Self, ticket: &mut Option<u64>| {
                     if let Some(ticket) = ticket.take() {
@@ -4134,6 +4153,14 @@ impl Worker {
                         });
                     }
                 };
+                if retry_ticket.is_some() && user_entry {
+                    cancel_rerun(self, &mut retry_ticket);
+                    self.report(
+                        Some(session_id),
+                        "Failure rerun only applies to full user turns.",
+                    );
+                    return ControlFlow::Continue;
+                }
                 // A confirmed rerun is destructive to history. Check that the failed
                 // user turn is still latest before stopping a runtime or pruning snapshots.
                 if retry_ticket.is_some() {
@@ -4192,6 +4219,41 @@ impl Worker {
                         return ControlFlow::Continue;
                     }
                 }
+                // Pre-validate that the target turn exists before stopping the live runtime.
+                let check_id = session_id.clone();
+                let precheck = store_call(self.store.clone(), move |store| {
+                    let meta = store
+                        .load_meta(&check_id)?
+                        .ok_or_else(|| CoreError::Session("Conversation not found".into()))?;
+                    if meta.parent_session_id.is_some() {
+                        return Err(CoreError::Session(
+                            "Worker transcript is read-only; return to its parent conversation."
+                                .into(),
+                        ));
+                    }
+                    let records = store.load_records(&check_id)?;
+                    let count = records
+                        .iter()
+                        .filter(|r| {
+                            matches!(r, SessionRecord::UserMessage { .. })
+                                || (user_entry && matches!(r, SessionRecord::Supplement { .. }))
+                        })
+                        .count();
+                    if turn >= count {
+                        return Err(CoreError::Session(if user_entry {
+                            "user entry not found".into()
+                        } else {
+                            "turn not found".into()
+                        }));
+                    }
+                    Ok(())
+                })
+                .await;
+                if let Err(err) = precheck {
+                    cancel_rerun(self, &mut retry_ticket);
+                    self.report(Some(session_id), err.to_string());
+                    return ControlFlow::Continue;
+                }
                 // An explicit rewind can create a new failed turn with the same turn id.
                 self.continued_failures.remove(&session_id);
                 // Stop the live runtime first so no stale turn appends race with truncation.
@@ -4209,7 +4271,11 @@ impl Worker {
                                 .into(),
                         ));
                     }
-                    store.rewind_to_turn(&id, turn)
+                    if user_entry {
+                        store.rewind_to_user_entry(&id, turn)
+                    } else {
+                        store.rewind_to_turn(&id, turn)
+                    }
                 })
                 .await;
                 match rewound {
@@ -4218,6 +4284,9 @@ impl Worker {
                         kept_records,
                         rewound_user_message:
                             SessionRecord::UserMessage {
+                                content, images, ..
+                            }
+                            | SessionRecord::Supplement {
                                 content, images, ..
                             },
                         discarded_turn_ids,
@@ -4278,6 +4347,7 @@ impl Worker {
                             prompt: content,
                             images,
                             restore_draft,
+                            resend,
                             rollback_outcome,
                             snapshots,
                         });
@@ -4306,10 +4376,32 @@ impl Worker {
                     }
                     Ok(_) => {
                         cancel_rerun(self, &mut retry_ticket);
+                        let restore_id = session_id.clone();
+                        if let Ok(Some((meta, records))) =
+                            store_call(self.store.clone(), move |s| {
+                                s.load_meta(&restore_id)?
+                                    .map(|m| s.load_records(&restore_id).map(|r| (m, r)))
+                                    .transpose()
+                            })
+                            .await
+                        {
+                            let _ = self.spawn_session(&meta, &records);
+                        }
                         self.report(Some(session_id), "missing user prompt");
                     }
                     Err(err) => {
                         cancel_rerun(self, &mut retry_ticket);
+                        let restore_id = session_id.clone();
+                        if let Ok(Some((meta, records))) =
+                            store_call(self.store.clone(), move |s| {
+                                s.load_meta(&restore_id)?
+                                    .map(|m| s.load_records(&restore_id).map(|r| (m, r)))
+                                    .transpose()
+                            })
+                            .await
+                        {
+                            let _ = self.spawn_session(&meta, &records);
+                        }
                         self.report(Some(session_id), err.to_string());
                     }
                 }
@@ -10914,6 +11006,8 @@ mod tests {
                 turn: 2,
                 rollback_files: false,
                 restore_draft: false,
+                resend: false,
+                user_entry: false,
             })
             .unwrap();
         let rejected = wait_for(&mut events, |e| {
@@ -10936,6 +11030,8 @@ mod tests {
                 turn: 2,
                 rollback_files: false,
                 restore_draft: false,
+                resend: false,
+                user_entry: false,
             })
             .unwrap();
         let ev1 = wait_for(&mut events, |e| {
@@ -10975,6 +11071,8 @@ mod tests {
                 turn: 1,
                 rollback_files: true,
                 restore_draft: true,
+                resend: false,
+                user_entry: false,
             })
             .unwrap();
         let ev2 = wait_for(&mut events, |e| {
@@ -11007,6 +11105,238 @@ mod tests {
             "v0"
         );
         assert_eq!(store.load_records(&source).unwrap().len(), 2);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_turn_with_resend_stays_in_same_session_and_rejects_out_of_range_turn() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(store_dir.path()).unwrap());
+        let source = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "old conversation",
+                workspace.path(),
+                "mock",
+            ))
+            .unwrap();
+        for (turn_id, prompt, reply) in [
+            (1, "prompt 1", "reply 1"),
+            (2, "prompt 2", "reply 2"),
+            (3, "prompt 3", "reply 3"),
+        ] {
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::UserMessage {
+                        timestamp_ms: turn_id * 10,
+                        turn_id,
+                        content: prompt.into(),
+                        images: Vec::new(),
+                    },
+                )
+                .unwrap();
+            store
+                .append_record(
+                    &source,
+                    &SessionRecord::AssistantMessage {
+                        timestamp_ms: turn_id * 10 + 5,
+                        turn_id,
+                        content: reply.into(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                    },
+                )
+                .unwrap();
+        }
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(workspace.path()), store.clone())
+                .unwrap();
+        bridge
+            .send(BridgeCommand::OpenSession {
+                session_id: source.clone(),
+            })
+            .unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionOpened { .. })
+        });
+
+        // Out-of-range turn index must fail cleanly without stopping the session or adding duplicates.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                retry_ticket: None,
+                expected_failure_turn: None,
+                turn: 99,
+                rollback_files: false,
+                restore_draft: false,
+                resend: true,
+                user_entry: false,
+            })
+            .unwrap();
+        wait_for(&mut events, |e| matches!(e, BridgeEvent::Error { .. }));
+        assert_eq!(store.load_records(&source).unwrap().len(), 6);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+
+        // Regenerating from turn 2 (0-based index 1) rewinds in-place with `resend: true`.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                retry_ticket: None,
+                expected_failure_turn: None,
+                turn: 1,
+                rollback_files: false,
+                restore_draft: false,
+                resend: true,
+                user_entry: false,
+            })
+            .unwrap();
+        let ev = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::TurnRewound { .. } | BridgeEvent::Error { .. }
+            )
+        });
+        assert!(matches!(
+            ev,
+            BridgeEvent::TurnRewound {
+                ref session_id,
+                ref records,
+                ref prompt,
+                resend: true,
+                restore_draft: false,
+                ..
+            } if *session_id == source && records.len() == 2 && prompt == "prompt 2"
+        ));
+        assert_eq!(
+            store.list_sessions().unwrap().len(),
+            1,
+            "regenerating in an old session must never create extra sessions"
+        );
+
+        // Rewinding turn 0 clears history, resets title, and still stays a single session.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                retry_ticket: None,
+                expected_failure_turn: None,
+                turn: 0,
+                rollback_files: false,
+                restore_draft: false,
+                resend: true,
+                user_entry: false,
+            })
+            .unwrap();
+        let ev0 = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::TurnRewound { .. } | BridgeEvent::Error { .. }
+            )
+        });
+        assert!(matches!(
+            ev0,
+            BridgeEvent::TurnRewound {
+                ref session_id,
+                ref meta,
+                ref records,
+                ref prompt,
+                resend: true,
+                ..
+            } if *session_id == source
+                && records.is_empty()
+                && prompt == "prompt 1"
+                && meta.title == quench_core::session::DEFAULT_SESSION_TITLE
+        ));
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rewind_supplement_in_place_keeps_single_session_and_parent_prefix() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(store_dir.path()).unwrap());
+        let source = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "with supplement",
+                workspace.path(),
+                "mock",
+            ))
+            .unwrap();
+        for record in [
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "turn 1".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 1,
+                content: "step 1".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            SessionRecord::Supplement {
+                timestamp_ms: 3,
+                turn_id: 1,
+                content: "follow-up".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 4,
+                turn_id: 1,
+                content: "step 2".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ] {
+            store.append_record(&source, &record).unwrap();
+        }
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(workspace.path()), store.clone())
+                .unwrap();
+        bridge
+            .send(BridgeCommand::OpenSession {
+                session_id: source.clone(),
+            })
+            .unwrap();
+        wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionOpened { .. })
+        });
+
+        // Regenerate the mid-turn supplement (entry index 1) in-place.
+        bridge
+            .send(BridgeCommand::RewindTurn {
+                session_id: source.clone(),
+                retry_ticket: None,
+                expected_failure_turn: None,
+                turn: 1,
+                rollback_files: false,
+                restore_draft: false,
+                resend: true,
+                user_entry: true,
+            })
+            .unwrap();
+        let ev = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                BridgeEvent::TurnRewound { .. } | BridgeEvent::Error { .. }
+            )
+        });
+        assert!(matches!(
+            ev,
+            BridgeEvent::TurnRewound {
+                ref session_id,
+                ref records,
+                ref prompt,
+                resend: true,
+                ..
+            } if *session_id == source && records.len() == 2 && prompt == "follow-up"
+        ));
         assert_eq!(store.list_sessions().unwrap().len(), 1);
     }
 

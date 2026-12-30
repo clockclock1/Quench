@@ -1448,6 +1448,71 @@ pub trait SessionStore: Send + Sync {
         })
     }
 
+    /// Rewinds a session in-place to right before the zero-based `entry_index`-th user input,
+    /// counting both [`SessionRecord::UserMessage`] and mid-turn [`SessionRecord::Supplement`]
+    /// equally.
+    ///
+    /// Refuses to split an unanswered tool-call batch. When rewinding a mid-turn supplement,
+    /// its `turn_id` still exists in `kept_records` and is excluded from `discarded_turn_ids`
+    /// so earlier completed file edits from the same turn are not rolled back by default.
+    fn rewind_to_user_entry(
+        &self,
+        id: &SessionId,
+        entry_index: usize,
+    ) -> Result<RewindResult, CoreError> {
+        let records = self.load_records(id)?;
+        let start = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                matches!(
+                    r,
+                    SessionRecord::UserMessage { .. } | SessionRecord::Supplement { .. }
+                )
+                .then_some(i)
+            })
+            .nth(entry_index)
+            .ok_or_else(|| CoreError::Session("user entry not found".into()))?;
+        let mut pending_calls = std::collections::HashSet::<&str>::new();
+        for record in &records[..start] {
+            match record {
+                SessionRecord::ToolCallRequested { call_id, .. } => {
+                    pending_calls.insert(call_id.as_str());
+                }
+                SessionRecord::ToolCallFinished { call_id, .. } => {
+                    pending_calls.remove(call_id.as_str());
+                }
+                _ => {}
+            }
+        }
+        if !pending_calls.is_empty() {
+            return Err(CoreError::Session(
+                "cannot rewind across an incomplete tool call batch".into(),
+            ));
+        }
+        let rewound_user_message = records[start].clone();
+        let kept_records = records[..start].to_vec();
+        let kept_turns: HashSet<_> = kept_records.iter().filter_map(|r| r.turn_id()).collect();
+        let mut discarded_turn_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for record in &records[start..] {
+            if let Some(turn_id) = record.turn_id()
+                && !kept_turns.contains(&turn_id)
+                && seen.insert(turn_id)
+            {
+                discarded_turn_ids.push(turn_id);
+            }
+        }
+        discarded_turn_ids.sort_unstable_by(|a, b| b.cmp(a));
+        let meta = self.replace_records(id, &kept_records)?;
+        Ok(RewindResult {
+            meta,
+            kept_records,
+            rewound_user_message,
+            discarded_turn_ids,
+        })
+    }
+
     /// Fork at a zero-based user-message boundary. With `include_turn`, copy through
     /// the end of that turn. Otherwise return its prompt for editing or retrying.
     /// Never truncate the original session or split tool calls from their results.
@@ -2081,20 +2146,14 @@ impl SessionStore for FileSessionStore {
             buf.push_str(&line);
             buf.push('\n');
         }
-        let temp = self
-            .root
-            .join(SESSIONS_DIR)
-            .join(format!("{}.jsonl.tmp", id.as_str()));
-        fs::write(&temp, buf.as_bytes()).map_err(io_error)?;
-        #[cfg(windows)]
+        let sessions_dir = self.root.join(SESSIONS_DIR);
+        let mut temp = tempfile::NamedTempFile::new_in(&sessions_dir).map_err(io_error)?;
         {
-            if path.exists() {
-                fs::remove_file(&path).map_err(io_error)?;
-            }
+            use std::io::Write as _;
+            temp.write_all(buf.as_bytes()).map_err(io_error)?;
+            temp.as_file().sync_all().map_err(io_error)?;
         }
-        fs::rename(&temp, &path)
-            .or_else(|_| fs::write(&path, buf.as_bytes()))
-            .map_err(io_error)?;
+        temp.persist(&path).map_err(|err| io_error(err.error))?;
 
         // Rewriting a transcript invalidates positional message refs in the ACP sidecar.
         if let Ok(acp_store) = crate::acp::AcpStore::open(&self.root) {
@@ -3585,5 +3644,73 @@ mod tests {
         );
         // Existing entries remain untouched.
         assert_eq!(store.load_meta(&kept_id).unwrap().unwrap().title, "Kept");
+    }
+
+    #[test]
+    fn rewind_to_user_entry_preserves_parent_turn_and_excludes_surviving_turn_id() {
+        let (_dir, store) = temp_store();
+        let source = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "multi",
+                Path::new("."),
+                "mock",
+            ))
+            .unwrap();
+        for record in [
+            SessionRecord::UserMessage {
+                timestamp_ms: 1,
+                turn_id: 1,
+                content: "first".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 2,
+                turn_id: 1,
+                content: "interim".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            SessionRecord::Supplement {
+                timestamp_ms: 3,
+                turn_id: 1,
+                content: "appended".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 4,
+                turn_id: 1,
+                content: "after append".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 5,
+                turn_id: 2,
+                content: "second".into(),
+                images: vec![],
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 6,
+                turn_id: 2,
+                content: "reply 2".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+            },
+        ] {
+            store.append_record(&source, &record).unwrap();
+        }
+
+        // Entry index 1 is the mid-turn `Supplement` inside turn 1.
+        let rewound = store.rewind_to_user_entry(&source, 1).unwrap();
+        assert_eq!(rewound.kept_records.len(), 2);
+        assert!(matches!(
+            rewound.rewound_user_message,
+            SessionRecord::Supplement { ref content, .. } if content == "appended"
+        ));
+        // Turn 1 still survives in `kept_records`, so only turn 2 may be rolled back.
+        assert_eq!(rewound.discarded_turn_ids, vec![2]);
+        assert_eq!(store.load_records(&source).unwrap().len(), 2);
     }
 }

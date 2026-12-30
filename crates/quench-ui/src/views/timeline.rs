@@ -2996,12 +2996,21 @@ fn supplement_entry_button(
     index: usize,
     action: TurnAction,
 ) -> Option<impl IntoElement + use<>> {
-    // Only offer Edit/Branch once the turn is idle (matching `turn_button`).
+    supplement_entry_button_with_id(ctx, index, index, action)
+}
+
+fn supplement_entry_button_with_id(
+    ctx: &TimelineRenderCtx<'_>,
+    entry_pos: usize,
+    button_index: usize,
+    action: TurnAction,
+) -> Option<impl IntoElement + use<>> {
+    // Only offer Edit/Regenerate/Branch once the turn is idle (matching `turn_button`).
     let _ = ctx.turn?;
     let entry_index = ctx
         .snapshot
         .iter()
-        .take(index)
+        .take(entry_pos)
         .filter(|item| {
             matches!(
                 item,
@@ -3019,17 +3028,41 @@ fn supplement_entry_button(
     };
     let label = i18n::t(ctx.locale, key);
     Some(
-        Button::new(SharedString::from(format!("turn-{action:?}-{index}")))
-            .debug_selector(move || format!("turn-{action:?}-{index}"))
-            .icon(icon)
-            .xsmall()
-            .ghost()
-            .tab_stop(true)
-            .accessibility_label(label)
-            .tooltip(label)
-            .on_click(move |_, _, cx| cb(target, action, cx))
-            .keyboard_focus_ring(),
+        Button::new(SharedString::from(format!(
+            "turn-{action:?}-{button_index}"
+        )))
+        .debug_selector(move || format!("turn-{action:?}-{button_index}"))
+        .icon(icon)
+        .xsmall()
+        .ghost()
+        .tab_stop(true)
+        .accessibility_label(label)
+        .tooltip(label)
+        .on_click(move |_, _, cx| cb(target, action, cx))
+        .keyboard_focus_ring(),
     )
+}
+
+fn assistant_footer_turn_button(
+    ctx: &TimelineRenderCtx<'_>,
+    index: usize,
+    action: TurnAction,
+) -> Option<gpui_kit::AnyElement> {
+    // Route Regenerate/Branch to the most recent user input (`UserMessage` or `Supplement`),
+    // so regenerating a reply after an appended message targets that appended message.
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        match ctx.snapshot.get(cursor) {
+            Some(TimelineItem::Supplement { .. }) => {
+                return supplement_entry_button_with_id(ctx, cursor, index, action)
+                    .map(IntoElement::into_any_element);
+            }
+            Some(TimelineItem::UserMessage { .. }) => break,
+            _ => {}
+        }
+    }
+    turn_button(ctx, index, action).map(IntoElement::into_any_element)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5795,6 +5828,11 @@ fn render_item(
                         })
                         .when(supplement, |el| {
                             el.children(supplement_entry_button(ctx, index, TurnAction::Edit))
+                                .children(supplement_entry_button(
+                                    ctx,
+                                    index,
+                                    TurnAction::Regenerate,
+                                ))
                                 .children(supplement_entry_button(ctx, index, TurnAction::Branch))
                         })
                         .when(!supplement, |el| {
@@ -6209,8 +6247,12 @@ fn render_item(
                             notify_copy(msg_key.clone(), cx);
                         })
                     })
-                    .children(turn_button(ctx, index, TurnAction::Regenerate))
-                    .children(turn_button(ctx, index, TurnAction::Branch));
+                    .children(assistant_footer_turn_button(
+                        ctx,
+                        index,
+                        TurnAction::Regenerate,
+                    ))
+                    .children(assistant_footer_turn_button(ctx, index, TurnAction::Branch));
                 let footer_row = div()
                     .relative()
                     .debug_selector(move || format!("assistant-footer-{index}"))

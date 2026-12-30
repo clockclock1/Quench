@@ -2453,6 +2453,7 @@ fn render_capsule(
     let permission_locked = permission_selection_locked || agent_mode == AgentMode::Goal;
     let picker_width = (viewport_width - 24.).clamp(180., 324.);
     let picker_surface = tokens.surface;
+    let chip_align_end = toolbar_width < picker_width + 140.;
     let mode_popover = (mode_menu_open && !selections_locked).then(|| {
         let mut menu = div()
             .id("composer-mode-popover")
@@ -3915,7 +3916,9 @@ fn render_capsule(
                                     })),
                             ),
                     )
-                    .children(mode_popover.map(|menu| popup_anchor(menu, false, menu_lift)))
+                    .children(
+                        mode_popover.map(|menu| popup_anchor(menu, chip_align_end, menu_lift)),
+                    )
             }),
     );
     let capsule =
@@ -4112,7 +4115,7 @@ fn render_capsule(
                                                     .rotate(gpui_kit::radians(std::f32::consts::PI * perm_chevron_t))
                                             }))),
                                     )
-                                    .children(permission_popover.map(|menu| popup_anchor(menu, false, menu_lift)))
+                                    .children(permission_popover.map(|menu| popup_anchor(menu, chip_align_end, menu_lift)))
                             })
                             .children(mode_chip.take())
                     )

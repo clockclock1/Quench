@@ -5477,6 +5477,10 @@ pub struct PendingRewind {
     pub rollback_files: bool,
     /// True once the user manually toggles `rollback_files`.
     pub user_toggled_files: bool,
+    /// When `true`, confirming rewinds in-place and immediately regenerates this turn.
+    pub regenerate: bool,
+    /// When `true`, `turn` counts both `UserMessage` and `Supplement` entries equally.
+    pub user_entry: bool,
 }
 
 /// Active right-click context menu anchored to a workspace artifact hyperlink in the timeline.
@@ -6656,6 +6660,32 @@ impl WorkbenchState {
     ///
     /// Returns the active [`SessionId`] so the caller can refresh its turn snapshots on the bridge.
     pub fn open_rewind_prompt(&mut self, turn: usize) -> Option<SessionId> {
+        self.open_rewind_prompt_mode(turn, false, false)
+    }
+
+    /// Opens the in-place confirmation modal configured for regenerating from `turn`.
+    pub fn open_regenerate_prompt(&mut self, turn: usize) -> Option<SessionId> {
+        self.open_rewind_prompt_mode(turn, true, false)
+    }
+
+    /// Opens the in-place Rewind & Edit confirmation prompt for a zero-based user input
+    /// index counting both `UserMessage` and mid-turn `Supplement` equally.
+    pub fn open_user_entry_rewind_prompt(&mut self, entry: usize) -> Option<SessionId> {
+        self.open_rewind_prompt_mode(entry, false, true)
+    }
+
+    /// Opens the in-place confirmation modal configured for regenerating from a zero-based
+    /// user input index counting both `UserMessage` and mid-turn `Supplement` equally.
+    pub fn open_user_entry_regenerate_prompt(&mut self, entry: usize) -> Option<SessionId> {
+        self.open_rewind_prompt_mode(entry, true, true)
+    }
+
+    fn open_rewind_prompt_mode(
+        &mut self,
+        turn: usize,
+        regenerate: bool,
+        user_entry: bool,
+    ) -> Option<SessionId> {
         if self.active_worker_parent().is_some() {
             return None;
         }
@@ -6670,11 +6700,28 @@ impl WorkbenchState {
             .enumerate()
             .filter_map(|(idx, item)| match item {
                 TimelineItem::UserMessage { text, .. } => Some((idx, text.as_str())),
+                TimelineItem::Supplement { text, .. } if user_entry => Some((idx, text.as_str())),
                 _ => None,
             })
             .collect();
         let &(start_idx, raw_prompt) = user_positions.get(turn)?;
         let turns_removed = user_positions.len().saturating_sub(turn);
+        let kept_turns: std::collections::HashSet<TurnId> = if user_entry {
+            state
+                .items
+                .iter()
+                .take(start_idx)
+                .filter_map(|item| match item {
+                    TimelineItem::AssistantMessage { turn_id, .. }
+                    | TimelineItem::ToolCallCard { turn_id, .. }
+                    | TimelineItem::TurnFailure { turn_id, .. }
+                    | TimelineItem::Supplement { turn_id, .. } => Some(*turn_id),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
         let mut affected_turn_ids = Vec::new();
         for item in state.items.iter().skip(start_idx) {
             let tid = match item {
@@ -6684,6 +6731,7 @@ impl WorkbenchState {
                 _ => None,
             };
             if let Some(tid) = tid
+                && !kept_turns.contains(&tid)
                 && !affected_turn_ids.contains(&tid)
             {
                 affected_turn_ids.push(tid);
@@ -6705,6 +6753,8 @@ impl WorkbenchState {
             affected_turn_ids,
             rollback_files: false,
             user_toggled_files: false,
+            regenerate,
+            user_entry,
         };
         pending.rollback_files = !self.rewind_affected_files(&pending).is_empty();
         self.pending_rewind = Some(pending);

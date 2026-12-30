@@ -46,7 +46,39 @@ fn copy(locale: Locale, en: &'static str, zh: &'static str, tw: &'static str) ->
     }
 }
 
-fn turns_summary(locale: Locale, turns_removed: usize) -> String {
+fn turns_summary(locale: Locale, turns_removed: usize, regenerate: bool) -> String {
+    if regenerate {
+        return match locale {
+            Locale::ZhCn => {
+                if turns_removed <= 1 {
+                    "将撤回当前会话中的本轮回复并重新生成（不会新建会话）。".to_string()
+                } else {
+                    format!(
+                        "将撤回当前会话中此轮及之后的 {turns_removed} 轮对话历史与模型上下文，并从此处重新生成（不会新建会话）。"
+                    )
+                }
+            }
+            Locale::ZhTw => {
+                if turns_removed <= 1 {
+                    "將撤回目前會話中的本輪回覆並重新產生（不會新建會話）。".to_string()
+                } else {
+                    format!(
+                        "將撤回目前會話中此輪及之後的 {turns_removed} 輪對話歷史與模型上下文，並從此處重新產生（不會新建會話）。"
+                    )
+                }
+            }
+            _ => {
+                if turns_removed <= 1 {
+                    "Rewinds this turn and regenerates the response in-place (no new session)."
+                        .to_string()
+                } else {
+                    format!(
+                        "Rewinds {turns_removed} turns from this session and regenerates from this prompt in-place (no new session)."
+                    )
+                }
+            }
+        };
+    }
     match locale {
         Locale::ZhCn => {
             if turns_removed <= 1 {
@@ -130,6 +162,7 @@ pub fn render(
     let toggle_files = actions.toggle_files.clone();
     let confirm_history_only = actions.confirm.clone();
     let confirm_edit = actions.confirm.clone();
+    let confirm_regenerate = actions.confirm.clone();
 
     let has_files = !affected_files.is_empty();
     let rollback_checked = has_files && pending.rollback_files;
@@ -405,12 +438,21 @@ pub fn render(
                                         .child(Icons::undo(14.0, tokens.accent)),
                                 )
                                 .child(
-                                    Label::new(copy(
-                                        locale,
-                                        "Rewind & edit message",
-                                        "撤回并编辑消息",
-                                        "撤回並編輯訊息",
-                                    ))
+                                    Label::new(if pending.regenerate {
+                                        copy(
+                                            locale,
+                                            "Regenerate from this turn",
+                                            "从此处重新生成",
+                                            "從此處重新產生",
+                                        )
+                                    } else {
+                                        copy(
+                                            locale,
+                                            "Rewind & edit message",
+                                            "撤回并编辑消息",
+                                            "撤回並編輯訊息",
+                                        )
+                                    })
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(tokens.ui_text(TEXT_UI_PX + 1.0))
                                     .text_color(tokens.text_primary),
@@ -456,7 +498,11 @@ pub fn render(
                     div()
                         .text_size(tokens.ui_text(TEXT_SMALL_PX))
                         .text_color(tokens.text_secondary)
-                        .child(turns_summary(locale, pending.turns_removed)),
+                        .child(turns_summary(
+                            locale,
+                            pending.turns_removed,
+                            pending.regenerate,
+                        )),
                 )
                 .child(file_section)
                 .child(
@@ -487,43 +533,68 @@ pub fn render(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(
-                                    super::controls::form_action(
-                                        Button::new("rewind-history-only"),
-                                        tokens,
+                                .when(!pending.regenerate, |el| {
+                                    el.child(
+                                        super::controls::form_action(
+                                            Button::new("rewind-history-only"),
+                                            tokens,
+                                        )
+                                        .icon(Icons::undo(12.0, tokens.text_secondary))
+                                        .label(copy(
+                                            locale,
+                                            "Rewind only",
+                                            "仅撤回历史",
+                                            "僅撤回歷史",
+                                        ))
+                                        .outline()
+                                        .tab_stop(true)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &confirm_history_only {
+                                                cb(false, window, cx);
+                                            }
+                                        })
+                                        .keyboard_focus_ring(),
                                     )
-                                    .icon(Icons::undo(12.0, tokens.text_secondary))
-                                    .label(copy(locale, "Rewind only", "仅撤回历史", "僅撤回歷史"))
-                                    .outline()
-                                    .tab_stop(true)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &confirm_history_only {
-                                            cb(false, window, cx);
-                                        }
-                                    })
-                                    .keyboard_focus_ring(),
-                                )
-                                .child(
-                                    super::controls::form_action(
-                                        Button::new("rewind-and-edit"),
-                                        tokens,
+                                    .child(
+                                        super::controls::form_action(
+                                            Button::new("rewind-and-edit"),
+                                            tokens,
+                                        )
+                                        .icon(Icons::pencil(12.0, tokens.accent_fg))
+                                        .label(copy(
+                                            locale,
+                                            "Rewind & edit",
+                                            "撤回并编辑",
+                                            "撤回並編輯",
+                                        ))
+                                        .primary()
+                                        .tab_stop(true)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &confirm_edit {
+                                                cb(true, window, cx);
+                                            }
+                                        })
+                                        .keyboard_focus_ring(),
                                     )
-                                    .icon(Icons::pencil(12.0, tokens.accent_fg))
-                                    .label(copy(
-                                        locale,
-                                        "Rewind & edit",
-                                        "撤回并编辑",
-                                        "撤回並編輯",
-                                    ))
-                                    .primary()
-                                    .tab_stop(true)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &confirm_edit {
-                                            cb(true, window, cx);
-                                        }
-                                    })
-                                    .keyboard_focus_ring(),
-                                ),
+                                })
+                                .when(pending.regenerate, |el| {
+                                    el.child(
+                                        super::controls::form_action(
+                                            Button::new("rewind-and-regenerate"),
+                                            tokens,
+                                        )
+                                        .icon(Icons::rotate_cw(12.0, tokens.accent_fg))
+                                        .label(copy(locale, "Regenerate", "重新生成", "重新產生"))
+                                        .primary()
+                                        .tab_stop(true)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &confirm_regenerate {
+                                                cb(false, window, cx);
+                                            }
+                                        })
+                                        .keyboard_focus_ring(),
+                                    )
+                                }),
                         ),
                 )
                 .with_animation("rewind-modal-in", crate::motion::surface_in(), |el, p| {
