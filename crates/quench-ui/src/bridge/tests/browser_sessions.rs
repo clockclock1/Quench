@@ -525,6 +525,7 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
     let (scheduled_done_tx, _sched_rx) = tokio::sync::mpsc::unbounded_channel();
     let (webui_chat_tx, _webui_rx) = tokio::sync::mpsc::unbounded_channel();
     let (mcp_oauth_tx, _oauth_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (mcp_connect_tx, _connect_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut worker = Worker {
         detached_workers: Default::default(),
         base: test_config(tmp.path()),
@@ -545,6 +546,8 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         mcp_access: Default::default(),
         mcp_oauth_tx,
         mcp_oauth_seq: 0,
+        mcp_connect_tx,
+        mcp_connect_seq: 0,
         mcp_oauth_pending: HashMap::new(),
         mcp_oauth_grants: HashMap::new(),
         mcp_configs: Vec::new(),

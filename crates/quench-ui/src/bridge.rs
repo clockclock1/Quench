@@ -67,6 +67,7 @@ pub enum McpOAuthStatus {
 }
 
 type McpOAuthResult = (String, u64, Result<quench_core::McpOAuthGrant, String>);
+type McpConnectResult = (u64, McpToolSet, Vec<(String, String)>);
 
 /// Name of the OS thread that owns the Tokio runtime and every agent session.
 pub const RUNTIME_THREAD_NAME: &str = "quench-tokio-runtime";
@@ -2339,6 +2340,7 @@ fn run_background_thread(
             }
         }
         let (mcp_oauth_tx, mut mcp_oauth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mcp_connect_tx, mut mcp_connect_rx) = tokio::sync::mpsc::unbounded_channel();
         let (browser_cdp_tx, mut browser_cdp_rx) = tokio::sync::mpsc::unbounded_channel();
         let (term_change_tx, mut term_change_rx) = tokio::sync::mpsc::unbounded_channel();
         let (bg_change_tx, mut bg_change_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2378,6 +2380,8 @@ fn run_background_thread(
             mcp_access: Default::default(),
             mcp_oauth_tx,
             mcp_oauth_seq: 0,
+            mcp_connect_tx,
+            mcp_connect_seq: 0,
             mcp_oauth_pending: HashMap::new(),
             mcp_oauth_grants: HashMap::new(),
             mcp_configs: Vec::new(),
@@ -2452,6 +2456,9 @@ fn run_background_thread(
                 }
                 Some(outcome) = mcp_oauth_rx.recv() => {
                     worker.finish_mcp_oauth(outcome).await;
+                }
+                Some(outcome) = mcp_connect_rx.recv() => {
+                    worker.finish_mcp_connect(outcome);
                 }
                 Some(sub) = webui_chat_rx.recv() => {
                     worker.handle_webui_chat(sub).await;
@@ -2622,6 +2629,8 @@ struct Worker {
     mcp_access: quench_core::mcp::McpSessionAccess,
     mcp_oauth_tx: UnboundedSender<McpOAuthResult>,
     mcp_oauth_seq: u64,
+    mcp_connect_tx: UnboundedSender<McpConnectResult>,
+    mcp_connect_seq: u64,
     mcp_oauth_pending: HashMap<String, (u64, CancellationToken)>,
     mcp_oauth_grants: HashMap<String, Arc<quench_core::McpOAuthGrant>>,
     /// MCP servers declared in the settings file, kept so a reconnect can re-merge them.
@@ -6805,13 +6814,8 @@ impl Worker {
 
     async fn load_sessions_for(&mut self, startup: Option<Option<SessionId>>) {
         let store = self.store.clone();
-        let days = settings_call(self.settings_store.clone(), |store| {
-            Ok(store
-                .load_settings()?
-                .and_then(|s| s.session_auto_archive_days))
-        })
-        .await
-        .unwrap_or(None);
+        // Reuse the already-loaded settings snapshot instead of re-reading settings.json on startup.
+        let days = self.model_settings.session_auto_archive_days;
         let running: std::collections::HashSet<_> = self.sessions.keys().cloned().collect();
         let now = now_epoch_ms();
         match store_call(store, move |store| {
@@ -7851,7 +7855,7 @@ impl Worker {
                     settings.disabled_skills != self.model_settings.disabled_skills;
                 let needs_onboarding = self.apply_settings_to_base(&settings);
                 if mcp_changed {
-                    self.connect_mcp_servers(&settings.mcp_servers).await;
+                    self.connect_mcp_servers(&settings.mcp_servers);
                 }
                 if skills_changed {
                     for session in self.sessions.values() {
@@ -8423,21 +8427,26 @@ impl Worker {
             }
         };
 
-        self.connect_mcp_servers(&settings.mcp_servers).await;
         let needs_onboarding = self.apply_settings_to_base(&settings);
         self.sync.settings_stamp = self
             .store
             .acp_data_root()
             .and_then(|r| quench_core::projects::file_stamp(&r.join("settings.json")));
         self.emit(BridgeEvent::SettingsLoaded {
-            settings,
+            settings: settings.clone(),
             needs_onboarding,
         });
-        let voice_present = quench_core::voice::managed::existing_root()
-            .ok()
-            .flatten()
-            .is_some();
-        self.emit(BridgeEvent::VoiceManagedPresence(voice_present));
+        // Connect MCP servers asynchronously so slow or unreachable servers never block
+        // SettingsLoaded, LoadProjects, LoadDesktopSessions, or opening the active chat.
+        self.connect_mcp_servers(&settings.mcp_servers);
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let voice_present = quench_core::voice::managed::existing_root()
+                .ok()
+                .flatten()
+                .is_some();
+            let _ = events.send(BridgeEvent::VoiceManagedPresence(voice_present));
+        });
     }
 
     // Errors returned by subprocesses or HTTP peers are untrusted and may echo secrets.
@@ -8585,11 +8594,13 @@ impl Worker {
         let configs = self.mcp_configs.clone();
 
         self.connected_mcp.clear();
-        self.connect_mcp_servers(&configs).await;
+        self.connect_mcp_servers(&configs);
     }
 
-    /// Connect only directly configured servers. Skip a reconnect if the settings have not changed.
-    async fn connect_mcp_servers(&mut self, settings: &[McpServerConfig]) {
+    /// Connect only directly configured servers in the background so slow/offline servers
+    /// never stall the bridge command loop during startup or settings updates.
+    /// Revocation and OAuth forgetting still happen synchronously before spawning.
+    fn connect_mcp_servers(&mut self, settings: &[McpServerConfig]) {
         let removed: Vec<_> = self
             .mcp_configs
             .iter()
@@ -8617,9 +8628,11 @@ impl Worker {
         if merged == self.connected_mcp {
             return;
         }
-        let previous_names = self.mcp.names();
+        self.mcp_connect_seq = self.mcp_connect_seq.wrapping_add(1);
+        let seq = self.mcp_connect_seq;
         self.connected_mcp = merged.clone();
         if merged.is_empty() {
+            let previous_names = self.mcp.names();
             self.mcp = McpToolSet::default();
             if let Ok(mut shared) = self.live_mcp_shared.lock() {
                 *shared = McpToolSet::default();
@@ -8636,21 +8649,33 @@ impl Worker {
             });
             return;
         }
-        let (set, failures) =
-            McpToolSet::connect_authenticated(&merged, &self.mcp_oauth_grants).await;
+        let oauth = self.mcp_oauth_grants.clone();
+        let tx = self.mcp_connect_tx.clone();
+        tokio::spawn(async move {
+            let (set, failures) = McpToolSet::connect_authenticated(&merged, &oauth).await;
+            let reported = failures
+                .iter()
+                .map(|(server, error)| {
+                    (
+                        server.clone(),
+                        Worker::mcp_status_error(&error.to_string()).to_owned(),
+                    )
+                })
+                .collect();
+            let _ = tx.send((seq, set, reported));
+        });
+    }
+
+    fn finish_mcp_connect(&mut self, (seq, set, reported_failures): McpConnectResult) {
+        if seq != self.mcp_connect_seq {
+            // A newer MCP configuration or disconnect superseded this connection attempt.
+            return;
+        }
+        let previous_names = self.mcp.names();
         if !set.is_empty() {
             tracing::debug!(tools = set.len(), "MCP tools available to sessions");
         }
         let connected_tools = set.len();
-        let reported_failures: Vec<(String, String)> = failures
-            .iter()
-            .map(|(server, error)| {
-                (
-                    server.clone(),
-                    Self::mcp_status_error(&error.to_string()).to_owned(),
-                )
-            })
-            .collect();
         for (server, error) in &reported_failures {
             self.report(None, format!("MCP server `{server}`: {error}"));
         }
@@ -8802,7 +8827,7 @@ impl Worker {
                 // change only reaches sessions created afterwards if the shared tool set is
                 // refreshed. The reconnect below is a no-op when the merged set is unchanged.
 
-                self.connect_mcp_servers(&settings.mcp_servers).await;
+                self.connect_mcp_servers(&settings.mcp_servers);
                 self.sync.settings_stamp = self
                     .store
                     .acp_data_root()
@@ -13556,5 +13581,82 @@ mod tests {
             }
         }
         bridge.shutdown();
+    }
+
+    #[test]
+    fn startup_loads_settings_projects_and_sessions_without_waiting_for_slow_mcp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let slow_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(3));
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let store = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let file_settings = Arc::new(quench_core::FileSettingsStore::open(&data_root));
+        let mut settings = AppSettings::default();
+        settings.mcp_servers.push(McpServerConfig::http(
+            "slow-startup-fixture",
+            format!("http://{addr}/mcp"),
+            Vec::<(&str, &str)>::new(),
+        ));
+        file_settings.save_settings(&settings).unwrap();
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(dir.path()),
+            store,
+            file_settings,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        bridge.send(BridgeCommand::LoadSettings).unwrap();
+        bridge.send(BridgeCommand::LoadProjects).unwrap();
+        bridge
+            .send(BridgeCommand::LoadDesktopSessions {
+                marker_root: None,
+                prune: false,
+            })
+            .unwrap();
+
+        let mut saw_settings = false;
+        let mut saw_projects = false;
+        let mut saw_sessions = false;
+        let deadline = started + Duration::from_secs(1);
+        while !(saw_settings && saw_projects && saw_sessions) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup blocked behind slow MCP server (settings={saw_settings}, projects={saw_projects}, sessions={saw_sessions})"
+            );
+            match events.try_recv() {
+                Ok(BridgeEvent::SettingsLoaded { .. }) => saw_settings = true,
+                Ok(BridgeEvent::ProjectsLoaded { .. }) => saw_projects = true,
+                Ok(BridgeEvent::DesktopSessionsLoaded { .. }) => saw_sessions = true,
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("bridge event channel disconnected");
+                }
+            }
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expected startup events before 3s MCP stall, took {:?}",
+            started.elapsed()
+        );
+        bridge.shutdown();
+        let _ = slow_server.join();
     }
 }
