@@ -1,5 +1,6 @@
 //! Interactive full-screen TUI runner for `quench-cli`.
 
+pub mod attachments;
 pub mod clipboard;
 pub mod glyphs;
 pub mod i18n;
@@ -650,6 +651,24 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     let mut had_flash = state.active_flash().is_some();
     let mut tick_count: u64 = 0;
     let mut ascii_row_hashes: Vec<u64> = Vec::new();
+    let data_root = store.as_ref().and_then(|s| s.acp_data_root());
+    let mut last_index_stamp = data_root
+        .as_ref()
+        .and_then(|r| quench_core::projects::file_stamp(&r.join("index.sqlite")));
+    let mut last_wal_stamp = data_root
+        .as_ref()
+        .and_then(|r| quench_core::projects::file_stamp(&r.join("index.sqlite-wal")));
+    let mut last_jsonl_stamp = data_root.as_ref().and_then(|r| {
+        quench_core::projects::file_stamp(
+            &r.join("sessions")
+                .join(format!("{}.jsonl", state.session_id.as_str())),
+        )
+    });
+    let mut last_record_sig = store
+        .as_ref()
+        .and_then(|s| s.load_records(&state.session_id).ok())
+        .map(|recs| tui_records_sig(&recs));
+    let mut last_own_activity_ms: u64 = 0;
 
     let result = loop {
         if dirty {
@@ -667,6 +686,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
             biased;
             maybe_agent = runtime.event_rx.recv() => {
                 let Some(ev) = maybe_agent else { break Ok(()) };
+                last_own_activity_ms = now_epoch_ms();
                 state.apply_event(ev);
                 dirty = true;
             }
@@ -680,9 +700,26 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                 let Some(Ok(ev)) = maybe_term else { continue };
                 match ev {
                     Event::Key(key) if key.kind != KeyEventKind::Release => {
+                        let prev_id = state.session_id.clone();
                         if let Some(next_rt) = handle_key(key, &mut state, &runtime.command_tx, store.as_ref(), &bg_tx).await {
                             runtime.shutdown().await;
                             runtime = next_rt;
+                            if state.session_id != prev_id {
+                                last_own_activity_ms = now_epoch_ms();
+                                last_jsonl_stamp = data_root.as_ref().and_then(|r| {
+                                    quench_core::projects::file_stamp(
+                                        &r.join("sessions")
+                                            .join(format!("{}.jsonl", state.session_id.as_str())),
+                                    )
+                                });
+                                last_record_sig = store
+                                    .as_ref()
+                                    .and_then(|s| s.load_records(&state.session_id).ok())
+                                    .map(|recs| tui_records_sig(&recs));
+                            }
+                        }
+                        if state.is_busy() {
+                            last_own_activity_ms = now_epoch_ms();
                         }
                         dirty = true;
                     }
@@ -701,8 +738,13 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                                 _ => {}
                             }
                         } else {
-                            state.composer.insert_str(&text);
-                            state.refresh_popup();
+                            let dropped = attachments::parse_dropped_paths(&text);
+                            if !dropped.is_empty() {
+                                attach_paths(dropped, &mut state);
+                            } else {
+                                state.composer.insert_str(&text);
+                                state.refresh_popup();
+                            }
                         }
                         dirty = true;
                     }
@@ -737,11 +779,94 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                     dirty = true;
                 }
                 had_flash = flash_now;
+                if tick_count % 10 == 0
+                    && let (Some(root), Some(s)) = (data_root.as_ref(), store.as_ref())
+                {
+                    let idx_stamp = quench_core::projects::file_stamp(&root.join("index.sqlite"));
+                    let wal_stamp =
+                        quench_core::projects::file_stamp(&root.join("index.sqlite-wal"));
+                    if idx_stamp != last_index_stamp || wal_stamp != last_wal_stamp {
+                        last_index_stamp = idx_stamp;
+                        last_wal_stamp = wal_stamp;
+                        if let Some(ModalState::SessionPicker {
+                            items, selected, ..
+                        }) = &mut state.modal
+                        {
+                            *items = sessions_for_workspace(s, &state.workspace);
+                            if items.is_empty() {
+                                *selected = 0;
+                                state.picker_scroll = 0;
+                            } else {
+                                *selected = (*selected).min(items.len().saturating_sub(1));
+                            }
+                            dirty = true;
+                        }
+                        if !state.is_busy()
+                            && let Ok(Some(meta)) = s.load_meta(&state.session_id)
+                            && meta.title != state.session_title
+                        {
+                            state.session_title = meta.title;
+                            dirty = true;
+                        }
+                    }
+
+                    let jsonl_path = root
+                        .join("sessions")
+                        .join(format!("{}.jsonl", state.session_id.as_str()));
+                    let j_stamp = quench_core::projects::file_stamp(&jsonl_path);
+                    if j_stamp != last_jsonl_stamp {
+                        last_jsonl_stamp = j_stamp;
+                        let own_recent = now_epoch_ms().saturating_sub(last_own_activity_ms) < 2_000;
+                        if own_recent {
+                            if let Ok(recs) = s.load_records(&state.session_id) {
+                                last_record_sig = Some(tui_records_sig(&recs));
+                            }
+                        } else if !state.is_busy()
+                            && let Ok(records) = s.load_records(&state.session_id)
+                        {
+                            let rsig = tui_records_sig(&records);
+                            let changed = last_record_sig.is_some_and(|prev| prev != rsig);
+                            last_record_sig = Some(rsig);
+                            if changed {
+                                if let Ok(Some(meta)) = s.load_meta(&state.session_id) {
+                                    state.session_title = meta.title.clone();
+                                    restore_session_preferences(&meta, &mut state, true, true, true);
+                                }
+                                let conversation = rebuild_conversation(
+                                    state.config.system_prompt.clone(),
+                                    &records,
+                                );
+                                if let Ok(next_rt) = RuntimeHandle::spawn(
+                                    state.config.clone(),
+                                    conversation,
+                                    state.session_id.clone(),
+                                    Some(s.clone()),
+                                ) {
+                                    runtime.shutdown().await;
+                                    runtime = next_rt;
+                                    state.load_from_records(&records);
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     };
 
+    let exit_busy = state.is_busy();
+    let exit_has_content = has_transcript_content(&state);
+    let exit_session_id = state.session_id.clone();
     runtime.shutdown().await;
+    if !exit_busy {
+        cleanup_if_empty_session(
+            &exit_session_id,
+            exit_busy,
+            exit_has_content,
+            store.as_ref(),
+        );
+    }
     guard.restore();
     result
 }
@@ -1170,32 +1295,109 @@ fn copy_text_with_feedback(text: &str, state: &mut TuiState, is_cut: bool) {
     }
 }
 
-fn paste_from_clipboard(state: &mut TuiState) {
-    let Some(text) = clipboard::read_text() else {
-        state.flash(state.locale.flash_clipboard_empty());
-        return;
-    };
-    if let Some(approval) = &mut state.approval {
-        if approval.typing_reason {
-            approval.reason.push_str(&text.replace('\n', " "));
+fn attach_paths(paths: Vec<PathBuf>, state: &mut TuiState) -> bool {
+    let prepared = attachments::prepare_paths(&state.workspace, paths, state.pending_images.len());
+    let img_count = prepared.images.len();
+    let mut file_count = 0usize;
+    state.pending_images.extend(prepared.images);
+    for f in prepared.files {
+        if !state.pending_files.contains(&f) {
+            state.pending_files.push(f);
+            file_count += 1;
         }
-    } else if let Some(modal) = &mut state.modal {
-        match modal {
-            ModalState::ModelPicker {
-                filter, selected, ..
-            }
-            | ModalState::SessionPicker {
-                filter, selected, ..
-            } => {
-                filter.push_str(&text.replace('\n', " "));
-                *selected = 0;
-            }
-            _ => {}
-        }
-    } else {
-        state.composer.insert_str(&text);
-        state.refresh_popup();
     }
+    let summary = state
+        .locale
+        .flash_attached_summary(img_count, file_count, prepared.rejected);
+    state.flash(summary);
+    img_count > 0 || file_count > 0
+}
+
+fn paste_image_from_clipboard(state: &mut TuiState) -> bool {
+    if let Some(files) = clipboard::read_files() {
+        return attach_paths(files, state);
+    }
+    let Some(raw) = clipboard::read_image_bytes() else {
+        state.flash(state.locale.flash_no_clipboard_image());
+        return false;
+    };
+    let Some((url, byte_len)) = attachments::encode_image_data_url(&raw) else {
+        state.flash(state.locale.flash_image_decode_failed());
+        return false;
+    };
+    if state.pending_images.len() >= attachments::MAX_PENDING_IMAGES {
+        state.flash(state.locale.flash_attached_summary(0, 0, 1));
+        return false;
+    }
+    let idx = state.pending_images.len() + 1;
+    state.pending_images.push(attachments::AttachedImage {
+        label: format!("clipboard-{idx}.png"),
+        data_url: url,
+        byte_len,
+    });
+    state.flash(state.locale.flash_attached_summary(1, 0, 0));
+    true
+}
+
+fn paste_from_clipboard(state: &mut TuiState) {
+    if state.approval.is_none() && state.modal.is_none() {
+        // Explorer Ctrl+C puts CF_HDROP (copied files/images) on the clipboard.
+        if let Some(files) = clipboard::read_files() {
+            attach_paths(files, state);
+            return;
+        }
+    }
+    if let Some(text) = clipboard::read_text() {
+        if let Some(approval) = &mut state.approval {
+            if approval.typing_reason {
+                approval.reason.push_str(&text.replace('\n', " "));
+            }
+        } else if let Some(modal) = &mut state.modal {
+            match modal {
+                ModalState::ModelPicker {
+                    filter, selected, ..
+                }
+                | ModalState::SessionPicker {
+                    filter, selected, ..
+                } => {
+                    filter.push_str(&text.replace('\n', " "));
+                    *selected = 0;
+                }
+                _ => {}
+            }
+        } else {
+            let dropped = attachments::parse_dropped_paths(&text);
+            if !dropped.is_empty() {
+                attach_paths(dropped, state);
+            } else {
+                state.composer.insert_str(&text);
+                state.refresh_popup();
+            }
+        }
+        return;
+    }
+    if state.approval.is_none()
+        && state.modal.is_none()
+        && let Some(raw) = clipboard::read_image_bytes()
+    {
+        if let Some((url, byte_len)) = attachments::encode_image_data_url(&raw) {
+            if state.pending_images.len() >= attachments::MAX_PENDING_IMAGES {
+                state.flash(state.locale.flash_attached_summary(0, 0, 1));
+                return;
+            }
+            let idx = state.pending_images.len() + 1;
+            state.pending_images.push(attachments::AttachedImage {
+                label: format!("clipboard-{idx}.png"),
+                data_url: url,
+                byte_len,
+            });
+            state.flash(state.locale.flash_attached_summary(1, 0, 0));
+        } else {
+            state.flash(state.locale.flash_image_decode_failed());
+        }
+        return;
+    }
+    state.flash(state.locale.flash_clipboard_empty());
 }
 
 fn execute_context_action(action: ContextAction, state: &mut TuiState) {
@@ -1309,6 +1511,12 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> bool {
                     ModalState::Help | ModalState::Info { .. } | ModalState::Update => {
                         state.modal_scroll = state.modal_scroll.saturating_sub(3);
                     }
+                    ModalState::ThemePicker { selected, .. } => {
+                        *selected = selected.saturating_sub(1);
+                        let preview = theme::TuiThemeId::ALL[*selected];
+                        state.theme_id = preview;
+                        theme::set_active(preview);
+                    }
                     ModalState::ModelPicker {
                         items,
                         filter,
@@ -1347,6 +1555,13 @@ fn handle_mouse(mouse: MouseEvent, state: &mut TuiState) -> bool {
                     ModalState::Help | ModalState::Info { .. } | ModalState::Update => {
                         let next = state.modal_scroll.saturating_add(3);
                         state.modal_scroll = next.min(state.last_modal_max_scroll);
+                    }
+                    ModalState::ThemePicker { selected, .. } => {
+                        let max_idx = theme::TuiThemeId::ALL.len().saturating_sub(1);
+                        *selected = (*selected + 1).min(max_idx);
+                        let preview = theme::TuiThemeId::ALL[*selected];
+                        state.theme_id = preview;
+                        theme::set_active(preview);
                     }
                     ModalState::ModelPicker {
                         items,
@@ -1530,7 +1745,25 @@ async fn handle_key(
         return None;
     }
 
-    // 1b. Universal clipboard shortcuts (Ctrl+V / Shift+Insert, Ctrl+Shift+C / Ctrl+Insert, Ctrl+X).
+    // 1b. Universal clipboard shortcuts (Ctrl+V / Shift+Insert, Alt+V image-first, Ctrl+Shift+C / Ctrl+Insert, Ctrl+X, Alt+X).
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('v' | 'V'))
+        && state.modal.is_none()
+        && state.approval.is_none()
+    {
+        paste_image_from_clipboard(state);
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('x' | 'X'))
+        && state.modal.is_none()
+        && state.approval.is_none()
+        && state.has_attachments()
+    {
+        state.clear_attachments();
+        state.flash(state.locale.flash_attachments_cleared());
+        return None;
+    }
     if (key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('v' | 'V')))
         || (key.modifiers.contains(KeyModifiers::SHIFT) && key.code == KeyCode::Insert)
@@ -1806,25 +2039,73 @@ async fn handle_key(
                 state.refresh_popup();
                 return None;
             }
-            let text = state.composer.text.trim().to_string();
-            if text.is_empty() {
+            let mut text = state.composer.text.trim().to_string();
+            if text.is_empty() && !state.has_attachments() {
                 return None;
+            }
+            if let Some(rest) = text.strip_prefix('/')
+                && !state.has_attachments()
+            {
+                state.composer.push_history(&text);
+                state.composer.clear();
+                state.popup = None;
+                state.scroll_to_bottom();
+                return execute_slash_command(rest, state, command_tx, store, bg_tx);
             }
             state.composer.push_history(&text);
             state.composer.clear();
             state.popup = None;
             state.scroll_to_bottom();
-            if let Some(rest) = text.strip_prefix('/') {
-                return execute_slash_command(rest, state, command_tx, store, bg_tx);
+            // Handle legacy conhost.exe drag-and-drop (types quoted path without bracketed paste).
+            if !text.is_empty() {
+                let dropped = attachments::parse_dropped_paths(&text);
+                if !dropped.is_empty() {
+                    let prepared = attachments::prepare_paths(
+                        &state.workspace,
+                        dropped,
+                        state.pending_images.len(),
+                    );
+                    state.pending_images.extend(prepared.images);
+                    for f in prepared.files {
+                        if !state.pending_files.contains(&f) {
+                            state.pending_files.push(f);
+                        }
+                    }
+                    text.clear();
+                }
             }
+            let attached_images = std::mem::take(&mut state.pending_images);
+            let attached_files = std::mem::take(&mut state.pending_files);
+            let image_urls: Vec<String> =
+                attached_images.iter().map(|i| i.data_url.clone()).collect();
+            let image_count = image_urls.len();
+            let wire_content = attachments::format_prompt_with_files(&text, &attached_files);
+            if wire_content.is_empty() && image_urls.is_empty() {
+                return None;
+            }
+            let display_text = if image_count == 0 {
+                wire_content.clone()
+            } else if wire_content.is_empty() {
+                state.locale.attached_images_badge(image_count)
+            } else {
+                format!(
+                    "{}\n{}",
+                    state.locale.attached_images_badge(image_count),
+                    wire_content
+                )
+            };
             if state::is_default_session_title(&state.session_title) {
-                let title: String = text
-                    .lines()
-                    .next()
-                    .unwrap_or(&text)
-                    .chars()
-                    .take(48)
-                    .collect();
+                let title_source = if !text.is_empty() {
+                    text.lines().next().unwrap_or(&text).to_owned()
+                } else if let Some(first_img) = attached_images.first() {
+                    first_img.label.clone()
+                } else {
+                    attached_files
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| state.locale.new_session_title().to_string())
+                };
+                let title: String = title_source.chars().take(48).collect();
                 state.session_title = title.clone();
                 if let Some(s) = store
                     && let Ok(Some(mut meta)) = s.load_meta(&state.session_id)
@@ -1833,15 +2114,21 @@ async fn handle_key(
                     let _ = s.save_meta(&meta);
                 }
             }
+            if let Some(root) = store.and_then(|s| s.acp_data_root()) {
+                let _ = quench_core::ProjectStore::open(root).register_folder(&state.workspace);
+            }
             state
                 .transcript
-                .push(TranscriptEntry::User { text: text.clone() });
+                .push(TranscriptEntry::User { text: display_text });
             let _ = command_tx.send(UserCommand::SendMessage {
-                content: text,
-                images: Vec::new(),
+                content: wire_content,
+                images: image_urls,
             });
         }
         KeyCode::Backspace => {
+            if state.composer.text.is_empty() && state.pop_last_attachment() {
+                return None;
+            }
             state.composer.backspace();
             state.refresh_popup();
         }
@@ -2196,6 +2483,90 @@ fn handle_modal_key(
                 _ => state.modal = Some(modal),
             }
         }
+        ModalState::ThemePicker { selected, previous } => {
+            let all = theme::TuiThemeId::ALL;
+            let total = all.len();
+            let page = state.last_modal_page.max(1);
+            match key.code {
+                KeyCode::Esc => {
+                    state.theme_id = *previous;
+                    theme::set_active(*previous);
+                    state.modal_scroll = 0;
+                    state.picker_scroll = 0;
+                    return None;
+                }
+                KeyCode::Up => {
+                    *selected = (*selected + total - 1) % total;
+                    state.picker_scroll = state::clamp_scroll_to_selection(
+                        *selected,
+                        state.picker_scroll,
+                        page,
+                        total,
+                    );
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Down => {
+                    *selected = (*selected + 1) % total;
+                    state.picker_scroll = state::clamp_scroll_to_selection(
+                        *selected,
+                        state.picker_scroll,
+                        page,
+                        total,
+                    );
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageUp => {
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, false);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::PageDown => {
+                    let (next_sel, next_scroll) =
+                        state::page_list_state(*selected, state.picker_scroll, page, total, true);
+                    *selected = next_sel;
+                    state.picker_scroll = next_scroll;
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Home => {
+                    *selected = 0;
+                    state.picker_scroll = 0;
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::End => {
+                    *selected = total.saturating_sub(1);
+                    state.picker_scroll = total.saturating_sub(page);
+                    let preview = all[*selected];
+                    state.theme_id = preview;
+                    theme::set_active(preview);
+                    state.modal = Some(modal);
+                }
+                KeyCode::Enter => {
+                    let chosen = all[(*selected).min(total - 1)];
+                    apply_tui_theme(chosen, state, true);
+                    state.modal_scroll = 0;
+                    state.picker_scroll = 0;
+                    return None;
+                }
+                _ => state.modal = Some(modal),
+            }
+        }
         ModalState::ModelPicker {
             items,
             filter,
@@ -2394,6 +2765,28 @@ fn handle_modal_key(
     None
 }
 
+fn persist_tui_theme(id: theme::TuiThemeId) {
+    if let Ok(settings_store) = FileSettingsStore::default_location() {
+        let mut settings = settings_store
+            .load_settings()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        settings.tui_theme = Some(id.slug().to_string());
+        let _ = settings_store.save_settings(&settings);
+    }
+}
+
+fn apply_tui_theme(id: theme::TuiThemeId, state: &mut TuiState, persist: bool) {
+    state.theme_id = id;
+    theme::set_active(id);
+    if persist {
+        persist_tui_theme(id);
+    }
+    let name = state.locale.theme_name(id);
+    state.flash(state.locale.theme_applied(name));
+}
+
 fn apply_model_choice(
     choice: &state::ModelChoice,
     state: &mut TuiState,
@@ -2485,11 +2878,84 @@ fn format_busy_ms(ms: u64) -> String {
     }
 }
 
+fn has_transcript_content(state: &TuiState) -> bool {
+    state
+        .transcript
+        .iter()
+        .any(|entry| !matches!(entry, TranscriptEntry::System { .. }))
+}
+
+fn tui_records_sig(records: &[quench_core::SessionRecord]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(last) = records.last() {
+        format!("{last:?}").hash(&mut h);
+    }
+    (records.len(), h.finish())
+}
+
+fn prune_empty_projects_for_store(store: &Arc<dyn SessionStore>) {
+    let Some(root) = store.acp_data_root() else {
+        return;
+    };
+    let sessions = store.list_sessions().unwrap_or_default();
+    let mut active_workspaces = Vec::with_capacity(sessions.len() * 2);
+    for meta in &sessions {
+        active_workspaces.push(meta.primary_workspace.clone());
+        active_workspaces.push(meta.workspace.clone());
+    }
+    let _ = quench_core::ProjectStore::open(root).prune_empty(&active_workspaces);
+}
+
+fn cleanup_if_empty_session(
+    old_id: &SessionId,
+    old_busy: bool,
+    old_has_content: bool,
+    store: Option<&Arc<dyn SessionStore>>,
+) -> bool {
+    if old_busy || old_has_content {
+        return false;
+    }
+    let Some(s) = store else {
+        return false;
+    };
+    let Ok(Some(meta)) = s.load_meta(old_id) else {
+        return false;
+    };
+    if meta.prompt_tokens > 0
+        || meta.completion_tokens > 0
+        || meta.pinned
+        || meta.parent_session_id.is_some()
+        || meta.worktree_path.is_some()
+    {
+        return false;
+    }
+    if !s.is_transcript_empty(old_id).unwrap_or(false) {
+        return false;
+    }
+    let has_child = s
+        .list_sessions()
+        .unwrap_or_default()
+        .iter()
+        .any(|m| m.parent_session_id.as_ref() == Some(old_id));
+    if has_child {
+        return false;
+    }
+    if s.delete_session(old_id).is_ok() {
+        prune_empty_projects_for_store(s);
+        return true;
+    }
+    false
+}
+
 fn switch_session(
     target: SessionMeta,
     state: &mut TuiState,
     store: Option<&Arc<dyn SessionStore>>,
 ) -> Option<RuntimeHandle> {
+    let old_id = state.session_id.clone();
+    let old_busy = state.is_busy();
+    let old_has_content = has_transcript_content(state);
     let records = store
         .and_then(|s| s.load_records(&target.id).ok())
         .unwrap_or_default();
@@ -2504,12 +2970,16 @@ fn switch_session(
     .ok()?;
     state.session_id = target.id.clone();
     state.session_title = target.title;
+    state.clear_attachments();
     state.load_from_records(&records);
     state.transcript.push(TranscriptEntry::System {
         text: state
             .locale
             .switched_session(target.id.as_str(), records.len()),
     });
+    if old_id != state.session_id {
+        cleanup_if_empty_session(&old_id, old_busy, old_has_content, store);
+    }
     Some(rt)
 }
 
@@ -2992,6 +3462,9 @@ fn execute_slash_command(
             }
         }
         "new" => {
+            let old_id = state.session_id.clone();
+            let old_busy = state.is_busy();
+            let old_has_content = has_transcript_content(state);
             let id = SessionId::generate();
             let new_title = state.locale.new_session_title().to_string();
             if let Some(s) = store {
@@ -3012,12 +3485,16 @@ fn execute_slash_command(
             if let Ok(rt) = rt {
                 state.session_id = id;
                 state.session_title = new_title;
+                state.clear_attachments();
                 state.transcript.clear();
                 state.tool_index_by_call.clear();
                 state.todos.clear();
                 state.work_runs.clear();
                 state.reset_session_counters();
                 state.scroll_to_bottom();
+                if old_id != state.session_id {
+                    cleanup_if_empty_session(&old_id, old_busy, old_has_content, store);
+                }
                 state.flash(state.locale.started_new_session());
                 return Some(rt);
             }
@@ -3050,6 +3527,44 @@ fn execute_slash_command(
                 filter: arg,
                 selected: 0,
             });
+        }
+        "attach" => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                state.flash(state.locale.flash_attach_usage());
+                return None;
+            }
+            let mut paths = attachments::parse_dropped_paths(trimmed);
+            if paths.is_empty() {
+                let unquoted = trimmed.trim_matches(|c| c == '"' || c == '\'');
+                paths.push(PathBuf::from(unquoted));
+            }
+            attach_paths(paths, state);
+        }
+        "detach" => {
+            state.clear_attachments();
+            state.flash(state.locale.flash_attachments_cleared());
+        }
+        "theme" => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("list") {
+                let selected = theme::TuiThemeId::ALL
+                    .iter()
+                    .position(|&id| id == state.theme_id)
+                    .unwrap_or(0);
+                state.modal_scroll = 0;
+                state.picker_scroll = 0;
+                state.modal = Some(ModalState::ThemePicker {
+                    selected,
+                    previous: state.theme_id,
+                });
+            } else if trimmed.eq_ignore_ascii_case("next") {
+                apply_tui_theme(state.theme_id.next(), state, true);
+            } else if let Some(target) = theme::TuiThemeId::parse(trimmed) {
+                apply_tui_theme(target, state, true);
+            } else {
+                state.flash(state.locale.theme_unknown(trimmed));
+            }
         }
         other => {
             state.flash(state.locale.unknown_command(other, state.glyphs.dash));
@@ -3247,5 +3762,248 @@ mod tests {
         assert!(!second.contains("骑"));
         assert!(!second.contains("header"));
         assert!(!second.contains("ready"));
+    }
+
+    #[test]
+    fn cleanup_if_empty_session_deletes_empty_and_prunes_empty_project_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let empty_ws = dir.path().join("empty-ws");
+        let busy_ws = dir.path().join("busy-ws");
+        std::fs::create_dir(&empty_ws).unwrap();
+        std::fs::create_dir(&busy_ws).unwrap();
+        let sentinel = empty_ws.join("keep.txt");
+        std::fs::write(&sentinel, "never delete").unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let pstore = quench_core::ProjectStore::open(&data_root);
+        pstore.register_folder(&empty_ws).unwrap();
+        pstore.register_folder(&busy_ws).unwrap();
+
+        let empty_id = SessionId::new("empty-tui").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                empty_id.clone(),
+                "New session",
+                &empty_ws,
+                "m1",
+            ))
+            .unwrap();
+
+        let used_id = SessionId::new("used-tui").unwrap();
+        store
+            .save_meta(&SessionMeta::new(used_id.clone(), "Used", &busy_ws, "m1"))
+            .unwrap();
+        store
+            .append_record(
+                &used_id,
+                &quench_core::SessionRecord::UserMessage {
+                    turn_id: 1,
+                    content: "hello".into(),
+                    images: Vec::new(),
+                    timestamp_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let pinned_id = SessionId::new("pinned-empty").unwrap();
+        let mut pinned_meta = SessionMeta::new(pinned_id.clone(), "Pinned", &busy_ws, "m1");
+        pinned_meta.pinned = true;
+        store.save_meta(&pinned_meta).unwrap();
+
+        // Non-empty and pinned sessions must survive.
+        assert!(!cleanup_if_empty_session(
+            &used_id,
+            false,
+            false,
+            Some(&store)
+        ));
+        assert!(store.load_meta(&used_id).unwrap().is_some());
+        assert!(!cleanup_if_empty_session(
+            &pinned_id,
+            false,
+            false,
+            Some(&store)
+        ));
+        assert!(store.load_meta(&pinned_id).unwrap().is_some());
+
+        // Busy empty session must survive.
+        assert!(!cleanup_if_empty_session(
+            &empty_id,
+            true,
+            false,
+            Some(&store)
+        ));
+        assert!(store.load_meta(&empty_id).unwrap().is_some());
+
+        // Idle empty session is deleted, and its now-empty project is removed without touching disk.
+        assert!(cleanup_if_empty_session(
+            &empty_id,
+            false,
+            false,
+            Some(&store)
+        ));
+        assert!(store.load_meta(&empty_id).unwrap().is_none());
+        let projects = pstore.load_all().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "busy-ws");
+        assert!(empty_ws.is_dir());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "never delete");
+    }
+
+    #[tokio::test]
+    async fn handle_key_sends_attached_image_and_file_and_supports_backspace_clear() {
+        use image::{ImageEncoder as _, codecs::png::PngEncoder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let img = ws.join("pixel.png");
+        let doc = ws.join("notes.md");
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(&[12, 34, 56, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        std::fs::write(&img, &png).unwrap();
+        std::fs::write(&doc, "hello").unwrap();
+
+        let cfg = AgentConfig::new(&ws);
+        let mut state = TuiState::new(
+            ws.clone(),
+            cfg,
+            Vec::new(),
+            SessionId::new("att-test").unwrap(),
+            "New session".into(),
+        );
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        // Attach image + file, pop file with Backspace on empty composer, clear with Alt+X.
+        assert!(attach_paths(vec![img.clone(), doc.clone()], &mut state));
+        assert_eq!(state.pending_images.len(), 1);
+        assert_eq!(state.pending_files, vec!["notes.md"]);
+        handle_key(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert!(state.pending_files.is_empty());
+        assert_eq!(state.pending_images.len(), 1);
+        handle_key(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert!(!state.has_attachments());
+
+        // Attach image + file and send with a message.
+        assert!(attach_paths(vec![img.clone(), doc], &mut state));
+        state.composer.insert_str("请分析");
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert!(!state.has_attachments());
+        match cmd_rx.try_recv().unwrap() {
+            UserCommand::SendMessage { content, images } => {
+                assert_eq!(content, "请分析\n\n[Attached files]\n- notes.md");
+                assert_eq!(images.len(), 1);
+                assert!(images[0].starts_with("data:image/png;base64,"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Legacy conhost.exe drag-and-drop: quoted path typed into composer + Enter.
+        state.composer.insert_str(&format!("\"{}\"", img.display()));
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        match cmd_rx.try_recv().unwrap() {
+            UserCommand::SendMessage { content, images } => {
+                assert!(content.is_empty());
+                assert_eq!(images.len(), 1);
+                assert!(images[0].starts_with("data:image/png;base64,"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn theme_picker_live_previews_reverts_on_esc_and_renders_swatches() {
+        use ratatui::backend::TestBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = TuiState::new(
+            dir.path().to_path_buf(),
+            AgentConfig::new(dir.path()),
+            Vec::new(),
+            SessionId::new("theme-test").unwrap(),
+            "New session".into(),
+        );
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (bg_tx, _bg_rx) = mpsc::unbounded_channel();
+
+        assert_eq!(state.theme_id, theme::TuiThemeId::TemperedSteel);
+        state.composer.insert_str("/theme");
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert!(matches!(state.modal, Some(ModalState::ThemePicker { .. })));
+
+        // Move down to preview TemperedLight live.
+        handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert_eq!(state.theme_id, theme::TuiThemeId::TemperedLight);
+
+        // Render the picker modal at standard terminal dimensions.
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| {
+            let _ = ui::draw_deferred_cursor(f, &mut state);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!(
+            buf.cell((0, 0)).unwrap().bg,
+            theme::TuiThemeId::TemperedLight.palette().bg_canvas
+        );
+
+        // Esc reverts cleanly back to TemperedSteel.
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut state,
+            &cmd_tx,
+            None,
+            &bg_tx,
+        )
+        .await;
+        assert!(state.modal.is_none());
+        assert_eq!(state.theme_id, theme::TuiThemeId::TemperedSteel);
+        theme::set_active(theme::TuiThemeId::TemperedSteel);
     }
 }

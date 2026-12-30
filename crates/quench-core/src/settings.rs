@@ -541,6 +541,9 @@ pub struct AppSettings {
     /// Preferred color theme (`"dark"` or `"light"`).
     #[serde(default)]
     pub theme: Option<String>,
+    /// Preferred interactive TUI color theme slug (e.g. `"tempered-steel"`, `"tokyo-night"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tui_theme: Option<String>,
     /// Preferred workbench UI style (`"classic"` or `"tempered-steel"`).
     /// `None` defaults to `"tempered-steel"` on fresh installs and `"classic"` when a legacy theme key is already saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -774,6 +777,7 @@ impl Default for AppSettings {
             editor_command: None,
             language: None,
             theme: None,
+            tui_theme: None,
             ui_style: None,
             font_scale: None,
             ui_font_scale: None,

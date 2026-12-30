@@ -192,6 +192,21 @@ impl TuiLocale {
                 "复制最新一条回复为 Markdown",
                 "複製最新一條回覆為 Markdown",
             ),
+            "/attach" => self.pick(
+                "Attach a local file or image to the next prompt",
+                "将本地文件或图片附加到下一条消息",
+                "將本機檔案或圖片附加到下一則訊息",
+            ),
+            "/detach" => self.pick(
+                "Clear all pending file and image attachments",
+                "清空所有待发送的文件与图片附件",
+                "清空所有待傳送的檔案與圖片附件",
+            ),
+            "/theme" => self.pick(
+                "Switch color theme (interactive picker, name, or next)",
+                "切换配色主题（交互选择、指定名称或 next 轮换）",
+                "切換配色主題（互動選擇、指定名稱或 next 輪換）",
+            ),
             "/settings" => self.pick(
                 "Show or reload settings synced from desktop UI",
                 "查看或重载与桌面端同步的设置",
@@ -1131,6 +1146,164 @@ impl TuiLocale {
 
     pub fn flash_selected_all(self) -> &'static str {
         self.pick("Selected all", "已全选", "已全選")
+    }
+
+    pub fn flash_attached_summary(self, images: usize, files: usize, rejected: usize) -> String {
+        match self {
+            Self::En => {
+                let mut parts = Vec::new();
+                if images > 0 {
+                    parts.push(format!("{images} image(s)"));
+                }
+                if files > 0 {
+                    parts.push(format!("{files} file(s)"));
+                }
+                if parts.is_empty() {
+                    format!("Could not attach {rejected} item(s)")
+                } else if rejected > 0 {
+                    format!("Attached {} ({rejected} skipped)", parts.join(", "))
+                } else {
+                    format!("Attached {}", parts.join(", "))
+                }
+            }
+            Self::ZhCn => {
+                let mut parts = Vec::new();
+                if images > 0 {
+                    parts.push(format!("{images} 张图片"));
+                }
+                if files > 0 {
+                    parts.push(format!("{files} 个文件"));
+                }
+                if parts.is_empty() {
+                    format!("无法附加 {rejected} 项")
+                } else if rejected > 0 {
+                    format!("已附加 {}（跳过 {rejected} 项）", parts.join("、"))
+                } else {
+                    format!("已附加 {}", parts.join("、"))
+                }
+            }
+            Self::ZhTw => {
+                let mut parts = Vec::new();
+                if images > 0 {
+                    parts.push(format!("{images} 張圖片"));
+                }
+                if files > 0 {
+                    parts.push(format!("{files} 個檔案"));
+                }
+                if parts.is_empty() {
+                    format!("無法附加 {rejected} 項")
+                } else if rejected > 0 {
+                    format!("已附加 {}（略過 {rejected} 項）", parts.join("、"))
+                } else {
+                    format!("已附加 {}", parts.join("、"))
+                }
+            }
+        }
+    }
+
+    pub fn flash_image_decode_failed(self) -> &'static str {
+        self.pick(
+            "Clipboard image could not be encoded (unsupported or too large)",
+            "剪贴板图片无法编码（格式不支持或体积过大）",
+            "剪貼簿圖片無法編碼（格式不支援或體積過大）",
+        )
+    }
+
+    pub fn flash_no_clipboard_image(self) -> &'static str {
+        self.pick(
+            "No image or file in clipboard",
+            "剪贴板中没有图片或文件",
+            "剪貼簿中沒有圖片或檔案",
+        )
+    }
+
+    pub fn flash_attachments_cleared(self) -> &'static str {
+        self.pick("Cleared attachments", "已清空附件", "已清空附件")
+    }
+
+    pub fn flash_attach_usage(self) -> &'static str {
+        self.pick(
+            "Usage: /attach <file or image path>",
+            "用法：/attach <文件或图片路径>",
+            "用法：/attach <檔案或圖片路徑>",
+        )
+    }
+
+    pub fn attachment_strip_clear_hint(self) -> &'static str {
+        self.pick("Alt+X clear", "Alt+X 清空", "Alt+X 清空")
+    }
+
+    pub fn attachment_image_word(self) -> &'static str {
+        self.pick("img", "图", "圖")
+    }
+
+    pub fn attachment_file_word(self) -> &'static str {
+        self.pick("file", "文件", "檔案")
+    }
+
+    pub fn attached_images_badge(self, count: usize) -> String {
+        match self {
+            Self::En => format!("[{count} image(s)]"),
+            Self::ZhCn => format!("[图片×{count}]"),
+            Self::ZhTw => format!("[圖片×{count}]"),
+        }
+    }
+
+    pub fn theme_name(self, id: super::theme::TuiThemeId) -> &'static str {
+        use super::theme::TuiThemeId;
+        match id {
+            TuiThemeId::TemperedSteel => self.pick("Tempered Steel", "淬钢暗色", "淬鋼暗色"),
+            TuiThemeId::TemperedLight => self.pick("Tempered Light", "淬钢亮色", "淬鋼亮色"),
+            TuiThemeId::Classic => self.pick("Classic", "经典炭黑", "經典炭黑"),
+            TuiThemeId::TokyoNight => self.pick("Tokyo Night", "东京夜", "東京夜"),
+            TuiThemeId::CatppuccinMocha => self.pick("Catppuccin Mocha", "猫咪摩卡", "貓咪摩卡"),
+            TuiThemeId::GruvboxDark => self.pick("Gruvbox Dark", "复古暖棕", "復古暖棕"),
+            TuiThemeId::Dracula => self.pick("Dracula", "德古拉", "德古拉"),
+            TuiThemeId::Nord => self.pick("Nord", "北欧霜蓝", "北歐霜藍"),
+            TuiThemeId::SolarizedDark => self.pick("Solarized Dark", "日曜暗色", "日曜暗色"),
+            TuiThemeId::SolarizedLight => self.pick("Solarized Light", "日曜亮色", "日曜亮色"),
+            TuiThemeId::OneDark => self.pick("One Dark", "原子暗色", "原子暗色"),
+            TuiThemeId::HighContrast => self.pick("High Contrast", "高对比度", "高對比度"),
+        }
+    }
+
+    pub fn theme_kind_label(self, light: bool) -> &'static str {
+        if light {
+            self.pick("light", "亮色", "亮色")
+        } else {
+            self.pick("dark", "暗色", "暗色")
+        }
+    }
+
+    pub fn theme_picker_title(self, sep: &str, pos: (usize, usize)) -> String {
+        let (idx, total) = pos;
+        match self {
+            Self::En => {
+                format!(" Color theme {idx}/{total} {sep} ↑↓ Preview  Enter Save  Esc Revert ")
+            }
+            Self::ZhCn => {
+                format!(" 配色主题 {idx}/{total} {sep} ↑↓ 实时预览  Enter 保存  Esc 还原 ")
+            }
+            Self::ZhTw => {
+                format!(" 配色主題 {idx}/{total} {sep} ↑↓ 即時預覽  Enter 儲存  Esc 還原 ")
+            }
+        }
+    }
+
+    pub fn theme_applied(self, name: &str) -> String {
+        match self {
+            Self::En => format!("Theme: {name}"),
+            Self::ZhCn => format!("已切换主题：{name}"),
+            Self::ZhTw => format!("已切換主題：{name}"),
+        }
+    }
+
+    pub fn theme_unknown(self, raw: &str) -> String {
+        match self {
+            Self::En => format!("Unknown theme `{raw}` (run /theme to browse)"),
+            Self::ZhCn => format!("未知主题 `{raw}`（输入 /theme 查看全部）"),
+            Self::ZhTw => format!("未知主題 `{raw}`（輸入 /theme 查看全部）"),
+        }
     }
 }
 

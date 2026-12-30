@@ -490,6 +490,16 @@ pub enum BridgeCommand {
         /// Remove the worktree even when it has uncommitted changes.
         force_worktree: bool,
     },
+    /// Delete `session_id` only if it is still empty, idle, unpinned, and has no drafts/children.
+    DeleteSessionIfEmpty {
+        /// Candidate empty session being switched away from.
+        session_id: SessionId,
+    },
+    /// Updates the session id watched for external (e.g. TUI) transcript updates.
+    WatchSession {
+        /// Currently visible session, if any.
+        session_id: Option<SessionId>,
+    },
     /// Delete every session (including subagent and archived sessions) belonging to `workspace`.
     DeleteWorkspaceSessions {
         /// Target workspace path.
@@ -2385,6 +2395,7 @@ fn run_background_thread(
             voice_job: None,
             voice_deploy_job: None,
             voice_deploy_cancel: None,
+            sync: ExternalSyncState::default(),
         };
         {
             let events = event_tx.clone();
@@ -2395,6 +2406,8 @@ fn run_background_thread(
         }
         let mut sched_interval = tokio::time::interval(Duration::from_secs(30));
         sched_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sync_interval = tokio::time::interval(Duration::from_millis(1000));
+        sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let stop = async move {
             let _ = stop_rx.await;
         };
@@ -2456,6 +2469,9 @@ fn run_background_thread(
                 }
                 _ = sched_interval.tick() => {
                     worker.tick_scheduler().await;
+                }
+                _ = sync_interval.tick() => {
+                    worker.poll_external_sync().await;
                 }
                 () = &mut stop => break,
             }
@@ -2653,6 +2669,74 @@ struct Worker {
     voice_job: Option<TaskHandle<()>>,
     voice_deploy_job: Option<TaskHandle<()>>,
     voice_deploy_cancel: Option<CancellationToken>,
+    sync: ExternalSyncState,
+}
+
+#[derive(Default)]
+struct ExternalSyncState {
+    index_stamp: Option<(u64, u64)>,
+    wal_stamp: Option<(u64, u64)>,
+    projects_stamp: Option<(u64, u64)>,
+    watched_session: Option<SessionId>,
+    watched_jsonl_stamp: Option<(u64, u64)>,
+    watched_record_sig: Option<(usize, u64)>,
+    last_sessions_sig: Option<u64>,
+    last_sessions_workspaces: HashSet<String>,
+    last_projects_sig: Option<u64>,
+    grace_workspaces: HashMap<String, PathBuf>,
+    own_activity_ms: Arc<std::sync::Mutex<HashMap<SessionId, u64>>>,
+}
+
+fn sessions_sync_signature(sessions: &[SessionMeta]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sessions.len().hash(&mut h);
+    for m in sessions {
+        m.id.as_str().hash(&mut h);
+        m.title.hash(&mut h);
+        m.updated_at_ms.hash(&mut h);
+        m.archived.hash(&mut h);
+        m.pinned.hash(&mut h);
+        m.prompt_tokens.hash(&mut h);
+        m.completion_tokens.hash(&mut h);
+        m.primary_workspace.hash(&mut h);
+        m.workspace.hash(&mut h);
+        m.model.hash(&mut h);
+        m.execution_revision.hash(&mut h);
+        m.model_selection_revision.hash(&mut h);
+        if let Some(sel) = &m.model_selection {
+            sel.profile_id.hash(&mut h);
+            sel.model.hash(&mut h);
+            std::mem::discriminant(&sel.thinking_level).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn projects_sync_signature(projects: &[ProjectRecord]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    projects.len().hash(&mut h);
+    for p in projects {
+        p.id.hash(&mut h);
+        p.name.hash(&mut h);
+        p.path.hash(&mut h);
+        p.icon.hash(&mut h);
+        p.git_url.hash(&mut h);
+        p.archived.hash(&mut h);
+        p.pinned.hash(&mut h);
+        p.updated_at_ms.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn records_sync_signature(records: &[SessionRecord]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(last) = records.last() {
+        format!("{last:?}").hash(&mut h);
+    }
+    (records.len(), h.finish())
 }
 
 #[derive(Default)]
@@ -4345,6 +4429,12 @@ impl Worker {
                 session_id,
                 force_worktree,
             } => self.delete_session(session_id, force_worktree).await,
+            BridgeCommand::DeleteSessionIfEmpty { session_id } => {
+                self.delete_session_if_empty(session_id).await
+            }
+            BridgeCommand::WatchSession { session_id } => {
+                self.set_watched_session(session_id).await
+            }
             BridgeCommand::DeleteWorkspaceSessions {
                 workspace,
                 force_worktree,
@@ -6103,13 +6193,19 @@ impl Worker {
                 });
             }
             BridgeCommand::LoadProjects => {
-                let projects = tokio::task::spawn_blocking(|| {
-                    ProjectStore::default_location()
-                        .and_then(|s| s.load_all())
+                let pstore = self.project_store();
+                let projects = tokio::task::spawn_blocking(move || {
+                    pstore
+                        .or_else(|| ProjectStore::default_location().ok())
+                        .and_then(|s| s.load_all().ok())
                         .unwrap_or_default()
                 })
                 .await
                 .unwrap_or_default();
+                self.sync.last_projects_sig = Some(projects_sync_signature(&projects));
+                if let Some(ps) = self.project_store() {
+                    self.sync.projects_stamp = quench_core::projects::file_stamp(ps.path());
+                }
                 self.emit(BridgeEvent::ProjectsLoaded {
                     projects,
                     feedback: None,
@@ -6117,16 +6213,25 @@ impl Worker {
             }
             BridgeCommand::UpsertProject { record } => {
                 let name = record.name.clone();
+                let path = record.path.clone();
+                let pstore = self.project_store();
                 let res = tokio::task::spawn_blocking(move || {
-                    let store = ProjectStore::default_location()?;
+                    let store = match pstore {
+                        Some(s) => s,
+                        None => ProjectStore::default_location()?,
+                    };
                     store.upsert(record)
                 })
                 .await;
                 match res {
-                    Ok(Ok(projects)) => self.emit(BridgeEvent::ProjectsLoaded {
-                        projects,
-                        feedback: Some((true, format!("Saved project `{name}`"))),
-                    }),
+                    Ok(Ok(projects)) => {
+                        self.add_grace_workspace(&path);
+                        self.sync_projects_stamp_and_sig(&projects);
+                        self.emit(BridgeEvent::ProjectsLoaded {
+                            projects,
+                            feedback: Some((true, format!("Saved project `{name}`"))),
+                        });
+                    }
                     Ok(Err(err)) => self.emit(BridgeEvent::ProjectsLoaded {
                         projects: Vec::new(),
                         feedback: Some((false, err.to_string())),
@@ -6138,71 +6243,107 @@ impl Worker {
                 }
             }
             BridgeCommand::RegisterProjectFolder { path, request_id } => {
+                let grace_path = path.clone();
+                let pstore = self.project_store();
                 let result = tokio::task::spawn_blocking(move || {
-                    ProjectStore::default_location()?.register_folder(&path)
+                    let store = match pstore {
+                        Some(s) => s,
+                        None => ProjectStore::default_location()?,
+                    };
+                    store.register_folder(&path)
                 })
                 .await;
-                self.emit(match result {
-                    Ok(Ok(projects)) => BridgeEvent::ProjectAddFinished {
-                        request_id,
-                        projects,
-                        feedback: Some((true, "Project folder registered".into())),
-                    },
+                let event = match result {
+                    Ok(Ok(projects)) => {
+                        self.add_grace_workspace(&grace_path);
+                        self.sync_projects_stamp_and_sig(&projects);
+                        BridgeEvent::ProjectAddFinished {
+                            request_id,
+                            projects,
+                            feedback: Some((true, "Project folder registered".into())),
+                        }
+                    }
                     failure => BridgeEvent::ProjectAddFinished {
                         request_id,
                         projects: Vec::new(),
                         feedback: Some((false, project_store_error(failure))),
                     },
-                });
+                };
+                self.emit(event);
             }
             BridgeCommand::RenameProject { id, name } => {
+                let pstore = self.project_store();
                 let result = tokio::task::spawn_blocking(move || {
-                    ProjectStore::default_location()?.rename(&id, &name)
+                    let store = match pstore {
+                        Some(s) => s,
+                        None => ProjectStore::default_location()?,
+                    };
+                    store.rename(&id, &name)
                 })
                 .await;
-                self.emit(match result {
-                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
-                        projects,
-                        feedback: Some((true, "Project renamed".into())),
-                    },
+                let event = match result {
+                    Ok(Ok(projects)) => {
+                        self.sync_projects_stamp_and_sig(&projects);
+                        BridgeEvent::ProjectsLoaded {
+                            projects,
+                            feedback: Some((true, "Project renamed".into())),
+                        }
+                    }
                     failure => BridgeEvent::ProjectsLoaded {
                         projects: Vec::new(),
                         feedback: Some((false, project_store_error(failure))),
                     },
-                });
+                };
+                self.emit(event);
             }
             BridgeCommand::SetProjectFlags {
                 id,
                 archived,
                 pinned,
             } => {
+                let pstore = self.project_store();
                 let result = tokio::task::spawn_blocking(move || {
-                    ProjectStore::default_location()?.set_flags(&id, archived, pinned)
+                    let store = match pstore {
+                        Some(s) => s,
+                        None => ProjectStore::default_location()?,
+                    };
+                    store.set_flags(&id, archived, pinned)
                 })
                 .await;
-                self.emit(match result {
-                    Ok(Ok(projects)) => BridgeEvent::ProjectsLoaded {
-                        projects,
-                        feedback: Some((true, "Project updated".into())),
-                    },
+                let event = match result {
+                    Ok(Ok(projects)) => {
+                        self.sync_projects_stamp_and_sig(&projects);
+                        BridgeEvent::ProjectsLoaded {
+                            projects,
+                            feedback: Some((true, "Project updated".into())),
+                        }
+                    }
                     failure => BridgeEvent::ProjectsLoaded {
                         projects: Vec::new(),
                         feedback: Some((false, project_store_error(failure))),
                     },
-                });
+                };
+                self.emit(event);
             }
             BridgeCommand::DeleteProject { id } => {
                 let id_copy = id.clone();
+                let pstore = self.project_store();
                 let res = tokio::task::spawn_blocking(move || {
-                    let store = ProjectStore::default_location()?;
+                    let store = match pstore {
+                        Some(s) => s,
+                        None => ProjectStore::default_location()?,
+                    };
                     store.delete(&id_copy)
                 })
                 .await;
                 match res {
-                    Ok(Ok(projects)) => self.emit(BridgeEvent::ProjectsLoaded {
-                        projects,
-                        feedback: Some((true, format!("Removed project `{id}`"))),
-                    }),
+                    Ok(Ok(projects)) => {
+                        self.sync_projects_stamp_and_sig(&projects);
+                        self.emit(BridgeEvent::ProjectsLoaded {
+                            projects,
+                            feedback: Some((true, format!("Removed project `{id}`"))),
+                        });
+                    }
                     Ok(Err(err)) => self.emit(BridgeEvent::ProjectsLoaded {
                         projects: Vec::new(),
                         feedback: Some((false, err.to_string())),
@@ -6220,6 +6361,7 @@ impl Worker {
                 request_id,
             } => {
                 let events = self.events.clone();
+                let pstore = self.project_store();
                 tokio::spawn(async move {
                     let cancel = CancellationToken::new();
                     match clone_git_repository(&url, &dest_dir, &cancel).await {
@@ -6240,7 +6382,11 @@ impl Worker {
                             let mut rec = ProjectRecord::new(slug, label.clone(), cloned.clone());
                             rec.git_url = Some(url);
                             let saved = tokio::task::spawn_blocking(move || {
-                                ProjectStore::default_location()?.upsert(rec)
+                                let store = match pstore {
+                                    Some(s) => s,
+                                    None => ProjectStore::default_location()?,
+                                };
+                                store.upsert(rec)
                             })
                             .await;
                             match saved {
@@ -6718,6 +6864,8 @@ impl Worker {
             }
         }
         let session_id = meta.id.clone();
+        self.remove_grace_workspace(&meta.primary_workspace);
+        self.remove_grace_workspace(&meta.workspace);
         let store = self.store.clone();
         let meta_for_store = meta.clone();
         if let Err(error) = store_call(store, move |store| store.save_meta(&meta_for_store)).await {
@@ -6730,6 +6878,14 @@ impl Worker {
             self.report(Some(session_id), error.to_string());
             return;
         }
+        self.sync.watched_session = Some(meta.id.clone());
+        self.sync.watched_jsonl_stamp = self.store.acp_data_root().and_then(|r| {
+            quench_core::projects::file_stamp(
+                &r.join("sessions")
+                    .join(format!("{}.jsonl", meta.id.as_str())),
+            )
+        });
+        self.sync.watched_record_sig = Some(records_sync_signature(&[]));
         self.emit(BridgeEvent::SessionOpened {
             meta: meta.clone(),
             records: Vec::new(),
@@ -6862,6 +7018,14 @@ impl Worker {
         if let Some(session) = self.sessions.get(&session_id) {
             meta.model.clone_from(&session.model);
         }
+        self.sync.watched_session = Some(meta.id.clone());
+        self.sync.watched_jsonl_stamp = self.store.acp_data_root().and_then(|r| {
+            quench_core::projects::file_stamp(
+                &r.join("sessions")
+                    .join(format!("{}.jsonl", meta.id.as_str())),
+            )
+        });
+        self.sync.watched_record_sig = Some(records_sync_signature(&records));
         self.emit(BridgeEvent::SessionOpened {
             meta: meta.clone(),
             records,
@@ -7332,9 +7496,237 @@ impl Worker {
                         .send_replace((None, self.browser_epoch));
                     self.browser_tabs.clear();
                 }
+                if self.sync.watched_session.as_ref() == Some(&session_id) {
+                    self.sync.watched_session = None;
+                    self.sync.watched_jsonl_stamp = None;
+                    self.sync.watched_record_sig = None;
+                }
+                self.remove_grace_workspace(&meta.primary_workspace);
+                self.remove_grace_workspace(&meta.workspace);
                 self.emit(BridgeEvent::SessionDeleted { session_id });
+                self.prune_empty_projects().await;
             }
             Err(error) => self.report(Some(session_id), error.to_string()),
+        }
+    }
+
+    fn project_store(&self) -> Option<ProjectStore> {
+        self.store.acp_data_root().map(ProjectStore::open)
+    }
+
+    fn add_grace_workspace(&mut self, path: &Path) {
+        for key in quench_core::projects::workspace_keys(path) {
+            self.sync.grace_workspaces.insert(key, path.to_path_buf());
+        }
+    }
+
+    fn remove_grace_workspace(&mut self, path: &Path) {
+        for key in quench_core::projects::workspace_keys(path) {
+            self.sync.grace_workspaces.remove(&key);
+        }
+    }
+
+    fn sync_projects_stamp_and_sig(&mut self, projects: &[ProjectRecord]) {
+        self.sync.last_projects_sig = Some(projects_sync_signature(projects));
+        if let Some(ps) = self.project_store() {
+            self.sync.projects_stamp = quench_core::projects::file_stamp(ps.path());
+        }
+    }
+
+    async fn prune_empty_projects(&mut self) {
+        let Some(pstore) = self.project_store() else {
+            return;
+        };
+        let store = self.store.clone();
+        let grace: Vec<PathBuf> = self.sync.grace_workspaces.values().cloned().collect();
+        let result = store_call(store, move |store| {
+            let sessions = store.list_sessions()?;
+            let mut active_workspaces: Vec<PathBuf> = grace;
+            for meta in &sessions {
+                active_workspaces.push(meta.primary_workspace.clone());
+                active_workspaces.push(meta.workspace.clone());
+            }
+            pstore.prune_empty(&active_workspaces)
+        })
+        .await;
+        if let Ok(Some(projects)) = result {
+            self.sync_projects_stamp_and_sig(&projects);
+            self.emit(BridgeEvent::ProjectsLoaded {
+                projects,
+                feedback: None,
+            });
+        }
+    }
+
+    async fn set_watched_session(&mut self, session_id: Option<SessionId>) {
+        self.sync.watched_session = session_id.clone();
+        let Some(id) = session_id else {
+            self.sync.watched_jsonl_stamp = None;
+            self.sync.watched_record_sig = None;
+            return;
+        };
+        self.sync.watched_jsonl_stamp = self.store.acp_data_root().and_then(|r| {
+            quench_core::projects::file_stamp(
+                &r.join("sessions").join(format!("{}.jsonl", id.as_str())),
+            )
+        });
+        let store = self.store.clone();
+        let id_copy = id.clone();
+        self.sync.watched_record_sig = store_call(store, move |store| {
+            let records = store.load_records(&id_copy)?;
+            Ok(records_sync_signature(&records))
+        })
+        .await
+        .ok();
+    }
+
+    async fn delete_session_if_empty(&mut self, session_id: SessionId) {
+        if self.sync.watched_session.as_ref() == Some(&session_id) {
+            return;
+        }
+        if self
+            .composer_drafts
+            .get(&session_id)
+            .is_some_and(|d| !d.is_empty())
+            || self
+                .queued_prompts
+                .get(&session_id)
+                .is_some_and(|q| !q.is_empty())
+        {
+            return;
+        }
+        if !self.runtime_idle_for_recovery(&session_id).await {
+            return;
+        }
+        let store = self.store.clone();
+        let id = session_id.clone();
+        let is_empty = store_call(store, move |store| {
+            let Some(meta) = store.load_meta(&id)? else {
+                return Ok(false);
+            };
+            if meta.prompt_tokens > 0
+                || meta.completion_tokens > 0
+                || meta.pinned
+                || meta.parent_session_id.is_some()
+                || meta.worktree_path.is_some()
+            {
+                return Ok(false);
+            }
+            if !store.is_transcript_empty(&id)? {
+                return Ok(false);
+            }
+            let has_child = store
+                .list_sessions()?
+                .iter()
+                .any(|m| m.parent_session_id.as_ref() == Some(&id));
+            Ok(!has_child)
+        })
+        .await
+        .unwrap_or(false);
+        if is_empty {
+            self.delete_session(session_id, false).await;
+        }
+    }
+
+    async fn poll_external_sync(&mut self) {
+        let Some(root) = self.store.acp_data_root() else {
+            return;
+        };
+        let index_stamp = quench_core::projects::file_stamp(&root.join("index.sqlite"));
+        let wal_stamp = quench_core::projects::file_stamp(&root.join("index.sqlite-wal"));
+        let index_changed = self.sync.last_sessions_sig.is_none()
+            || index_stamp != self.sync.index_stamp
+            || wal_stamp != self.sync.wal_stamp;
+
+        let mut should_prune = false;
+        if index_changed {
+            self.sync.index_stamp = index_stamp;
+            self.sync.wal_stamp = wal_stamp;
+            let store = self.store.clone();
+            if let Ok(sessions) = store_call(store, |s| s.list_sessions()).await {
+                let sig = sessions_sync_signature(&sessions);
+                let mut cur_ws_keys = HashSet::new();
+                for m in &sessions {
+                    cur_ws_keys.extend(quench_core::projects::workspace_keys(&m.primary_workspace));
+                    cur_ws_keys.extend(quench_core::projects::workspace_keys(&m.workspace));
+                }
+                if let Some(prev_sig) = self.sync.last_sessions_sig
+                    && sig != prev_sig
+                {
+                    for vanished in self.sync.last_sessions_workspaces.difference(&cur_ws_keys) {
+                        self.sync.grace_workspaces.remove(vanished);
+                        should_prune = true;
+                    }
+                    self.emit(BridgeEvent::SessionsLoaded { sessions });
+                }
+                self.sync.last_sessions_sig = Some(sig);
+                self.sync.last_sessions_workspaces = cur_ws_keys;
+            }
+        }
+        if should_prune {
+            self.prune_empty_projects().await;
+        }
+
+        if let Some(pstore) = self.project_store() {
+            let p_stamp = quench_core::projects::file_stamp(pstore.path());
+            if self.sync.last_projects_sig.is_none() || p_stamp != self.sync.projects_stamp {
+                self.sync.projects_stamp = p_stamp;
+                if let Ok(Ok(projects)) =
+                    tokio::task::spawn_blocking(move || pstore.load_all()).await
+                {
+                    let sig = projects_sync_signature(&projects);
+                    if let Some(prev_sig) = self.sync.last_projects_sig
+                        && sig != prev_sig
+                    {
+                        self.emit(BridgeEvent::ProjectsLoaded {
+                            projects,
+                            feedback: None,
+                        });
+                    }
+                    self.sync.last_projects_sig = Some(sig);
+                }
+            }
+        }
+
+        if let Some(id) = self.sync.watched_session.clone() {
+            let jsonl_path = root.join("sessions").join(format!("{}.jsonl", id.as_str()));
+            let j_stamp = quench_core::projects::file_stamp(&jsonl_path);
+            if self.sync.watched_record_sig.is_none() || j_stamp != self.sync.watched_jsonl_stamp {
+                self.sync.watched_jsonl_stamp = j_stamp;
+                let own_recent = self
+                    .sync
+                    .own_activity_ms
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&id).copied())
+                    .is_some_and(|ts| now_epoch_ms().saturating_sub(ts) < 3_000);
+                if own_recent {
+                    let store = self.store.clone();
+                    let id_copy = id.clone();
+                    if let Ok(records) = store_call(store, move |s| s.load_records(&id_copy)).await
+                    {
+                        self.sync.watched_record_sig = Some(records_sync_signature(&records));
+                    }
+                } else if self.runtime_idle_for_recovery(&id).await {
+                    let store = self.store.clone();
+                    let id_copy = id.clone();
+                    if let Ok(records) = store_call(store, move |s| s.load_records(&id_copy)).await
+                    {
+                        let rsig = records_sync_signature(&records);
+                        let changed = self
+                            .sync
+                            .watched_record_sig
+                            .is_some_and(|prev| prev != rsig);
+                        self.sync.watched_record_sig = Some(rsig);
+                        if changed {
+                            if let Some(stale) = self.sessions.remove(&id) {
+                                stale.stop().await;
+                            }
+                            self.open_session(id).await;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -7734,6 +8126,7 @@ impl Worker {
         let events = self.events.clone();
         let store = self.store.clone();
         let scheduled_done_tx = self.scheduled_done_tx.clone();
+        let own_activity_ms = self.sync.own_activity_ms.clone();
         tokio::spawn(async move {
             let mut turn_error = None;
             relay_agent_events(
@@ -7743,6 +8136,9 @@ impl Worker {
                     // desktop receives only identity-bound WorkUpdated snapshots.
                     if matches!(&event, AgentEvent::GenerationPulse { .. }) {
                         return true;
+                    }
+                    if let Ok(mut map) = own_activity_ms.lock() {
+                        map.insert(session_id.clone(), now_epoch_ms());
                     }
                     if scheduled.is_some() {
                         let outcome = match &event {
@@ -12387,6 +12783,204 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(store.load_meta(&meta.id).unwrap().is_none());
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn delete_session_if_empty_prunes_empty_project_and_preserves_used_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let empty_ws = dir.path().join("empty-proj");
+        let used_ws = dir.path().join("used-proj");
+        std::fs::create_dir(&empty_ws).unwrap();
+        std::fs::create_dir(&used_ws).unwrap();
+        let sentinel = empty_ws.join("keep.txt");
+        std::fs::write(&sentinel, "keep disk files").unwrap();
+
+        let store = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let pstore = ProjectStore::open(&data_root);
+        pstore.register_folder(&empty_ws).unwrap();
+        pstore.register_folder(&used_ws).unwrap();
+
+        let empty_id = SessionId::new("ui-empty").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                empty_id.clone(),
+                "New session",
+                &empty_ws,
+                "m",
+            ))
+            .unwrap();
+
+        let used_id = SessionId::new("ui-used").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                used_id.clone(),
+                "Used session",
+                &used_ws,
+                "m",
+            ))
+            .unwrap();
+        store
+            .append_record(
+                &used_id,
+                &SessionRecord::UserMessage {
+                    turn_id: 1,
+                    content: "hi".into(),
+                    images: Vec::new(),
+                    timestamp_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let pinned_id = SessionId::new("ui-pinned").unwrap();
+        let mut pinned_meta = SessionMeta::new(pinned_id.clone(), "Pinned", &used_ws, "m");
+        pinned_meta.pinned = true;
+        store.save_meta(&pinned_meta).unwrap();
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(&used_ws),
+            store.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Try deleting non-empty and pinned sessions via DeleteSessionIfEmpty; both must survive.
+        bridge
+            .send(BridgeCommand::DeleteSessionIfEmpty {
+                session_id: used_id.clone(),
+            })
+            .unwrap();
+        bridge
+            .send(BridgeCommand::DeleteSessionIfEmpty {
+                session_id: pinned_id.clone(),
+            })
+            .unwrap();
+        // Now delete the truly empty idle session.
+        bridge
+            .send(BridgeCommand::DeleteSessionIfEmpty {
+                session_id: empty_id.clone(),
+            })
+            .unwrap();
+
+        match wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::SessionDeleted { .. })
+        }) {
+            BridgeEvent::SessionDeleted { session_id } => assert_eq!(session_id, empty_id),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::ProjectsLoaded { .. })
+        }) {
+            BridgeEvent::ProjectsLoaded { projects, .. } => {
+                assert_eq!(projects.len(), 1);
+                assert_eq!(projects[0].name, "used-proj");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        assert!(store.load_meta(&empty_id).unwrap().is_none());
+        assert!(store.load_meta(&used_id).unwrap().is_some());
+        assert!(store.load_meta(&pinned_id).unwrap().is_some());
+        assert!(empty_ws.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "keep disk files"
+        );
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn external_sync_detects_new_session_project_and_transcript_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let ws = dir.path().join("shared-ws");
+        std::fs::create_dir(&ws).unwrap();
+
+        let store = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let pstore = ProjectStore::open(&data_root);
+        let s1 = SessionId::new("shared-s1").unwrap();
+        store
+            .save_meta(&SessionMeta::new(s1.clone(), "Shared", &ws, "m"))
+            .unwrap();
+
+        let (bridge, mut events) = TokioAgentBridge::start_with_scheduler(
+            test_config(&ws),
+            store.clone(),
+            Arc::new(MemorySettingsStore::default()),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Watch `s1` so external transcript updates are observed.
+        bridge
+            .send(BridgeCommand::WatchSession {
+                session_id: Some(s1.clone()),
+            })
+            .unwrap();
+        // Wait for the initial sync baseline tick to run (> 1.1s).
+        std::thread::sleep(Duration::from_millis(1200));
+
+        // Simulate an external TUI process opening a second store handle and mutating
+        // sessions, projects, and the watched session's JSONL transcript.
+        let external_store = FileSessionStore::open(&data_root).unwrap();
+        let s2 = SessionId::new("external-s2").unwrap();
+        external_store
+            .save_meta(&SessionMeta::new(s2.clone(), "From TUI", &ws, "m"))
+            .unwrap();
+        pstore.register_folder(&ws).unwrap();
+        external_store
+            .append_record(
+                &s1,
+                &SessionRecord::UserMessage {
+                    turn_id: 1,
+                    content: "hello from tui".into(),
+                    images: Vec::new(),
+                    timestamp_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let mut saw_sessions = false;
+        let mut saw_projects = false;
+        let mut saw_opened = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !(saw_sessions && saw_projects && saw_opened) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for external sync (sessions={saw_sessions}, projects={saw_projects}, opened={saw_opened})"
+            );
+            match events.try_recv() {
+                Ok(BridgeEvent::SessionsLoaded { sessions })
+                    if sessions.iter().any(|m| m.id == s2) =>
+                {
+                    saw_sessions = true;
+                }
+                Ok(BridgeEvent::ProjectsLoaded { projects, .. })
+                    if projects.iter().any(|p| p.name == "shared-ws") =>
+                {
+                    saw_projects = true;
+                }
+                Ok(BridgeEvent::SessionOpened { meta, records })
+                    if meta.id == s1
+                        && records.iter().any(|r| {
+                            matches!(r, SessionRecord::UserMessage { content, .. } if content == "hello from tui")
+                        }) =>
+                {
+                    saw_opened = true;
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("bridge event channel disconnected");
+                }
+            }
+        }
         bridge.shutdown();
     }
 }

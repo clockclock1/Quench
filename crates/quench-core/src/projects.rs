@@ -91,6 +91,11 @@ impl ProjectStore {
         Ok(Self::open(crate::paths::data_root()?))
     }
 
+    /// Returns the filesystem path of the backing `projects.json` registry file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Loads every persisted project record.
     pub fn load_all(&self) -> Result<Vec<ProjectRecord>, CoreError> {
         let raw = match std::fs::read_to_string(&self.path) {
@@ -225,6 +230,87 @@ impl ProjectStore {
         self.save_all(&all)?;
         Ok(all)
     }
+
+    /// Removes every project whose normalized path is absent from `active_workspaces`.
+    ///
+    /// Never deletes any folder on disk. Returns `Ok(None)` without rewriting
+    /// `projects.json` when no entry was removed.
+    pub fn prune_empty(
+        &self,
+        active_workspaces: &[PathBuf],
+    ) -> Result<Option<Vec<ProjectRecord>>, CoreError> {
+        let mut all = self.load_all()?;
+        if all.is_empty() {
+            return Ok(None);
+        }
+        let active_keys: std::collections::HashSet<String> = active_workspaces
+            .iter()
+            .flat_map(|p| workspace_keys(p))
+            .collect();
+        let before = all.len();
+        all.retain(|project| {
+            workspace_keys(&project.path)
+                .iter()
+                .any(|key| active_keys.contains(key))
+        });
+        if all.len() == before {
+            return Ok(None);
+        }
+        self.save_all(&all)?;
+        Ok(Some(all))
+    }
+}
+
+/// Returns `(modified_epoch_ms, byte_len)` for lightweight polling of external file changes.
+pub fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((mtime_ms, meta.len()))
+}
+
+/// Produces canonical and raw comparison keys for matching workspace paths across processes.
+pub fn workspace_keys(path: &Path) -> Vec<String> {
+    let normalize = |p: &Path| -> String {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim_end_matches(['/', '\\']);
+        let base = if trimmed.is_empty() {
+            s.as_ref()
+        } else {
+            trimmed
+        };
+        if cfg!(windows) {
+            base.replace('/', "\\").to_lowercase()
+        } else {
+            base.to_owned()
+        }
+    };
+    let mut keys = Vec::with_capacity(2);
+    let raw = normalize(path);
+    if !raw.is_empty() {
+        keys.push(raw);
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let ck = {
+            let s = normalize(&canon);
+            #[cfg(windows)]
+            {
+                s.strip_prefix("\\\\?\\").unwrap_or(&s).to_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                s
+            }
+        };
+        if !ck.is_empty() && !keys.contains(&ck) {
+            keys.push(ck);
+        }
+    }
+    keys
 }
 
 /// Validates a Git clone URL (allowing `https://`, `http://`, `ssh://`, `git@`, or local path).
@@ -341,6 +427,54 @@ mod tests {
         assert!(validate_git_clone_url("git@github.com:clockclock1/Quench.git").is_ok());
         assert!(validate_git_clone_url("--upload-pack=evil").is_err());
         assert!(validate_git_clone_url("ftp://example.com/repo").is_err());
+    }
+
+    #[test]
+    fn prune_empty_removes_only_empty_projects_and_keeps_disk_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active_dir = tmp.path().join("active-proj");
+        let empty_dir = tmp.path().join("empty-proj");
+        std::fs::create_dir(&active_dir).unwrap();
+        std::fs::create_dir(&empty_dir).unwrap();
+        let sentinel = empty_dir.join("keep.txt");
+        std::fs::write(&sentinel, "do not delete").unwrap();
+
+        let store = ProjectStore::open(tmp.path().join("data"));
+        store.register_folder(&active_dir).unwrap();
+        store.register_folder(&empty_dir).unwrap();
+        assert_eq!(store.load_all().unwrap().len(), 2);
+
+        // Pass a dot-suffixed variant (and uppercase on Windows) to verify normalization.
+        let mut active_variant = active_dir.join(".");
+        #[cfg(windows)]
+        {
+            active_variant = PathBuf::from(active_variant.to_string_lossy().to_uppercase());
+        }
+        let pruned = store
+            .prune_empty(&[active_variant.clone()])
+            .unwrap()
+            .expect("empty project should be pruned");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].name, "active-proj");
+        // The folder on disk and its files must remain intact.
+        assert!(empty_dir.is_dir());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do not delete");
+
+        // Second call with no change returns None without rewriting.
+        assert!(store.prune_empty(&[active_variant]).unwrap().is_none());
+    }
+
+    #[test]
+    fn file_stamp_tracks_missing_and_written_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("sample.json");
+        assert!(file_stamp(&p).is_none());
+        std::fs::write(&p, "[]").unwrap();
+        let s1 = file_stamp(&p).expect("written file must have stamp");
+        assert_eq!(s1.1, 2);
+        std::fs::write(&p, "[1,2,3]").unwrap();
+        let s2 = file_stamp(&p).expect("updated file must have stamp");
+        assert_eq!(s2.1, 7);
     }
 }
 

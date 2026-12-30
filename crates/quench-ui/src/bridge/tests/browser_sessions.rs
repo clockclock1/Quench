@@ -575,6 +575,7 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         voice_job: None,
         voice_deploy_job: None,
         voice_deploy_cancel: None,
+        sync: ExternalSyncState::default(),
     };
     let bg = SessionId::generate();
     // Background evaluate before navigating returns the same "no open page" message as foreground,

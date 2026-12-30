@@ -43,21 +43,25 @@ pub fn render_markdown_with_glyphs(
                 let fill = rule.repeat(width.saturating_sub(display_width(&header)).min(80));
                 lines.push(Line::from(Span::styled(
                     format!("{header}{fill}"),
-                    Style::default().fg(theme::TEXT_MUTED).bg(theme::BG_DEEP),
+                    Style::default()
+                        .fg(theme::text_muted())
+                        .bg(theme::bg_deep()),
                 )));
             } else {
                 in_code = false;
                 code_lang.clear();
                 lines.push(Line::from(Span::styled(
                     rule.repeat(width.min(80)),
-                    Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
+                    Style::default().fg(theme::border()).bg(theme::bg_deep()),
                 )));
             }
             continue;
         }
 
         if in_code {
-            let code_style = Style::default().fg(theme::TEXT_PRIMARY).bg(theme::BG_DEEP);
+            let code_style = Style::default()
+                .fg(theme::text_primary())
+                .bg(theme::bg_deep());
             let wrapped = wrap_plain_spans(
                 vec![Span::styled(format!(" {line}"), code_style)],
                 width,
@@ -72,7 +76,7 @@ pub fn render_markdown_with_glyphs(
         if is_horizontal_rule(trimmed) {
             lines.push(Line::from(Span::styled(
                 rule.repeat(width.min(72)),
-                Style::default().fg(theme::BORDER),
+                Style::default().fg(theme::border()),
             )));
             continue;
         }
@@ -80,9 +84,9 @@ pub fn render_markdown_with_glyphs(
         // Headings.
         if let Some((level, body)) = parse_heading(trimmed) {
             let color = match level {
-                1 => theme::ACCENT,
-                2 => theme::INFO,
-                _ => theme::TEXT_PRIMARY,
+                1 => theme::accent(),
+                2 => theme::info(),
+                _ => theme::text_primary(),
             };
             let style = Style::default().fg(color).add_modifier(Modifier::BOLD);
             let prefix = match level {
@@ -103,12 +107,12 @@ pub fn render_markdown_with_glyphs(
             .or_else(|| trimmed.strip_prefix('>'))
         {
             let base = Style::default()
-                .fg(theme::TEXT_SECONDARY)
+                .fg(theme::text_secondary())
                 .add_modifier(Modifier::ITALIC);
             let q_prefix = format!("{vbar} ");
             let mut spans = vec![Span::styled(
                 q_prefix.clone(),
-                Style::default().fg(theme::BORDER_FOCUS),
+                Style::default().fg(theme::border_focus()),
             )];
             spans.extend(parse_inline(body.trim_start(), base));
             lines.extend(wrap_plain_spans(spans, width, &q_prefix, base));
@@ -119,9 +123,9 @@ pub fn render_markdown_with_glyphs(
         if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
             let is_sep = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
             let style = if is_sep {
-                Style::default().fg(theme::BORDER)
+                Style::default().fg(theme::border())
             } else {
-                Style::default().fg(theme::TEXT_PRIMARY)
+                Style::default().fg(theme::text_primary())
             };
             let spans = if is_sep {
                 vec![Span::styled(
@@ -137,13 +141,13 @@ pub fn render_markdown_with_glyphs(
 
         // Bullet / numbered lists.
         if let Some((indent, bullet, body)) = parse_list_item(line, glyphs.bullet) {
-            let base = Style::default().fg(theme::TEXT_PRIMARY);
+            let base = Style::default().fg(theme::text_primary());
             let mut spans = vec![
                 Span::raw(indent.to_string()),
                 Span::styled(
                     bullet.clone(),
                     Style::default()
-                        .fg(theme::ACCENT)
+                        .fg(theme::accent())
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
@@ -158,7 +162,7 @@ pub fn render_markdown_with_glyphs(
             continue;
         }
 
-        let base = Style::default().fg(theme::TEXT_PRIMARY);
+        let base = Style::default().fg(theme::text_primary());
         let spans = parse_inline(line, base);
         lines.extend(wrap_plain_spans(spans, width, "", base));
     }
@@ -166,7 +170,7 @@ pub fn render_markdown_with_glyphs(
     if in_code {
         lines.push(Line::from(Span::styled(
             rule.repeat(width.min(80)),
-            Style::default().fg(theme::BORDER).bg(theme::BG_DEEP),
+            Style::default().fg(theme::border()).bg(theme::bg_deep()),
         )));
     }
     lines
@@ -178,7 +182,7 @@ pub fn render_diff(unified_diff: &str) -> Vec<Line<'static>> {
     if body.trim().is_empty() {
         return vec![Line::from(Span::styled(
             "  (no changes)",
-            Style::default().fg(theme::TEXT_MUTED),
+            Style::default().fg(theme::text_muted()),
         ))];
     }
     body.split('\n')
@@ -188,33 +192,33 @@ pub fn render_diff(unified_diff: &str) -> Vec<Line<'static>> {
                 Line::from(Span::styled(
                     line.to_string(),
                     Style::default()
-                        .fg(theme::TEXT_SECONDARY)
+                        .fg(theme::text_secondary())
                         .add_modifier(Modifier::BOLD),
                 ))
             } else if line.starts_with("@@") {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::INFO),
+                    Style::default().fg(theme::info()),
                 ))
             } else if line.starts_with('+') {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::OK).bg(theme::BG_DIFF_ADD),
+                    Style::default().fg(theme::ok()).bg(theme::bg_diff_add()),
                 ))
             } else if line.starts_with('-') {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::ERR).bg(theme::BG_DIFF_DEL),
+                    Style::default().fg(theme::err()).bg(theme::bg_diff_del()),
                 ))
             } else if line.starts_with("diff ") || line.starts_with("index ") {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::TEXT_MUTED),
+                    Style::default().fg(theme::text_muted()),
                 ))
             } else {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::TEXT_SECONDARY),
+                    Style::default().fg(theme::text_secondary()),
                 ))
             }
         })
@@ -315,7 +319,7 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
             if closed {
                 spans.push(Span::styled(
                     code,
-                    Style::default().fg(theme::INFO).bg(theme::BG_DEEP),
+                    Style::default().fg(theme::info()).bg(theme::bg_deep()),
                 ));
             } else {
                 buf.push('`');
@@ -373,7 +377,7 @@ fn parse_inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 if url_closed && !label.is_empty() {
                     flush(&mut buf, &mut spans, bold, italic);
                     let mut link_style = Style::default()
-                        .fg(theme::INFO)
+                        .fg(theme::info())
                         .add_modifier(Modifier::UNDERLINED);
                     if bold {
                         link_style = link_style.add_modifier(Modifier::BOLD);
@@ -598,11 +602,11 @@ mod tests {
     #[test]
     fn renders_diff_colors() {
         let lines = render_diff("--- a.rs\n+++ b.rs\n@@ -1 +1 @@\n-old\n+new\n ctx");
-        assert_eq!(lines[0].spans[0].style.fg, Some(theme::TEXT_SECONDARY));
-        assert_eq!(lines[2].spans[0].style.fg, Some(theme::INFO));
-        assert_eq!(lines[3].spans[0].style.fg, Some(theme::ERR));
-        assert_eq!(lines[4].spans[0].style.fg, Some(theme::OK));
-        assert_eq!(lines[5].spans[0].style.fg, Some(theme::TEXT_SECONDARY));
+        assert_eq!(lines[0].spans[0].style.fg, Some(theme::text_secondary()));
+        assert_eq!(lines[2].spans[0].style.fg, Some(theme::info()));
+        assert_eq!(lines[3].spans[0].style.fg, Some(theme::err()));
+        assert_eq!(lines[4].spans[0].style.fg, Some(theme::ok()));
+        assert_eq!(lines[5].spans[0].style.fg, Some(theme::text_secondary()));
     }
 
     #[test]
@@ -614,7 +618,7 @@ mod tests {
             lines[0]
                 .spans
                 .iter()
-                .any(|s| s.content == "demo_run.mp4" && s.style.fg == Some(theme::INFO))
+                .any(|s| s.content == "demo_run.mp4" && s.style.fg == Some(theme::info()))
         );
     }
 }

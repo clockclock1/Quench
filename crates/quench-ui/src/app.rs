@@ -3118,38 +3118,8 @@ impl QuenchApp {
                 .workbench
                 .sessions
                 .iter()
-                .filter_map(|meta| {
-                    let id = &meta.id;
-                    let local = self.workbench.has_browser_work(id)
-                        || self.browser_input_drafts.keys().any(|(sid, _)| sid == id)
-                        || (self.workbench.active_session_id.as_ref() == Some(id)
-                            && !self.browser_input_reset
-                            && self.browser_address_input.read(cx).value().as_str()
-                                != self.browser_address_baseline)
-                        || !self.workbench.draft_text_for(id).is_empty()
-                        || self
-                            .workbench
-                            .attached_files
-                            .get(id)
-                            .is_some_and(|paths| !paths.is_empty())
-                        || self
-                            .workbench
-                            .queued_prompts
-                            .get(id)
-                            .is_some_and(|queue| !queue.is_empty())
-                        || self
-                            .image_drafts
-                            .get(id)
-                            .is_some_and(|images| !images.is_empty())
-                        || (self.draft_owner.as_ref() == Some(id)
-                            && !self.pending_images.is_empty())
-                        || self.workbench.states.get(id).is_some_and(|state| {
-                            state.is_busy()
-                                || !state.items.is_empty()
-                                || state.pending_approval.is_some()
-                        });
-                    local.then(|| id.clone())
-                })
+                .filter(|meta| self.session_has_local_activity(&meta.id, cx))
+                .map(|meta| meta.id.clone())
                 .collect();
             self.dispatch(
                 BridgeCommand::CreateOrReuseDesktopSession {
@@ -8573,8 +8543,42 @@ impl QuenchApp {
         }
     }
 
+    fn session_has_local_activity(&self, id: &SessionId, cx: &Context<Self>) -> bool {
+        self.workbench.has_browser_work(id)
+            || self.browser_input_drafts.keys().any(|(sid, _)| sid == id)
+            || (self.workbench.active_session_id.as_ref() == Some(id)
+                && !self.browser_input_reset
+                && self.browser_address_input.read(cx).value().as_str()
+                    != self.browser_address_baseline)
+            || !self.workbench.draft_text_for(id).is_empty()
+            || self
+                .workbench
+                .attached_files
+                .get(id)
+                .is_some_and(|paths| !paths.is_empty())
+            || self
+                .workbench
+                .queued_prompts
+                .get(id)
+                .is_some_and(|queue| !queue.is_empty())
+            || self
+                .image_drafts
+                .get(id)
+                .is_some_and(|images| !images.is_empty())
+            || (self.draft_owner.as_ref() == Some(id) && !self.pending_images.is_empty())
+            || self.workbench.states.get(id).is_some_and(|state| {
+                state.is_busy() || !state.items.is_empty() || state.pending_approval.is_some()
+            })
+    }
+
     fn finish_session_selection(&mut self, id: &SessionId, cx: &mut Context<Self>) {
         self.workbench.restore_session_drawer_tab(id);
+        self.dispatch(
+            BridgeCommand::WatchSession {
+                session_id: Some(id.clone()),
+            },
+            cx,
+        );
         self.sync_scroller(WorkbenchEffect::RESET, cx);
         if let Some((_, offset)) = self
             .session_scroll_anchors
@@ -8648,6 +8652,28 @@ impl QuenchApp {
         {
             self.workbench.states.remove(&session_id);
         }
+        let old_session_id = self.workbench.active_session_id.clone();
+        let delete_empty_old = old_session_id.as_ref().and_then(|old_id| {
+            if old_id == &session_id {
+                return None;
+            }
+            let meta = self.workbench.session_meta(old_id)?;
+            if meta.prompt_tokens > 0
+                || meta.completion_tokens > 0
+                || meta.pinned
+                || meta.parent_session_id.is_some()
+                || meta.worktree_path.is_some()
+            {
+                return None;
+            }
+            let has_state_and_empty = self.workbench.states.get(old_id).is_some_and(|s| {
+                !s.is_busy() && s.items.is_empty() && s.pending_approval.is_none()
+            });
+            if !has_state_and_empty || self.session_has_local_activity(old_id, cx) {
+                return None;
+            }
+            Some(old_id.clone())
+        });
         let old_workspace = self.workbench.active_workspace_path();
         if self.workbench.active_session_id.as_ref() != Some(&session_id) {
             self.execute_plan_after_save = None;
@@ -8655,6 +8681,20 @@ impl QuenchApp {
         let _ = self.workbench.select_session(&session_id);
         self.persist_completion_receipts(cx);
         self.sync_draft_owner(cx);
+        if let Some(empty_id) = delete_empty_old {
+            self.dispatch(
+                BridgeCommand::WatchSession {
+                    session_id: Some(session_id.clone()),
+                },
+                cx,
+            );
+            self.dispatch(
+                BridgeCommand::DeleteSessionIfEmpty {
+                    session_id: empty_id,
+                },
+                cx,
+            );
+        }
         let retired = self.workbench.prune_browsed_transcripts();
         self.release_transcripts(retired, cx);
         let workspace = self.workbench.active_workspace_path();

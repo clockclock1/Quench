@@ -80,6 +80,18 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         args: "",
     },
     SlashCommand {
+        name: "/attach",
+        args: "<path>",
+    },
+    SlashCommand {
+        name: "/detach",
+        args: "",
+    },
+    SlashCommand {
+        name: "/theme",
+        args: "[name|next]",
+    },
+    SlashCommand {
         name: "/settings",
         args: "[reload]",
     },
@@ -544,6 +556,10 @@ pub enum ModalState {
         filter: String,
         selected: usize,
     },
+    ThemePicker {
+        selected: usize,
+        previous: super::theme::TuiThemeId,
+    },
     SessionPicker {
         items: Vec<SessionMeta>,
         filter: String,
@@ -579,6 +595,7 @@ pub enum SidePanel {
 pub struct TuiState {
     pub glyphs: super::glyphs::Glyphs,
     pub locale: super::i18n::TuiLocale,
+    pub theme_id: super::theme::TuiThemeId,
     pub workspace: PathBuf,
     pub config: AgentConfig,
     pub profiles: Vec<ProviderProfile>,
@@ -587,6 +604,8 @@ pub struct TuiState {
     pub agent_state: AgentState,
     pub transcript: Vec<TranscriptEntry>,
     pub composer: ComposerState,
+    pub pending_images: Vec<super::attachments::AttachedImage>,
+    pub pending_files: Vec<String>,
     pub popup: Option<CompletionPopup>,
     pub modal: Option<ModalState>,
     pub approval: Option<ApprovalModal>,
@@ -657,6 +676,7 @@ impl TuiState {
         Self {
             glyphs: super::glyphs::Glyphs::detect(),
             locale: super::i18n::TuiLocale::detect(None),
+            theme_id: super::theme::TuiThemeId::default(),
             workspace,
             config,
             profiles,
@@ -665,6 +685,8 @@ impl TuiState {
             agent_state: AgentState::Idle,
             transcript: Vec::new(),
             composer: ComposerState::default(),
+            pending_images: Vec::new(),
+            pending_files: Vec::new(),
             popup: None,
             modal: None,
             approval: None,
@@ -722,6 +744,26 @@ impl TuiState {
             last_composer_start_line: 0,
             last_context_menu_area: None,
             dragging_composer_selection: false,
+        }
+    }
+
+    /// Returns `true` if any image or file attachment is queued in the composer.
+    pub fn has_attachments(&self) -> bool {
+        !self.pending_images.is_empty() || !self.pending_files.is_empty()
+    }
+
+    /// Clears all pending composer image and file attachments.
+    pub fn clear_attachments(&mut self) {
+        self.pending_images.clear();
+        self.pending_files.clear();
+    }
+
+    /// Removes the most recently added file or image attachment, returning `true` if one was removed.
+    pub fn pop_last_attachment(&mut self) -> bool {
+        if self.pending_files.pop().is_some() {
+            true
+        } else {
+            self.pending_images.pop().is_some()
         }
     }
 
@@ -787,6 +829,12 @@ impl TuiState {
         self.enter_to_send = settings.enter_to_send.unwrap_or(true);
         self.transcript_command_first = settings.transcript_command_first;
         self.locale = super::i18n::TuiLocale::detect(settings.language.as_deref());
+        self.theme_id = super::theme::TuiThemeId::from_app_settings(
+            settings.tui_theme.as_deref(),
+            settings.ui_style.as_deref(),
+            settings.theme.as_deref(),
+        );
+        super::theme::set_active(self.theme_id);
     }
 
     /// Resets all per-session counters and derived metrics (used on `/new` and session switch).
@@ -915,10 +963,21 @@ impl TuiState {
         for record in records {
             self.session_metrics.observe_record(record);
             match record {
-                SessionRecord::UserMessage { content, .. } => {
-                    self.transcript.push(TranscriptEntry::User {
-                        text: content.clone(),
-                    });
+                SessionRecord::UserMessage {
+                    content, images, ..
+                } => {
+                    let text = if images.is_empty() {
+                        content.clone()
+                    } else if content.trim().is_empty() {
+                        self.locale.attached_images_badge(images.len())
+                    } else {
+                        format!(
+                            "{}\n{}",
+                            self.locale.attached_images_badge(images.len()),
+                            content
+                        )
+                    };
+                    self.transcript.push(TranscriptEntry::User { text });
                 }
                 SessionRecord::Supplement { content, .. } => {
                     self.transcript.push(TranscriptEntry::User {
