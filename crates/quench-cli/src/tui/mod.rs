@@ -3988,10 +3988,16 @@ mod tests {
         })
         .unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(
-            buf.cell((0, 0)).unwrap().bg,
-            theme::TuiThemeId::TemperedLight.palette().bg_canvas
-        );
+        let light = theme::TuiThemeId::TemperedLight.palette();
+        // On non-ASCII terminals (Linux/macOS/WT), (0, 0) is the accent-painted header bar;
+        // on legacy Windows conhost ASCII mode, column 0 is reserved as a canvas gutter.
+        let expected_top_left = if state.glyphs.ascii {
+            light.bg_canvas
+        } else {
+            light.accent
+        };
+        assert_eq!(buf.cell((0, 0)).unwrap().bg, expected_top_left);
+        assert_eq!(buf.cell((0, 1)).unwrap().bg, light.bg_canvas);
 
         // Esc reverts cleanly back to TemperedSteel.
         handle_key(
