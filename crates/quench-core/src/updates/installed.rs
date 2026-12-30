@@ -474,7 +474,7 @@ fn prepare_for_target(
             }
         }
     }
-    let dir = crate::paths::data_root()?.join("updates");
+    let dir = crate::paths::update_cache_dir()?;
     let name = package
         .file_path
         .file_name()

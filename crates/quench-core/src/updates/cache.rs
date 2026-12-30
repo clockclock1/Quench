@@ -219,6 +219,8 @@ pub fn confirm_installed_update(
         }
     }
     std::fs::remove_file(cache_dir.join(RECEIPT)).map_err(io)?;
+    // Remove the `updates` directory itself when nothing else remains inside it.
+    let _ = std::fs::remove_dir(cache_dir);
     Ok(true)
 }
 
@@ -262,6 +264,22 @@ mod tests {
         assert!(!p.file_path.exists() && !orphan.exists() && !d.join(RECEIPT).exists());
         assert!(other.is_file());
         assert!(!confirm_installed_update(d, "2.0.0", &exe).unwrap());
+    }
+    #[test]
+    fn confirming_only_install_removes_empty_updates_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("updates");
+        std::fs::create_dir(&d).unwrap();
+        let p = fixture(&d);
+        let exe = tmp.path().join("quench-ui.exe");
+        record(&d, &p, &exe).unwrap();
+        let orphan = d.join(format!(".quench-{}-interrupted.part", p.sha256));
+        std::fs::write(&orphan, b"a").unwrap();
+        assert!(confirm_installed_update(&d, "2.0.0", &exe).unwrap());
+        assert!(
+            !d.exists(),
+            "empty updates directory should be removed after update cleanup"
+        );
     }
     #[test]
     fn untrusted_receipt_cannot_remove_any_path_outside_one_release() {

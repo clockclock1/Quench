@@ -5809,13 +5809,16 @@ impl Worker {
                     use quench_core::updates::confirm_installed_update as confirm;
                     #[cfg(windows)]
                     use quench_core::updates::confirm_installed_update_after_relaunch as confirm;
-                    if primary
-                        && let (Ok(root), Ok(exe)) =
-                            (quench_core::data_root(), std::env::current_exe())
-                        && let Err(error) =
-                            confirm(&root.join("updates"), env!("CARGO_PKG_VERSION"), &exe)
-                    {
-                        tracing::debug!(%error,"could not confirm installed update");
+                    if primary && let Ok(exe) = std::env::current_exe() {
+                        for dir in quench_core::paths::update_cache_dirs_for_cleanup() {
+                            if let Err(error) = confirm(&dir, env!("CARGO_PKG_VERSION"), &exe) {
+                                tracing::debug!(
+                                    %error,
+                                    dir = %dir.display(),
+                                    "could not confirm installed update"
+                                );
+                            }
+                        }
                     }
                     let _ = events.send(BridgeEvent::UpdateInstallCapability {
                         supported: quench_core::updates::supports_silent_in_place(),
@@ -5828,7 +5831,7 @@ impl Worker {
                 tokio::spawn(async move {
                     let cached = async {
                         let proxy = load_update_proxy(store).await?;
-                        let cache = quench_core::data_root()?.join("updates");
+                        let cache = quench_core::paths::update_cache_dir()?;
                         quench_core::updates::inspect_cached_release(&asset, &cache, Some(&proxy))
                             .await
                     }
@@ -6208,9 +6211,8 @@ impl Worker {
                     let cancel = CancellationToken::new();
                     let outcome: Result<BridgeEvent, String> = async {
                         let proxy = load_update_proxy(store).await.map_err(|e| e.to_string())?;
-                        let cache_dir = quench_core::paths::data_root()
-                            .map_err(|err| err.to_string())?
-                            .join("updates");
+                        let cache_dir = quench_core::paths::update_cache_dir()
+                            .map_err(|err| err.to_string())?;
                         let last_progress = Mutex::new(None::<std::time::Instant>);
                         let downloaded = download_and_verify_release_with_progress(
                             &asset,

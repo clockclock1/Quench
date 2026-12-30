@@ -129,8 +129,7 @@ async fn run_update_command(action: &str) -> Result<()> {
 
     let asset = updates::pick_platform_asset(&release.assets, std::env::consts::OS)
         .with_context(|| format!("no compatible package found for {}", std::env::consts::OS))?;
-    let cache_dir = quench_core::paths::data_root()?.join("updates");
-    std::fs::create_dir_all(&cache_dir)?;
+    let cache_dir = quench_core::paths::update_cache_dir()?;
 
     let cached = match updates::inspect_cached_release(asset, &cache_dir, proxy.as_ref()).await {
         Ok(updates::CachedDownload::Verified { package, .. }) => Some(package),
@@ -157,6 +156,7 @@ async fn run_update_command(action: &str) -> Result<()> {
             pkg
         }
         None => {
+            std::fs::create_dir_all(&cache_dir)?;
             println!("Downloading {} ...", asset.name);
             let cancel = tokio_util::sync::CancellationToken::new();
             let pkg = updates::download_and_verify_release_with_progress(

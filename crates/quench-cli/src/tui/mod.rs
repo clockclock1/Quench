@@ -191,6 +191,7 @@ fn save_relaunch_context_in(
 
 fn clear_relaunch_context_in(dir: &std::path::Path) {
     let _ = std::fs::remove_file(dir.join(TUI_RELAUNCH_FILE));
+    let _ = std::fs::remove_dir(dir);
 }
 
 fn consume_relaunch_context_in(
@@ -202,6 +203,7 @@ fn consume_relaunch_context_in(
     let path = dir.join(TUI_RELAUNCH_FILE);
     let raw = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(dir);
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let created_at_ms = value.get("created_at_ms")?.as_u64()?;
     if now_ms.saturating_sub(created_at_ms) > TUI_RELAUNCH_MAX_AGE_MS {
@@ -232,17 +234,20 @@ fn consume_relaunch_context_in(
 pub(crate) fn consume_relaunch_context(
     current_dir: &std::path::Path,
 ) -> Option<TuiRelaunchContext> {
-    let dir = quench_core::paths::data_root().ok()?.join("updates");
     let install_dir = quench_core::paths::install_root().ok();
-    consume_relaunch_context_in(&dir, current_dir, install_dir.as_deref(), now_epoch_ms())
+    let now = now_epoch_ms();
+    for dir in quench_core::paths::update_cache_dirs_for_cleanup() {
+        if let Some(ctx) =
+            consume_relaunch_context_in(&dir, current_dir, install_dir.as_deref(), now)
+        {
+            return Some(ctx);
+        }
+    }
+    None
 }
 
 fn update_cache_dir() -> Result<PathBuf, String> {
-    let dir = quench_core::paths::data_root()
-        .map_err(|e| e.to_string())?
-        .join("updates");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    quench_core::paths::update_cache_dir().map_err(|e| e.to_string())
 }
 
 fn spawn_update_check(bg_tx: mpsc::UnboundedSender<TuiUpdateEvent>, interactive: bool) {
@@ -627,14 +632,16 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
 
     #[cfg(windows)]
     if updates::cli_in_registered_install()
-        && let (Ok(dir), Ok(exe)) = (update_cache_dir(), std::env::current_exe())
+        && let Ok(exe) = std::env::current_exe()
     {
         tokio::task::spawn_blocking(move || {
-            let _ = updates::confirm_installed_update_after_relaunch(
-                &dir,
-                env!("CARGO_PKG_VERSION"),
-                &exe,
-            );
+            for dir in quench_core::paths::update_cache_dirs_for_cleanup() {
+                let _ = updates::confirm_installed_update_after_relaunch(
+                    &dir,
+                    env!("CARGO_PKG_VERSION"),
+                    &exe,
+                );
+            }
         });
     }
 

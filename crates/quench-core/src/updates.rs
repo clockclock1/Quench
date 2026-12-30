@@ -111,7 +111,8 @@ pub struct ReleaseInfo {
     pub assets: Vec<ReleaseAsset>,
 }
 
-/// Verified downloaded release package stored inside `<data_root>/updates/`.
+/// Verified downloaded release package stored inside `<install_root>/updates/`
+/// (falling back to `<data_root>/updates/` only when the install root is read-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadedUpdate {
     /// Path to the downloaded installer/archive on disk.

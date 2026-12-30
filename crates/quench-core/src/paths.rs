@@ -25,6 +25,9 @@ pub const PORTABLE_MARKER: &str = "portable.txt";
 /// Subdirectory created beside the executable in portable mode.
 pub const PORTABLE_DATA_DIR: &str = "data";
 
+/// Subdirectory used to stage downloaded update packages.
+pub const UPDATE_CACHE_SUBDIR: &str = "updates";
+
 /// Returns `<exe dir>/data` when [`PORTABLE_MARKER`] sits beside `exe`.
 ///
 /// Split out from the environment lookup so it can be tested against a temp
@@ -44,6 +47,62 @@ pub fn install_root() -> Result<PathBuf, CoreError> {
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| CoreError::Config("executable path has no parent directory".to_string()))
+}
+
+fn dir_supports_update_cache(install: &Path) -> bool {
+    let candidate = install.join(UPDATE_CACHE_SUBDIR);
+    let target = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => candidate.as_path(),
+        Ok(_) => return false,
+        Err(_) => install,
+    };
+    tempfile::NamedTempFile::new_in(target).is_ok()
+}
+
+pub(crate) fn pick_update_cache_dir(
+    install_root: Option<&Path>,
+    data_root: &Path,
+    is_writable: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(install) = install_root
+        && is_writable(install)
+    {
+        return install.join(UPDATE_CACHE_SUBDIR);
+    }
+    data_root.join(UPDATE_CACHE_SUBDIR)
+}
+
+/// Resolves the directory where downloaded update packages and handoff files live.
+///
+/// Prefers `<install_root>/updates` so installers stay in the installation root directory
+/// (never spilling onto the system drive when installed elsewhere). Falls back to
+/// `<data_root>/updates` only when the installation root is not writable (for example,
+/// an unelevated per-machine install inside `Program Files`).
+pub fn update_cache_dir() -> Result<PathBuf, CoreError> {
+    let data = data_root()?;
+    let install = install_root().ok();
+    Ok(pick_update_cache_dir(
+        install.as_deref(),
+        &data,
+        dir_supports_update_cache,
+    ))
+}
+
+/// Returns every directory that may hold a pending update package or relaunch marker
+/// for cleanup after an upgrade: `<install_root>/updates` first, plus legacy
+/// `<data_root>/updates` when distinct (so upgrades from older versions also clean C:).
+pub fn update_cache_dirs_for_cleanup() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(install) = install_root() {
+        dirs.push(install.join(UPDATE_CACHE_SUBDIR));
+    }
+    if let Ok(data) = data_root() {
+        let legacy = data.join(UPDATE_CACHE_SUBDIR);
+        if !dirs.iter().any(|existing| existing == &legacy) {
+            dirs.push(legacy);
+        }
+    }
+    dirs
 }
 
 /// Resolves the directory every store uses for its files.
@@ -126,5 +185,35 @@ mod tests {
             crate::session::FileSessionStore::default_location().expect("session store location");
         assert_eq!(settings.path().parent(), Some(sessions.root()));
         assert_eq!(sessions.root(), data_root().expect("data root").as_path());
+    }
+
+    #[test]
+    fn update_cache_prefers_writable_install_root_and_falls_back_when_read_only() {
+        let install = tempfile::tempdir().expect("install dir");
+        let data = tempfile::tempdir().expect("data dir");
+
+        let chosen = pick_update_cache_dir(Some(install.path()), data.path(), |_| true);
+        assert_eq!(chosen, install.path().join(UPDATE_CACHE_SUBDIR));
+
+        let fallback = pick_update_cache_dir(Some(install.path()), data.path(), |_| false);
+        assert_eq!(fallback, data.path().join(UPDATE_CACHE_SUBDIR));
+
+        let no_install = pick_update_cache_dir(None, data.path(), |_| true);
+        assert_eq!(no_install, data.path().join(UPDATE_CACHE_SUBDIR));
+
+        assert!(dir_supports_update_cache(install.path()));
+        // A regular file named `updates` inside the install root must not be treated as a cache dir.
+        std::fs::write(install.path().join(UPDATE_CACHE_SUBDIR), b"block").unwrap();
+        assert!(!dir_supports_update_cache(install.path()));
+    }
+
+    #[test]
+    fn cleanup_dirs_include_install_root_and_legacy_data_root_without_duplicates() {
+        let dirs = update_cache_dirs_for_cleanup();
+        assert!(!dirs.is_empty());
+        let expected_install = install_root().unwrap().join(UPDATE_CACHE_SUBDIR);
+        assert_eq!(dirs[0], expected_install);
+        let unique: std::collections::HashSet<_> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len());
     }
 }

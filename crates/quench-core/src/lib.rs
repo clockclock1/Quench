@@ -149,7 +149,8 @@ pub use orchestrator::{
     WorkerSummary, orchestrator_tools,
 };
 pub use paths::{
-    PORTABLE_DATA_DIR, PORTABLE_MARKER, data_root, platform_data_root, portable_data_root,
+    PORTABLE_DATA_DIR, PORTABLE_MARKER, UPDATE_CACHE_SUBDIR, data_root, install_root,
+    platform_data_root, portable_data_root, update_cache_dir, update_cache_dirs_for_cleanup,
 };
 pub use projects::{ProjectRecord, ProjectStore, clone_git_repository, validate_git_clone_url};
 pub use quench_tools::{
