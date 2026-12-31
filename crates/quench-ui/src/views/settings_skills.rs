@@ -156,10 +156,8 @@ fn scope_header(
                 tokens,
             )
             .on_click(move |_, w, cx| {
-                if !selected {
-                    if let Some(cb) = &action {
-                        cb(target.clone(), w, cx);
-                    }
+                if !selected && let Some(cb) = &action {
+                    cb(target.clone(), w, cx);
                 }
             }),
         );
@@ -591,15 +589,13 @@ fn skill_row(
             FontWeight::NORMAL,
             tokens,
         ));
-    if !compact {
-        if let Some(n) = description_tokens(s) {
-            summary = summary.child(
-                Label::new(format!("≈{n}"))
-                    .id(("skill-estimated-tokens", idx))
-                    .text_size(tokens.ui_text(11.))
-                    .text_color(tokens.text_muted),
-            );
-        }
+    if !compact && let Some(n) = description_tokens(s) {
+        summary = summary.child(
+            Label::new(format!("≈{n}"))
+                .id(("skill-estimated-tokens", idx))
+                .text_size(tokens.ui_text(11.))
+                .text_color(tokens.text_muted),
+        );
     }
     let mut text = div()
         .flex()

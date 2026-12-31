@@ -673,6 +673,15 @@ pub enum TextKey {
     RunNowLabel,
     LanWebUiTitle,
     WebUiPortLabel,
+    WebUiAllowLan,
+    WebUiAllowLanHint,
+    WebUiLocalOnly,
+    WebUiLanEnabled,
+    WebUiRotateCode,
+    WebUiOpenLocal,
+    WebUiRevokeDevice,
+    WebUiCanApprove,
+    WebUiReadOnly,
     StartWebUi,
     StopWebUi,
     CopyPairingUrl,
@@ -1332,6 +1341,15 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::RunNowLabel,
     TextKey::LanWebUiTitle,
     TextKey::WebUiPortLabel,
+    TextKey::WebUiAllowLan,
+    TextKey::WebUiAllowLanHint,
+    TextKey::WebUiLocalOnly,
+    TextKey::WebUiLanEnabled,
+    TextKey::WebUiRotateCode,
+    TextKey::WebUiOpenLocal,
+    TextKey::WebUiRevokeDevice,
+    TextKey::WebUiCanApprove,
+    TextKey::WebUiReadOnly,
     TextKey::StartWebUi,
     TextKey::StopWebUi,
     TextKey::CopyPairingUrl,
@@ -6472,6 +6490,119 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Puerto",
             Locale::Fr => "Port",
             Locale::PtBr => "Porta",
+        },
+        TextKey::WebUiAllowLan => match locale {
+            Locale::En => "Allow LAN Access",
+            Locale::ZhCn => "允许局域网访问",
+            Locale::ZhTw => "允許區域網路存取",
+            Locale::Ja => "LAN アクセスを許可",
+            Locale::Ko => "LAN 접근 허용",
+            Locale::De => "LAN-Zugriff erlauben",
+            Locale::Es => "Permitir acceso LAN",
+            Locale::Fr => "Autoriser l'accès LAN",
+            Locale::PtBr => "Permitir acesso LAN",
+        },
+        TextKey::WebUiAllowLanHint => match locale {
+            Locale::En => {
+                "Off binds 127.0.0.1 only. On binds 0.0.0.0 for phones and other LAN devices."
+            }
+            Locale::ZhCn => {
+                "关闭时仅绑定 127.0.0.1（本机）；开启后绑定 0.0.0.0，支持手机等局域网设备访问。"
+            }
+            Locale::ZhTw => {
+                "關閉時僅綁定 127.0.0.1（本機）；開啟後綁定 0.0.0.0，支援手機等區域網路裝置存取。"
+            }
+            Locale::Ja => {
+                "オフ時は 127.0.0.1 のみ、オン時は 0.0.0.0 で LAN 内の端末から接続できます。"
+            }
+            Locale::Ko => "끄면 127.0.0.1만, 켜면 0.0.0.0으로 LAN 기기에서 접속할 수 있습니다.",
+            Locale::De => "Aus bindet nur 127.0.0.1. Ein bindet 0.0.0.0 für Geräte im LAN.",
+            Locale::Es => {
+                "Desactivado solo escucha en 127.0.0.1. Activado escucha en 0.0.0.0 para la red local."
+            }
+            Locale::Fr => {
+                "Désactivé : 127.0.0.1 uniquement. Activé : 0.0.0.0 pour les appareils du LAN."
+            }
+            Locale::PtBr => {
+                "Desativado vincula apenas 127.0.0.1. Ativado vincula 0.0.0.0 para a rede local."
+            }
+        },
+        TextKey::WebUiLocalOnly => match locale {
+            Locale::En => "Local only (127.0.0.1)",
+            Locale::ZhCn => "仅本机 (127.0.0.1)",
+            Locale::ZhTw => "僅本機 (127.0.0.1)",
+            Locale::Ja => "ローカルのみ (127.0.0.1)",
+            Locale::Ko => "로컬 전용 (127.0.0.1)",
+            Locale::De => "Nur lokal (127.0.0.1)",
+            Locale::Es => "Solo local (127.0.0.1)",
+            Locale::Fr => "Local uniquement (127.0.0.1)",
+            Locale::PtBr => "Apenas local (127.0.0.1)",
+        },
+        TextKey::WebUiLanEnabled => match locale {
+            Locale::En => "LAN enabled (0.0.0.0)",
+            Locale::ZhCn => "局域网已开启 (0.0.0.0)",
+            Locale::ZhTw => "區域網路已開啟 (0.0.0.0)",
+            Locale::Ja => "LAN 有効 (0.0.0.0)",
+            Locale::Ko => "LAN 활성화됨 (0.0.0.0)",
+            Locale::De => "LAN aktiviert (0.0.0.0)",
+            Locale::Es => "LAN habilitado (0.0.0.0)",
+            Locale::Fr => "LAN activé (0.0.0.0)",
+            Locale::PtBr => "LAN ativado (0.0.0.0)",
+        },
+        TextKey::WebUiRotateCode => match locale {
+            Locale::En => "Rotate code",
+            Locale::ZhCn => "刷新配对码",
+            Locale::ZhTw => "重新產生配對碼",
+            Locale::Ja => "コードを更新",
+            Locale::Ko => "코드 새로고침",
+            Locale::De => "Code erneuern",
+            Locale::Es => "Renovar código",
+            Locale::Fr => "Renouveler",
+            Locale::PtBr => "Novo código",
+        },
+        TextKey::WebUiOpenLocal => match locale {
+            Locale::En => "Open",
+            Locale::ZhCn => "打开",
+            Locale::ZhTw => "開啟",
+            Locale::Ja => "開く",
+            Locale::Ko => "열기",
+            Locale::De => "Öffnen",
+            Locale::Es => "Abrir",
+            Locale::Fr => "Ouvrir",
+            Locale::PtBr => "Abrir",
+        },
+        TextKey::WebUiRevokeDevice => match locale {
+            Locale::En => "Revoke",
+            Locale::ZhCn => "吊销",
+            Locale::ZhTw => "撤銷",
+            Locale::Ja => "取り消し",
+            Locale::Ko => "해제",
+            Locale::De => "Widerrufen",
+            Locale::Es => "Revocar",
+            Locale::Fr => "Révoquer",
+            Locale::PtBr => "Revogar",
+        },
+        TextKey::WebUiCanApprove => match locale {
+            Locale::En => "Approve",
+            Locale::ZhCn => "可审批",
+            Locale::ZhTw => "可核准",
+            Locale::Ja => "承認可",
+            Locale::Ko => "승인 가능",
+            Locale::De => "Genehmigen",
+            Locale::Es => "Aprobar",
+            Locale::Fr => "Approuver",
+            Locale::PtBr => "Aprovar",
+        },
+        TextKey::WebUiReadOnly => match locale {
+            Locale::En => "Read only",
+            Locale::ZhCn => "只读",
+            Locale::ZhTw => "唯讀",
+            Locale::Ja => "読み取り専用",
+            Locale::Ko => "읽기 전용",
+            Locale::De => "Nur lesen",
+            Locale::Es => "Solo lectura",
+            Locale::Fr => "Lecture seule",
+            Locale::PtBr => "Somente leitura",
         },
         TextKey::StartWebUi => match locale {
             Locale::En => "Start WebUI",

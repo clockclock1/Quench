@@ -203,11 +203,11 @@ impl DockRenderTrace {
     }
 
     pub(crate) fn observe(&mut self, moving: bool, now: std::time::Instant) {
-        if let Some(previous) = self.last {
-            if self.micros.len() < 2048 {
-                self.micros
-                    .push(now.duration_since(previous).as_micros() as u64);
-            }
+        if let Some(previous) = self.last
+            && self.micros.len() < 2048
+        {
+            self.micros
+                .push(now.duration_since(previous).as_micros() as u64);
         }
         self.last = moving.then_some(now);
         if !moving && !self.micros.is_empty() {

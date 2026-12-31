@@ -240,17 +240,16 @@ impl OpenAiStreamParser {
                     .get("reasoning_content")
                     .and_then(Value::as_str)
                     .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+                    && !reasoning.is_empty()
                 {
-                    if !reasoning.is_empty() {
-                        self.output_started = true;
-                        events.push(ParsedEvent::Reasoning(reasoning.to_string()));
-                    }
+                    self.output_started = true;
+                    events.push(ParsedEvent::Reasoning(reasoning.to_string()));
                 }
-                if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        self.output_started = true;
-                        events.push(ParsedEvent::Text(text.to_string()));
-                    }
+                if let Some(text) = delta.get("content").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.output_started = true;
+                    events.push(ParsedEvent::Text(text.to_string()));
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     if !calls.is_empty() {

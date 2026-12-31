@@ -378,13 +378,13 @@ pub fn render(
     review_turn_files: &[(usize, Vec<String>)],
     review_turn_filter: Option<usize>,
     touched_files: &[TouchedFile],
-    workspace_tree_files: &[String],
+    workspace_tree_files: &std::sync::Arc<[String]>,
     collapsed_tree_dirs: &HashSet<String>,
     session_state: Option<&crate::state::AppState>,
     worker_sessions: &[SessionMeta],
     inspected_worker: Option<&(SessionMeta, TimelineItems)>,
     preview_path: Option<String>,
-    preview: Option<PreviewState>,
+    preview: Option<&PreviewState>,
     commit_message: Entity<InputState>,
     browser_address: Entity<InputState>,
     extras: DrawerExtras<'_>,
@@ -444,7 +444,7 @@ pub fn render(
             workspace_tree_files,
             collapsed_tree_dirs,
             preview_path,
-            preview.as_ref(),
+            preview,
             &extras,
             &actions,
             tokens,
@@ -2926,7 +2926,7 @@ fn render_review_tab(
                             let fg = crate::views::approval::diff_line_fg(line.kind, &tokens_copy);
                             let bg = crate::views::approval::diff_line_bg(line.kind, &tokens_copy);
                             let mut row = div()
-                                .id(SharedString::from(format!("review-dl-{i}")))
+                                .id(("review-dl", i))
                                 .w_full()
                                 .h(px(18.0))
                                 .flex()
@@ -3431,7 +3431,7 @@ fn render_files_tab(
     locale: Locale,
     drawer_width: f32,
     touched_files: &[TouchedFile],
-    workspace_tree_files: &[String],
+    workspace_tree_files: &std::sync::Arc<[String]>,
     collapsed_tree_dirs: &HashSet<String>,
     preview_path: Option<String>,
     preview: Option<&PreviewState>,
@@ -3795,10 +3795,104 @@ fn files_management_bar(
         .children(status_banner)
 }
 
+#[derive(Clone)]
+struct CachedTreeRow {
+    path: SharedString,
+    raw_path: String,
+    label: SharedString,
+    depth: usize,
+    is_dir: bool,
+    collapsed: bool,
+}
+
+fn hash_collapsed_dirs(collapsed: &HashSet<String>) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    // Order-independent hash so HashSet iteration order never breaks cache hits.
+    let mut xor = 0u64;
+    let mut sum = 0u64;
+    for dir in collapsed {
+        let mut h = DefaultHasher::new();
+        dir.hash(&mut h);
+        let v = h.finish();
+        xor ^= v;
+        sum = sum.wrapping_add(v.rotate_left(17));
+    }
+    xor ^ sum.rotate_left(7) ^ (collapsed.len() as u64)
+}
+
+/// Caches the flattened folder tree in an `O(1)` `HashMap` + `VecDeque` LRU keyed by the shared
+/// `Arc<[String]>` snapshot and collapsed directory set, avoiding per-frame sorting/allocations.
+fn cached_folder_tree(
+    files: &std::sync::Arc<[String]>,
+    collapsed: &HashSet<String>,
+) -> std::sync::Arc<[CachedTreeRow]> {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+
+    struct Entry {
+        files_arc: std::sync::Arc<[String]>,
+        collapsed: HashSet<String>,
+        rows: std::sync::Arc<[CachedTreeRow]>,
+    }
+
+    type TreeKey = (usize, usize, u64);
+    const MAX_ENTRIES: usize = 8;
+
+    thread_local! {
+        static CACHE: RefCell<(HashMap<TreeKey, Entry>, VecDeque<TreeKey>)> =
+            RefCell::new((HashMap::new(), VecDeque::new()));
+    }
+
+    let key: TreeKey = (
+        files.as_ptr() as usize,
+        files.len(),
+        hash_collapsed_dirs(collapsed),
+    );
+
+    CACHE.with(|cell| {
+        let (map, order) = &mut *cell.borrow_mut();
+        if let Some(entry) = map.get(&key)
+            && std::sync::Arc::ptr_eq(&entry.files_arc, files)
+            && entry.collapsed == *collapsed
+        {
+            return std::sync::Arc::clone(&entry.rows);
+        }
+        let rows: std::sync::Arc<[CachedTreeRow]> = build_folder_tree(files, collapsed)
+            .into_iter()
+            .map(|r| CachedTreeRow {
+                path: SharedString::from(r.path.clone()),
+                raw_path: r.path,
+                label: SharedString::from(r.label),
+                depth: r.depth,
+                is_dir: r.is_dir,
+                collapsed: r.collapsed,
+            })
+            .collect();
+        if !map.contains_key(&key) {
+            if order.len() >= MAX_ENTRIES
+                && let Some(evicted) = order.pop_front()
+            {
+                map.remove(&evicted);
+            }
+            order.push_back(key);
+        }
+        map.insert(
+            key,
+            Entry {
+                files_arc: std::sync::Arc::clone(files),
+                collapsed: collapsed.clone(),
+                rows: std::sync::Arc::clone(&rows),
+            },
+        );
+        rows
+    })
+}
+
 fn render_manageable_file_tree(
     locale: Locale,
     touched_files: &[TouchedFile],
-    workspace_tree_files: &[String],
+    workspace_tree_files: &std::sync::Arc<[String]>,
     collapsed_tree_dirs: &HashSet<String>,
     active_path: Option<&str>,
     actions: &Rc<WorktreePanelActions>,
@@ -3825,16 +3919,28 @@ fn render_manageable_file_tree(
             .into_any_element();
     }
 
-    let mut list = div()
+    let mut root = div()
         .id("drawer-touched-files")
         .flex()
         .flex_col()
         .gap(px(4.0))
         .size_full()
-        .overflow_y_scroll();
+        .min_h(px(0.0));
 
     if !touched_files.is_empty() {
-        list = list.child(
+        let mut session_box = div()
+            .id("drawer-session-files-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_none()
+            .when(!workspace_tree_files.is_empty(), |el| {
+                el.max_h(px(180.0)).overflow_y_scroll()
+            })
+            .when(workspace_tree_files.is_empty(), |el| {
+                el.flex_1().min_h(px(0.0)).overflow_y_scroll()
+            });
+        session_box = session_box.child(
             Label::new(i18n::t(locale, TextKey::SessionFilesSection))
                 .id("drawer-session-files-heading")
                 .px(px(4.0))
@@ -3842,123 +3948,126 @@ fn render_manageable_file_tree(
                 .text_size(px(TEXT_MICRO_PX))
                 .text_color(tokens.text_muted),
         );
-    }
 
-    for (idx, file) in touched_files.iter().enumerate() {
-        let preview_path = file.path.clone();
-        let path = file.path.clone();
-        let line = file.line;
-        let preview = actions.preview_file.clone();
-        let open = actions.open_editor.clone();
-        let badge_color = match file.kind {
-            FileTouchKind::Write => tokens.diff_add_fg,
-            FileTouchKind::Edit => tokens.accent,
-            FileTouchKind::Read => tokens.text_muted,
-        };
-        let hover_bg = tokens.hover;
-        let is_active = active_path == Some(file.path.as_str());
-        let icon_color = file_icon_color(&file.path, tokens);
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("touched-file-{idx}")))
-                .relative()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(if is_active {
-                    tokens.active
-                } else {
-                    tokens.surface
-                })
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(4.))
-                            .bottom(px(4.))
-                            .w(px(2.))
-                            .rounded_full()
-                            .bg(if tokens.is_steel() {
-                                tokens.border_focus
-                            } else {
-                                tokens.accent
-                            }),
-                    )
-                })
-                .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    if let Some(cb) = &preview {
-                        cb(preview_path.clone(), window, cx);
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Icons::file(12.5, icon_color))
-                        .child(
-                            div().flex_1().min_w(px(0.0)).overflow_hidden().child(
-                                Label::new(SharedString::from(file.path.clone()))
-                                    .id(SharedString::from(format!("drawer-touched-path-{idx}")))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .text_size(px(TEXT_MONO_PX))
-                                    .text_color(tokens.text_primary),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Label::new(touch_kind_label(locale, file.kind))
-                                .id(SharedString::from(format!("drawer-touched-kind-{idx}")))
-                                .text_size(px(TEXT_MICRO_PX))
-                                .text_color(badge_color),
-                        )
-                        .child(
+        for (idx, file) in touched_files.iter().enumerate() {
+            let preview_path = file.path.clone();
+            let path = file.path.clone();
+            let line = file.line;
+            let row_actions = actions.clone();
+            let row_actions_open = actions.clone();
+            let badge_color = match file.kind {
+                FileTouchKind::Write => tokens.diff_add_fg,
+                FileTouchKind::Edit => tokens.accent,
+                FileTouchKind::Read => tokens.text_muted,
+            };
+            let hover_bg = tokens.hover;
+            let is_active = active_path == Some(file.path.as_str());
+            let icon_color = file_icon_color(&file.path, tokens);
+            session_box = session_box.child(
+                div()
+                    .id(("touched-file", idx))
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .h(px(28.0))
+                    .flex_none()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if is_active {
+                        tokens.active
+                    } else {
+                        tokens.surface
+                    })
+                    .when(is_active, |el| {
+                        el.child(
                             div()
-                                .id(SharedString::from(format!("touched-file-editor-{idx}")))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(cb) = &open {
-                                        cb(path.clone(), line, window, cx);
-                                    }
-                                })
-                                .child(Icons::external_link(12.0, tokens.text_muted)),
-                        ),
-                ),
-        );
+                                .absolute()
+                                .left_0()
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(if tokens.is_steel() {
+                                    tokens.border_focus
+                                } else {
+                                    tokens.accent
+                                }),
+                        )
+                    })
+                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        if let Some(cb) = &row_actions.preview_file {
+                            cb(preview_path.clone(), window, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Icons::file(12.5, icon_color))
+                            .child(
+                                div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                                    Label::new(SharedString::from(file.path.clone()))
+                                        .id(("drawer-touched-path", idx))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .text_size(px(TEXT_MONO_PX))
+                                        .text_color(tokens.text_primary),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Label::new(touch_kind_label(locale, file.kind))
+                                    .id(("drawer-touched-kind", idx))
+                                    .text_size(px(TEXT_MICRO_PX))
+                                    .text_color(badge_color),
+                            )
+                            .child(
+                                div()
+                                    .id(("touched-file-editor", idx))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cb) = &row_actions_open.open_editor {
+                                            cb(path.clone(), line, window, cx);
+                                        }
+                                    })
+                                    .child(Icons::external_link(12.0, tokens.text_muted)),
+                            ),
+                    ),
+            );
+        }
+        root = root.child(session_box);
     }
 
     if !workspace_tree_files.is_empty() {
         let refresh_cb = actions.clone();
-        list = list.child(
+        root = root.child(
             div()
                 .flex()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .pt(px(if touched_files.is_empty() { 0.0 } else { 10.0 }))
+                .pt(px(if touched_files.is_empty() { 0.0 } else { 6.0 }))
                 .px(px(4.0))
                 .pb(px(2.0))
                 .child(
@@ -3980,44 +4089,212 @@ fn render_manageable_file_tree(
                         .on_click(move |_, window, cx| call(&refresh_cb.refresh_tree, window, cx)),
                 ),
         );
-        let tree_rows = build_folder_tree(workspace_tree_files, collapsed_tree_dirs);
-        for (idx, row) in tree_rows.into_iter().take(280).enumerate() {
-            let indent = (row.depth * 10).min(50) as f32;
-            let guide_levels = row.depth.min(5);
-            let hover_bg = tokens.hover;
-            let guide_color = tokens.border_subtle.opacity(0.7);
-            let icon_muted = tokens.text_secondary;
-            let icon_danger = tokens.status_error;
-            if row.is_dir {
-                let toggle_cb = actions.toggle_tree_dir.clone();
-                let dir_path = row.path.clone();
-                let ctx_actions = actions.clone();
-                let ctx_path = row.path.clone();
-                let folder_icon = if row.collapsed {
-                    Icons::folder(13.0, tokens.border_focus)
-                } else {
-                    Icons::folder_open(13.0, tokens.border_focus)
-                };
-                list = list.child(
+        let tree_rows = cached_folder_tree(workspace_tree_files, collapsed_tree_dirs);
+        let row_count = tree_rows.len();
+        let active_owned = active_path.map(str::to_owned);
+        let actions_rc = actions.clone();
+        let tokens_copy = tokens.clone();
+        let list = gpui_kit::uniform_list("ws-tree-list", row_count, move |range, _, _| {
+            let hover_bg = tokens_copy.hover;
+            let guide_color = tokens_copy.border_subtle.opacity(0.7);
+            let icon_muted = tokens_copy.text_secondary;
+            let icon_danger = tokens_copy.status_error;
+            let is_steel = tokens_copy.is_steel();
+            let focus_bar_color = if is_steel {
+                tokens_copy.border_focus
+            } else {
+                tokens_copy.accent
+            };
+            range
+                .map(|idx| {
+                    let row = &tree_rows[idx];
+                    let indent = (row.depth * 10).min(50) as f32;
+                    let guide_levels = row.depth.min(5);
+                    if row.is_dir {
+                        let click_actions = actions_rc.clone();
+                        let ctx_actions = actions_rc.clone();
+                        let dir_path = row.raw_path.clone();
+                        let ctx_path = row.raw_path.clone();
+                        let folder_icon = if row.collapsed {
+                            Icons::folder(13.0, tokens_copy.border_focus)
+                        } else {
+                            Icons::folder_open(13.0, tokens_copy.border_focus)
+                        };
+                        return div()
+                            .id(("ws-tree-dir", idx))
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .w_full()
+                            .h(px(TREE_ROW_HEIGHT))
+                            .pl(px(6.0 + indent))
+                            .pr(px(6.0))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &click_actions.toggle_tree_dir {
+                                    cb(dir_path.clone(), window, cx);
+                                }
+                            })
+                            .children((0..guide_levels).map(|level| {
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(11. + level as f32 * 10.))
+                                    .w(px(1.))
+                                    .bg(guide_color)
+                            }))
+                            .child(if row.collapsed {
+                                Icons::chevron_right(11.0, tokens_copy.text_muted)
+                            } else {
+                                Icons::chevron_down(11.0, tokens_copy.text_muted)
+                            })
+                            .child(folder_icon)
+                            .child(
+                                Label::new(row.label.clone())
+                                    .id(("ws-tree-dir-lbl", idx))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .text_size(px(TEXT_SMALL_PX))
+                                    .text_color(tokens_copy.text_primary),
+                            )
+                            .context_menu(move |menu, _, _| {
+                                let reveal_cb = ctx_actions.reveal_in_explorer.clone();
+                                let open_cb = ctx_actions.open_editor.clone();
+                                let term_cb = ctx_actions.open_in_terminal.clone();
+                                let delete_cb = ctx_actions.delete_workspace_entry.clone();
+                                let p_reveal = ctx_path.clone();
+                                let p_open = ctx_path.clone();
+                                let p_term = ctx_path.clone();
+                                let p_copy = ctx_path.clone();
+                                let p_del = ctx_path.clone();
+                                menu.item(
+                                    PopupMenuItem::new(match locale {
+                                        Locale::ZhCn => "打开文件夹",
+                                        Locale::ZhTw => "開啟資料夾",
+                                        _ => "Open folder",
+                                    })
+                                    .icon(Icons::folder_open(13., icon_muted))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(cb) = &reveal_cb {
+                                                cb(p_reveal.clone(), window, cx);
+                                            }
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(match locale {
+                                        Locale::ZhCn => "在终端中打开",
+                                        Locale::ZhTw => "在終端機中開啟",
+                                        _ => "Open in terminal",
+                                    })
+                                    .icon(Icons::terminal(13., icon_muted))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(cb) = &term_cb {
+                                                cb(p_term.clone(), window, cx);
+                                            }
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
+                                        .icon(Icons::external_link(13., icon_muted))
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(cb) = &open_cb {
+                                                cb(p_open.clone(), None, window, cx);
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(match locale {
+                                        Locale::ZhCn => "复制相对路径",
+                                        Locale::ZhTw => "複製相對路徑",
+                                        _ => "Copy relative path",
+                                    })
+                                    .icon(Icons::copy(13., icon_muted))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::gpui::ClipboardItem::new_string(
+                                                    p_copy.clone(),
+                                                ),
+                                            );
+                                        },
+                                    ),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(match locale {
+                                        Locale::ZhCn => "删除文件夹",
+                                        Locale::ZhTw => "刪除資料夾",
+                                        _ => "Delete folder",
+                                    })
+                                    .icon(Icons::trash(13., icon_danger))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(cb) = &delete_cb {
+                                                cb(p_del.clone(), window, cx);
+                                            }
+                                        },
+                                    ),
+                                )
+                            })
+                            .into_any_element();
+                    }
+
+                    let preview_actions = actions_rc.clone();
+                    let mention_actions = actions_rc.clone();
+                    let open_actions = actions_rc.clone();
+                    let ctx_actions = actions_rc.clone();
+                    let path_preview = row.raw_path.clone();
+                    let path_mention = row.raw_path.clone();
+                    let path_open = row.raw_path.clone();
+                    let ctx_path = row.raw_path.clone();
+                    let is_active = active_owned.as_deref() == Some(row.raw_path.as_str());
+                    let icon_color = file_icon_color(&row.raw_path, &tokens_copy);
+                    let file_label = row.path.clone();
+                    let actions_bg = if is_active {
+                        tokens_copy.active
+                    } else {
+                        hover_bg
+                    };
                     div()
-                        .id(SharedString::from(format!("ws-tree-dir-{idx}")))
+                        .id(("ws-tree-file-row", idx))
+                        .group("ws-file-row")
                         .relative()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.0))
-                        .flex_none()
-                        .h(px(TREE_ROW_HEIGHT))
+                        .w_full()
                         .pl(px(6.0 + indent))
                         .pr(px(6.0))
+                        .h(px(TREE_ROW_HEIGHT))
                         .rounded(px(5.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            if let Some(cb) = &toggle_cb {
-                                cb(dir_path.clone(), window, cx);
-                            }
+                        .bg(if is_active {
+                            tokens_copy.active
+                        } else {
+                            tokens_copy.surface.opacity(0.)
                         })
+                        .when(is_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(3.))
+                                    .bottom(px(3.))
+                                    .w(px(2.))
+                                    .rounded_full()
+                                    .bg(focus_bar_color),
+                            )
+                        })
+                        .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
                         .children((0..guide_levels).map(|level| {
                             div()
                                 .absolute()
@@ -4027,36 +4304,172 @@ fn render_manageable_file_tree(
                                 .w(px(1.))
                                 .bg(guide_color)
                         }))
-                        .child(if row.collapsed {
-                            Icons::chevron_right(11.0, tokens.text_muted)
-                        } else {
-                            Icons::chevron_down(11.0, tokens.text_muted)
-                        })
-                        .child(folder_icon)
                         .child(
-                            Label::new(SharedString::from(row.label))
-                                .id(SharedString::from(format!("ws-tree-dir-lbl-{idx}")))
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_size(px(TEXT_SMALL_PX))
-                                .text_color(tokens.text_primary),
+                            Button::new(("ws-tree-file", idx))
+                                .small()
+                                .ghost()
+                                .tab_stop(true)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h(px(TREE_ROW_HEIGHT))
+                                .px(px(2.))
+                                .accessibility_label(file_label.clone())
+                                .tooltip(file_label)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &preview_actions.preview_file {
+                                        cb(path_preview.clone(), window, cx);
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .child(Icons::file(12.5, icon_color))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .text_size(px(TEXT_SMALL_PX))
+                                                .text_color(if is_active {
+                                                    tokens_copy.text_primary
+                                                } else {
+                                                    tokens_copy.text_secondary
+                                                })
+                                                .child(row.label.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(4.))
+                                .top(px(2.))
+                                .bottom(px(2.))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(1.))
+                                .pl(px(4.))
+                                .rounded(px(4.))
+                                .bg(actions_bg)
+                                .opacity(0.0)
+                                .group_hover("ws-file-row", |s| s.opacity(1.0))
+                                .child(
+                                    Button::new(("ws-tree-mention", idx))
+                                        .label("@")
+                                        .xsmall()
+                                        .ghost()
+                                        .tooltip(match locale {
+                                            Locale::ZhCn => "引用到输入框 (@)",
+                                            Locale::ZhTw => "引用到輸入框 (@)",
+                                            _ => "Mention in composer (@)",
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cb) = &mention_actions.insert_file_mention {
+                                                cb(path_mention.clone(), window, cx);
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("ws-tree-open", idx))
+                                        .icon(Icons::external_link(11.0, tokens_copy.text_muted))
+                                        .xsmall()
+                                        .ghost()
+                                        .tooltip(i18n::t(locale, TextKey::OpenInEditor))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(cb) = &open_actions.open_editor {
+                                                cb(path_open.clone(), None, window, cx);
+                                            }
+                                        }),
+                                ),
                         )
                         .context_menu(move |menu, _, _| {
-                            let reveal_cb = ctx_actions.reveal_in_explorer.clone();
                             let open_cb = ctx_actions.open_editor.clone();
+                            let default_app_cb = ctx_actions.open_default_app.clone();
+                            let open_with_cb = ctx_actions.open_with_app.clone();
+                            let browser_cb = ctx_actions.preview_in_browser.clone();
+                            let reveal_cb = ctx_actions.reveal_in_explorer.clone();
                             let term_cb = ctx_actions.open_in_terminal.clone();
+                            let mention_cb = ctx_actions.insert_file_mention.clone();
                             let delete_cb = ctx_actions.delete_workspace_entry.clone();
-                            let p_reveal = ctx_path.clone();
+                            let is_web_previewable =
+                                crate::views::timeline::is_browser_previewable_artifact(&ctx_path);
                             let p_open = ctx_path.clone();
+                            let p_default = ctx_path.clone();
+                            let p_with = ctx_path.clone();
+                            let p_browser = ctx_path.clone();
+                            let p_reveal = ctx_path.clone();
                             let p_term = ctx_path.clone();
+                            let p_mention = ctx_path.clone();
                             let p_copy = ctx_path.clone();
                             let p_del = ctx_path.clone();
+                            let mut menu = menu;
+                            if is_web_previewable {
+                                menu = menu.item(
+                                    PopupMenuItem::new(match locale {
+                                        Locale::ZhCn => "在内置浏览器预览",
+                                        Locale::ZhTw => "在內建瀏覽器預覽",
+                                        _ => "Preview in built-in browser",
+                                    })
+                                    .icon(Icons::globe(13., icon_muted))
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            if let Some(cb) = &browser_cb {
+                                                cb(p_browser.clone(), window, cx);
+                                            }
+                                        },
+                                    ),
+                                );
+                            }
                             menu.item(
                                 PopupMenuItem::new(match locale {
-                                    Locale::ZhCn => "打开文件夹",
-                                    Locale::ZhTw => "開啟資料夾",
-                                    _ => "Open folder",
+                                    Locale::ZhCn => "使用默认应用打开",
+                                    Locale::ZhTw => "使用預設應用程式開啟",
+                                    _ => "Open with default app",
+                                })
+                                .icon(Icons::external_link(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &default_app_cb {
+                                        cb(p_default.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "用其他应用打开…",
+                                    Locale::ZhTw => "使用其他應用程式開啟…",
+                                    _ => "Open with another app…",
+                                })
+                                .icon(Icons::settings(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &open_with_cb {
+                                        cb(p_with.clone(), window, cx);
+                                    }
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
+                                    .icon(Icons::code(13., icon_muted))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(cb) = &open_cb {
+                                            cb(p_open.clone(), None, window, cx);
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "在资源管理器中显示",
+                                    Locale::ZhTw => "在檔案管理員中顯示",
+                                    _ => "Reveal in File Explorer",
                                 })
                                 .icon(Icons::folder_open(13., icon_muted))
                                 .on_click(move |_, window, cx| {
@@ -4067,9 +4480,9 @@ fn render_manageable_file_tree(
                             )
                             .item(
                                 PopupMenuItem::new(match locale {
-                                    Locale::ZhCn => "在终端中打开",
-                                    Locale::ZhTw => "在終端機中開啟",
-                                    _ => "Open in terminal",
+                                    Locale::ZhCn => "在此处打开终端",
+                                    Locale::ZhTw => "在此處開啟終端機",
+                                    _ => "Open containing folder in terminal",
                                 })
                                 .icon(Icons::terminal(13., icon_muted))
                                 .on_click(move |_, window, cx| {
@@ -4079,13 +4492,17 @@ fn render_manageable_file_tree(
                                 }),
                             )
                             .item(
-                                PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
-                                    .icon(Icons::external_link(13., icon_muted))
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(cb) = &open_cb {
-                                            cb(p_open.clone(), None, window, cx);
-                                        }
-                                    }),
+                                PopupMenuItem::new(match locale {
+                                    Locale::ZhCn => "引用到输入框 (@)",
+                                    Locale::ZhTw => "引用到輸入框 (@)",
+                                    _ => "Mention in composer (@)",
+                                })
+                                .icon(Icons::file(13., icon_muted))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &mention_cb {
+                                        cb(p_mention.clone(), window, cx);
+                                    }
+                                }),
                             )
                             .item(
                                 PopupMenuItem::new(match locale {
@@ -4103,9 +4520,9 @@ fn render_manageable_file_tree(
                             .separator()
                             .item(
                                 PopupMenuItem::new(match locale {
-                                    Locale::ZhCn => "删除文件夹",
-                                    Locale::ZhTw => "刪除資料夾",
-                                    _ => "Delete folder",
+                                    Locale::ZhCn => "删除文件",
+                                    Locale::ZhTw => "刪除檔案",
+                                    _ => "Delete file",
                                 })
                                 .icon(Icons::trash(13., icon_danger))
                                 .on_click(move |_, window, cx| {
@@ -4114,299 +4531,18 @@ fn render_manageable_file_tree(
                                     }
                                 }),
                             )
-                        }),
-                );
-                continue;
-            }
-            let preview_cb = actions.preview_file.clone();
-            let open_cb = actions.open_editor.clone();
-            let mention_cb = actions.insert_file_mention.clone();
-            let ctx_actions = actions.clone();
-            let ctx_path = row.path.clone();
-
-            let path_preview = row.path.clone();
-            let path_open = row.path.clone();
-            let path_mention = row.path.clone();
-            let is_active = active_path == Some(row.path.as_str());
-            let icon_color = file_icon_color(&row.path, tokens);
-            let file_label = SharedString::from(row.path);
-            let actions_bg = if is_active { tokens.active } else { hover_bg };
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("ws-tree-file-row-{idx}")))
-                    .group("ws-file-row")
-                    .relative()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_none()
-                    .pl(px(6.0 + indent))
-                    .pr(px(6.0))
-                    .h(px(TREE_ROW_HEIGHT))
-                    .rounded(px(5.0))
-                    .bg(if is_active {
-                        tokens.active
-                    } else {
-                        tokens.surface.opacity(0.)
-                    })
-                    .when(is_active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(3.))
-                                .bottom(px(3.))
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(if tokens.is_steel() {
-                                    tokens.border_focus
-                                } else {
-                                    tokens.accent
-                                }),
-                        )
-                    })
-                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
-                    .children((0..guide_levels).map(|level| {
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(11. + level as f32 * 10.))
-                            .w(px(1.))
-                            .bg(guide_color)
-                    }))
-                    .child(
-                        Button::new(SharedString::from(format!("ws-tree-file-{idx}")))
-                            .small()
-                            .ghost()
-                            .tab_stop(true)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h(px(TREE_ROW_HEIGHT))
-                            .px(px(2.))
-                            .accessibility_label(file_label.clone())
-                            .tooltip(file_label)
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &preview_cb {
-                                    cb(path_preview.clone(), window, cx);
-                                }
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .w_full()
-                                    .min_w(px(0.))
-                                    .child(Icons::file(12.5, icon_color))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .text_size(px(TEXT_SMALL_PX))
-                                            .text_color(if is_active {
-                                                tokens.text_primary
-                                            } else {
-                                                tokens.text_secondary
-                                            })
-                                            .child(row.label),
-                                    ),
-                            ),
-                    )
-                    // Overlay hover actions on the right so idle filenames always get 100% width.
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(4.))
-                            .top(px(2.))
-                            .bottom(px(2.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(1.))
-                            .pl(px(4.))
-                            .rounded(px(4.))
-                            .bg(actions_bg)
-                            .opacity(0.0)
-                            .group_hover("ws-file-row", |s| s.opacity(1.0))
-                            .child(
-                                Button::new(SharedString::from(format!("ws-tree-mention-{idx}")))
-                                    .label("@")
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(match locale {
-                                        Locale::ZhCn => "引用到输入框 (@)",
-                                        Locale::ZhTw => "引用到輸入框 (@)",
-                                        _ => "Mention in composer (@)",
-                                    })
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cb) = &mention_cb {
-                                            cb(path_mention.clone(), window, cx);
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ws-tree-open-{idx}")))
-                                    .icon(Icons::external_link(11.0, tokens.text_muted))
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip(i18n::t(locale, TextKey::OpenInEditor))
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(cb) = &open_cb {
-                                            cb(path_open.clone(), None, window, cx);
-                                        }
-                                    }),
-                            ),
-                    )
-                    .context_menu(move |menu, _, _| {
-                        let open_cb = ctx_actions.open_editor.clone();
-                        let default_app_cb = ctx_actions.open_default_app.clone();
-                        let open_with_cb = ctx_actions.open_with_app.clone();
-                        let browser_cb = ctx_actions.preview_in_browser.clone();
-                        let reveal_cb = ctx_actions.reveal_in_explorer.clone();
-                        let term_cb = ctx_actions.open_in_terminal.clone();
-                        let mention_cb = ctx_actions.insert_file_mention.clone();
-                        let delete_cb = ctx_actions.delete_workspace_entry.clone();
-                        let is_web_previewable =
-                            crate::views::timeline::is_browser_previewable_artifact(&ctx_path);
-                        let p_open = ctx_path.clone();
-                        let p_default = ctx_path.clone();
-                        let p_with = ctx_path.clone();
-                        let p_browser = ctx_path.clone();
-                        let p_reveal = ctx_path.clone();
-                        let p_term = ctx_path.clone();
-                        let p_mention = ctx_path.clone();
-                        let p_copy = ctx_path.clone();
-                        let p_del = ctx_path.clone();
-                        let mut menu = menu;
-                        if is_web_previewable {
-                            menu = menu.item(
-                                PopupMenuItem::new(match locale {
-                                    Locale::ZhCn => "在内置浏览器预览",
-                                    Locale::ZhTw => "在內建瀏覽器預覽",
-                                    _ => "Preview in built-in browser",
-                                })
-                                .icon(Icons::globe(13., icon_muted))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &browser_cb {
-                                        cb(p_browser.clone(), window, cx);
-                                    }
-                                }),
-                            );
-                        }
-                        menu.item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "使用默认应用打开",
-                                Locale::ZhTw => "使用預設應用程式開啟",
-                                _ => "Open with default app",
-                            })
-                            .icon(Icons::external_link(13., icon_muted))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &default_app_cb {
-                                    cb(p_default.clone(), window, cx);
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "用其他应用打开…",
-                                Locale::ZhTw => "使用其他應用程式開啟…",
-                                _ => "Open with another app…",
-                            })
-                            .icon(Icons::settings(13., icon_muted))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &open_with_cb {
-                                    cb(p_with.clone(), window, cx);
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(i18n::t(locale, TextKey::OpenInEditor))
-                                .icon(Icons::code(13., icon_muted))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(cb) = &open_cb {
-                                        cb(p_open.clone(), None, window, cx);
-                                    }
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "在资源管理器中显示",
-                                Locale::ZhTw => "在檔案管理員中顯示",
-                                _ => "Reveal in File Explorer",
-                            })
-                            .icon(Icons::folder_open(13., icon_muted))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &reveal_cb {
-                                    cb(p_reveal.clone(), window, cx);
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "在此处打开终端",
-                                Locale::ZhTw => "在此處開啟終端機",
-                                _ => "Open containing folder in terminal",
-                            })
-                            .icon(Icons::terminal(13., icon_muted))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &term_cb {
-                                    cb(p_term.clone(), window, cx);
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "引用到输入框 (@)",
-                                Locale::ZhTw => "引用到輸入框 (@)",
-                                _ => "Mention in composer (@)",
-                            })
-                            .icon(Icons::file(13., icon_muted))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &mention_cb {
-                                    cb(p_mention.clone(), window, cx);
-                                }
-                            }),
-                        )
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "复制相对路径",
-                                Locale::ZhTw => "複製相對路徑",
-                                _ => "Copy relative path",
-                            })
-                            .icon(Icons::copy(13., icon_muted))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui_kit::gpui::ClipboardItem::new_string(
-                                    p_copy.clone(),
-                                ));
-                            }),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new(match locale {
-                                Locale::ZhCn => "删除文件",
-                                Locale::ZhTw => "刪除檔案",
-                                _ => "Delete file",
-                            })
-                            .icon(Icons::trash(13., icon_danger))
-                            .on_click(move |_, window, cx| {
-                                if let Some(cb) = &delete_cb {
-                                    cb(p_del.clone(), window, cx);
-                                }
-                            }),
-                        )
-                    }),
-            );
-        }
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        })
+        .flex_1()
+        .min_h(px(0.0))
+        .w_full();
+        root = root.child(list);
     }
 
-    list.into_any_element()
+    root.into_any_element()
 }
 
 fn preview_tabs_strip(
@@ -4528,17 +4664,21 @@ fn preview_tabs_strip(
         }))
 }
 
-/// Caches parsed unified diffs on the UI thread so high-Hz repaints never re-parse diff text.
+/// Caches parsed unified diffs in an `O(1)` `HashMap` + `VecDeque` LRU so high-Hz repaints
+/// never re-parse diff text or scan cache entries linearly.
 fn cached_parsed_diff(diff_text: &str) -> std::sync::Arc<Vec<crate::state::DiffLine>> {
     use std::cell::RefCell;
     use std::collections::hash_map::DefaultHasher;
+    use std::collections::{HashMap, VecDeque};
     use std::hash::{Hash, Hasher};
 
-    type DiffCacheEntry = (u64, usize, std::sync::Arc<Vec<crate::state::DiffLine>>);
+    type DiffKey = (u64, usize);
+    type DiffArc = std::sync::Arc<Vec<crate::state::DiffLine>>;
+    type DiffCache = (HashMap<DiffKey, DiffArc>, VecDeque<DiffKey>);
     const MAX_ENTRIES: usize = 8;
 
     thread_local! {
-        static CACHE: RefCell<Vec<DiffCacheEntry>> = const { RefCell::new(Vec::new()) };
+        static CACHE: RefCell<DiffCache> = RefCell::new((HashMap::new(), VecDeque::new()));
     }
 
     let mut hasher = DefaultHasher::new();
@@ -4550,23 +4690,66 @@ fn cached_parsed_diff(diff_text: &str) -> std::sync::Arc<Vec<crate::state::DiffL
         bytes[..256].hash(&mut hasher);
         bytes[bytes.len() - 256..].hash(&mut hasher);
     }
-    let key_hash = hasher.finish();
-    let key_len = bytes.len();
+    let key: DiffKey = (hasher.finish(), bytes.len());
 
-    CACHE.with(|cache| {
-        let mut entries = cache.borrow_mut();
-        if let Some(pos) = entries
-            .iter()
-            .position(|(h, l, _)| *h == key_hash && *l == key_len)
-        {
-            return std::sync::Arc::clone(&entries[pos].2);
+    CACHE.with(|cell| {
+        let (map, order) = &mut *cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return std::sync::Arc::clone(hit);
         }
         let parsed = std::sync::Arc::new(crate::state::parse_unified_diff(diff_text));
-        if entries.len() >= MAX_ENTRIES {
-            entries.remove(0);
+        if order.len() >= MAX_ENTRIES
+            && let Some(evicted) = order.pop_front()
+        {
+            map.remove(&evicted);
         }
-        entries.push((key_hash, key_len, std::sync::Arc::clone(&parsed)));
+        order.push_back(key);
+        map.insert(key, std::sync::Arc::clone(&parsed));
         parsed
+    })
+}
+
+/// Caches clamped Markdown preview source in an `O(1)` `HashMap` + `VecDeque` LRU so scrolling or
+/// hovering never rescans/reallocates large Markdown files on every frame.
+fn cached_clamped_preview(content: &str) -> SharedString {
+    use std::cell::RefCell;
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{Hash, Hasher};
+
+    type ClampKey = (u64, usize);
+    const MAX_ENTRIES: usize = 6;
+
+    thread_local! {
+        static CACHE: RefCell<(HashMap<ClampKey, SharedString>, VecDeque<ClampKey>)> =
+            RefCell::new((HashMap::new(), VecDeque::new()));
+    }
+
+    let bytes = content.as_bytes();
+    let mut hasher = DefaultHasher::new();
+    bytes.len().hash(&mut hasher);
+    if bytes.len() <= 512 {
+        bytes.hash(&mut hasher);
+    } else {
+        bytes[..256].hash(&mut hasher);
+        bytes[bytes.len() - 256..].hash(&mut hasher);
+    }
+    let key: ClampKey = (hasher.finish(), bytes.len());
+
+    CACHE.with(|cell| {
+        let (map, order) = &mut *cell.borrow_mut();
+        if let Some(hit) = map.get(&key) {
+            return hit.clone();
+        }
+        let clamped = SharedString::from(clamp_preview_text(content, PREVIEW_MAX_CHARS));
+        if order.len() >= MAX_ENTRIES
+            && let Some(evicted) = order.pop_front()
+        {
+            map.remove(&evicted);
+        }
+        order.push_back(key);
+        map.insert(key, clamped.clone());
+        clamped
     })
 }
 
@@ -4874,7 +5057,7 @@ fn render_preview_pane(
                 );
             }
             if is_markdown && markdown_rendered && highlight_line.is_none() {
-                let clamped = clamp_preview_text(content, PREVIEW_MAX_CHARS);
+                let clamped = cached_clamped_preview(content);
                 let md_body = div()
                     .id("drawer-preview-md-body")
                     .flex_1()
@@ -6402,5 +6585,40 @@ mod tests {
         assert_eq!(syntax_language_for_path("Dockerfile"), "dockerfile");
         assert_eq!(syntax_language_for_path("diagram.svg"), "xml");
         assert_eq!(syntax_language_for_path("notes.unknownext"), "text");
+    }
+
+    #[test]
+    fn cached_folder_tree_handles_5000_files_and_reuses_arc_on_cache_hit() {
+        let mut raw = Vec::with_capacity(5000);
+        for d in 0..20 {
+            for f in 0..250 {
+                raw.push(format!("dir-{d:02}/sub/file-{f:03}.rs"));
+            }
+        }
+        let files: std::sync::Arc<[String]> = std::sync::Arc::from(raw.as_slice());
+        let mut collapsed = HashSet::new();
+        let first = cached_folder_tree(&files, &collapsed);
+        let second = cached_folder_tree(&files, &collapsed);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 20 * 252);
+
+        collapsed.insert("dir-00".to_string());
+        let folded = cached_folder_tree(&files, &collapsed);
+        assert!(!std::sync::Arc::ptr_eq(&first, &folded));
+        assert_eq!(folded.len(), first.len() - 251);
+        assert!(
+            folded
+                .iter()
+                .any(|r| r.path.as_ref() == "dir-00" && r.collapsed)
+        );
+        assert!(
+            !folded
+                .iter()
+                .any(|r| r.path.as_ref() == "dir-00/sub/file-000.rs")
+        );
+
+        let md_a = cached_clamped_preview("# Hello\nworld");
+        let md_b = cached_clamped_preview("# Hello\nworld");
+        assert_eq!(md_a, md_b);
     }
 }

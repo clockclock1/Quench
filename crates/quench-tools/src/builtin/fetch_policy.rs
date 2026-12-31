@@ -334,14 +334,15 @@ fn windows_static_route(uri: &http::Uri, config: &str, bypass: &str) -> Result<R
         if entry == "*" || entry.trim_end_matches('.').eq_ignore_ascii_case(host) {
             return Ok(Route::Direct);
         }
-        if let Some(suffix) = entry.strip_prefix("*.") {
-            if !suffix.is_empty() && !suffix.contains('*') {
-                let suffix = format!(".{}", suffix.trim_end_matches('.').to_ascii_lowercase());
-                if host.to_ascii_lowercase().ends_with(&suffix) {
-                    return Ok(Route::Direct);
-                }
-                continue;
+        if let Some(suffix) = entry.strip_prefix("*.")
+            && !suffix.is_empty()
+            && !suffix.contains('*')
+        {
+            let suffix = format!(".{}", suffix.trim_end_matches('.').to_ascii_lowercase());
+            if host.to_ascii_lowercase().ends_with(&suffix) {
+                return Ok(Route::Direct);
             }
+            continue;
         }
         // Other wildcard/protocol/port forms are not understood. Fail closed
         // instead of routing either around the proxy or against a user's bypass.

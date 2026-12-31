@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
 use quench_core::{
@@ -512,16 +511,29 @@ async fn main() -> Result<()> {
         }
     });
 
-    // stdin is pumped by a task so the REPL never blocks while events stream in.
+    // Read stdin on a detached OS thread so `/quit` or `/exit` never stalls
+    // runtime teardown when the parent keeps the stdin pipe open.
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line_tx.send(line).is_err() {
-                break;
+    let _ = std::thread::Builder::new()
+        .name("quench-repl-stdin".to_string())
+        .spawn(move || {
+            use std::io::BufRead as _;
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                        if line_tx.send(trimmed).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
-        }
-    });
+        });
 
     let mut mode = Mode::Idle;
     let mut pending_approval: Option<String> = None;
@@ -637,11 +649,10 @@ async fn main() -> Result<()> {
                 match mode {
                     Mode::Approving => {
                         let decision = parse_decision(&line);
-                        if let Some(call_id) = pending_approval.take() {
-                            if command_tx.send(UserCommand::RespondApproval { call_id, decision }).is_err() {
+                        if let Some(call_id) = pending_approval.take()
+                            && command_tx.send(UserCommand::RespondApproval { call_id, decision }).is_err() {
                                 break;
                             }
-                        }
                         mode = Mode::Busy;
                     }
                     Mode::Idle => {

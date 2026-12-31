@@ -215,10 +215,10 @@ async fn document<T: DeserializeOwned>(mut response: Response) -> Result<T, Tool
 
 async fn metadata<T: DeserializeOwned>(client: &Client, urls: &[Url]) -> Result<T, ToolError> {
     for url in urls {
-        if let Ok(response) = client.get(url.clone()).send().await {
-            if let Ok(value) = document(response).await {
-                return Ok(value);
-            }
+        if let Ok(response) = client.get(url.clone()).send().await
+            && let Ok(value) = document(response).await
+        {
+            return Ok(value);
         }
     }
     Err(fail("Could not discover MCP OAuth metadata"))

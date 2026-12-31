@@ -1603,11 +1603,22 @@ pub struct SettingsActions {
     pub open_scheduled_run: Option<ProfileHandler>,
     /// Deletes a scheduled task by id.
     pub delete_scheduled_task: Option<ProfileHandler>,
-    /// Starts the LAN WebUI HTTP server.
+    /// Starts the WebUI HTTP server.
     pub start_webui: Option<Handler>,
-    /// Stops the LAN WebUI HTTP server.
+    /// Stops the WebUI HTTP server.
     pub stop_webui: Option<Handler>,
-    /// Copies the LAN WebUI pairing URL to the clipboard.
+    /// Toggles LAN exposure (`0.0.0.0` vs loopback `127.0.0.1`) for the WebUI server.
+    pub toggle_webui_allow_lan: Option<BoolHandler>,
+    /// Rotates the 6-digit WebUI pairing code.
+    pub rotate_webui_code: Option<Handler>,
+    /// Toggles tool-approval permission for one paired WebUI device.
+    pub toggle_webui_device_approve:
+        Option<crate::views::settings_management::DeviceApproveHandler>,
+    /// Revokes one paired WebUI device.
+    pub revoke_webui_device: Option<ProfileHandler>,
+    /// Opens the WebUI URL in the default browser.
+    pub open_webui_url: Option<ProfileHandler>,
+    /// Copies the WebUI pairing URL to the clipboard.
     pub copy_webui_url: Option<ProfileHandler>,
     /// Toggles desktop / system-tray notifications.
     pub toggle_notifications: Option<BoolHandler>,
@@ -2461,6 +2472,7 @@ pub fn render(
             ))
             .child(render_lan_webui(
                 locale,
+                settings.webui_allow_lan,
                 extended.webui_status,
                 extended.webui_error,
                 inputs,
@@ -4473,7 +4485,7 @@ fn model_parameter_number(value: u32) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.bytes().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(char::from(digit));
@@ -7921,6 +7933,7 @@ pub(crate) fn render_scheduled_page(
 
 fn render_lan_webui(
     locale: Locale,
+    allow_lan: bool,
     webui_status: Option<&WebUiStatus>,
     webui_error: Option<&str>,
     inputs: &SettingsInputs,
@@ -7929,7 +7942,12 @@ fn render_lan_webui(
 ) -> impl IntoElement {
     let start_actions = actions.clone();
     let stop_actions = actions.clone();
+    let lan_actions = actions.clone();
     let copy_url_actions = actions.clone();
+    let open_url_actions = actions.clone();
+    let rotate_actions = actions.clone();
+    let approve_actions = actions.clone();
+    let revoke_actions = actions.clone();
     let mut webui_card = settings_card(tokens)
         .child(
             Label::new(t(locale, TextKey::LanWebUiTitle))
@@ -7937,6 +7955,25 @@ fn render_lan_webui(
                 .text_size(tokens.ui_text(TEXT_UI_PX))
                 .text_color(tokens.text_primary),
         )
+        .child(form_row(
+            t(locale, TextKey::WebUiAllowLan),
+            Some(t(locale, TextKey::WebUiAllowLanHint).into()),
+            div()
+                .debug_selector(|| "webui-allow-lan-toggle".into())
+                .flex_none()
+                .child(
+                    AnimatedSwitch::new("webui-allow-lan-toggle")
+                        .accessibility_label(t(locale, TextKey::WebUiAllowLan))
+                        .checked(allow_lan)
+                        .on_change(move |checked, window, cx| {
+                            if let Some(cb) = &lan_actions.toggle_webui_allow_lan {
+                                cb(*checked, window, cx);
+                            }
+                        }),
+                ),
+            tokens,
+            true,
+        ))
         .child(
             div()
                 .flex()
@@ -7965,6 +8002,13 @@ fn render_lan_webui(
         );
     if let Some(status) = webui_status {
         let url_copy = status.url.clone();
+        let url_open = status.url.clone();
+        let on_rotate = rotate_actions.rotate_webui_code.clone().map(|cb| {
+            Rc::new(move |window: &mut Window, cx: &mut App| cb(window, cx))
+                as crate::views::settings_management::RotateCodeHandler
+        });
+        let on_toggle_approve = approve_actions.toggle_webui_device_approve.clone();
+        let on_revoke = revoke_actions.revoke_webui_device.clone();
         webui_card = webui_card.child(
             div()
                 .flex()
@@ -7992,6 +8036,16 @@ fn render_lan_webui(
                                 .child(status.url.clone()),
                         )
                         .child(
+                            super::controls::form_action(Button::new("webui-open-url"), tokens)
+                                .label(t(locale, TextKey::WebUiOpenLocal))
+                                .outline()
+                                .on_click(move |_, window, cx| {
+                                    if let Some(cb) = &open_url_actions.open_webui_url {
+                                        cb(url_open.clone(), window, cx);
+                                    }
+                                }),
+                        )
+                        .child(
                             super::controls::form_action(Button::new("webui-copy-url"), tokens)
                                 .label(t(locale, TextKey::CopyPairingUrl))
                                 .outline()
@@ -8004,7 +8058,12 @@ fn render_lan_webui(
                 )
                 .child(
                     crate::views::settings_management::render_webui_qr_and_devices(
-                        locale, status, tokens,
+                        locale,
+                        status,
+                        on_rotate,
+                        on_toggle_approve,
+                        on_revoke,
+                        tokens,
                     ),
                 ),
         );

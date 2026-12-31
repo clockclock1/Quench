@@ -443,10 +443,10 @@ pub fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<WebSearchHit
                     }
                 }
                 Target::Snippet => {
-                    if let Some(last) = self.snippet_owner.and_then(|i| self.hits.get_mut(i)) {
-                        if last.snippet.is_empty() {
-                            last.snippet = text;
-                        }
+                    if let Some(last) = self.snippet_owner.and_then(|i| self.hits.get_mut(i))
+                        && last.snippet.is_empty()
+                    {
+                        last.snippet = text;
                     }
                     self.snippet_owner = None;
                 }

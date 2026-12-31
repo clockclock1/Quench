@@ -855,13 +855,29 @@ pub enum BridgeCommand {
         /// Task identifier.
         id: String,
     },
-    /// Start the token-authenticated LAN WebUI HTTP server on `port`.
+    /// Start the token-authenticated WebUI HTTP server on `port`.
     StartWebUi {
         /// TCP port (e.g. 17890).
         port: u16,
+        /// When `true`, bind `0.0.0.0` so LAN devices can connect; otherwise `127.0.0.1` only.
+        allow_lan: bool,
     },
-    /// Stop the LAN WebUI HTTP server.
+    /// Stop the WebUI HTTP server.
     StopWebUi,
+    /// Rotate the 6-digit one-time WebUI pairing code.
+    RotateWebUiCode,
+    /// Enable or disable remote tool approvals for one paired WebUI device.
+    SetWebUiDeviceApprove {
+        /// Device id returned when pairing.
+        device_id: String,
+        /// Whether this device may approve tool/diff calls.
+        can_approve: bool,
+    },
+    /// Revoke one paired WebUI device and immediately invalidate its token.
+    RevokeWebUiDevice {
+        /// Device id returned when pairing.
+        device_id: String,
+    },
     /// Probe SSH connectivity to a configured [`RemoteHost`].
     ProbeRemoteHost {
         /// Remote host to test.
@@ -2398,6 +2414,7 @@ fn run_background_thread(
             scheduled_inflight: HashMap::new(),
             scheduled_done_tx,
             webui: None,
+            webui_hub: Default::default(),
             webui_chat_tx,
             preview_server: None,
             preview_seq: 0,
@@ -2666,9 +2683,11 @@ struct Worker {
     scheduled_store: Option<ScheduledStore>,
     scheduled_inflight: HashMap<String, ScheduledRunRecord>,
     scheduled_done_tx: UnboundedSender<ScheduledRunRecord>,
-    /// Running LAN WebUI HTTP server, if started by the user.
+    /// Running WebUI HTTP server, if started by the user.
     webui: Option<WebUiServer>,
-    /// Channel carrying prompts submitted from the LAN WebUI client.
+    /// Shared real-time SSE hub updated from active agent relays when WebUI is running.
+    webui_hub: Arc<std::sync::Mutex<Option<quench_core::WebUiEventHub>>>,
+    /// Channel carrying prompts submitted from the WebUI client.
     webui_chat_tx: UnboundedSender<WebUiChatSubmission>,
     /// Localhost-only preview server for Generative UI / Mermaid widgets when LAN WebUI is off.
     preview_server: Option<WebUiServer>,
@@ -3330,6 +3349,9 @@ impl Worker {
                     self.browser_materialized.remove(&parked.active_tab);
                     self.browser_materialized.insert(active);
                 }
+                if self.browser_parent != 0 {
+                    parked.host.reparent(self.browser_parent);
+                }
                 if self.browser_materialized.contains(&active) {
                     parked.host.select_tab(self.to_native_tab(active));
                 }
@@ -3498,14 +3520,13 @@ impl Worker {
         let result = quench_core::browser::normalize_browser_address(&address)
             .map_err(|error| error.to_string())
             .and_then(|url| {
-                if self.browser.as_ref().is_none_or(|host| !host.is_running()) {
-                    if let Some(tab) = self
+                if self.browser.as_ref().is_none_or(|host| !host.is_running())
+                    && let Some(tab) = self
                         .browser_tabs
                         .iter_mut()
                         .find(|(id, _, _)| *id == initial_tab)
-                    {
-                        tab.1 = None; // do not reload the old address before an explicit new one
-                    }
+                {
+                    tab.1 = None; // do not reload the old address before an explicit new one
                 }
                 self.ensure_browser(self.browser_active)?;
                 if let Some(host) = &self.browser {
@@ -3578,18 +3599,17 @@ impl Worker {
             return;
         }
         self.browser_active = tab_id;
-        if self.browser.is_some()
+        if (self.browser.is_some()
             || self
                 .browser_tabs
                 .iter()
-                .any(|(id, url, _)| *id == tab_id && url.is_some())
+                .any(|(id, url, _)| *id == tab_id && url.is_some()))
+            && let Err(message) = self.browser_materialize_selected(tab_id)
         {
-            if let Err(message) = self.browser_materialize_selected(tab_id) {
-                self.browser_receipt(BridgeEvent::BrowserFailed {
-                    tab_id: Some(tab_id),
-                    message,
-                });
-            }
+            self.browser_receipt(BridgeEvent::BrowserFailed {
+                tab_id: Some(tab_id),
+                message,
+            });
         }
     }
 
@@ -3875,13 +3895,12 @@ impl Worker {
             .browser_tabs
             .iter()
             .any(|(id, url, _)| *id == tab_id && url.is_some())
+            && let Err(message) = self.browser_materialize_selected(tab_id)
         {
-            if let Err(message) = self.browser_materialize_selected(tab_id) {
-                self.browser_receipt(BridgeEvent::BrowserFailed {
-                    tab_id: Some(tab_id),
-                    message,
-                });
-            }
+            self.browser_receipt(BridgeEvent::BrowserFailed {
+                tab_id: Some(tab_id),
+                message,
+            });
         }
     }
 
@@ -4320,14 +4339,24 @@ impl Worker {
                             }
                         })
                         .await;
+                        let mut restore_draft = restore_draft;
+                        let mut resend = resend;
                         let (rollback_outcome, snapshots) = match snap_result {
                             Ok(Ok(pair)) => pair,
                             Ok(Err(err)) => {
+                                if retry_ticket.is_some() {
+                                    restore_draft = true;
+                                    resend = false;
+                                }
                                 cancel_rerun(self, &mut retry_ticket);
                                 self.report(Some(session_id.clone()), err.to_string());
                                 (None, Vec::new())
                             }
                             Err(err) => {
+                                if retry_ticket.is_some() {
+                                    restore_draft = true;
+                                    resend = false;
+                                }
                                 cancel_rerun(self, &mut retry_ticket);
                                 self.report(Some(session_id.clone()), err.to_string());
                                 (None, Vec::new())
@@ -4335,8 +4364,29 @@ impl Worker {
                         };
 
                         if let Err(error) = self.spawn_session(&meta, &kept_records) {
+                            if retry_ticket.is_some() || resend {
+                                restore_draft = true;
+                            }
                             cancel_rerun(self, &mut retry_ticket);
                             self.report(Some(session_id.clone()), error.to_string());
+                            // Keep UI in sync with the already-rewound disk transcript and restore the prompt.
+                            self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+                            self.emit(BridgeEvent::TurnSnapshotsLoaded {
+                                session_id: session_id.clone(),
+                                snapshots: snapshots.clone(),
+                            });
+                            self.emit(BridgeEvent::TurnRewound {
+                                retry_ticket: None,
+                                session_id,
+                                meta,
+                                records: kept_records,
+                                prompt: content,
+                                images,
+                                restore_draft,
+                                resend: false,
+                                rollback_outcome,
+                                snapshots,
+                            });
                             return ControlFlow::Continue;
                         }
                         self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
@@ -5037,6 +5087,7 @@ impl Worker {
                     .disabled_skills
                     .clone_from(&self.model_settings.disabled_skills);
                 self.save_settings(settings).await;
+                self.sync_webui_catalog();
             }
             BridgeCommand::SaveAgentDefaults {
                 agent_mode,
@@ -5669,17 +5720,40 @@ impl Worker {
                     self.trigger_scheduled_task(task).await;
                 }
             }
-            BridgeCommand::StartWebUi { port } => {
-                if let Some(prev) = self.webui.take() {
-                    prev.stop();
+            BridgeCommand::StartWebUi { port, allow_lan } => {
+                let prev_devices = self
+                    .webui
+                    .take()
+                    .map(|prev| {
+                        let devices = prev.export_devices();
+                        prev.stop();
+                        devices
+                    })
+                    .unwrap_or_default();
+                if let Ok(mut guard) = self.webui_hub.lock() {
+                    *guard = None;
                 }
-                let bind = format!("0.0.0.0:{}", if port == 0 { 17890 } else { port });
-                match WebUiServer::start(&bind, self.store.clone(), self.webui_chat_tx.clone())
-                    .await
+                let p = if port == 0 { 17890 } else { port };
+                let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+                let bind = format!("{host}:{p}");
+                match WebUiServer::start_with_options(
+                    &bind,
+                    allow_lan,
+                    self.store.clone(),
+                    self.webui_chat_tx.clone(),
+                )
+                .await
                 {
                     Ok(server) => {
+                        if !prev_devices.is_empty() {
+                            server.restore_devices(prev_devices);
+                        }
+                        if let Ok(mut guard) = self.webui_hub.lock() {
+                            *guard = Some(server.event_hub());
+                        }
                         let status = server.status();
                         self.webui = Some(server);
+                        self.sync_webui_catalog();
                         self.emit(BridgeEvent::WebUiStatusChanged {
                             status: Some(status),
                             error: None,
@@ -5694,6 +5768,9 @@ impl Worker {
                 }
             }
             BridgeCommand::StopWebUi => {
+                if let Ok(mut guard) = self.webui_hub.lock() {
+                    *guard = None;
+                }
                 if let Some(server) = self.webui.take() {
                     server.stop();
                 }
@@ -5701,6 +5778,36 @@ impl Worker {
                     status: None,
                     error: None,
                 });
+            }
+            BridgeCommand::RotateWebUiCode => {
+                if let Some(server) = &self.webui {
+                    server.rotate_pairing_code();
+                    self.emit(BridgeEvent::WebUiStatusChanged {
+                        status: Some(server.status()),
+                        error: None,
+                    });
+                }
+            }
+            BridgeCommand::SetWebUiDeviceApprove {
+                device_id,
+                can_approve,
+            } => {
+                if let Some(server) = &self.webui {
+                    server.set_device_can_approve(&device_id, can_approve);
+                    self.emit(BridgeEvent::WebUiStatusChanged {
+                        status: Some(server.status()),
+                        error: None,
+                    });
+                }
+            }
+            BridgeCommand::RevokeWebUiDevice { device_id } => {
+                if let Some(server) = &self.webui {
+                    server.revoke_device(&device_id);
+                    self.emit(BridgeEvent::WebUiStatusChanged {
+                        status: Some(server.status()),
+                        error: None,
+                    });
+                }
             }
             BridgeCommand::ProbeRemoteHost { host } => {
                 let events = self.events.clone();
@@ -5862,16 +5969,16 @@ impl Worker {
                 lang,
                 snippet,
             } => {
-                if self.webui.is_none() && self.preview_server.is_none() {
-                    if let Ok(srv) = WebUiServer::start(
+                if self.webui.is_none()
+                    && self.preview_server.is_none()
+                    && let Ok(srv) = WebUiServer::start(
                         "127.0.0.1:0",
                         self.store.clone(),
                         self.webui_chat_tx.clone(),
                     )
                     .await
-                    {
-                        self.preview_server = Some(srv);
-                    }
+                {
+                    self.preview_server = Some(srv);
                 }
                 self.preview_seq = self.preview_seq.wrapping_add(1);
                 let id = format!("g{}", self.preview_seq);
@@ -7162,11 +7269,10 @@ impl Worker {
                 .model_selection
                 .as_ref()
                 .is_some_and(|s| !s.available(&self.model_settings))
+            && let Err(error) = self.spawn_session(&meta, &records)
         {
-            if let Err(error) = self.spawn_session(&meta, &records) {
-                // Even when a selected mode was removed, history and the recovery picker remain accessible.
-                self.report(Some(session_id.clone()), error.to_string());
-            }
+            // Even when a selected mode was removed, history and the recovery picker remain accessible.
+            self.report(Some(session_id.clone()), error.to_string());
         }
         let mut meta = meta;
         // Disk metadata describes the creation model, not a later live model switch.
@@ -7457,12 +7563,11 @@ impl Worker {
             }
             let external_prompt =
                 resume.is_none() && matches!(&command, UserCommand::SendMessage { .. });
-            if let Some(resume) = resume {
-                if meta.model_selection.is_none()
-                    && let Some(model) = resume.model
-                {
-                    meta.model = model;
-                }
+            if let Some(resume) = resume
+                && meta.model_selection.is_none()
+                && let Some(model) = resume.model
+            {
+                meta.model = model;
             }
             if let Err(error) = self.spawn_session(&meta, &records) {
                 self.report(Some(session_id), error.to_string());
@@ -7534,12 +7639,13 @@ impl Worker {
                 context_window_tokens,
             });
         }
-        if delivered && !used_references.is_empty() {
-            if let Some(picks) = self.reference_picks.get_mut(&session_id) {
-                picks.retain(|(token, _)| !used_references.contains(token));
-                if picks.is_empty() {
-                    self.reference_picks.remove(&session_id);
-                }
+        if delivered
+            && !used_references.is_empty()
+            && let Some(picks) = self.reference_picks.get_mut(&session_id)
+        {
+            picks.retain(|(token, _)| !used_references.contains(token));
+            if picks.is_empty() {
+                self.reference_picks.remove(&session_id);
             }
         }
         if !delivered {
@@ -8338,6 +8444,7 @@ impl Worker {
         let store = self.store.clone();
         let scheduled_done_tx = self.scheduled_done_tx.clone();
         let own_activity_ms = self.sync.own_activity_ms.clone();
+        let webui_hub = self.webui_hub.clone();
         tokio::spawn(async move {
             let mut turn_error = None;
             relay_agent_events(
@@ -8350,6 +8457,9 @@ impl Worker {
                     }
                     if let Ok(mut map) = own_activity_ms.lock() {
                         map.insert(session_id.clone(), now_epoch_ms());
+                    }
+                    if let Some(hub) = webui_hub.lock().ok().and_then(|g| g.clone()) {
+                        forward_agent_event_to_webui(&hub, session_id.as_str(), &event);
                     }
                     if scheduled.is_some() {
                         let outcome = match &event {
@@ -9145,6 +9255,76 @@ impl Worker {
             Err(error) => self.report(Some(session_id), error.to_string()),
         }
     }
+    fn sync_webui_catalog(&self) {
+        let Some(hub) = self.webui_hub.lock().ok().and_then(|g| g.clone()) else {
+            return;
+        };
+        let mut models = Vec::new();
+        let mut seen_models = HashSet::new();
+        for profile in &self.model_settings.profiles {
+            let candidates: Vec<&str> = if profile.available_models.is_empty() {
+                vec![profile.model.as_str()]
+            } else {
+                profile
+                    .available_models
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            };
+            for model in candidates {
+                let trimmed = model.trim();
+                if trimmed.is_empty()
+                    || !seen_models.insert((profile.id.clone(), trimmed.to_string()))
+                {
+                    continue;
+                }
+                models.push(quench_core::WebUiModelOption {
+                    profile_id: profile.id.clone(),
+                    model: trimmed.to_string(),
+                    label: if self.model_settings.profiles.len() > 1 {
+                        format!("{} · {trimmed}", profile.name)
+                    } else {
+                        trimmed.to_string()
+                    },
+                });
+            }
+        }
+        hub.set_models(models);
+        let store = self.store.clone();
+        let fallback_ws = self.base.workspace.clone();
+        tokio::spawn(async move {
+            let workspaces = tokio::task::spawn_blocking(move || {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut out = Vec::new();
+                let push =
+                    |p: &Path,
+                     seen: &mut std::collections::BTreeSet<String>,
+                     out: &mut Vec<quench_core::WebUiWorkspaceOption>| {
+                        let s = p.display().to_string();
+                        if !s.is_empty() && seen.insert(s.clone()) {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| s.clone());
+                            out.push(quench_core::WebUiWorkspaceOption { path: s, name });
+                        }
+                    };
+                push(&fallback_ws, &mut seen, &mut out);
+                if let Ok(list) = store.list_sessions() {
+                    for meta in list {
+                        if !meta.archived {
+                            push(&meta.workspace, &mut seen, &mut out);
+                        }
+                    }
+                }
+                out
+            })
+            .await
+            .unwrap_or_default();
+            hub.set_workspaces(workspaces);
+        });
+    }
+
     async fn handle_webui_chat(&mut self, sub: WebUiChatSubmission) {
         let target_id = match sub.session_id {
             Some(id) => SessionId::new(id).ok(),
@@ -9214,23 +9394,66 @@ impl Worker {
                     .await;
                 }
             }
-            Some(quench_core::WebUiAction::SwitchModel { model }) => {
-                if let Some(session_id) = target_id {
+            Some(quench_core::WebUiAction::SwitchModel {
+                session_id: explicit_sid,
+                model,
+            }) => {
+                let resolved_id = explicit_sid
+                    .and_then(|id| SessionId::new(id).ok())
+                    .or(target_id);
+                if let Some(session_id) = resolved_id {
                     let profile = self
-                        .sessions
-                        .get(&session_id)
-                        .and_then(|s| {
-                            SessionModel::resolve(
-                                &self.model_settings,
-                                s.selection.as_ref(),
-                                &s.model,
-                            )
+                        .model_settings
+                        .profiles
+                        .iter()
+                        .find(|p| {
+                            p.model == model || p.available_models.iter().any(|m| m == &model)
                         })
-                        .map(|s| s.profile_id)
+                        .map(|p| p.id.clone())
+                        .or_else(|| {
+                            self.sessions.get(&session_id).and_then(|s| {
+                                SessionModel::resolve(
+                                    &self.model_settings,
+                                    s.selection.as_ref(),
+                                    &s.model,
+                                )
+                                .map(|m| m.profile_id)
+                            })
+                        })
                         .or_else(|| self.model_settings.active_profile_id.clone());
                     if let Some(profile) = profile {
                         self.change_session_model(session_id, Some((profile, model)), None)
                             .await;
+                    }
+                }
+            }
+            Some(quench_core::WebUiAction::NewSession {
+                workspace,
+                title,
+                reply,
+            }) => {
+                let ws_path = workspace
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| self.base.workspace.clone());
+                let session_id = SessionId::generate();
+                let title = title.unwrap_or_else(|| DEFAULT_SESSION_TITLE.to_string());
+                let meta =
+                    SessionMeta::new(session_id.clone(), title, ws_path, self.base.model.clone());
+                let save_meta = meta.clone();
+                let saved = store_call(self.store.clone(), move |store| {
+                    store.save_meta(&save_meta)?;
+                    Ok(())
+                })
+                .await;
+                match saved {
+                    Ok(()) => {
+                        self.emit(BridgeEvent::SessionCreated { meta });
+                        self.sync_webui_catalog();
+                        let _ = reply.send(Ok(session_id.as_str().to_string()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err.to_string()));
                     }
                 }
             }
@@ -9482,6 +9705,98 @@ impl Worker {
         for session in sessions {
             session.stop().await;
         }
+    }
+}
+
+fn forward_agent_event_to_webui(
+    hub: &quench_core::WebUiEventHub,
+    session_id: &str,
+    event: &AgentEvent,
+) {
+    match event {
+        AgentEvent::StateChanged { state } => {
+            let label = match state {
+                quench_core::AgentState::Idle => "idle",
+                quench_core::AgentState::Thinking => "thinking",
+                quench_core::AgentState::AwaitingApproval => "approval",
+                quench_core::AgentState::ExecutingTool => "tool",
+                quench_core::AgentState::Cancelling => "cancelling",
+            };
+            hub.record_state(session_id, label);
+        }
+        AgentEvent::TextDelta { delta, .. } => {
+            hub.publish_delta(session_id, delta);
+        }
+        AgentEvent::ToolCallRequested {
+            call_id, tool_name, ..
+        } => {
+            hub.publish_tool(session_id, call_id, tool_name, "running");
+        }
+        AgentEvent::ToolCallFinished {
+            call_id,
+            tool_name,
+            is_error,
+            ..
+        } => {
+            hub.publish_tool(
+                session_id,
+                call_id,
+                tool_name,
+                if *is_error { "error" } else { "done" },
+            );
+        }
+        AgentEvent::ApprovalPending { request } => {
+            let (kind, title, detail, diff) = match &request.kind {
+                quench_core::ApprovalKind::ToolExecution {
+                    tool_name,
+                    summary,
+                    arguments,
+                } => (
+                    "tool".to_string(),
+                    tool_name.clone(),
+                    if summary.is_empty() {
+                        serde_json::to_string_pretty(arguments).unwrap_or_default()
+                    } else {
+                        summary.clone()
+                    },
+                    None,
+                ),
+                quench_core::ApprovalKind::Diff { tool_name, preview } => (
+                    "diff".to_string(),
+                    format!("{tool_name}: {}", preview.display_path),
+                    format!("+{} -{}", preview.additions, preview.deletions),
+                    Some(preview.unified_diff.clone()),
+                ),
+                quench_core::ApprovalKind::RecoveredToolBatch { proposals } => (
+                    "batch".to_string(),
+                    "Review recovered tool batch".to_string(),
+                    serde_json::to_string_pretty(proposals).unwrap_or_default(),
+                    None,
+                ),
+            };
+            hub.record_approval(quench_core::PendingWebUiApproval {
+                session_id: session_id.to_string(),
+                call_id: request.call_id.clone(),
+                kind,
+                title,
+                detail,
+                diff,
+                requested_at_ms: now_epoch_ms(),
+            });
+        }
+        AgentEvent::TurnCompleted { .. } => {
+            hub.publish_turn(session_id, "completed", None);
+        }
+        AgentEvent::TurnCancelled { .. } => {
+            hub.publish_turn(session_id, "cancelled", None);
+        }
+        AgentEvent::Error {
+            turn_id: Some(_),
+            message,
+        } => {
+            hub.publish_turn(session_id, "failed", Some(message));
+        }
+        _ => {}
     }
 }
 
@@ -11129,6 +11444,90 @@ mod tests {
             fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
             "v0"
         );
+        assert_eq!(store.load_records(&source).unwrap().len(), 2);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn duplicate_rerun_rewind_requests_only_rewind_once_and_leave_history_intact() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(store_dir.path()).unwrap());
+        let source = SessionId::generate();
+        store
+            .save_meta(&SessionMeta::new(
+                source.clone(),
+                "rerun guard",
+                workspace.path(),
+                "mock",
+            ))
+            .unwrap();
+        for record in [
+            SessionRecord::UserMessage {
+                timestamp_ms: 10,
+                turn_id: 1,
+                content: "first".into(),
+                images: Vec::new(),
+            },
+            SessionRecord::AssistantMessage {
+                timestamp_ms: 20,
+                turn_id: 1,
+                content: "done".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+            },
+            SessionRecord::UserMessage {
+                timestamp_ms: 30,
+                turn_id: 2,
+                content: "deploy guide".into(),
+                images: Vec::new(),
+            },
+            SessionRecord::Error {
+                timestamp_ms: 40,
+                turn_id: Some(2),
+                message: "HTTP 400 request_filtered".into(),
+            },
+        ] {
+            store.append_record(&source, &record).unwrap();
+        }
+        let (bridge, mut events) =
+            TokioAgentBridge::start_with_store(test_config(workspace.path()), store.clone())
+                .unwrap();
+
+        for ticket in [101, 102] {
+            bridge
+                .send(BridgeCommand::RewindTurn {
+                    retry_ticket: Some(ticket),
+                    expected_failure_turn: Some(2),
+                    session_id: source.clone(),
+                    turn: 1,
+                    rollback_files: false,
+                    restore_draft: false,
+                    resend: false,
+                    user_entry: false,
+                })
+                .unwrap();
+        }
+
+        let first = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::TurnRewound { .. })
+        });
+        assert!(matches!(
+            first,
+            BridgeEvent::TurnRewound {
+                retry_ticket: Some(101),
+                ref prompt,
+                ref records,
+                ..
+            } if prompt == "deploy guide" && records.len() == 2
+        ));
+        let second = wait_for(&mut events, |e| {
+            matches!(e, BridgeEvent::ManualRetryAborted { ticket: 102, .. })
+        });
+        assert!(matches!(
+            second,
+            BridgeEvent::ManualRetryAborted { ticket: 102, .. }
+        ));
         assert_eq!(store.load_records(&source).unwrap().len(), 2);
         assert_eq!(store.list_sessions().unwrap().len(), 1);
     }

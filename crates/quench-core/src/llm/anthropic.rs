@@ -260,19 +260,19 @@ impl AnthropicStreamParser {
                     .unwrap_or_default()
                 {
                     "text_delta" => {
-                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                self.output_started = true;
-                                events.push(AnthropicEvent::Text(text.to_string()));
-                            }
+                        if let Some(text) = delta.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.output_started = true;
+                            events.push(AnthropicEvent::Text(text.to_string()));
                         }
                     }
                     "thinking_delta" => {
-                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
-                            if !thinking.is_empty() {
-                                self.output_started = true;
-                                events.push(AnthropicEvent::Reasoning(thinking.to_string()));
-                            }
+                        if let Some(thinking) = delta.get("thinking").and_then(Value::as_str)
+                            && !thinking.is_empty()
+                        {
+                            self.output_started = true;
+                            events.push(AnthropicEvent::Reasoning(thinking.to_string()));
                         }
                     }
                     "input_json_delta" => {
@@ -292,10 +292,10 @@ impl AnthropicStreamParser {
             }
             "content_block_stop" => {
                 let index = block_index(chunk);
-                if let Some(Some(tool)) = self.blocks.remove(&index) {
-                    if let Some(call) = tool.into_call(index) {
-                        self.completed_calls.push(call);
-                    }
+                if let Some(Some(tool)) = self.blocks.remove(&index)
+                    && let Some(call) = tool.into_call(index)
+                {
+                    self.completed_calls.push(call);
                 }
             }
             "message_delta" => {
@@ -356,10 +356,10 @@ impl AnthropicStreamParser {
         }
         let open = std::mem::take(&mut self.blocks);
         for (index, block) in open {
-            if let Some(tool) = block {
-                if let Some(call) = tool.into_call(index) {
-                    events.push(AnthropicEvent::ToolCall(call));
-                }
+            if let Some(tool) = block
+                && let Some(call) = tool.into_call(index)
+            {
+                events.push(AnthropicEvent::ToolCall(call));
             }
         }
         if let Some(usage) = self.usage.reported() {
@@ -691,11 +691,11 @@ fn convert_messages(messages: &[Message]) -> Vec<Value> {
             // The API rejects empty content arrays, so an empty message is dropped instead.
             continue;
         }
-        if let Some((last_role, last_blocks)) = turns.last_mut() {
-            if *last_role == role {
-                merge_blocks(role, last_blocks, blocks);
-                continue;
-            }
+        if let Some((last_role, last_blocks)) = turns.last_mut()
+            && *last_role == role
+        {
+            merge_blocks(role, last_blocks, blocks);
+            continue;
         }
         turns.push((role, blocks));
     }

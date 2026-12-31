@@ -2702,12 +2702,20 @@ impl TurnRunner {
                     ))),
                 };
                 if text_only_correction && !self.cancel.is_cancelled() {
+                    let transient_limit = if matches!(
+                        &llm_result,
+                        Err(err) if err.retry_label().as_deref() == Some("Malformed SSE stream frame")
+                    ) {
+                        MAX_TEXT_ONLY_TRANSIENT_RETRIES.min(2)
+                    } else {
+                        MAX_TEXT_ONLY_TRANSIENT_RETRIES
+                    };
                     let retryable_transport = tool_calls.is_empty()
                         && matches!(
                             &llm_result,
                             Err(err) if err.retry_label().is_some() && !err.is_cancelled()
                         )
-                        && text_only_transient_retries < MAX_TEXT_ONLY_TRANSIENT_RETRIES;
+                        && text_only_transient_retries < transient_limit;
                     if retryable_transport {
                         let reason = llm_result
                             .as_ref()
@@ -2715,9 +2723,7 @@ impl TurnRunner {
                             .and_then(|e| e.retry_label())
                             .unwrap_or_else(|| "Temporary transport error".into());
                         let mut dummy = text_only_transient_retries;
-                        let cancelled = !self
-                            .retry_step(&mut dummy, MAX_TEXT_ONLY_TRANSIENT_RETRIES, reason)
-                            .await;
+                        let cancelled = !self.retry_step(&mut dummy, transient_limit, reason).await;
                         text_only_transient_retries = dummy;
                         if cancelled {
                             return cancelled_checkpoint(true, replay.take());
@@ -3201,6 +3207,10 @@ impl TurnRunner {
                             || error.retry_label().is_some() =>
                     {
                         let protocol = matches!(error, crate::error::LlmError::InvalidToolBatch(_));
+                        // Persistent malformed SSE frames should fail fast rather than retrying 12x.
+                        if error.retry_label().as_deref() == Some("Malformed SSE stream frame") {
+                            retry_limit = retry_limit.min(2);
+                        }
                         // Tool calls in THIS stream have only been buffered. Drop them on error:
                         // dispatch is below this loop, only after the provider returns success.
                         // Earlier successful steps and their tool results stay in the request.
@@ -5285,22 +5295,22 @@ impl AgentRuntime {
     }
 
     async fn finish_turn(&mut self) {
-        if let Some(active) = self.active.take() {
-            if let Err(error) = active.task.await {
-                emit(
-                    &self.events,
-                    AgentEvent::Error {
-                        turn_id: Some(active.turn_id),
-                        message: format!("turn task failed: {error}"),
-                    },
-                );
-                emit(
-                    &self.events,
-                    AgentEvent::StateChanged {
-                        state: AgentState::Idle,
-                    },
-                );
-            }
+        if let Some(active) = self.active.take()
+            && let Err(error) = active.task.await
+        {
+            emit(
+                &self.events,
+                AgentEvent::Error {
+                    turn_id: Some(active.turn_id),
+                    message: format!("turn task failed: {error}"),
+                },
+            );
+            emit(
+                &self.events,
+                AgentEvent::StateChanged {
+                    state: AgentState::Idle,
+                },
+            );
         }
         self.apply_pending_system_prompt().await;
         while let Some((next, next_images, from_composer)) = self.pending_messages.pop_front() {

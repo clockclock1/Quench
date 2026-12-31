@@ -550,13 +550,11 @@ pub fn remove_worktree(
 ) -> Result<(), ToolError> {
     validate_removable_branch(branch)?;
 
-    if !force {
-        if let Some(status) = has_uncommitted_changes(worktree_path)? {
-            return Err(ToolError::WorktreeDirty {
-                path: worktree_path.display().to_string(),
-                status,
-            });
-        }
+    if !force && let Some(status) = has_uncommitted_changes(worktree_path)? {
+        return Err(ToolError::WorktreeDirty {
+            path: worktree_path.display().to_string(),
+            status,
+        });
     }
 
     let root = repo_root(repo_path)?;

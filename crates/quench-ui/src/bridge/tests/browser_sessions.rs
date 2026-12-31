@@ -513,12 +513,10 @@ fn map_browser_host_event_rewrites_adopted_background_tab_id() {
     ));
 }
 
-#[test]
-fn browser_cdp_routes_background_owner_without_inactive_rejection() {
-    let tmp = tempfile::tempdir().unwrap();
+fn test_worker(tmp: &tempfile::TempDir) -> (Worker, UnboundedReceiver<BridgeEvent>) {
     let store = Arc::new(FileSessionStore::open(tmp.path()).unwrap());
     let settings_store = Arc::new(FileSettingsStore::open(tmp.path().join("settings.json")));
-    let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (events, rx) = tokio::sync::mpsc::unbounded_channel();
     let (browser_cdp_tx, _cdp_rx) = tokio::sync::mpsc::unbounded_channel();
     let (bg_change_tx, _bg_rx) = tokio::sync::mpsc::unbounded_channel();
     let (term_change_tx, _term_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -526,7 +524,7 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
     let (webui_chat_tx, _webui_rx) = tokio::sync::mpsc::unbounded_channel();
     let (mcp_oauth_tx, _oauth_rx) = tokio::sync::mpsc::unbounded_channel();
     let (mcp_connect_tx, _connect_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut worker = Worker {
+    let worker = Worker {
         detached_workers: Default::default(),
         base: test_config(tmp.path()),
         model_settings: AppSettings::default(),
@@ -572,6 +570,7 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         scheduled_inflight: HashMap::new(),
         scheduled_done_tx,
         webui: None,
+        webui_hub: Default::default(),
         webui_chat_tx,
         preview_server: None,
         preview_seq: 0,
@@ -581,6 +580,13 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         voice_deploy_cancel: None,
         sync: ExternalSyncState::default(),
     };
+    (worker, rx)
+}
+
+#[test]
+fn browser_cdp_routes_background_owner_without_inactive_rejection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut worker, _rx) = test_worker(&tmp);
     let bg = SessionId::generate();
     // Background evaluate before navigating returns the same "no open page" message as foreground,
     // never "This conversation's browser is not active."
@@ -615,4 +621,88 @@ fn browser_cdp_routes_background_owner_without_inactive_rejection() {
         err.contains("did not include an address"),
         "expected background validation error, got: {err}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires installed Windows WebView2 runtime"]
+fn unparking_background_browser_reparents_webview_to_app_window() {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetParent, WINDOW_EX_STYLE, WS_POPUP,
+    };
+    use windows::core::w;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let html = tmp.path().join("pelican.html");
+    fs::write(&html, "<!doctype html><title>Pelican</title><p>ok</p>").unwrap();
+    let url = workspace_fs::resolve_workspace_file_url(tmp.path(), "pelican.html").unwrap();
+
+    let parent = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("Static"),
+            w!("QuenchParentTest"),
+            WS_POPUP,
+            0,
+            0,
+            800,
+            600,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("create hidden test parent window");
+
+    let (mut worker, _rx) = test_worker(&tmp);
+    worker.browser_reparent(parent.0 as isize);
+
+    let bg = SessionId::generate();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    worker.browser_cdp(
+        &bg,
+        0,
+        quench_core::BrowserCdpRequest {
+            method: "Page.navigate",
+            params: serde_json::json!({ "url": url }),
+            reply: reply_tx,
+        },
+    );
+    reply_rx
+        .blocking_recv()
+        .expect("reply sender")
+        .expect("background navigate");
+
+    let bg_hwnd = worker.parked_browsers.back().unwrap().host.hwnd();
+    assert_ne!(bg_hwnd, 0);
+    // While parked in the background, it must stay detached from the foreground window.
+    let parked_parent = unsafe { GetParent(HWND(bg_hwnd as *mut _)) }.unwrap_or_default();
+    assert_ne!(parked_parent.0 as isize, parent.0 as isize);
+
+    // Selecting the background session must reparent its WebView2 HWND to the app window.
+    worker.switch_browser_session(Some(bg), 1, vec![(1, None, 1.)], 1);
+    worker.browser_set_visible(true);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut actual_parent = 0isize;
+    while Instant::now() < deadline {
+        actual_parent = unsafe { GetParent(HWND(bg_hwnd as *mut _)) }
+            .unwrap_or_default()
+            .0 as isize;
+        if actual_parent == parent.0 as isize {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        actual_parent, parent.0 as isize,
+        "unparked background WebView2 remained parented to 0x{actual_parent:X} instead of 0x{:X}",
+        parent.0 as isize
+    );
+
+    worker.browser.take();
+    unsafe {
+        let _ = DestroyWindow(parent);
+    }
 }

@@ -127,12 +127,12 @@ impl Tool for WriteFileTool {
             }
         }
 
-        if staged.create_parents {
-            if let Some(parent) = staged.target_path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| ToolError::io(parent, e))?;
-            }
+        if staged.create_parents
+            && let Some(parent) = staged.target_path.parent()
+        {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ToolError::io(parent, e))?;
         }
 
         tokio::fs::write(&staged.target_path, staged.new_content.as_bytes())

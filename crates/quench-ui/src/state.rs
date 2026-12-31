@@ -714,7 +714,7 @@ impl TimelineItems {
             self.streaming_rows.push(self.len);
         }
         let pages = std::sync::Arc::make_mut(&mut self.pages);
-        if self.len % TIMELINE_PAGE_LEN == 0 {
+        if self.len.is_multiple_of(TIMELINE_PAGE_LEN) {
             pages.push(std::sync::Arc::new(Vec::with_capacity(TIMELINE_PAGE_LEN)));
         }
         std::sync::Arc::make_mut(&mut pages[self.len / TIMELINE_PAGE_LEN])
@@ -5244,81 +5244,80 @@ pub struct FileTreeRow {
 }
 
 /// Converts a flat list of workspace-relative file paths into an indented collapsible folder tree.
+///
+/// Builds a borrowed `&str` directory trie in `O(n · depth)` without re-splitting strings during
+/// sorting or allocating intermediate ancestor buffers, and skips descending into collapsed folders.
 pub fn build_folder_tree(files: &[String], collapsed: &HashSet<String>) -> Vec<FileTreeRow> {
-    use std::collections::BTreeSet;
-    let mut dirs: BTreeSet<String> = BTreeSet::new();
-    let mut sorted_files: Vec<&str> = files.iter().map(String::as_str).collect();
-    sorted_files.sort_unstable();
-    sorted_files.dedup();
-    for file in &sorted_files {
-        let mut prefix = String::new();
-        let parts: Vec<&str> = file.split('/').collect();
-        for part in parts.iter().take(parts.len().saturating_sub(1)) {
-            if !prefix.is_empty() {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct TreeNode<'a> {
+        dirs: BTreeMap<&'a str, TreeNode<'a>>,
+        files: BTreeMap<&'a str, &'a str>,
+    }
+
+    let mut root = TreeNode::default();
+    for file in files {
+        let mut node = &mut root;
+        let mut rest = file.as_str();
+        loop {
+            match rest.split_once('/') {
+                Some((seg, tail)) => {
+                    if !seg.is_empty() {
+                        node = node.dirs.entry(seg).or_default();
+                    }
+                    rest = tail;
+                }
+                None => {
+                    if !rest.is_empty() {
+                        node.files.entry(rest).or_insert(file.as_str());
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn emit<'a>(
+        node: &TreeNode<'a>,
+        prefix: &mut String,
+        depth: usize,
+        collapsed: &HashSet<String>,
+        out: &mut Vec<FileTreeRow>,
+    ) {
+        let base_len = prefix.len();
+        for (name, child) in &node.dirs {
+            if base_len > 0 {
                 prefix.push('/');
             }
-            prefix.push_str(part);
-            dirs.insert(prefix.clone());
-        }
-    }
-    let mut entries: Vec<(String, bool)> = Vec::with_capacity(dirs.len() + sorted_files.len());
-    for d in dirs {
-        entries.push((d, true));
-    }
-    for f in sorted_files {
-        entries.push((f.to_string(), false));
-    }
-    entries.sort_by(|(a_path, a_dir), (b_path, b_dir)| {
-        let mut a_iter = a_path.split('/').peekable();
-        let mut b_iter = b_path.split('/').peekable();
-        loop {
-            match (a_iter.next(), b_iter.next()) {
-                (Some(a_seg), Some(b_seg)) => {
-                    let a_is_folder_here = *a_dir || a_iter.peek().is_some();
-                    let b_is_folder_here = *b_dir || b_iter.peek().is_some();
-                    if a_seg != b_seg {
-                        if a_is_folder_here != b_is_folder_here {
-                            return b_is_folder_here.cmp(&a_is_folder_here);
-                        }
-                        return a_seg.cmp(b_seg);
-                    }
-                }
-                (None, None) => return std::cmp::Ordering::Equal,
-                (None, Some(_)) => return std::cmp::Ordering::Less,
-                (Some(_), None) => return std::cmp::Ordering::Greater,
+            prefix.push_str(name);
+            let is_collapsed = collapsed.contains(prefix.as_str());
+            out.push(FileTreeRow {
+                path: prefix.clone(),
+                label: (*name).to_string(),
+                depth,
+                is_dir: true,
+                collapsed: is_collapsed,
+            });
+            if !is_collapsed {
+                emit(child, prefix, depth + 1, collapsed, out);
             }
+            prefix.truncate(base_len);
         }
-    });
-    let mut out = Vec::with_capacity(entries.len());
-    for (path, is_dir) in entries {
-        // Hide entries whose ancestor directory is collapsed.
-        let mut hidden = false;
-        let mut anc = String::new();
-        let parts: Vec<&str> = path.split('/').collect();
-        for part in parts.iter().take(parts.len().saturating_sub(1)) {
-            if !anc.is_empty() {
-                anc.push('/');
-            }
-            anc.push_str(part);
-            if collapsed.contains(&anc) {
-                hidden = true;
-                break;
-            }
+        for (name, full_path) in &node.files {
+            out.push(FileTreeRow {
+                path: (*full_path).to_string(),
+                label: (*name).to_string(),
+                depth,
+                is_dir: false,
+                collapsed: false,
+            });
         }
-        if hidden {
-            continue;
-        }
-        let depth = parts.len().saturating_sub(1);
-        let label = parts.last().copied().unwrap_or(path.as_str()).to_string();
-        let is_collapsed = is_dir && collapsed.contains(&path);
-        out.push(FileTreeRow {
-            path,
-            label,
-            depth,
-            is_dir,
-            collapsed: is_collapsed,
-        });
     }
+
+    let mut out = Vec::with_capacity(files.len());
+    let mut prefix = String::new();
+    emit(&root, &mut prefix, 0, collapsed, &mut out);
     out
 }
 
@@ -9865,10 +9864,11 @@ impl WorkbenchState {
                 let trimmed = title.trim();
                 let next_title =
                     (!trimmed.is_empty() && trimmed != "about:blank").then(|| trimmed.to_owned());
-                if let Some(tab) = self.browser_tab_mut(tab_id) {
-                    if !tab.restore_pending && !tab.restore_blocked {
-                        tab.title = next_title;
-                    }
+                if let Some(tab) = self.browser_tab_mut(tab_id)
+                    && !tab.restore_pending
+                    && !tab.restore_blocked
+                {
+                    tab.title = next_title;
                 }
                 if tab_id == self.active_browser_tab_id {
                     self.sync_active_browser_tab_mirrors();

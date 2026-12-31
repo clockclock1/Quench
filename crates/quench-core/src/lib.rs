@@ -216,8 +216,9 @@ pub use voice::{
     encode_pcm16_wav, list_local_voice_models, pcm16_rms_level, transcribe_with_local_whisper,
 };
 pub use webui::{
-    PairedDevice, WEBUI_MAX_ATTACHMENT_BYTES, WEBUI_MAX_ATTACHMENTS, WebUiAction, WebUiAttachment,
-    WebUiChatSubmission, WebUiServer, WebUiStatus, build_generative_preview_html, detect_lan_ip,
+    PairedDevice, PendingWebUiApproval, WEBUI_MAX_ATTACHMENT_BYTES, WEBUI_MAX_ATTACHMENTS,
+    WebUiAction, WebUiAttachment, WebUiChatSubmission, WebUiEventHub, WebUiModelOption,
+    WebUiServer, WebUiStatus, WebUiWorkspaceOption, build_generative_preview_html, detect_lan_ip,
     render_pairing_badge_svg,
 };
 pub use worktree::{

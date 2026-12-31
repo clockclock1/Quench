@@ -112,10 +112,10 @@ fn respond_status(mut stream: TcpStream, status: &str, response: &[u8]) -> Value
         if line == "\r\n" {
             break;
         }
-        if let Some((key, value)) = line.split_once(':') {
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = Some(value.trim().parse::<usize>().unwrap());
-            }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            content_length = Some(value.trim().parse::<usize>().unwrap());
         }
     }
     let length = content_length.unwrap();

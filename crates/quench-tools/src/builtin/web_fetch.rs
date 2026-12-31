@@ -634,16 +634,15 @@ fn redirect_limit(preparation: &ToolPreparation) -> usize {
 // Decode only the fixed, internally generated network error envelope. External
 // content never becomes an internal route error.
 fn route_failure_output(err: ToolError) -> Result<ToolOutput, ToolError> {
-    if let ToolError::Execution(message) = &err {
-        if let Some(data) = message.strip_prefix("Public reader failed.\n") {
-            if let Ok(meta) = serde_json::from_str::<Value>(data) {
-                return Ok(ToolOutput {
-                    content: message.clone(),
-                    is_error: true,
-                    metadata: Some(meta),
-                });
-            }
-        }
+    if let ToolError::Execution(message) = &err
+        && let Some(data) = message.strip_prefix("Public reader failed.\n")
+        && let Ok(meta) = serde_json::from_str::<Value>(data)
+    {
+        return Ok(ToolOutput {
+            content: message.clone(),
+            is_error: true,
+            metadata: Some(meta),
+        });
     }
     Err(err)
 }

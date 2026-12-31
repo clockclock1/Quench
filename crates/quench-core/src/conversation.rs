@@ -238,10 +238,10 @@ impl Message {
                         })
                         .collect();
                     value["tool_calls"] = Value::Array(calls);
-                    if let Some(reasoning) = &self.reasoning_content {
-                        if !reasoning.is_empty() {
-                            value["reasoning_content"] = Value::String(reasoning.clone());
-                        }
+                    if let Some(reasoning) = &self.reasoning_content
+                        && !reasoning.is_empty()
+                    {
+                        value["reasoning_content"] = Value::String(reasoning.clone());
                     }
                 }
                 value

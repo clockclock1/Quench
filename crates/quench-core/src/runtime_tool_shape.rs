@@ -20,13 +20,14 @@ pub(super) fn normalize_calls(request: &LlmRequest, calls: &mut [ToolCall]) {
         if trimmed_id != call.id {
             call.id = trimmed_id.to_owned();
         }
-        if has_activate && is_tool_search_alias(request, &call.name) {
-            if let Some(mapped) = map_tool_search_args(&call.arguments) {
-                tracing::debug!(raw = %call.name, "normalized ToolSearch alias to activate_tools");
-                call.name = crate::tool_budget::ACTIVATE_TOOLS_NAME.to_owned();
-                call.arguments = mapped;
-                continue;
-            }
+        if has_activate
+            && is_tool_search_alias(request, &call.name)
+            && let Some(mapped) = map_tool_search_args(&call.arguments)
+        {
+            tracing::debug!(raw = %call.name, "normalized ToolSearch alias to activate_tools");
+            call.name = crate::tool_budget::ACTIVATE_TOOLS_NAME.to_owned();
+            call.arguments = mapped;
+            continue;
         }
         if let Some(canonical) = resolve_advertised_name(&request.tools, &call.name)
             && canonical != call.name

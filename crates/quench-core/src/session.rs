@@ -276,17 +276,48 @@ impl SessionId {
         Ok(Self(id))
     }
 
-    /// Generates a compact, unique, validated identifier (`s-<millis base36>-<seq base36>`).
+    /// Generates a compact, cross-process unique, validated identifier
+    /// (`s-<millis base36>-<process nonce>-<seq hex>`).
     pub fn generate() -> Self {
         let millis = now_ms();
         let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-        Self(format!("s-{}{seq:x}", base36(millis)))
+        let nonce = process_session_nonce();
+        Self(format!("s-{}-{nonce}-{seq:x}", base36(millis)))
     }
 
     /// Borrows the raw identifier.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Formats a stable 6-char base36 nonce unique to this OS process instance.
+fn process_session_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE
+        .get_or_init(|| {
+            let pid = u64::from(std::process::id());
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let addr = (&NONCE as *const _ as usize) as u64;
+            // FNV-1a 64-bit mix over pid, high-res clock, and ASLR address.
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in pid
+                .to_le_bytes()
+                .into_iter()
+                .chain(nanos.to_le_bytes())
+                .chain(addr.to_le_bytes())
+            {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            const MOD: u64 = 36u64.pow(6);
+            let full = base36(h % MOD);
+            format!("{full:0>6}")
+        })
+        .as_str()
 }
 
 /// Formats `value` as lowercase base36 without padding.
@@ -1074,10 +1105,10 @@ pub fn rebuild_conversation(
                 turn_id: Some(turn_id),
                 ..
             } => {
-                if !turn_completed.contains(turn_id) {
-                    if let Some(&base_len) = turn_base.get(turn_id) {
-                        conversation.truncate_to(base_len);
-                    }
+                if !turn_completed.contains(turn_id)
+                    && let Some(&base_len) = turn_base.get(turn_id)
+                {
+                    conversation.truncate_to(base_len);
                 }
             }
             SessionRecord::Compacted {
@@ -1634,7 +1665,18 @@ pub trait SessionStore: Send + Sync {
                     break;
                 }
             }
-            for (index, record) in self.load_records(&meta.id)?.iter().enumerate() {
+            let records = match self.load_records(&meta.id) {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %meta.id.as_str(),
+                        error = %error,
+                        "skipping unreadable session during search"
+                    );
+                    continue;
+                }
+            };
+            for (index, record) in records.iter().enumerate() {
                 let Some(text) = record_search_text(record) else {
                     continue;
                 };
@@ -1906,13 +1948,25 @@ impl FileSessionStore {
             if line.trim().is_empty() {
                 continue;
             }
-            let record = serde_json::from_str::<SessionRecord>(&line).map_err(|error| {
-                CoreError::Session(format!(
-                    "could not parse `{}` line {}: {error}",
-                    path.display(),
-                    line_number
-                ))
-            })?;
+            let record = match serde_json::from_str::<SessionRecord>(&line) {
+                Ok(record) => record,
+                Err(error) if !line.ends_with('\n') => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        line = line_number,
+                        error = %error,
+                        "skipping truncated trailing session record"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(CoreError::Session(format!(
+                        "could not parse `{}` line {}: {error}",
+                        path.display(),
+                        line_number
+                    )));
+                }
+            };
             records.push(record);
         }
         Ok(None)
@@ -2062,20 +2116,26 @@ impl SessionStore for FileSessionStore {
 
     fn append_record(&self, id: &SessionId, record: &SessionRecord) -> Result<(), CoreError> {
         validate_session_id(id.as_str())?;
-        let conn = self.guard()?;
-        let line = serde_json::to_string(record).map_err(|error| {
+        let mut conn = self.guard()?;
+        let mut line = serde_json::to_string(record).map_err(|error| {
             CoreError::Session(format!("could not serialize session record: {error}"))
         })?;
+        line.push('\n');
         let path = self.records_path(id);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io_error)?;
         }
+        // Acquire a cross-process SQLite write lock (`BEGIN IMMEDIATE`) before appending so
+        // concurrent store instances never interleave JSONL lines or lose token increments.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_err)?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .map_err(io_error)?;
-        writeln!(file, "{line}").map_err(io_error)?;
+        file.write_all(line.as_bytes()).map_err(io_error)?;
         file.flush().map_err(io_error)?;
         // Checkpoints carry no index fields. Avoid rewriting the global session list on every tool.
         if matches!(
@@ -2084,10 +2144,11 @@ impl SessionStore for FileSessionStore {
         ) || matches!(record, SessionRecord::WorkUpdated {job,..}
                 if !job.phase.settled() && !job.details.trace.is_empty())
         {
+            tx.commit().map_err(sql_err)?;
             return Ok(());
         }
 
-        if let Some(mut meta) = get_meta_conn(&conn, id)? {
+        if let Some(mut meta) = get_meta_conn(&tx, id)? {
             let timestamp = record.timestamp_ms();
             if timestamp > meta.updated_at_ms {
                 meta.updated_at_ms = timestamp;
@@ -2114,8 +2175,9 @@ impl SessionStore for FileSessionStore {
             {
                 meta.last_user_message_at_ms = timestamp;
             }
-            upsert_meta_tx(&conn, &meta)?;
+            upsert_meta_tx(&tx, &meta)?;
         }
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
@@ -2746,6 +2808,100 @@ mod tests {
         );
         fs::write(store.records_path(&id), format!("{valid}\r\n\r\n{valid}")).unwrap();
         assert_eq!(store.load_records(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn generated_session_ids_include_process_nonce_and_stay_valid() {
+        let a = SessionId::generate();
+        let b = SessionId::generate();
+        assert_ne!(a, b);
+        validate_session_id(a.as_str()).unwrap();
+        validate_session_id(b.as_str()).unwrap();
+        let parts: Vec<&str> = a.as_str().split('-').collect();
+        assert_eq!(parts.len(), 4, "expected s-<ts>-<nonce>-<seq>, got {a:?}");
+        assert_eq!(parts[0], "s");
+        assert_eq!(parts[2].len(), 6);
+        assert!(b.as_str().contains(&format!("-{}-", parts[2])));
+    }
+
+    #[test]
+    fn concurrent_independent_stores_append_without_corruption_or_lost_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let init_store = FileSessionStore::open(&root).unwrap();
+        let id = SessionId::generate();
+        let meta = SessionMeta::new(id.clone(), "Concurrent", &root, "test");
+        init_store.save_meta(&meta).unwrap();
+        drop(init_store);
+
+        let mut handles = Vec::new();
+        for worker in 0..8u64 {
+            let root = root.clone();
+            let id = id.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = FileSessionStore::open(&root).unwrap();
+                for i in 0..100u64 {
+                    store
+                        .append_record(
+                            &id,
+                            &SessionRecord::UsageUpdated {
+                                timestamp_ms: worker * 1000 + i,
+                                turn_id: worker * 1000 + i,
+                                prompt_tokens: 1,
+                                completion_tokens: 2,
+                            },
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let verify = FileSessionStore::open(&root).unwrap();
+        let records = verify.load_records(&id).unwrap();
+        assert_eq!(records.len(), 800);
+        let meta = verify.load_meta(&id).unwrap().unwrap();
+        assert_eq!(meta.prompt_tokens, 800);
+        assert_eq!(meta.completion_tokens, 1600);
+    }
+
+    #[test]
+    fn truncated_trailing_record_is_recovered_and_search_skips_corrupt_sessions() {
+        let (_dir, store) = temp_store();
+        let tail_id = SessionId::new("session-tail").unwrap();
+        let tail_meta = SessionMeta::new(tail_id.clone(), "Tail", _dir.path(), "m");
+        store.save_meta(&tail_meta).unwrap();
+        let valid = serde_json::to_string(&SessionRecord::UserMessage {
+            timestamp_ms: 1,
+            turn_id: 1,
+            content: "needle-tail-ok".into(),
+            images: vec![],
+        })
+        .unwrap();
+        let mut raw = String::new();
+        for _ in 0..20 {
+            raw.push_str(&valid);
+            raw.push('\n');
+        }
+        raw.push_str("{\"type\":\"assistant_message\",\"content\":\"half");
+        fs::write(store.records_path(&tail_id), &raw).unwrap();
+        let recovered = store.load_records(&tail_id).unwrap();
+        assert_eq!(recovered.len(), 20);
+        // Original file is preserved untouched on disk.
+        assert_eq!(
+            fs::read_to_string(store.records_path(&tail_id)).unwrap(),
+            raw
+        );
+
+        // A mid-file corrupt session must not block search across healthy sessions.
+        let bad_id = SessionId::new("session-bad").unwrap();
+        store
+            .save_meta(&SessionMeta::new(bad_id.clone(), "Bad", _dir.path(), "m"))
+            .unwrap();
+        fs::write(store.records_path(&bad_id), format!("{valid}\nnot-json\n")).unwrap();
+        let hits = store.search("needle-tail-ok", 10).unwrap();
+        assert!(hits.iter().any(|h| h.id == tail_id));
     }
 
     #[test]

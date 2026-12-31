@@ -880,29 +880,6 @@ fn render_text_context_menu(
         let state_ref = text_menu.clone();
         let copy_cb = copy.clone();
         let notify_cb = on_code_copied.clone();
-        let full = entry.full_text.clone();
-        let key = entry.copy_key.clone();
-        card = card.child(menu_row(
-            "tcm-copy-all-md",
-            Icons::file(13.0, text_muted).into_any_element(),
-            match locale {
-                Locale::ZhCn => "复制全部（Markdown）",
-                Locale::ZhTw => "複製全部（Markdown）",
-                _ => "Copy all (Markdown)",
-            },
-            None,
-            Box::new(move |window, cx| {
-                copy_cb(full.clone(), cx);
-                notify_cb(key.clone(), cx);
-                state_ref.update(cx, |s, _| s.open = None);
-                window.refresh();
-            }),
-        ));
-    }
-    {
-        let state_ref = text_menu.clone();
-        let copy_cb = copy.clone();
-        let notify_cb = on_code_copied.clone();
         let plain_all = strip_markdown_to_plain(&entry.full_text);
         let key = entry.copy_key.clone();
         card = card.child(menu_row(
@@ -917,6 +894,29 @@ fn render_text_context_menu(
             Box::new(move |window, cx| {
                 copy_cb(plain_all.clone(), cx);
                 notify_cb(format!("{key}-plain"), cx);
+                state_ref.update(cx, |s, _| s.open = None);
+                window.refresh();
+            }),
+        ));
+    }
+    {
+        let state_ref = text_menu.clone();
+        let copy_cb = copy.clone();
+        let notify_cb = on_code_copied.clone();
+        let full = entry.full_text.clone();
+        let key = entry.copy_key.clone();
+        card = card.child(menu_row(
+            "tcm-copy-all-md",
+            Icons::file(13.0, text_muted).into_any_element(),
+            match locale {
+                Locale::ZhCn => "复制全部（Markdown）",
+                Locale::ZhTw => "複製全部（Markdown）",
+                _ => "Copy all (Markdown)",
+            },
+            None,
+            Box::new(move |window, cx| {
+                copy_cb(full.clone(), cx);
+                notify_cb(key.clone(), cx);
                 state_ref.update(cx, |s, _| s.open = None);
                 window.refresh();
             }),

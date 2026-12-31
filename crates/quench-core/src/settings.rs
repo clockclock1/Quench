@@ -706,9 +706,13 @@ pub struct AppSettings {
     /// Configured SSH remote development hosts (Settings -> Automation & Remote).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remote_hosts: Vec<crate::remote::RemoteHost>,
-    /// Preferred TCP port for the LAN WebUI HTTP server (`None` = `17890`).
+    /// Preferred TCP port for the WebUI HTTP server (`None` = `17890`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webui_port: Option<u16>,
+    /// Whether the WebUI HTTP server accepts connections from the local network (`0.0.0.0`).
+    /// Defaults to `false` (loopback-only `127.0.0.1`).
+    #[serde(default)]
+    pub webui_allow_lan: bool,
     /// Whether native OS desktop notifications fire on background approvals / turn completions.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
@@ -828,6 +832,7 @@ impl Default for AppSettings {
             disabled_builtin_subagents: Vec::new(),
             remote_hosts: Vec::new(),
             webui_port: None,
+            webui_allow_lan: false,
             desktop_notifications: false,
             web_search_backend: quench_tools::WebSearchBackend::default(),
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
@@ -886,6 +891,7 @@ impl fmt::Debug for AppSettings {
             .field("custom_subagents", &self.custom_subagents)
             .field("remote_hosts", &self.remote_hosts)
             .field("webui_port", &self.webui_port)
+            .field("webui_allow_lan", &self.webui_allow_lan)
             .field("desktop_notifications", &self.desktop_notifications)
             .field("tool_budget", &self.tool_budget)
             .field("external_path_grants", &self.external_path_grants)
@@ -1491,62 +1497,51 @@ impl SettingsStore for FileSettingsStore {
             .map_err(|error| CoreError::Config(format!("failed to serialize settings: {error}")))?;
         json.push('\n');
 
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(&tmp).map_err(|error| {
-                CoreError::Config(format!(
-                    "failed to write temporary settings {}: {error}",
-                    tmp.display()
-                ))
-            })?;
-            use std::io::Write;
-            file.write_all(json.as_bytes()).map_err(|error| {
-                CoreError::Config(format!(
-                    "failed to write temporary settings {}: {error}",
-                    tmp.display()
-                ))
-            })?;
-            file.sync_all().map_err(|error| {
-                CoreError::Config(format!(
-                    "failed to flush temporary settings {}: {error}",
-                    tmp.display()
-                ))
-            })?;
-        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|error| {
+            CoreError::Config(format!(
+                "failed to create temporary settings file in {}: {error}",
+                parent.display()
+            ))
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).map_err(
+            std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o600)).map_err(
                 |error| {
                     CoreError::Config(format!(
                         "failed to restrict permissions on {}: {error}",
-                        tmp.display()
+                        temp.path().display()
                     ))
                 },
             )?;
         }
-
-        #[cfg(windows)]
-        if self.path.exists() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-        if let Err(error) = std::fs::rename(&tmp, &self.path) {
-            // Fall back to a direct write so a locked destination cannot lose the settings.
-            std::fs::write(&self.path, json.as_bytes()).map_err(|fallback| {
+        {
+            use std::io::Write;
+            temp.write_all(json.as_bytes()).map_err(|error| {
                 CoreError::Config(format!(
-                    "failed to replace settings {} ({error}; fallback: {fallback})",
-                    self.path.display()
+                    "failed to write temporary settings {}: {error}",
+                    temp.path().display()
                 ))
             })?;
-            let _ = std::fs::remove_file(&tmp);
+            temp.as_file().sync_all().map_err(|error| {
+                CoreError::Config(format!(
+                    "failed to flush temporary settings {}: {error}",
+                    temp.path().display()
+                ))
+            })?;
         }
+        temp.persist(&self.path).map_err(|error| {
+            CoreError::Config(format!(
+                "failed to atomically replace settings {}: {}",
+                self.path.display(),
+                error.error
+            ))
+        })?;
         Ok(())
     }
 }
@@ -2362,6 +2357,7 @@ mod tests {
                 remote_path: "/home/dev/app".to_string(),
             }],
             webui_port: Some(17890),
+            webui_allow_lan: true,
             desktop_notifications: true,
             web_search_backend: quench_tools::WebSearchBackend::DuckDuckGo,
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),

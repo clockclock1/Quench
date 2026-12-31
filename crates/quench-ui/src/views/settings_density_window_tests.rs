@@ -741,6 +741,7 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
             if tab == SettingsTab::Network {
                 for id in [
                     "net-vault-toggle",
+                    "webui-allow-lan-toggle",
                     "webui-start-btn",
                     "settings-clear-archived",
                 ] {
@@ -749,7 +750,10 @@ fn full_settings_shared_search_and_page_heading_are_aligned_on_every_destination
                         control.right() <= pane.right() + px(1.)
                             && control.left() >= pane.left()
                             && control.size.height
-                                >= px(if scale > 1. && id != "net-vault-toggle" {
+                                >= px(if scale > 1.
+                                    && id != "net-vault-toggle"
+                                    && id != "webui-allow-lan-toggle"
+                                {
                                     48.
                                 } else {
                                     38.

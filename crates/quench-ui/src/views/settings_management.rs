@@ -1026,28 +1026,85 @@ pub fn render_data_relocation(
         .children(status_banner("reloc-fb", relocate_feedback, tokens))
 }
 
-/// Renders the WebUI pairing QR badge SVG + 6-digit pairing code + paired devices table.
+/// Callback signature for rotating the 6-digit WebUI pairing code.
+pub type RotateCodeHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback signature for toggling per-device approval permission.
+pub type DeviceApproveHandler = Rc<dyn Fn(String, bool, &mut Window, &mut App)>;
+/// Callback signature for revoking one paired WebUI device.
+pub type DeviceRevokeHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Renders the WebUI pairing QR badge SVG (LAN mode only) + 6-digit pairing code + paired devices table.
 pub fn render_webui_qr_and_devices(
     locale: Locale,
     status: &WebUiStatus,
+    on_rotate: Option<RotateCodeHandler>,
+    on_toggle_approve: Option<DeviceApproveHandler>,
+    on_revoke: Option<DeviceRevokeHandler>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
     let zh = is_zh(locale);
-    let pairing_link = format!("{}#code={}", status.url, status.pairing_code);
-    let qr_img = render_pairing_badge_svg(&pairing_link)
-        .and_then(|svg| gpui_image_from_mime_bytes("image/svg+xml", svg.into_bytes()));
+    let qr_img = if status.allow_lan {
+        let pairing_link = format!("{}#code={}", status.url, status.pairing_code);
+        render_pairing_badge_svg(&pairing_link)
+            .and_then(|svg| gpui_image_from_mime_bytes("image/svg+xml", svg.into_bytes()))
+    } else {
+        None
+    };
 
-    let mut devices = div().flex().flex_col().gap(px(4.0)).flex_1().min_w(px(0.0));
+    let mut code_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            Label::new(SharedString::from(format!(
+                "{}: {}",
+                if zh { "6 位配对码" } else { "Pairing code" },
+                status.pairing_code
+            )))
+            .id("webui-pair-code")
+            .text_size(tokens.ui_text(TEXT_UI_PX))
+            .text_color(tokens.accent),
+        );
+    if let Some(cb) = on_rotate {
+        code_row = code_row.child(
+            Button::new("webui-rotate-code-btn")
+                .debug_selector(|| "webui-rotate-code-btn".into())
+                .label(t(locale, TextKey::WebUiRotateCode))
+                .outline()
+                .xsmall()
+                .on_click(move |_, window, cx| cb(window, cx)),
+        );
+    }
+
+    let mut devices = div().flex().flex_col().gap(px(6.0)).flex_1().min_w(px(0.0));
     devices = devices.child(
-        Label::new(SharedString::from(format!(
-            "{}: {}",
-            if zh { "6 位配对码" } else { "Pairing code" },
-            status.pairing_code
-        )))
-        .id("webui-pair-code")
-        .text_size(tokens.ui_text(TEXT_UI_PX))
-        .text_color(tokens.accent),
+        Label::new(t(
+            locale,
+            if status.allow_lan {
+                TextKey::WebUiLanEnabled
+            } else {
+                TextKey::WebUiLocalOnly
+            },
+        ))
+        .id("webui-bind-mode-badge")
+        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+        .text_color(if status.allow_lan {
+            tokens.status_ok
+        } else {
+            tokens.text_muted
+        }),
     );
+    devices = devices.child(code_row);
+    if !status.allow_lan {
+        devices = devices.child(
+            Label::new(t(locale, TextKey::WebUiAllowLanHint))
+                .id("webui-local-only-hint")
+                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                .text_color(tokens.text_muted),
+        );
+    }
     if status.paired_devices.is_empty() {
         devices = devices.child(
             Label::new(if zh {
@@ -1061,23 +1118,69 @@ pub fn render_webui_qr_and_devices(
         );
     } else {
         for (idx, dev) in status.paired_devices.iter().enumerate() {
-            devices = devices.child(
-                Label::new(SharedString::from(format!(
-                    "• {} ({})",
-                    dev.name,
-                    if dev.can_approve { "Approve" } else { "Read" }
-                )))
+            let mut row = div()
                 .id(SharedString::from(format!("webui-dev-{idx}")))
-                .text_size(tokens.ui_text(TEXT_MICRO_PX))
-                .text_color(tokens.text_secondary),
-            );
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(tokens.surface)
+                .child(
+                    Label::new(SharedString::from(dev.name.clone()))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                        .text_color(tokens.text_secondary),
+                );
+            let mut actions = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_none();
+            if let Some(toggle_cb) = on_toggle_approve.clone() {
+                let id = dev.id.clone();
+                let next_allow = !dev.can_approve;
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("webui-dev-perm-{idx}")))
+                        .label(t(
+                            locale,
+                            if dev.can_approve {
+                                TextKey::WebUiCanApprove
+                            } else {
+                                TextKey::WebUiReadOnly
+                            },
+                        ))
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, window, cx| {
+                            toggle_cb(id.clone(), next_allow, window, cx)
+                        }),
+                );
+            }
+            if let Some(revoke_cb) = on_revoke.clone() {
+                let id = dev.id.clone();
+                actions = actions.child(
+                    Button::new(SharedString::from(format!("webui-dev-revoke-{idx}")))
+                        .label(t(locale, TextKey::WebUiRevokeDevice))
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, window, cx| revoke_cb(id.clone(), window, cx)),
+                );
+            }
+            row = row.child(actions);
+            devices = devices.child(row);
         }
     }
 
     div()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
         .gap(px(12.0))
         .pt(px(6.0))
         .children(qr_img.map(|handle| {

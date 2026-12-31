@@ -832,7 +832,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                 if state.is_busy() || state.update_busy {
                     // Legacy Windows `conhost.exe` has a 4-frame ASCII spinner; stepping at
                     // 200ms (5 Hz) stays calm and avoids frantic status bar repainting.
-                    let step_now = !state.glyphs.ascii || tick_count % 2 == 0;
+                    let step_now = !state.glyphs.ascii || tick_count.is_multiple_of(2);
                     if step_now {
                         state.spinner_tick = state.spinner_tick.wrapping_add(1);
                         dirty = true;
@@ -841,7 +841,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
                     dirty = true;
                 }
                 had_flash = flash_now;
-                if tick_count % 10 == 0
+                if tick_count.is_multiple_of(10)
                     && let (Some(root), Some(s)) = (data_root.as_ref(), store.as_ref())
                 {
                     let settings_stamp =

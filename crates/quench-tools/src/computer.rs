@@ -374,10 +374,10 @@ fn is_known_key(name: &str) -> bool {
     if NAMED_KEYS.contains(&name) {
         return true;
     }
-    if let Some(rest) = name.strip_prefix('f') {
-        if let Ok(index) = rest.parse::<u8>() {
-            return (1..=24).contains(&index);
-        }
+    if let Some(rest) = name.strip_prefix('f')
+        && let Ok(index) = rest.parse::<u8>()
+    {
+        return (1..=24).contains(&index);
     }
     let mut chars = name.chars();
     matches!((chars.next(), chars.next()), (Some(ch), None) if ch.is_ascii_alphanumeric())
@@ -1409,13 +1409,13 @@ fn scoped_input_schema(properties: Value, additional_required: &[&str]) -> Value
 }
 
 fn validate_point(window: &DesktopWindow, point: Option<(i32, i32)>) -> Result<(), ToolError> {
-    if let Some((x, y)) = point {
-        if x < 0 || y < 0 || i64::from(x) >= window.width || i64::from(y) >= window.height {
-            return Err(ToolError::InvalidInput(format!(
-                "window-relative coordinates ({x}, {y}) are outside the {}x{} selected window",
-                window.width, window.height
-            )));
-        }
+    if let Some((x, y)) = point
+        && (x < 0 || y < 0 || i64::from(x) >= window.width || i64::from(y) >= window.height)
+    {
+        return Err(ToolError::InvalidInput(format!(
+            "window-relative coordinates ({x}, {y}) are outside the {}x{} selected window",
+            window.width, window.height
+        )));
     }
     Ok(())
 }

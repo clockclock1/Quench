@@ -27,6 +27,8 @@ const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Maximum bytes of combined stdout/stderr returned to the model.
 const MAX_OUTPUT_BYTES: usize = 24 * 1024;
+/// Maximum live streaming bytes emitted per pipe to protect slow UI consumers.
+const MAX_LIVE_OUTPUT_BYTES: usize = 512 * 1024;
 /// Time window after which pending output is flushed as a chunk.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 /// Byte window after which pending output is flushed as a chunk.
@@ -55,7 +57,7 @@ fn spec_for_host(env: &HostEnvironment) -> ToolSpec {
     ToolSpec {
         name: "run_command".into(),
         description: format!(
-            "Run one command in a fresh workspace shell, independent of terminal tabs. Default if shell omitted: {}. Use that shell's syntax. Returns combined stdout/stderr (64 KiB, keeps start/end if truncated) and actual shell exit status. Preserve failing status in pipelines/compound commands. Default timeout 60s.",
+            "Run one command in a fresh workspace shell, independent of terminal tabs. Default if shell omitted: {}. Use that shell's syntax. Returns combined stdout/stderr (24 KiB, keeps start/end if truncated) and actual shell exit status. Preserve failing status in pipelines/compound commands. Default timeout 60s.",
             env.command_dialect(env.default_tool_shell())
         ),
         parameters_schema: json!({
@@ -487,6 +489,8 @@ struct PipeCapture<'a> {
     tx: Option<&'a UnboundedSender<CommandOutputChunk>>,
     capture: CaptureBuffer,
     pending: Vec<u8>,
+    streamed_bytes: usize,
+    stream_truncated: bool,
 }
 
 impl<'a> PipeCapture<'a> {
@@ -497,7 +501,47 @@ impl<'a> PipeCapture<'a> {
             tx: ctx.output_tx.as_ref(),
             capture: CaptureBuffer::default(),
             pending: Vec::new(),
+            streamed_bytes: 0,
+            stream_truncated: false,
         }
+    }
+
+    fn emit_live_truncation_marker(&mut self) {
+        if self.stream_truncated {
+            return;
+        }
+        self.stream_truncated = true;
+        if let Some(tx) = self.tx {
+            let _ = tx.send(CommandOutputChunk {
+                call_id: self.call_id.to_owned(),
+                stream: self.stream,
+                text: format!(
+                    "\n[live output truncated at {} KiB; final summary keeps start/end]\n",
+                    MAX_LIVE_OUTPUT_BYTES / 1024
+                ),
+            });
+        }
+    }
+
+    fn push_live(&mut self, bytes: &[u8]) -> bool {
+        if self.tx.is_none() || self.stream_truncated || bytes.is_empty() {
+            return false;
+        }
+        let remaining = MAX_LIVE_OUTPUT_BYTES.saturating_sub(self.streamed_bytes);
+        if remaining == 0 {
+            self.flush(true);
+            self.emit_live_truncation_marker();
+            return false;
+        }
+        let take = bytes.len().min(remaining);
+        self.pending.extend_from_slice(&bytes[..take]);
+        self.streamed_bytes += take;
+        if take < bytes.len() {
+            self.flush(true);
+            self.emit_live_truncation_marker();
+            return false;
+        }
+        true
     }
 
     async fn pump<R: CommandPipe>(&mut self, mut reader: R) {
@@ -530,14 +574,15 @@ impl<'a> PipeCapture<'a> {
                 Ok(n) => n,
             };
             self.capture.push(&scratch[..n]);
-            if self.tx.is_some() {
-                self.pending.extend_from_slice(&scratch[..n]);
+            if self.push_live(&scratch[..n]) {
                 if self.pending.len() >= FLUSH_BYTES {
                     self.flush(false);
                     flush_at = None;
                 } else if flush_at.is_none() {
                     flush_at = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
                 }
+            } else if self.stream_truncated {
+                flush_at = None;
             }
         }
         self.flush(true);
@@ -632,6 +677,41 @@ mod bounded_capture_tests {
         assert_eq!(split_output_budget(200, 100_000, 65_536), (200, 65_336));
         assert_eq!(split_output_budget(100_000, 200, 65_536), (65_336, 200));
         assert_eq!(split_output_budget(3, 5, 65_536), (3, 5));
+    }
+
+    #[test]
+    fn live_stream_is_bounded_and_emits_single_truncation_marker() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut capture = PipeCapture {
+            stream: OutputStream::Stdout,
+            call_id: "c1",
+            tx: Some(&tx),
+            capture: CaptureBuffer::default(),
+            pending: Vec::new(),
+            streamed_bytes: 0,
+            stream_truncated: false,
+        };
+        let chunk = vec![b'x'; FLUSH_BYTES];
+        // Feed 2 MiB of live output; the channel must stay bounded near MAX_LIVE_OUTPUT_BYTES.
+        for _ in 0..512 {
+            capture.capture.push(&chunk);
+            if capture.push_live(&chunk) && capture.pending.len() >= FLUSH_BYTES {
+                capture.flush(false);
+            }
+        }
+        let finished = capture.finish();
+        assert_eq!(finished.bytes_seen, 512 * FLUSH_BYTES);
+        let mut total = 0usize;
+        let mut markers = 0usize;
+        while let Ok(item) = rx.try_recv() {
+            if item.text.contains("live output truncated") {
+                markers += 1;
+            } else {
+                total += item.text.len();
+            }
+        }
+        assert_eq!(total, MAX_LIVE_OUTPUT_BYTES);
+        assert_eq!(markers, 1);
     }
 }
 

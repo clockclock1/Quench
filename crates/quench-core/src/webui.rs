@@ -1,14 +1,19 @@
-//! Pure-Rust LAN WebUI + Generative UI local preview HTTP server.
+//! Pure-Rust LAN/Local WebUI + Generative UI local preview HTTP server.
 //!
 //! Built directly on `tokio::net::TcpListener` with zero extra web framework dependencies:
-//! - 6-digit one-time pairing code + QR SVG badge + paired device registry (`PairedDevice`)
-//!   with per-device tool-approval permission & revoke controls
-//! - Real-time Server-Sent Events (`GET /api/events`) broadcast stream
-//! - Mobile/browser endpoints: `/api/pair`, `/api/devices`, `/api/sessions`,
+//! - Configurable local-only (`127.0.0.1`) or LAN (`0.0.0.0`) binding via `allow_lan`
+//! - 6-digit one-time pairing code + QR SVG badge + per-IP brute-force rate limit (HTTP 429)
+//! - Paired device registry (`PairedDevice`) with per-device tool-approval permission & revoke controls
+//! - `HttpOnly; SameSite=Lax` session cookie on pair (+ Bearer / `?token=` API compatibility)
+//! - Real-time Server-Sent Events (`GET /api/events`) via [`WebUiEventHub`]
+//! - Endpoints: `/api/pair`, `/api/logout`, `/api/status`, `/api/devices`, `/api/approvals`,
+//!   `/api/models`, `/api/workspaces`, `/api/sessions`, `/api/sessions/new`,
 //!   `/api/sessions/<id>`, `/api/chat` (with up to 5 file/image attachments),
-//!   `/api/stop`, `/api/approve` (Allow once / Deny), `/api/model`
-//! - Local sandboxed Generative UI & Mermaid preview host (`/preview/<id>`) consumed by the
-//!   embedded WebView2 panel.
+//!   `/api/stop`, `/api/approve`, `/api/model`
+//! - Loopback-only sandboxed Generative UI & Mermaid preview host (`/preview/<id>`).
+
+#[path = "webui_assets.rs"]
+mod assets;
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -16,6 +21,7 @@ use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -216,6 +222,247 @@ fn append_lan_file_refs(prompt: &mut String, refs: &[String]) {
     }
 }
 
+/// Pending tool/diff approval surfaced to paired WebUI clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWebUiApproval {
+    /// Session owning this approval request.
+    pub session_id: String,
+    /// Unique tool call identifier.
+    pub call_id: String,
+    /// Kind label (e.g. `command`, `diff`, `tool`).
+    pub kind: String,
+    /// Short heading shown on the approval card.
+    pub title: String,
+    /// Optional command or argument detail.
+    pub detail: String,
+    /// Optional unified diff preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Epoch milliseconds when the approval was requested.
+    pub requested_at_ms: u64,
+}
+
+/// One model option selectable from the WebUI top bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUiModelOption {
+    /// Owning provider profile id.
+    pub profile_id: String,
+    /// Model identifier.
+    pub model: String,
+    /// Display label.
+    pub label: String,
+}
+
+/// One workspace option offered when creating a session from the WebUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebUiWorkspaceOption {
+    /// Absolute workspace path string.
+    pub path: String,
+    /// Friendly display name.
+    pub name: String,
+}
+
+#[derive(Debug, Default)]
+struct HubInner {
+    approvals: Vec<PendingWebUiApproval>,
+    session_states: HashMap<String, String>,
+    models: Vec<WebUiModelOption>,
+    workspaces: Vec<WebUiWorkspaceOption>,
+}
+
+/// Cloneable real-time event and snapshot hub shared between the bridge relay and WebUI server.
+#[derive(Clone)]
+pub struct WebUiEventHub {
+    sse_tx: broadcast::Sender<String>,
+    inner: Arc<Mutex<HubInner>>,
+}
+
+impl WebUiEventHub {
+    fn new(sse_tx: broadcast::Sender<String>) -> Self {
+        Self {
+            sse_tx,
+            inner: Arc::new(Mutex::new(HubInner::default())),
+        }
+    }
+
+    fn emit(&self, event_name: &str, payload: &serde_json::Value) {
+        let frame = format!("event: {event_name}\ndata: {payload}\n\n");
+        let _ = self.sse_tx.send(frame);
+    }
+
+    /// Updates a session's lifecycle state and broadcasts it over SSE.
+    pub fn record_state(&self, session_id: &str, state: &str) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if state == "idle" || state == "completed" || state == "cancelled" {
+                guard.session_states.remove(session_id);
+            } else {
+                guard
+                    .session_states
+                    .insert(session_id.to_string(), state.to_string());
+            }
+        }
+        self.emit(
+            "state",
+            &serde_json::json!({ "session_id": session_id, "state": state }),
+        );
+    }
+
+    /// Streams one assistant text delta over SSE.
+    pub fn publish_delta(&self, session_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.emit(
+            "delta",
+            &serde_json::json!({ "session_id": session_id, "text": text }),
+        );
+    }
+
+    /// Broadcasts a tool execution update over SSE.
+    pub fn publish_tool(&self, session_id: &str, call_id: &str, name: &str, status: &str) {
+        self.emit(
+            "tool",
+            &serde_json::json!({
+                "session_id": session_id,
+                "call_id": call_id,
+                "name": name,
+                "status": status,
+            }),
+        );
+    }
+
+    /// Stores a pending approval and broadcasts it over SSE.
+    pub fn record_approval(&self, approval: PendingWebUiApproval) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.approvals.retain(|a| {
+                !(a.session_id == approval.session_id && a.call_id == approval.call_id)
+            });
+            guard.approvals.push(approval.clone());
+        }
+        if let Ok(payload) = serde_json::to_value(&approval) {
+            self.emit("approval", &payload);
+        }
+    }
+
+    /// Clears a resolved approval and notifies every connected client.
+    pub fn resolve_approval(&self, session_id: Option<&str>, call_id: &str) {
+        let mut removed = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.approvals.retain(|a| {
+                let matches =
+                    a.call_id == call_id && session_id.is_none_or(|sid| sid == a.session_id);
+                if matches {
+                    removed.push(a.session_id.clone());
+                }
+                !matches
+            });
+        }
+        if removed.is_empty() {
+            self.emit(
+                "approval_resolved",
+                &serde_json::json!({ "session_id": session_id, "call_id": call_id }),
+            );
+        } else {
+            for sid in removed {
+                self.emit(
+                    "approval_resolved",
+                    &serde_json::json!({ "session_id": sid, "call_id": call_id }),
+                );
+            }
+        }
+    }
+
+    /// Clears all pending approvals for one session (e.g. turn completed/cancelled).
+    pub fn clear_session_approvals(&self, session_id: &str) {
+        let mut call_ids = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.approvals.retain(|a| {
+                if a.session_id == session_id {
+                    call_ids.push(a.call_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for call_id in call_ids {
+            self.emit(
+                "approval_resolved",
+                &serde_json::json!({ "session_id": session_id, "call_id": call_id }),
+            );
+        }
+    }
+
+    /// Broadcasts turn completion/cancellation/failure and refreshes state.
+    pub fn publish_turn(&self, session_id: &str, status: &str, error: Option<&str>) {
+        self.clear_session_approvals(session_id);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.session_states.remove(session_id);
+        }
+        self.emit(
+            "turn",
+            &serde_json::json!({
+                "session_id": session_id,
+                "status": status,
+                "error": error,
+            }),
+        );
+    }
+
+    /// Notifies connected clients to refresh their session list.
+    pub fn notify_sessions_changed(&self) {
+        self.emit("sessions", &serde_json::json!({ "ok": true }));
+    }
+
+    /// Updates the selectable models exposed to WebUI clients.
+    pub fn set_models(&self, models: Vec<WebUiModelOption>) {
+        let payload = serde_json::json!({ "models": &models });
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.models = models;
+        }
+        self.emit("models", &payload);
+    }
+
+    /// Updates the known project workspaces exposed to WebUI clients.
+    pub fn set_workspaces(&self, workspaces: Vec<WebUiWorkspaceOption>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.workspaces = workspaces;
+        }
+    }
+
+    /// Snapshot of currently pending approvals.
+    pub fn snapshot_approvals(&self) -> Vec<PendingWebUiApproval> {
+        self.inner
+            .lock()
+            .map(|g| g.approvals.clone())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot of live non-idle session states.
+    pub fn snapshot_states(&self) -> HashMap<String, String> {
+        self.inner
+            .lock()
+            .map(|g| g.session_states.clone())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot of selectable models.
+    pub fn snapshot_models(&self) -> Vec<WebUiModelOption> {
+        self.inner
+            .lock()
+            .map(|g| g.models.clone())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot of known workspaces.
+    pub fn snapshot_workspaces(&self) -> Vec<WebUiWorkspaceOption> {
+        self.inner
+            .lock()
+            .map(|g| g.workspaces.clone())
+            .unwrap_or_default()
+    }
+}
+
 /// Action submitted from a paired LAN WebUI client into the desktop bridge.
 #[derive(Debug)]
 pub enum WebUiAction {
@@ -246,8 +493,19 @@ pub enum WebUiAction {
     },
     /// Switch active model for subsequent turns.
     SwitchModel {
+        /// Target session id, or `None` for active session.
+        session_id: Option<String>,
         /// Model name or profile id.
         model: String,
+    },
+    /// Create a new session from the WebUI.
+    NewSession {
+        /// Optional workspace path; falls back to desktop default workspace when omitted.
+        workspace: Option<String>,
+        /// Optional initial title.
+        title: Option<String>,
+        /// Sends back the created session id or an error message.
+        reply: oneshot::Sender<Result<String, String>>,
     },
 }
 
@@ -280,7 +538,7 @@ pub struct PairedDevice {
     pub paired_at_ms: u64,
 }
 
-/// Status snapshot of the running LAN WebUI server.
+/// Status snapshot of the running WebUI server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WebUiStatus {
     /// Whether the HTTP listener is currently active.
@@ -289,26 +547,41 @@ pub struct WebUiStatus {
     pub port: u16,
     /// Public landing page for the code exchange. Never includes a bearer token.
     pub url: String,
+    /// Whether LAN clients (`0.0.0.0`) are allowed to connect.
+    pub allow_lan: bool,
     /// 6-digit one-time pairing code accepted by `/api/pair`.
     pub pairing_code: String,
     /// Currently paired devices.
     pub paired_devices: Vec<PairedDevice>,
 }
 
+const PAIR_MAX_FAILURES: u32 = 5;
+const PAIR_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct PairAttemptState {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
 #[derive(Debug)]
 struct WebUiSharedState {
+    allow_lan: bool,
     master_token: String,
     pairing_code: String,
     devices: Vec<PairedDevice>,
+    next_device_seq: u64,
+    pair_attempts: HashMap<IpAddr, PairAttemptState>,
 }
 
-/// Live handle to the background LAN WebUI + local Generative UI preview HTTP server.
+/// Live handle to the background LAN/Local WebUI + local Generative UI preview HTTP server.
 pub struct WebUiServer {
     addr: SocketAddr,
+    allow_lan: bool,
     token: String,
     shared: Arc<Mutex<WebUiSharedState>>,
     previews: Arc<Mutex<HashMap<String, String>>>,
-    sse_tx: broadcast::Sender<String>,
+    hub: WebUiEventHub,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -316,6 +589,20 @@ impl WebUiServer {
     /// Starts the HTTP server bound to `bind_addr` (e.g. `0.0.0.0:17890` or `127.0.0.1:0`).
     pub async fn start(
         bind_addr: &str,
+        store: Arc<dyn SessionStore>,
+        chat_tx: mpsc::UnboundedSender<WebUiChatSubmission>,
+    ) -> Result<Self, CoreError> {
+        let inferred_lan = bind_addr
+            .parse::<SocketAddr>()
+            .map(|a| !a.ip().is_loopback())
+            .unwrap_or_else(|_| !bind_addr.starts_with("127.") && !bind_addr.starts_with("[::1]"));
+        Self::start_with_options(bind_addr, inferred_lan, store, chat_tx).await
+    }
+
+    /// Starts the HTTP server with explicit LAN exposure flag (`allow_lan`).
+    pub async fn start_with_options(
+        bind_addr: &str,
+        allow_lan: bool,
         store: Arc<dyn SessionStore>,
         chat_tx: mpsc::UnboundedSender<WebUiChatSubmission>,
     ) -> Result<Self, CoreError> {
@@ -328,30 +615,34 @@ impl WebUiServer {
         let token = generate_pairing_token("master");
         let pairing_code = generate_six_digit_code();
         let shared = Arc::new(Mutex::new(WebUiSharedState {
+            allow_lan,
             master_token: token.clone(),
             pairing_code,
             devices: Vec::new(),
+            next_device_seq: 1,
+            pair_attempts: HashMap::new(),
         }));
         let previews: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
         let (sse_tx, _) = broadcast::channel::<String>(256);
+        let hub = WebUiEventHub::new(sse_tx);
         let (stop_tx, mut stop_rx) = oneshot::channel();
 
         let shared_clone = shared.clone();
         let previews_clone = previews.clone();
-        let sse_clone = sse_tx.clone();
+        let hub_clone = hub.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { continue };
+                        let Ok((stream, peer)) = accepted else { continue };
                         let store = store.clone();
                         let chat_tx = chat_tx.clone();
                         let shared = shared_clone.clone();
                         let previews = previews_clone.clone();
-                        let sse_tx = sse_clone.clone();
+                        let hub = hub_clone.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(stream, store, chat_tx, shared, previews, sse_tx).await;
+                            let _ = handle_connection(stream, peer, store, chat_tx, shared, previews, hub).await;
                         });
                     }
                 }
@@ -360,18 +651,49 @@ impl WebUiServer {
 
         Ok(Self {
             addr,
+            allow_lan,
             token,
             shared,
             previews,
-            sse_tx,
+            hub,
             stop_tx: Some(stop_tx),
         })
     }
 
+    /// Returns the cloneable SSE & real-time state hub for this server.
+    pub fn event_hub(&self) -> WebUiEventHub {
+        self.hub.clone()
+    }
+
     /// Broadcasts a JSON event line to every connected SSE mobile/browser client.
     pub fn publish_event(&self, event_name: &str, payload: &serde_json::Value) {
-        let frame = format!("event: {event_name}\ndata: {payload}\n\n");
-        let _ = self.sse_tx.send(frame);
+        self.hub.emit(event_name, payload);
+    }
+
+    /// Exports paired devices so they survive LAN-mode or port restarts.
+    pub fn export_devices(&self) -> Vec<PairedDevice> {
+        self.shared
+            .lock()
+            .map(|g| g.devices.clone())
+            .unwrap_or_default()
+    }
+
+    /// Restores paired devices after restarting the listener on a new bind address.
+    pub fn restore_devices(&self, devices: Vec<PairedDevice>) {
+        if let Ok(mut guard) = self.shared.lock() {
+            let max_id = devices
+                .iter()
+                .filter_map(|d| d.id.strip_prefix("dev-")?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            guard.next_device_seq = guard.next_device_seq.max(max_id.saturating_add(1));
+            guard.devices = devices;
+        }
+    }
+
+    /// Returns whether the server is exposed to LAN clients.
+    pub fn allow_lan(&self) -> bool {
+        self.allow_lan
     }
 
     /// Rotates the 6-digit pairing code and returns the new code.
@@ -415,10 +737,12 @@ impl WebUiServer {
         format!("http://127.0.0.1:{}/preview/{id}", self.addr.port())
     }
 
-    /// Returns the status snapshot for Settings -> Automation & Remote.
+    /// Returns the status snapshot for Settings -> Network.
     pub fn status(&self) -> WebUiStatus {
-        let host = if self.addr.ip().is_unspecified() {
+        let host = if self.allow_lan && self.addr.ip().is_unspecified() {
             detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+        } else if self.addr.ip().is_unspecified() {
+            "127.0.0.1".to_string()
         } else {
             self.addr.ip().to_string()
         };
@@ -434,6 +758,7 @@ impl WebUiServer {
                 "http://{}/",
                 SocketAddr::new(host.parse().unwrap_or(self.addr.ip()), self.addr.port())
             ),
+            allow_lan: self.allow_lan,
             pairing_code,
             paired_devices,
         }
@@ -545,6 +870,11 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn next_entropy_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn generate_pairing_token(salt: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -554,8 +884,9 @@ fn generate_pairing_token(salt: &str) -> String {
     h.update(salt.as_bytes());
     h.update(now.to_le_bytes());
     h.update(std::process::id().to_le_bytes());
+    h.update(next_entropy_seq().to_le_bytes());
     let digest = h.finalize();
-    hex::encode(&digest[..12])
+    hex::encode(&digest[..16])
 }
 
 fn generate_six_digit_code() -> String {
@@ -567,6 +898,7 @@ fn generate_six_digit_code() -> String {
     h.update(b"quench-pair-code");
     h.update(now.to_le_bytes());
     h.update(std::process::id().to_le_bytes());
+    h.update(next_entropy_seq().to_le_bytes());
     let digest = h.finalize();
     let num = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
     format!("{num:06}")
@@ -586,6 +918,7 @@ pub fn detect_lan_ip() -> Option<String> {
 struct AuthPrincipal {
     is_master: bool,
     can_approve: bool,
+    device_name: String,
 }
 
 fn authorize_request(
@@ -601,6 +934,7 @@ fn authorize_request(
         return Some(AuthPrincipal {
             is_master: true,
             can_approve: true,
+            device_name: "Desktop".to_string(),
         });
     }
     guard
@@ -610,7 +944,30 @@ fn authorize_request(
         .map(|d| AuthPrincipal {
             is_master: false,
             can_approve: d.can_approve,
+            device_name: d.name.clone(),
         })
+}
+
+fn extract_cookie_token(raw_headers: &str) -> Option<String> {
+    for line in raw_headers.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if !k.eq_ignore_ascii_case("cookie") {
+            continue;
+        }
+        for pair in v.split(';') {
+            if let Some((ck, cv)) = pair.trim().split_once('=')
+                && ck.trim() == "quench_token"
+            {
+                let tok = cv.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -658,11 +1015,12 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 
 async fn handle_connection(
     mut stream: TcpStream,
+    peer: SocketAddr,
     store: Arc<dyn SessionStore>,
     chat_tx: mpsc::UnboundedSender<WebUiChatSubmission>,
     shared: Arc<Mutex<WebUiSharedState>>,
     previews: Arc<Mutex<HashMap<String, String>>>,
-    sse_tx: broadcast::Sender<String>,
+    hub: WebUiEventHub,
 ) -> std::io::Result<()> {
     let raw_bytes = read_http_request(&mut stream).await?;
     if raw_bytes.is_empty() {
@@ -678,15 +1036,26 @@ async fn handle_connection(
         .await;
     }
     let raw = String::from_utf8_lossy(&raw_bytes);
-    let mut lines = raw.lines();
+    let head = raw.split_once("\r\n\r\n").map(|(h, _)| h).unwrap_or(&raw);
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let mut lines = head.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let target = parts.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-    // Local Generative UI / Mermaid / Math previews are localhost-only and token-free.
+    // Local Generative UI / Mermaid / Math previews are strictly loopback-only.
     if let Some(preview_id) = path.strip_prefix("/preview/") {
+        if !peer.ip().is_loopback() {
+            return write_response(
+                &mut stream,
+                403,
+                "text/plain",
+                "preview is restricted to localhost",
+            )
+            .await;
+        }
         let html = previews
             .lock()
             .ok()
@@ -697,9 +1066,8 @@ async fn handle_connection(
         };
     }
 
-    // Pairing endpoint: exchanges 6-digit code for a persistent per-device bearer token.
+    // Pairing endpoint: exchanges 6-digit code for a persistent per-device bearer token + HttpOnly cookie.
     if method == "POST" && path == "/api/pair" {
-        let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let code = parsed
             .get("code")
@@ -711,42 +1079,84 @@ async fn handle_connection(
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Mobile Browser")
-            .to_string();
-        let paired = shared.lock().ok().and_then(|mut guard| {
-            if code != guard.pairing_code {
-                return None;
-            }
-            let dev_token = generate_pairing_token(&device_name);
-            let device = PairedDevice {
-                id: format!("dev-{}", guard.devices.len() + 1),
-                name: device_name,
-                token: dev_token.clone(),
-                can_approve: true,
-                paired_at_ms: crate::scheduler::now_epoch_ms(),
-            };
-            guard.devices.push(device.clone());
-            // Rotate one-time code immediately after successful pairing.
-            guard.pairing_code = generate_six_digit_code();
-            Some((device.id, dev_token))
-        });
-        return match paired {
-            Some((device_id, token)) => {
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_else(|| "Mobile Browser".to_string());
+        enum PairOutcome {
+            Ok(String, String),
+            Locked,
+            BadCode,
+        }
+        let outcome = shared
+            .lock()
+            .map(|mut guard| {
+                let now = Instant::now();
+                let code_matches = code == guard.pairing_code;
+                let entry = guard.pair_attempts.entry(peer.ip()).or_default();
+                if let Some(until) = entry.locked_until {
+                    if now < until {
+                        return PairOutcome::Locked;
+                    }
+                    entry.locked_until = None;
+                    entry.failures = 0;
+                }
+                if !code_matches {
+                    entry.failures = entry.failures.saturating_add(1);
+                    if entry.failures >= PAIR_MAX_FAILURES {
+                        entry.locked_until = Some(now + PAIR_COOLDOWN);
+                    }
+                    return PairOutcome::BadCode;
+                }
+                guard.pair_attempts.remove(&peer.ip());
+                let seq = guard.next_device_seq;
+                guard.next_device_seq = guard.next_device_seq.saturating_add(1);
+                let dev_token = generate_pairing_token(&device_name);
+                let device = PairedDevice {
+                    id: format!("dev-{seq}"),
+                    name: device_name,
+                    token: dev_token.clone(),
+                    can_approve: true,
+                    paired_at_ms: crate::scheduler::now_epoch_ms(),
+                };
+                guard.devices.push(device.clone());
+                // Rotate one-time code immediately after successful pairing.
+                guard.pairing_code = generate_six_digit_code();
+                PairOutcome::Ok(device.id, dev_token)
+            })
+            .unwrap_or(PairOutcome::BadCode);
+        return match outcome {
+            PairOutcome::Ok(device_id, token) => {
                 let _ = chat_tx.send(WebUiChatSubmission {
                     session_id: None,
                     prompt: String::new(),
                     images: Vec::new(),
                     action: Some(WebUiAction::PairingChanged),
                 });
-                let body = serde_json::json!({
+                let resp_body = serde_json::json!({
                     "ok": true,
                     "device_id": device_id,
                     "token": token,
                 })
                 .to_string();
-                write_response(&mut stream, 200, "application/json", &body).await
+                let cookie = format!("quench_token={token}; Path=/; HttpOnly; SameSite=Lax");
+                write_response_with_headers(
+                    &mut stream,
+                    200,
+                    "application/json",
+                    &[("Set-Cookie", &cookie)],
+                    &resp_body,
+                )
+                .await
             }
-            None => {
+            PairOutcome::Locked => {
+                write_response(
+                    &mut stream,
+                    429,
+                    "application/json",
+                    r#"{"error":"too many failed pairing attempts; wait 30 seconds"}"#,
+                )
+                .await
+            }
+            PairOutcome::BadCode => {
                 write_response(
                     &mut stream,
                     403,
@@ -758,36 +1168,82 @@ async fn handle_connection(
         };
     }
 
-    let provided_token = extract_query_param(query, "token").or_else(|| {
-        raw.lines().find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            if k.eq_ignore_ascii_case("authorization") {
-                v.trim().strip_prefix("Bearer ").map(str::to_string)
-            } else {
-                None
-            }
+    if method == "POST" && path == "/api/logout" {
+        return write_response_with_headers(
+            &mut stream,
+            200,
+            "application/json",
+            &[(
+                "Set-Cookie",
+                "quench_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+            )],
+            r#"{"ok":true}"#,
+        )
+        .await;
+    }
+
+    let provided_token = extract_query_param(query, "token")
+        .or_else(|| {
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("authorization") {
+                    v.trim().strip_prefix("Bearer ").map(str::to_string)
+                } else {
+                    None
+                }
+            })
         })
-    });
+        .or_else(|| extract_cookie_token(head));
     let Some(principal) = authorize_request(&shared, provided_token.as_deref()) else {
         if method == "GET" && path == "/" {
-            let pair_html = webui_pairing_page_html();
+            let allow_lan = shared.lock().map(|g| g.allow_lan).unwrap_or(false);
+            let pair_html = assets::pairing_page_html(allow_lan);
             return write_response(&mut stream, 200, "text/html; charset=utf-8", &pair_html).await;
         }
         return write_response(
             &mut stream,
             401,
             "application/json",
-            r#"{"error":"unauthorized: supply ?token=<token> or pair via POST /api/pair"}"#,
+            r#"{"error":"unauthorized: supply ?token=<token>, Bearer header, or pair via POST /api/pair"}"#,
         )
         .await;
     };
 
-    let active_token = provided_token.unwrap_or_default();
-
     match (method, path) {
         ("GET", "/") => {
-            let html = webui_index_html(&active_token);
+            let html = assets::index_html();
             write_response(&mut stream, 200, "text/html; charset=utf-8", &html).await
+        }
+        ("GET", "/api/status") => {
+            let allow_lan = shared.lock().map(|g| g.allow_lan).unwrap_or(false);
+            let body = serde_json::json!({
+                "ok": true,
+                "running": true,
+                "allow_lan": allow_lan,
+                "device_name": principal.device_name,
+                "can_approve": principal.can_approve || principal.is_master,
+                "pending_approvals": hub.snapshot_approvals(),
+                "session_states": hub.snapshot_states(),
+                "models": hub.snapshot_models(),
+                "workspaces": hub.snapshot_workspaces(),
+            })
+            .to_string();
+            write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("GET", "/api/approvals") => {
+            let body = serde_json::to_string(&hub.snapshot_approvals())
+                .unwrap_or_else(|_| "[]".to_string());
+            write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("GET", "/api/models") => {
+            let body =
+                serde_json::to_string(&hub.snapshot_models()).unwrap_or_else(|_| "[]".to_string());
+            write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("GET", "/api/workspaces") => {
+            let body = serde_json::to_string(&hub.snapshot_workspaces())
+                .unwrap_or_else(|_| "[]".to_string());
+            write_response(&mut stream, 200, "application/json", &body).await
         }
         ("GET", "/api/events") => {
             let header = "HTTP/1.1 200 OK\r\n\
@@ -797,7 +1253,7 @@ async fn handle_connection(
                           event: connected\ndata: {\"ok\":true}\n\n";
             stream.write_all(header.as_bytes()).await?;
             stream.flush().await?;
-            let mut rx = sse_tx.subscribe();
+            let mut rx = hub.sse_tx.subscribe();
             loop {
                 match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
                     Ok(Ok(msg)) => {
@@ -824,8 +1280,69 @@ async fn handle_connection(
         }
         ("GET", "/api/sessions") => {
             let sessions = store.list_sessions().unwrap_or_default();
-            let body = serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".to_string());
+            let states = hub.snapshot_states();
+            let approvals = hub.snapshot_approvals();
+            let enriched: Vec<serde_json::Value> = sessions
+                .into_iter()
+                .filter(|s| !s.archived)
+                .map(|s| {
+                    let mut val = serde_json::to_value(&s).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        let st = states
+                            .get(s.id.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| "idle".to_string());
+                        let pending = approvals.iter().any(|a| a.session_id == s.id.as_str());
+                        let running = st != "idle" || pending;
+                        obj.insert("state".into(), serde_json::Value::String(st));
+                        obj.insert("running".into(), serde_json::Value::Bool(running));
+                        obj.insert("pending_approval".into(), serde_json::Value::Bool(pending));
+                    }
+                    val
+                })
+                .collect();
+            let body = serde_json::to_string(&enriched).unwrap_or_else(|_| "[]".to_string());
             write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("POST", "/api/sessions/new") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let workspace = parsed
+                .get("workspace")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let title = parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: None,
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::NewSession {
+                        workspace,
+                        title,
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(id))) => {
+                    hub.notify_sessions_changed();
+                    let resp = serde_json::json!({ "ok": true, "id": id }).to_string();
+                    write_response(&mut stream, 200, "application/json", &resp).await
+                }
+                Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
+                _ => chat_error(&mut stream, 503, "could not create session").await,
+            }
         }
         ("GET", p) if p.starts_with("/api/sessions/") => {
             let id_raw = p.trim_start_matches("/api/sessions/");
@@ -1010,6 +1527,7 @@ async fn handle_connection(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            hub.resolve_approval(session_id.as_deref(), &call_id);
             let _ = chat_tx.send(WebUiChatSubmission {
                 session_id: session_id.clone(),
                 prompt: String::new(),
@@ -1024,7 +1542,6 @@ async fn handle_connection(
             write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
         }
         ("POST", "/api/model") => {
-            let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
             let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
             let model = parsed
                 .get("model")
@@ -1032,6 +1549,12 @@ async fn handle_connection(
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if model.is_empty() {
                 return write_response(
                     &mut stream,
@@ -1042,10 +1565,10 @@ async fn handle_connection(
                 .await;
             }
             let _ = chat_tx.send(WebUiChatSubmission {
-                session_id: None,
+                session_id: session_id.clone(),
                 prompt: String::new(),
                 images: Vec::new(),
-                action: Some(WebUiAction::SwitchModel { model }),
+                action: Some(WebUiAction::SwitchModel { session_id, model }),
             });
             write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
         }
@@ -1083,6 +1606,16 @@ async fn write_response(
     content_type: &str,
     body: &str,
 ) -> std::io::Result<()> {
+    write_response_with_headers(stream, status, content_type, &[], body).await
+}
+
+async fn write_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -1091,164 +1624,27 @@ async fn write_response(
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let resp = format!(
+    let mut resp = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
+         Connection: close\r\n",
         body.len()
     );
+    for (k, v) in extra_headers {
+        resp.push_str(k);
+        resp.push_str(": ");
+        resp.push_str(v);
+        resp.push_str("\r\n");
+    }
+    resp.push_str("\r\n");
+    resp.push_str(body);
     stream.write_all(resp.as_bytes()).await
-}
-
-fn webui_pairing_page_html() -> String {
-    r#"<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pair with Quench</title>
-<style>
-body{margin:0;background:#1f1f1d;color:#ecebe4;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}
-.card{background:#262624;border:1px solid #3a3935;border-radius:16px;padding:24px;width:min(360px,90vw);display:flex;flex-direction:column;gap:12px}
-input{background:#1b1b19;color:#ecebe4;border:1px solid #3d3d3a;border-radius:10px;padding:12px;font-size:16px;text-align:center;letter-spacing:4px}
-button{background:#d97757;color:#fff;border:none;border-radius:10px;padding:12px;font-weight:600;cursor:pointer}
-.err{color:#e68f8f;font-size:13px}
-</style></head><body>
-<div class="card">
-<h2 style="margin:0">Quench LAN Pairing</h2>
-<p style="margin:0;color:#a6a49b;font-size:13px">Enter the 6-digit pairing code shown in Quench Desktop → Settings → Automation &amp; Remote.</p>
-<input id="code" maxlength="6" placeholder="000000" inputmode="numeric">
-<input id="name" placeholder="Device name (e.g. Phone)" style="letter-spacing:0;text-align:left;font-size:14px">
-<button onclick="pair()">Pair Device</button>
-<div id="err" class="err"></div>
-</div>
-<script>
-const scannedCode = new URLSearchParams(location.hash.slice(1)).get('code');
-if (/^[0-9]{6}$/.test(scannedCode || '')) {
-  document.getElementById('code').value = scannedCode;
-  history.replaceState(null, '', location.pathname + location.search);
-}
-async function pair(){
-  const res = await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:document.getElementById('code').value.trim(),name:document.getElementById('name').value.trim()})});
-  const data = await res.json();
-  if(data.ok && data.token){ location.href='/?token='+encodeURIComponent(data.token); }
-  else { document.getElementById('err').textContent = data.error || 'Pairing failed'; }
-}
-</script></body></html>"#
-        .to_string()
-}
-
-fn webui_index_html(token: &str) -> String {
-    let tok = html_escape(token);
-    format!(
-        r#"<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Quench LAN WebUI</title>
-<style>
-body{{margin:0;background:#1f1f1d;color:#ecebe4;font-family:system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}}
-header{{padding:12px 16px;background:#262624;border-bottom:1px solid #3a3935;display:flex;justify-content:space-between;align-items:center;gap:8px}}
-select{{background:#30302e;color:#ecebe4;border:1px solid #3d3d3a;border-radius:8px;padding:6px 10px;max-width:55vw}}
-main{{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;gap:10px}}
-.msg{{padding:10px 14px;border-radius:12px;max-width:86%;white-space:pre-wrap;font-size:14px;line-height:1.5}}
-.user{{align-self:flex-end;background:#30302e}}
-.assistant{{align-self:flex-start;background:#262624;border:1px solid #3a3935}}
-form{{display:flex;gap:8px;padding:12px;background:#262624;border-top:1px solid #3a3935;align-items:center}}
-input[type=text]{{flex:1;background:#30302e;color:#ecebe4;border:1px solid #3d3d3a;border-radius:10px;padding:10px 12px;font-size:14px}}
-button{{background:#d97757;color:#fff;border:none;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer}}
-button.sec{{background:#383734;color:#ecebe4}}
-</style></head><body>
-<header><strong>Quench</strong><select id="sessions"></select><button class="sec" type="button" onclick="stopRun()">Stop</button></header>
-<main id="log"></main>
-<div id="chat-error" role="alert" style="color:#e68f8f;padding:0 12px"></div>
-<form id="f"><input type="file" id="files" multiple style="max-width:110px;color:#a6a49b"><input type="text" id="p" placeholder="Continue from phone..."><button>Send</button></form>
-<script>
-const tok = "{tok}";
-let activeId = "";
-async function api(url, opts={{}}) {{
-  const sep = url.includes("?") ? "&" : "?";
-  const r = await fetch(url + sep + "token=" + encodeURIComponent(tok), opts);
-  return r.json();
-}}
-async function refresh() {{
-  const list = await api("/api/sessions");
-  const sel = document.getElementById("sessions");
-  if (!activeId && list.length) activeId = list[0].id;
-  if (!Array.isArray(list)) return;
-  sel.replaceChildren(...list.map(s => {{
-    const option = document.createElement("option");
-    option.value = s.id;
-    option.textContent = s.title;
-    option.selected = s.id === activeId;
-    return option;
-  }}));
-  if (activeId) {{
-    const recs = await api("/api/sessions/" + activeId);
-    const log = document.getElementById("log");
-    if (!Array.isArray(recs)) return;
-    log.replaceChildren(...recs
-      .filter(r => r.kind === "user_message" || r.kind === "assistant_message")
-      .map(r => {{
-        const message = document.createElement("div");
-        message.className = "msg " + (r.kind === "user_message" ? "user" : "assistant");
-        message.textContent = r.content || "";
-        return message;
-      }}));
-    log.scrollTop = log.scrollHeight;
-  }}
-}}
-async function stopRun(){{ await api("/api/stop",{{method:"POST",headers:{{"Content-Type":"application/json"}},body:JSON.stringify({{session_id:activeId}})}}); }}
-document.getElementById("sessions").onchange = e => {{ activeId = e.target.value; refresh(); }};
-document.getElementById("f").onsubmit = async e => {{
-  e.preventDefault();
-  const inp = document.getElementById("p");
-  const filesEl = document.getElementById("files");
-  const error = document.getElementById("chat-error");
-  const selected = Array.from(filesEl.files || []);
-  const target = activeId;
-  const prompt = inp.value;
-  const button = e.currentTarget.querySelector("button");
-  if (!prompt.trim() && !selected.length) return;
-  error.textContent = "";
-  if (selected.length && !target) {{
-    error.textContent = "Choose a session before attaching files.";
-    return;
-  }}
-  if (selected.length > 5 || selected.some(file => file.size > 10 * 1024 * 1024) ||
-      selected.reduce((sum, file) => sum + file.size, 0) > 20 * 1024 * 1024) {{
-    error.textContent = "Choose up to 5 files, at most 10 MiB each and 20 MiB total.";
-    return;
-  }}
-  button.disabled = filesEl.disabled = inp.disabled = true;
-  try {{
-    const attachments = [];
-    for (const file of selected) {{
-      const data_url = await new Promise((resolve, reject) => {{
-        const fr = new FileReader();
-        fr.onload = () => resolve(fr.result);
-        fr.onerror = () => reject(new Error("Could not read the selected file."));
-        fr.onabort = () => reject(new Error("Attachment loading was cancelled."));
-        fr.readAsDataURL(file);
-      }});
-      const mime = data_url.slice(5, data_url.indexOf(";base64,"));
-      attachments.push({{ name: file.name, mime, data_url }});
-    }}
-    const result = await api("/api/chat", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ session_id: target || null, prompt, attachments }}) }});
-    if (!result.ok) throw new Error(result.error || "Could not send the message.");
-    inp.value = ""; filesEl.value = "";
-    setTimeout(refresh, 400);
-  }} catch (failure) {{
-    error.textContent = failure.message || "Could not send the message.";
-  }} finally {{
-    button.disabled = filesEl.disabled = inp.disabled = false;
-  }}
-}};
-const es = new EventSource("/api/events?token=" + encodeURIComponent(tok));
-es.onmessage = () => refresh();
-refresh(); setInterval(refresh, 4000);
-</script></body></html>"#
-    )
 }
 
 #[cfg(test)]
@@ -1461,5 +1857,191 @@ mod tests {
         assert!(preview.text().await.unwrap().contains("mermaid"));
 
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn webui_supports_local_vs_lan_mode_cookie_auth_rate_limit_and_event_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let meta = SessionMeta::new(SessionId::generate(), "Hub Session", dir.path(), "m1");
+        store.save_meta(&meta).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server =
+            WebUiServer::start_with_options("127.0.0.1:0", false, store.clone(), tx.clone())
+                .await
+                .unwrap();
+        let status = server.status();
+        assert!(!status.allow_lan);
+        assert!(status.url.starts_with("http://127.0.0.1:"));
+
+        let hub = server.event_hub();
+        hub.set_models(vec![WebUiModelOption {
+            profile_id: "p1".into(),
+            model: "m1".into(),
+            label: "Model One".into(),
+        }]);
+        hub.set_workspaces(vec![WebUiWorkspaceOption {
+            path: dir.path().display().to_string(),
+            name: "demo".into(),
+        }]);
+        hub.record_state(meta.id.as_str(), "thinking");
+        hub.record_approval(PendingWebUiApproval {
+            session_id: meta.id.as_str().into(),
+            call_id: "call-1".into(),
+            kind: "command".into(),
+            title: "Run cargo test".into(),
+            detail: "cargo test".into(),
+            diff: Some("--- a\n+++ b\n+ok".into()),
+            requested_at_ms: 1,
+        });
+
+        let client = reqwest::Client::new();
+        // Repeated wrong pairing codes trigger HTTP 429 cooldown.
+        for _ in 0..PAIR_MAX_FAILURES {
+            let bad = client
+                .post(format!("{}api/pair", status.url))
+                .json(&serde_json::json!({ "code": "000000", "name": "Probe" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), 403);
+        }
+        let locked = client
+            .post(format!("{}api/pair", status.url))
+            .json(&serde_json::json!({ "code": server.pairing_code(), "name": "Probe" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), 429);
+
+        // Master token can inspect /api/status, enriched /api/sessions, /api/models, /api/workspaces, /api/approvals.
+        let status_json: serde_json::Value = client
+            .get(format!("{}api/status", status.url))
+            .bearer_auth(server.token())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["allow_lan"], false);
+        assert_eq!(status_json["models"][0]["model"], "m1");
+        assert_eq!(status_json["workspaces"][0]["name"], "demo");
+        assert_eq!(status_json["pending_approvals"][0]["call_id"], "call-1");
+
+        let sessions_json: serde_json::Value = client
+            .get(format!("{}api/sessions", status.url))
+            .bearer_auth(server.token())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sessions_json[0]["running"], true);
+        assert_eq!(sessions_json[0]["pending_approval"], true);
+
+        // Approving removes the pending approval from the hub.
+        let appr_resp = client
+            .post(format!("{}api/approve", status.url))
+            .bearer_auth(server.token())
+            .json(&serde_json::json!({
+                "session_id": meta.id.as_str(),
+                "call_id": "call-1",
+                "allow": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(appr_resp.status(), 200);
+        assert!(hub.snapshot_approvals().is_empty());
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::Approve {
+                call_id,
+                allow: true,
+                ..
+            }) if call_id == "call-1"
+        ));
+
+        // Creating a new session routes through WebUiAction::NewSession.
+        let new_url = format!("{}api/sessions/new", status.url);
+        let tok = server.token().to_string();
+        let req_client = client.clone();
+        let handle = tokio::spawn(async move {
+            req_client
+                .post(new_url)
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "title": "Phone chat" }))
+                .send()
+                .await
+                .unwrap()
+        });
+        let sub = rx.recv().await.unwrap();
+        let Some(WebUiAction::NewSession { title, reply, .. }) = sub.action else {
+            panic!("expected NewSession action");
+        };
+        assert_eq!(title.as_deref(), Some("Phone chat"));
+        reply.send(Ok("s-new-123".into())).unwrap();
+        let new_json: serde_json::Value = handle.await.unwrap().json().await.unwrap();
+        assert_eq!(new_json["ok"], true);
+        assert_eq!(new_json["id"], "s-new-123");
+
+        // Cookie auth works on GET / and logout clears it.
+        let cookie_page = client
+            .get(&status.url)
+            .header("Cookie", format!("quench_token={}", server.token()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(cookie_page.contains("Quench WebUI"));
+        let logout = client
+            .post(format!("{}api/logout", status.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout.status(), 200);
+        assert!(
+            logout
+                .headers()
+                .get("set-cookie")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+
+        // Device export/restore preserves paired devices across restarts.
+        let exported = vec![PairedDevice {
+            id: "dev-9".into(),
+            name: "Saved Phone".into(),
+            token: "tok-saved-9".into(),
+            can_approve: false,
+            paired_at_ms: 42,
+        }];
+        server.stop();
+
+        let lan_server = WebUiServer::start_with_options("127.0.0.1:0", true, store, tx)
+            .await
+            .unwrap();
+        lan_server.restore_devices(exported);
+        assert!(lan_server.status().allow_lan);
+        let restored = client
+            .get(format!("{}api/status", lan_server.status().url))
+            .bearer_auth("tok-saved-9")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(restored["device_name"], "Saved Phone");
+        assert_eq!(restored["can_approve"], false);
+        assert_eq!(restored["allow_lan"], true);
+        lan_server.stop();
     }
 }

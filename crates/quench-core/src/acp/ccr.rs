@@ -191,11 +191,11 @@ pub fn store_large_results(
             if is_stored_placeholder(&msg.text) {
                 return msg.clone();
             }
-            if let Some(tool) = msg.tool_name.as_deref() {
-                if tool == ACP_RETRIEVE_TOOL_NAME || config.exclude_tools.iter().any(|p| p == tool)
-                {
-                    return msg.clone();
-                }
+            if let Some(tool) = msg.tool_name.as_deref()
+                && (tool == ACP_RETRIEVE_TOOL_NAME
+                    || config.exclude_tools.iter().any(|p| p == tool))
+            {
+                return msg.clone();
             }
             let Some(ref_id) = ref_for_raw(&state.message_refs, &msg.id).map(str::to_string) else {
                 return msg.clone();

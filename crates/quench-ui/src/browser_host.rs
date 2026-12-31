@@ -488,8 +488,12 @@ mod imp {
             if let Some(parent) = parent
                 && self.parent != Some(parent)
             {
-                let _ = self.webview.reparent(parent.0 as isize);
-                self.parent = Some(parent);
+                match self.webview.reparent(parent.0 as isize) {
+                    Ok(()) => self.parent = Some(parent),
+                    Err(error) => {
+                        tracing::warn!("could not reparent embedded browser: {error}");
+                    }
+                }
             }
             if self.bounds != bounds {
                 self.bounds = bounds;

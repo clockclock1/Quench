@@ -85,7 +85,7 @@ quench-ui   ──► quench-core ──► quench-tools
   主循环用 `tokio::select!` 同时监听命令通道与 Turn 完成信号，绝不阻塞在 LLM 流、审批或工具执行上。
 - 每个 Turn 持有独立 `CancellationToken`；收到 `CancelCurrentTurn` 后必须能中断 SSE 读取、
   审批挂起与子进程，并在 2 秒内发出 `TurnCancelled` 且状态回到 `Idle`。
-- `AgentConfig::max_steps`（默认 20）限制单轮工具循环，超限优雅报错并回 `Idle`。
+- 新会话默认不设单轮工具步数上限（`AgentConfig::unlimited_steps = true`）；显式传入 `--max-steps` 或自定义模式设定上限时生效，`AgentConfig::max_steps`（`DEFAULT_MAX_STEPS = 20`）作为有限回退值，超限优雅报错并回 `Idle`。
 
 ## 8. 事件与审批契约
 

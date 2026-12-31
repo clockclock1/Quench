@@ -610,6 +610,17 @@ impl ManualRerun {
     }
 }
 
+/// Never discard either the rewound turn prompt or an existing unsent draft.
+fn merge_rewound_draft(existing: &str, prompt: &str) -> String {
+    if prompt.is_empty() {
+        existing.to_owned()
+    } else if existing.trim().is_empty() || existing == prompt {
+        prompt.to_owned()
+    } else {
+        format!("{prompt}\n\n{existing}")
+    }
+}
+
 /// Returns `true` when a window-anchored context menu (snapped within an 8px margin)
 /// extends into the right docked browser pane starting at `browser_left`.
 fn floating_menu_overlaps_browser(
@@ -645,6 +656,21 @@ mod manual_rerun_tests {
         assert!(gate.finish(&a, Some(first), 3).is_none());
         assert_eq!(gate.finish(&a, Some(next), 3), Some(17));
         assert!(gate.finish(&a, Some(next), 3).is_none());
+    }
+
+    #[test]
+    fn merge_rewound_draft_never_discards_prompt_or_existing_draft() {
+        assert_eq!(merge_rewound_draft("", "deploy now"), "deploy now");
+        assert_eq!(merge_rewound_draft("   \n", "deploy now"), "deploy now");
+        assert_eq!(
+            merge_rewound_draft("deploy now", "deploy now"),
+            "deploy now"
+        );
+        assert_eq!(
+            merge_rewound_draft("follow up note", "deploy now"),
+            "deploy now\n\nfollow up note"
+        );
+        assert_eq!(merge_rewound_draft("existing", ""), "existing");
     }
 
     #[test]
@@ -877,6 +903,8 @@ pub struct QuenchApp {
     pending_images: Vec<String>,
     /// Session currently awaiting a `TurnRewound` response so the failed turn can be auto-retried.
     manual_rerun: ManualRerun,
+    /// Open `重新运行整轮` confirmation prompt `(session_id, failure_card_id)` so rapid clicks cannot open duplicates.
+    rerun_dialog_open: Option<(SessionId, crate::state::ItemId)>,
     /// Sessions currently awaiting a `ForkTurn` / `ForkUserEntry` / `RewindTurn` reply (blocks double-clicks).
     turn_action_inflight: std::collections::HashSet<SessionId>,
     image_drafts: std::collections::HashMap<SessionId, Vec<String>>,
@@ -1540,6 +1568,7 @@ impl QuenchApp {
             pending_preview_url: None,
             pending_images: Vec::new(),
             manual_rerun: Default::default(),
+            rerun_dialog_open: None,
             turn_action_inflight: Default::default(),
             image_drafts: Default::default(),
             attachment_jobs: Default::default(),
@@ -2129,6 +2158,7 @@ impl QuenchApp {
             } => {
                 self.turn_action_inflight.remove(&session_id);
                 let locale = self.workbench.locale;
+                let had_retry_ticket = retry_ticket.is_some();
                 let replay = self
                     .manual_rerun
                     .finish(&session_id, retry_ticket, self.session_epoch)
@@ -2154,17 +2184,27 @@ impl QuenchApp {
                     self.sync_scroller(effect, cx);
                     if replay || resend {
                         if !images.is_empty() && !self.active_profile_accepts_images() {
-                            // Never overwrite a separate unsent composer draft after rewinding.
-                            if self.workbench.draft_text_for(&session_id).is_empty() {
-                                self.workbench.save_draft_text(&session_id, prompt);
-                                self.sync_draft = true;
-                            }
+                            self.preserve_rewound_draft(&session_id, prompt, images);
                             self.notify_error(TextKey::AttachImageUnsupported, cx);
                         } else {
                             let Some(command) = self
                                 .workbench
-                                .submit_user_message_with_images(&prompt, images)
+                                .submit_user_message_with_images(&prompt, images.clone())
                             else {
+                                // The turn is already rewound on disk: never drop the prompt/images.
+                                self.preserve_rewound_draft(&session_id, prompt, images);
+                                let saved_msg = match locale {
+                                    Locale::ZhCn => {
+                                        "本轮已撤回，未能自动重发；原消息已放回输入框，请直接发送。"
+                                    }
+                                    Locale::ZhTw => {
+                                        "本輪已撤回，未能自動重送；原訊息已放回輸入框，請直接傳送。"
+                                    }
+                                    _ => {
+                                        "Turn rewound, but automatic resend was skipped; your prompt is restored to the composer."
+                                    }
+                                };
+                                self.show_toast(saved_msg, cx);
                                 cx.notify();
                                 return;
                             };
@@ -2183,15 +2223,14 @@ impl QuenchApp {
                         cx.notify();
                         return;
                     }
-                    if restore_draft {
+                    let restored_fallback = !restore_draft && had_retry_ticket;
+                    if restore_draft || restored_fallback {
                         if !images.is_empty() && !self.active_profile_accepts_images() {
-                            self.workbench.save_draft_text(&session_id, prompt);
+                            self.preserve_rewound_draft(&session_id, prompt, images);
                             self.notify_error(TextKey::AttachImageUnsupported, cx);
                         } else {
-                            self.pending_images = images;
-                            self.workbench.save_draft_text(&session_id, prompt);
+                            self.preserve_rewound_draft(&session_id, prompt, images);
                         }
-                        self.sync_draft = true;
                     }
                     if let Some(outcome) = rollback_outcome.as_ref() {
                         self.sync_preview_after_rollback(outcome, cx);
@@ -2212,9 +2251,13 @@ impl QuenchApp {
                     } else {
                         format!("{}, {} 等", files_list[0], files_list[1])
                     };
-                    let toast_msg = match (locale, restore_draft, files_touched) {
+                    let restored_any = restore_draft || restored_fallback;
+                    let toast_msg = match (locale, restored_any, files_touched) {
                         (Locale::ZhCn, true, n) if n > 0 => {
                             format!("已撤回历史并还原 {n} 个文件（{file_names}），已填入输入框")
+                        }
+                        (Locale::ZhCn, true, _) if restored_fallback => {
+                            "本轮已撤回，原消息已放回输入框，请直接发送。".to_string()
                         }
                         (Locale::ZhCn, true, _) => {
                             "已撤回本轮会话历史，已填入输入框可编辑重发".to_string()
@@ -2226,6 +2269,9 @@ impl QuenchApp {
                         (Locale::ZhTw, true, n) if n > 0 => {
                             format!("已撤回並還原 {n} 個檔案（{file_names}），可編輯後重送")
                         }
+                        (Locale::ZhTw, true, _) if restored_fallback => {
+                            "本輪已撤回，原訊息已放回輸入框，請直接傳送。".to_string()
+                        }
                         (Locale::ZhTw, true, _) => "已撤回會話歷史，可編輯後重送".to_string(),
                         (Locale::ZhTw, false, n) if n > 0 => {
                             format!("已撤回會話歷史並還原 {n} 個檔案（{file_names}）")
@@ -2236,6 +2282,9 @@ impl QuenchApp {
                                 "Rewound turn & restored {n} file(s) ({file_names}) — ready to edit"
                             )
                         }
+                        (_, true, _) if restored_fallback => {
+                            "Turn rewound; your prompt is restored to the composer.".to_string()
+                        }
                         (_, true, _) => "Rewound turn — ready to edit & resend".to_string(),
                         (_, false, n) if n > 0 => {
                             format!("Rewound history & restored {n} file(s) ({file_names})")
@@ -2243,6 +2292,9 @@ impl QuenchApp {
                         (_, false, _) => "Conversation history rewound".to_string(),
                     };
                     self.show_toast(toast_msg, cx);
+                } else if restore_draft || resend || had_retry_ticket {
+                    // User switched away while the rewind was in flight: preserve the prompt in that session's draft.
+                    self.preserve_rewound_draft(&session_id, prompt, images);
                 }
                 cx.notify();
                 return;
@@ -2417,6 +2469,13 @@ impl QuenchApp {
             self.remember_session_scroll(cx);
         }
         let deleted_active = if let BridgeEvent::SessionDeleted { session_id } = &event {
+            if self
+                .rerun_dialog_open
+                .as_ref()
+                .is_some_and(|(sid, _)| sid == session_id)
+            {
+                self.rerun_dialog_open = None;
+            }
             self.image_drafts.remove(session_id);
             self.session_scroll_anchors
                 .retain(|(id, _)| id != session_id);
@@ -3245,6 +3304,34 @@ impl QuenchApp {
         }
     }
 
+    fn preserve_rewound_draft(
+        &mut self,
+        session_id: &SessionId,
+        prompt: String,
+        images: Vec<String>,
+    ) {
+        let existing = self.workbench.draft_text_for(session_id).to_owned();
+        let merged = merge_rewound_draft(&existing, &prompt);
+        if !merged.is_empty() {
+            self.workbench.save_draft_text(session_id, merged);
+        }
+        if !images.is_empty() {
+            let target = if self.draft_owner.as_ref() == Some(session_id) {
+                &mut self.pending_images
+            } else {
+                self.image_drafts.entry(session_id.clone()).or_default()
+            };
+            for img in images {
+                if target.len() < MAX_PENDING_IMAGES && !target.contains(&img) {
+                    target.push(img);
+                }
+            }
+        }
+        if self.workbench.active_session_id.as_ref() == Some(session_id) {
+            self.sync_draft = true;
+        }
+    }
+
     fn failure_controls(&self) -> crate::views::timeline::FailureControls {
         use crate::views::timeline::{FailureAvailability as A, FailureControls as C};
         if let Some(card) = self.workbench.active_continuation_card() {
@@ -3257,9 +3344,16 @@ impl QuenchApp {
             return C::default();
         };
         let target = state.latest_failure();
+        let active_id = self.workbench.active_session_id.as_ref();
         let availability = if self.workbench.active_worker_parent().is_some() {
             A::ReadOnly
-        } else if self.manual_rerun.pending.is_some() {
+        } else if self.manual_rerun.pending.is_some()
+            || self
+                .rerun_dialog_open
+                .as_ref()
+                .is_some_and(|(sid, _)| Some(sid) == active_id)
+            || active_id.is_some_and(|id| self.turn_action_inflight.contains(id))
+        {
             A::Rerunning
         } else if self.bridge.is_none() || self.session_preview_pending() {
             A::Unavailable
@@ -3302,7 +3396,7 @@ impl QuenchApp {
             return;
         }
         if matches!(action, FailureAction::Retry) {
-            if self.continuable_failure() != Some(id) {
+            if self.rerun_dialog_open.is_some() || self.continuable_failure() != Some(id) {
                 return;
             }
             let Some(session_id) = self.workbench.active_session_id.clone() else {
@@ -3327,6 +3421,8 @@ impl QuenchApp {
                     "Rerun",
                 ),
             };
+            self.rerun_dialog_open = Some((session_id.clone(), id));
+            cx.notify();
             let answer = window.prompt(
                 gpui_kit::PromptLevel::Warning,
                 title,
@@ -3338,14 +3434,25 @@ impl QuenchApp {
                 cx,
             );
             cx.spawn_in(window, async move |this, cx| {
-                if answer.await.ok() != Some(1) {
-                    return;
-                }
+                let confirmed = answer.await.ok() == Some(1);
                 let _ = this.update_in(cx, |app, _, cx| {
+                    if app
+                        .rerun_dialog_open
+                        .as_ref()
+                        .is_some_and(|(sid, card)| sid == &session_id && *card == id)
+                    {
+                        app.rerun_dialog_open = None;
+                    }
+                    if !confirmed {
+                        cx.notify();
+                        return;
+                    }
                     if app.session_epoch != epoch
                         || app.workbench.active_session_id.as_ref() != Some(&session_id)
                         || app.continuable_failure() != Some(id)
+                        || app.turn_action_inflight.contains(&session_id)
                     {
+                        cx.notify();
                         return;
                     }
                     let Some(turn) = app
@@ -3353,6 +3460,7 @@ impl QuenchApp {
                         .active_state()
                         .and_then(|state| state.failure_user_turn_index(id))
                     else {
+                        cx.notify();
                         return;
                     };
                     let has_images = app
@@ -3373,6 +3481,7 @@ impl QuenchApp {
                         .unwrap_or(false);
                     if has_images && !app.active_profile_accepts_images() {
                         app.notify_error(TextKey::AttachImageUnsupported, cx);
+                        cx.notify();
                         return;
                     }
                     let Some(expected_failure_turn) = app
@@ -3380,11 +3489,14 @@ impl QuenchApp {
                         .active_state()
                         .and_then(|state| state.failure_turn_id(id))
                     else {
+                        cx.notify();
                         return;
                     };
                     let Some(ticket) = app.manual_rerun.begin(session_id.clone(), epoch, id) else {
+                        cx.notify();
                         return;
                     };
+                    app.turn_action_inflight.insert(session_id.clone());
                     cx.notify();
                     app.dispatch(
                         BridgeCommand::RewindTurn {
@@ -6306,9 +6418,8 @@ impl QuenchApp {
         cx.notify();
     }
 
-    fn start_webui_server(&mut self, cx: &mut Context<Self>) {
-        let port = self
-            .settings_inputs
+    fn webui_port_input(&self, cx: &App) -> u16 {
+        self.settings_inputs
             .webui_port
             .read(cx)
             .value()
@@ -6316,12 +6427,36 @@ impl QuenchApp {
             .parse::<u16>()
             .ok()
             .filter(|&p| p > 0)
-            .unwrap_or(17890);
+            .unwrap_or(17890)
+    }
+
+    fn start_webui_server(&mut self, cx: &mut Context<Self>) {
+        let port = self.webui_port_input(cx);
+        let allow_lan = self.workbench.settings.webui_allow_lan;
         let mut settings = self.workbench.settings.clone();
         settings.webui_port = Some(port);
         self.workbench.settings = settings.clone();
         self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
-        self.dispatch(BridgeCommand::StartWebUi { port }, cx);
+        self.dispatch(BridgeCommand::StartWebUi { port, allow_lan }, cx);
+    }
+
+    fn toggle_webui_allow_lan(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let port = self.webui_port_input(cx);
+        let mut settings = self.workbench.settings.clone();
+        settings.webui_allow_lan = enabled;
+        settings.webui_port = Some(port);
+        self.workbench.settings = settings.clone();
+        self.dispatch(BridgeCommand::SaveSettings { settings }, cx);
+        if self.workbench.webui_status.is_some() {
+            self.dispatch(
+                BridgeCommand::StartWebUi {
+                    port,
+                    allow_lan: enabled,
+                },
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     fn apply_power_preferences(&self) {
@@ -8677,10 +8812,10 @@ impl QuenchApp {
     }
 
     fn cancel_session_preview(&mut self) {
-        if self.switching.take().is_some() {
-            if let Some(bridge) = self.bridge.as_ref() {
-                bridge.preview_session(None);
-            }
+        if self.switching.take().is_some()
+            && let Some(bridge) = self.bridge.as_ref()
+        {
+            bridge.preview_session(None);
         }
         self.loading = false;
     }
@@ -12310,6 +12445,44 @@ impl QuenchApp {
             stop_webui: Some(callback(weak.clone(), |app, _window, cx| {
                 app.dispatch(BridgeCommand::StopWebUi, cx);
             })),
+            toggle_webui_allow_lan: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |enabled: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.toggle_webui_allow_lan(enabled, cx);
+                    });
+                }
+            })),
+            rotate_webui_code: Some(callback(weak.clone(), |app, _window, cx| {
+                app.dispatch(BridgeCommand::RotateWebUiCode, cx);
+            })),
+            toggle_webui_device_approve: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |device_id: String, can_approve: bool, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(
+                            BridgeCommand::SetWebUiDeviceApprove {
+                                device_id,
+                                can_approve,
+                            },
+                            cx,
+                        );
+                    });
+                }
+            })),
+            revoke_webui_device: Some(std::rc::Rc::new({
+                let weak = weak.clone();
+                move |device_id: String, _window: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.dispatch(BridgeCommand::RevokeWebUiDevice { device_id }, cx);
+                    });
+                }
+            })),
+            open_webui_url: Some(std::rc::Rc::new({
+                move |url: String, _window: &mut Window, cx: &mut App| {
+                    cx.open_url(&url);
+                }
+            })),
             copy_webui_url: Some(std::rc::Rc::new({
                 move |url: String, _window: &mut Window, cx: &mut App| {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
@@ -14209,13 +14382,13 @@ impl QuenchApp {
                 review_turn_files,
                 self.workbench.review_turn_filter,
                 touched,
-                &self.workbench.workspace_tree_files,
+                &self.workbench.workspace_tree_files_arc(),
                 &self.workbench.collapsed_tree_dirs,
                 self.workbench.active_state(),
                 &workers,
                 self.workbench.inspected_worker.as_ref(),
                 self.workbench.preview_path.clone(),
-                self.workbench.preview.clone(),
+                self.workbench.preview.as_ref(),
                 self.commit_message_input.clone(),
                 self.browser_address_input.clone(),
                 crate::views::worktree_drawer::DrawerExtras {
@@ -15969,8 +16142,13 @@ impl Render for QuenchApp {
                                                     cx,
                                                 );
                                             } else {
+                                                if !app
+                                                    .turn_action_inflight
+                                                    .insert(session_id.clone())
+                                                {
+                                                    return;
+                                                }
                                                 app.workbench.close_rewind_prompt();
-                                                app.turn_action_inflight.insert(session_id.clone());
                                                 app.dispatch(
                                                     BridgeCommand::RewindTurn {
                                                         session_id,
@@ -16061,8 +16239,13 @@ impl Render for QuenchApp {
                                                     cx,
                                                 );
                                             } else {
+                                                if !app
+                                                    .turn_action_inflight
+                                                    .insert(session_id.clone())
+                                                {
+                                                    return;
+                                                }
                                                 app.workbench.close_rewind_prompt();
-                                                app.turn_action_inflight.insert(session_id.clone());
                                                 app.dispatch(
                                                     BridgeCommand::RewindTurn {
                                                         session_id,
