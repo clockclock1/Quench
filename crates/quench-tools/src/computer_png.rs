@@ -70,7 +70,7 @@ pub fn encode_bgra_png(
         };
         let row = &bgra[src_y * row_bytes..(src_y + 1) * row_bytes];
         raw.push(0); // PNG filter type: None
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             // BGRA -> RGBA (force opaque alpha because PrintWindow may leave 0x00 on GDI surfaces).
             raw.push(px[2]);
             raw.push(px[1]);

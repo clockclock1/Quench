@@ -907,7 +907,7 @@ mod tests {
     use super::*;
 
     fn assert_premultiplied(buf: &[u8]) {
-        for chunk in buf.chunks_exact(4) {
+        for chunk in buf.as_chunks::<4>().0 {
             let a = chunk[3];
             assert!(
                 chunk[0] <= a && chunk[1] <= a && chunk[2] <= a,
