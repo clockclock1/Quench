@@ -3638,7 +3638,6 @@ impl TurnRunner {
             let mut acp_cfg = self.config.acp.clone();
             acp_cfg.model_context_limit = self.config.effective_context_window_tokens() as usize;
             let cores = crate::acp::quench_messages_to_core(&raw_messages);
-            let estimated_visible: usize = cores.iter().map(crate::acp::count_message_tokens).sum();
             let raw_reported_tokens = (*self.last_usage.lock().await).and_then(|(tok, len)| {
                 if len <= raw_messages.len() {
                     let delta: u64 = raw_messages[len..]
@@ -3650,18 +3649,23 @@ impl TurnRunner {
                     None
                 }
             });
-            // Guard against upstream proxies returning implausibly tiny prompt counts
-            // (e.g. uncached-only tokens during a cache glitch).
-            let reported_tokens = raw_reported_tokens
-                .filter(|&rep| !(estimated_visible >= 16_000 && rep < estimated_visible / 4));
-            let token_count_source = Some(if reported_tokens.is_some() {
-                "usage"
-            } else {
-                "estimate"
-            });
             let processed = {
                 let mut env_guard = self.acp_envelope.lock().await;
                 let env = &mut *env_guard;
+                // Compare provider usage against the *pruned* view (what was actually sent),
+                // not unpruned `raw_messages`, otherwise high ACP compression ratios falsely
+                // discard valid billing samples and stall on estimate-only fallback.
+                let pruned_estimate: usize = crate::acp::prune(&cores, &env.state)
+                    .iter()
+                    .map(crate::acp::count_message_tokens)
+                    .sum();
+                let reported_tokens = raw_reported_tokens
+                    .filter(|&rep| !(pruned_estimate >= 16_000 && rep < pruned_estimate / 4));
+                let token_count_source = Some(if reported_tokens.is_some() {
+                    "usage"
+                } else {
+                    "estimate"
+                });
                 let result = crate::acp::AcpKernel::process_turn_with_source(
                     &cores,
                     &mut env.state,

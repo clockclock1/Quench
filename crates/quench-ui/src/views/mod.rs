@@ -49,6 +49,7 @@ pub(crate) fn composer_column(tokens: &crate::theme::ThemeTokens) -> gpui_kit::D
 pub(crate) mod agent_runs;
 pub mod approval;
 pub mod composer;
+pub mod compression_panel;
 pub mod context_popover;
 pub(crate) mod controls;
 pub(crate) mod home;

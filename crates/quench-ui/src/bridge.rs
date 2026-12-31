@@ -1707,12 +1707,14 @@ pub enum BridgeEvent {
         /// Ordered list of turn snapshots.
         snapshots: Vec<TurnSnapshot>,
     },
-    /// Billion-Context (`acp-kernel`) status report loaded for `/acp`.
+    /// Billion-Context (`acp-kernel`) status report loaded for `/acp` and the Compression drawer tab.
     AcpStatusLoaded {
         /// Session id.
         session_id: SessionId,
         /// Formatted status report text.
         report: String,
+        /// Structured snapshot for the Compression sidebar panel (`None` when unavailable).
+        overview: Option<quench_core::acp::AcpOverview>,
     },
     /// Result of rolling back a turn snapshot (or one file within it).
     TurnSnapshotRolledBack {
@@ -6112,14 +6114,27 @@ impl Worker {
                 let acp_root = self.store.acp_data_root();
                 let base = self.base.clone();
                 let settings = self.model_settings.clone();
-                let report = tokio::task::spawn_blocking(move || {
+                let (report, overview) = tokio::task::spawn_blocking(move || {
                     let meta = match store.load_meta(&sid) {
                         Ok(Some(meta)) => meta,
-                        Ok(None) => return "Could not load ACP status: session metadata is missing.".into(),
-                        Err(e) => return format!("Could not load ACP status: {e}"),
+                        Ok(None) => {
+                            return (
+                                "Could not load ACP status: session metadata is missing.".into(),
+                                None,
+                            );
+                        }
+                        Err(e) => return (format!("Could not load ACP status: {e}"), None),
                     };
-                    if meta.model_selection.as_ref().is_some_and(|s| !s.available(&settings)) {
-                        return "Could not load ACP status: the saved provider or model is unavailable.".into();
+                    if meta
+                        .model_selection
+                        .as_ref()
+                        .is_some_and(|s| !s.available(&settings))
+                    {
+                        return (
+                            "Could not load ACP status: the saved provider or model is unavailable."
+                                .into(),
+                            None,
+                        );
                     }
                     let config = Self::config_for_session(&base, &settings, &meta);
                     let mut acp_cfg = config.acp.clone();
@@ -6127,7 +6142,7 @@ impl Worker {
                     let system_prompt = config.full_system_prompt();
                     let records = match store.load_records(&sid) {
                         Ok(records) => records,
-                        Err(e) => return format!("Could not load ACP status: {e}"),
+                        Err(e) => return (format!("Could not load ACP status: {e}"), None),
                     };
                     let conversation = quench_core::rebuild_conversation(&system_prompt, &records);
                     let cores = quench_core::acp::quench_messages_to_core(conversation.messages());
@@ -6155,18 +6170,29 @@ impl Worker {
                         .iter()
                         .map(quench_core::acp::count_message_tokens)
                         .sum();
-                    quench_core::acp::build_status_report(
+                    let report = quench_core::acp::build_status_report(
                         &env.state,
                         &pruned,
                         token_count,
                         &acp_cfg,
                         quench_core::acp::StatusScope::Overview,
                         20,
-                    )
+                    );
+                    let overview = quench_core::acp::build_status_overview(
+                        &env.state,
+                        &pruned,
+                        token_count,
+                        &acp_cfg,
+                    );
+                    (report, Some(overview))
                 })
                 .await
-                .unwrap_or_else(|e| format!("Failed to load ACP status: {e}"));
-                self.emit(BridgeEvent::AcpStatusLoaded { session_id, report });
+                .unwrap_or_else(|e| (format!("Failed to load ACP status: {e}"), None));
+                self.emit(BridgeEvent::AcpStatusLoaded {
+                    session_id,
+                    report,
+                    overview,
+                });
             }
             BridgeCommand::RollbackTurnSnapshot {
                 session_id,

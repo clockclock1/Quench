@@ -4654,6 +4654,8 @@ pub enum WorkDrawerTab {
     Terminal,
     /// Subagent / worker transcript inspector.
     Subagents,
+    /// Live Billion-Context (ACP) compression & hard compaction checkpoint inspector.
+    Compression,
     /// Embedded WebView2 browser panel (Windows only; elsewhere the system browser opens).
     Browser,
 }
@@ -4676,6 +4678,7 @@ impl WorkDrawerTab {
             Self::Files => "Files",
             Self::Terminal => "Terminal",
             Self::Subagents => "Subagents",
+            Self::Compression => "Compression",
             Self::Browser => "Browser",
         }
     }
@@ -5918,6 +5921,14 @@ pub struct WorkbenchState {
     pub(crate) preview_revision: u64,
     /// Latest file-manager create/rename/delete/reveal feedback `(ok, message)`.
     pub file_manager_status: Option<(bool, String)>,
+    /// Latest structured ACP compression snapshot per session for the Compression drawer tab.
+    pub acp_overviews: HashMap<SessionId, quench_core::acp::AcpOverview>,
+    /// Sessions currently awaiting a `LoadAcpStatus` response.
+    pub acp_loading: HashSet<SessionId>,
+    /// Sessions whose next `AcpStatusLoaded` should also post a `/acp` notice in the timeline.
+    pub acp_notice_pending: HashSet<SessionId>,
+    /// Block IDs currently expanded inside the Compression drawer tab.
+    pub expanded_acp_blocks: HashSet<String>,
     /// Whether live microphone voice recording is currently active.
     pub voice_recording: bool,
     pub voice_transcribing: bool,
@@ -6215,6 +6226,10 @@ impl WorkbenchState {
             file_revision: 0,
             preview_revision: 0,
             file_manager_status: None,
+            acp_overviews: HashMap::new(),
+            acp_loading: HashSet::new(),
+            acp_notice_pending: HashSet::new(),
+            expanded_acp_blocks: HashSet::new(),
             voice_recording: false,
             voice_transcribing: false,
             voice_managed_present: false,
@@ -10110,6 +10125,9 @@ impl WorkbenchState {
                 self.session_drawer_tabs.remove(&session_id);
                 self.session_open_tools.remove(&session_id);
                 self.session_preview_tabs.remove(&session_id);
+                self.acp_overviews.remove(&session_id);
+                self.acp_loading.remove(&session_id);
+                self.acp_notice_pending.remove(&session_id);
                 self.settings
                     .session_drawer_layouts
                     .remove(session_id.as_str());
@@ -11026,8 +11044,18 @@ impl WorkbenchState {
                 self.relocate_feedback = Some((ok, message));
                 WorkbenchEffect::REPAINT
             }
-            BridgeEvent::AcpStatusLoaded { session_id, report } => {
-                if let Some(state) = self.states.get_mut(&session_id) {
+            BridgeEvent::AcpStatusLoaded {
+                session_id,
+                report,
+                overview,
+            } => {
+                self.acp_loading.remove(&session_id);
+                if let Some(ov) = overview {
+                    self.acp_overviews.insert(session_id.clone(), ov);
+                }
+                if self.acp_notice_pending.remove(&session_id)
+                    && let Some(state) = self.states.get_mut(&session_id)
+                {
                     state.push_notice(NoticeLevel::Info, report);
                 }
                 if self.active_session_id.as_ref() == Some(&session_id) {

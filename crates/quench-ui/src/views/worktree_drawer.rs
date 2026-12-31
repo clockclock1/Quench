@@ -260,6 +260,14 @@ pub struct DrawerExtras<'a> {
     pub browser_zoom: f64,
     /// Open page tabs inside the embedded WRY browser.
     pub browser_tabs: &'a [BrowserTabState],
+    /// Structured ACP compression snapshot for the active session.
+    pub acp_overview: Option<&'a quench_core::acp::AcpOverview>,
+    /// Whether an ACP status refresh is currently in flight for the active session.
+    pub acp_loading: bool,
+    /// Block IDs expanded inside the Compression drawer tab.
+    pub expanded_acp_blocks: &'a std::collections::HashSet<String>,
+    /// Whether the active session currently exists.
+    pub has_active_session: bool,
 }
 
 /// Actions emitted by the right Worktree & Files inspector drawer.
@@ -320,6 +328,7 @@ pub struct WorktreePanelActions {
     /// Inspect one worker/subagent session's persisted transcript.
     pub inspect_worker: Option<WorkerHandler>,
     pub(crate) agent_run_actions: super::agent_runs::AgentRunActions,
+    pub(crate) compression_actions: super::compression_panel::CompressionPanelActions,
     /// Opens the read-only preview for a workspace-relative path.
     pub preview_file: Option<PreviewHandler>,
     /// Closes the read-only preview.
@@ -477,6 +486,17 @@ pub fn render(
             )
             .into_any_element()
         }
+        WorkDrawerTab::Compression => super::compression_panel::render(
+            locale,
+            extras.acp_overview,
+            session_state,
+            extras.expanded_acp_blocks,
+            extras.acp_loading,
+            session_state.is_some_and(crate::state::AppState::is_busy),
+            extras.has_active_session,
+            actions.compression_actions.clone(),
+            tokens,
+        ),
         WorkDrawerTab::Browser => render_browser_tab(
             locale,
             drawer_width,
@@ -503,7 +523,8 @@ pub fn render(
         WorkDrawerTab::Home
         | WorkDrawerTab::Review
         | WorkDrawerTab::Worktree
-        | WorkDrawerTab::Subagents => DRAWER_PADDING,
+        | WorkDrawerTab::Subagents
+        | WorkDrawerTab::Compression => DRAWER_PADDING,
     };
     dock_shell(drawer_width, tokens, tab_in_titlebar, header, {
         let content = div()
@@ -567,12 +588,13 @@ fn dock_shell(
         .into_any_element()
 }
 
-const WORKSPACE_TOOLS: [WorkDrawerTab; 6] = [
+const WORKSPACE_TOOLS: [WorkDrawerTab; 7] = [
     WorkDrawerTab::Files,
     WorkDrawerTab::Review,
     WorkDrawerTab::Terminal,
     WorkDrawerTab::Worktree,
     WorkDrawerTab::Subagents,
+    WorkDrawerTab::Compression,
     WorkDrawerTab::Browser,
 ];
 
@@ -592,6 +614,7 @@ fn tool_label(locale: Locale, tab: WorkDrawerTab) -> &'static str {
         WorkDrawerTab::Terminal => i18n::t(locale, TextKey::TerminalTab),
         WorkDrawerTab::Worktree => i18n::t(locale, TextKey::WorktreeTab),
         WorkDrawerTab::Subagents => dock_copy(locale, "Agents", "智能体", "智慧體"),
+        WorkDrawerTab::Compression => dock_copy(locale, "Compact", "压缩", "壓縮"),
         WorkDrawerTab::Browser => i18n::t(locale, TextKey::BrowserTab),
     }
 }
@@ -604,6 +627,7 @@ fn tool_icon(tab: WorkDrawerTab, size: f32, ink: Hsla) -> gpui_kit::component::I
         WorkDrawerTab::Terminal => Icons::square_terminal(size, ink),
         WorkDrawerTab::Worktree => Icons::branch(size, ink),
         WorkDrawerTab::Subagents => Icons::bot(size, ink),
+        WorkDrawerTab::Compression => Icons::layers(size, ink),
         WorkDrawerTab::Browser => Icons::globe(size, ink),
     }
 }
@@ -639,6 +663,12 @@ fn tool_hint(locale: Locale, tab: WorkDrawerTab) -> &'static str {
             "Inspect delegated work",
             "查看委派任务",
             "檢視委派任務",
+        ),
+        WorkDrawerTab::Compression => dock_copy(
+            locale,
+            "Inspect ACP blocks and checkpoints",
+            "查看 ACP 压缩块与检查点",
+            "檢視 ACP 壓縮塊與檢查點",
         ),
         WorkDrawerTab::Browser => dock_copy(
             locale,

@@ -57,7 +57,9 @@ pub use refs::{
     highest_used_index, index_to_ref, ordered_ref_pair, raw_for_ref, ref_for_raw, ref_to_index,
     render_visible_refs_with_snapshot, strip_echoed_acp_tags, strip_own_acp_tag,
 };
-pub use report::{StatusScope, build_status_report};
+pub use report::{
+    AcpBlockSummary, AcpOverview, StatusScope, build_status_overview, build_status_report,
+};
 pub use rules::{
     ACP_RETRIEVE_TOOL_NAME, ACP_STATUS_TOOL_NAME, COMPRESS_PHILOSOPHY, COMPRESS_TOOL_NAME,
     DECOMPRESS_TOOL_NAME, HOW_TO_COMPRESS_RULES, ONE_CALL_HINT, SEARCH_CONTEXT_TOOL_NAME,

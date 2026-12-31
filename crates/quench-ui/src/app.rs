@@ -2567,6 +2567,13 @@ impl QuenchApp {
             } => Some(session_id.clone()),
             _ => None,
         };
+        let compacted_session = match &event {
+            BridgeEvent::Agent {
+                session_id,
+                event: AgentEvent::ContextCompacted { .. },
+            } => Some(session_id.clone()),
+            _ => None,
+        };
         let wrote_files = matches!(
             &event,
             BridgeEvent::Agent {
@@ -2812,6 +2819,14 @@ impl QuenchApp {
         {
             self.dispatch(BridgeCommand::LoadTurnSnapshots { session_id: sid }, cx);
         }
+        if let Some(sid) = compacted_session
+            && self.workbench.drawer_open
+            && self.workbench.drawer_tab == WorkDrawerTab::Compression
+            && self.workbench.active_session_id.as_ref() == Some(&sid)
+        {
+            self.workbench.acp_loading.insert(sid.clone());
+            self.dispatch(BridgeCommand::LoadAcpStatus { session_id: sid }, cx);
+        }
         if settings_loaded {
             let enter_to_send = self.workbench.settings.enter_to_send.unwrap_or(true);
             self.textarea
@@ -2848,6 +2863,9 @@ impl QuenchApp {
                 }
                 WorkDrawerTab::Files => {
                     self.refresh_workspace_tree(cx);
+                }
+                WorkDrawerTab::Compression => {
+                    self.refresh_acp_status(cx);
                 }
                 WorkDrawerTab::Home
                 | WorkDrawerTab::Terminal
@@ -5134,6 +5152,8 @@ impl QuenchApp {
         match cmd {
             "/acp" => {
                 if let Some(session_id) = self.workbench.active_session_id.clone() {
+                    self.workbench.acp_notice_pending.insert(session_id.clone());
+                    self.workbench.acp_loading.insert(session_id.clone());
                     self.dispatch(BridgeCommand::LoadAcpStatus { session_id }, cx);
                 }
             }
@@ -8920,6 +8940,9 @@ impl QuenchApp {
                     {
                         self.dispatch(command, cx);
                     }
+                }
+                WorkDrawerTab::Compression => {
+                    self.refresh_acp_status(cx);
                 }
                 WorkDrawerTab::Home
                 | WorkDrawerTab::Terminal
@@ -13434,7 +13457,18 @@ impl QuenchApp {
                     self.dispatch(BridgeCommand::QueryWorktreeDiff { session_id }, cx);
                 }
             }
+            WorkDrawerTab::Compression => {
+                self.refresh_acp_status(cx);
+            }
             WorkDrawerTab::Home | WorkDrawerTab::Subagents | WorkDrawerTab::Browser => {}
+        }
+    }
+
+    fn refresh_acp_status(&mut self, cx: &mut Context<Self>) {
+        if let Some(session_id) = self.workbench.active_session_id.clone() {
+            self.workbench.acp_loading.insert(session_id.clone());
+            self.dispatch(BridgeCommand::LoadAcpStatus { session_id }, cx);
+            cx.notify();
         }
     }
 
@@ -13778,6 +13812,25 @@ impl QuenchApp {
                 })),
                 manage: Some(callback(weak.clone(), |app, w, cx| {
                     app.open_settings_at(SettingsTab::Subagents, w, cx)
+                })),
+            },
+            compression_actions: crate::views::compression_panel::CompressionPanelActions {
+                refresh: Some(callback(weak.clone(), |app, _, cx| {
+                    app.refresh_acp_status(cx);
+                })),
+                compact_now: Some(callback(weak.clone(), |app, _, cx| {
+                    app.compact_active_session(cx);
+                })),
+                toggle_block: Some(std::rc::Rc::new({
+                    let weak = weak.clone();
+                    move |block_id: String, _, cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            if !app.workbench.expanded_acp_blocks.remove(&block_id) {
+                                app.workbench.expanded_acp_blocks.insert(block_id);
+                            }
+                            cx.notify();
+                        });
+                    }
                 })),
             },
             inspect_worker: Some(std::rc::Rc::new({
@@ -14437,6 +14490,18 @@ impl QuenchApp {
                     browser_error: self.workbench.browser_error.as_deref(),
                     browser_zoom: self.workbench.browser_zoom,
                     browser_tabs: &self.workbench.browser_tabs,
+                    acp_overview: self
+                        .workbench
+                        .active_session_id
+                        .as_ref()
+                        .and_then(|id| self.workbench.acp_overviews.get(id)),
+                    acp_loading: self
+                        .workbench
+                        .active_session_id
+                        .as_ref()
+                        .is_some_and(|id| self.workbench.acp_loading.contains(id)),
+                    expanded_acp_blocks: &self.workbench.expanded_acp_blocks,
+                    has_active_session: self.workbench.active_session_id.is_some(),
                 },
                 actions,
                 tokens,
