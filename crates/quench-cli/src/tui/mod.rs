@@ -947,7 +947,7 @@ pub async fn run(opts: TuiLaunchOptions) -> Result<()> {
     };
 
     let exit_busy = state.is_busy();
-    let exit_has_content = has_transcript_content(&state);
+    let exit_has_content = has_session_content(&state);
     let exit_session_id = state.session_id.clone();
     runtime.shutdown().await;
     if !exit_busy {
@@ -3032,6 +3032,15 @@ fn has_transcript_content(state: &TuiState) -> bool {
         .any(|entry| !matches!(entry, TranscriptEntry::System { .. }))
 }
 
+/// Returns `true` when the session has any non-system transcript entry, unsent composer
+/// text, or attached images/files that must prevent automatic empty-session deletion.
+fn has_session_content(state: &TuiState) -> bool {
+    has_transcript_content(state)
+        || !state.composer.text.trim().is_empty()
+        || !state.pending_images.is_empty()
+        || !state.pending_files.is_empty()
+}
+
 fn tui_records_sig(records: &[quench_core::SessionRecord]) -> (usize, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3102,7 +3111,7 @@ fn switch_session(
 ) -> Option<RuntimeHandle> {
     let old_id = state.session_id.clone();
     let old_busy = state.is_busy();
-    let old_has_content = has_transcript_content(state);
+    let old_has_content = has_session_content(state);
     let records = store
         .and_then(|s| s.load_records(&target.id).ok())
         .unwrap_or_default();
@@ -3611,7 +3620,7 @@ fn execute_slash_command(
         "new" => {
             let old_id = state.session_id.clone();
             let old_busy = state.is_busy();
-            let old_has_content = has_transcript_content(state);
+            let old_has_content = has_session_content(state);
             let id = SessionId::generate();
             let new_title = state.locale.new_session_title().to_string();
             if let Some(s) = store {
@@ -3996,6 +4005,92 @@ mod tests {
         assert_eq!(projects[0].name, "busy-ws");
         assert!(empty_ws.is_dir());
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "never delete");
+    }
+
+    #[tokio::test]
+    async fn has_session_content_and_switch_session_respect_composer_and_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let empty_ws = dir.path().join("empty-ws");
+        let target_ws = dir.path().join("target-ws");
+        std::fs::create_dir(&empty_ws).unwrap();
+        std::fs::create_dir(&target_ws).unwrap();
+
+        let store: Arc<dyn SessionStore> = Arc::new(FileSessionStore::open(&data_root).unwrap());
+        let pstore = quench_core::ProjectStore::open(&data_root);
+        pstore.register_folder(&empty_ws).unwrap();
+        pstore.register_folder(&target_ws).unwrap();
+
+        let empty_id = SessionId::new("tui-empty-draft").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                empty_id.clone(),
+                "New session",
+                &empty_ws,
+                "m1",
+            ))
+            .unwrap();
+        let target_id = SessionId::new("tui-target").unwrap();
+        let target_meta = SessionMeta::new(target_id.clone(), "Target", &target_ws, "m1");
+        store.save_meta(&target_meta).unwrap();
+        store
+            .append_record(
+                &target_id,
+                &quench_core::SessionRecord::UserMessage {
+                    turn_id: 1,
+                    content: "existing".into(),
+                    images: Vec::new(),
+                    timestamp_ms: 0,
+                },
+            )
+            .unwrap();
+
+        let cfg = AgentConfig::new(&empty_ws);
+        let mut state = TuiState::new(
+            empty_ws.clone(),
+            cfg,
+            Vec::new(),
+            empty_id.clone(),
+            "New session".into(),
+        );
+        assert!(!has_session_content(&state));
+
+        // System-only notices still count as empty.
+        state.transcript.push(TranscriptEntry::System {
+            text: "Switched".into(),
+        });
+        state.composer.set_text("   \n\t ".into());
+        assert!(!has_session_content(&state));
+
+        // Unsent text, images, or files each protect the session from auto-deletion.
+        state.composer.set_text("draft message".into());
+        assert!(has_session_content(&state));
+        state.composer.clear();
+        state.pending_files.push("notes.md".into());
+        assert!(has_session_content(&state));
+
+        // Switching away while holding an attachment keeps the old session.
+        let rt1 = switch_session(target_meta.clone(), &mut state, Some(&store)).unwrap();
+        rt1.shutdown().await;
+        assert!(store.load_meta(&empty_id).unwrap().is_some());
+
+        // Switching away from a completely blank session deletes it and prunes the empty project.
+        let empty_id_2 = SessionId::new("tui-empty-clean").unwrap();
+        store
+            .save_meta(&SessionMeta::new(
+                empty_id_2.clone(),
+                "New session",
+                &empty_ws,
+                "m1",
+            ))
+            .unwrap();
+        state.session_id = empty_id_2.clone();
+        state.transcript.clear();
+        state.composer.clear();
+        state.clear_attachments();
+        let rt2 = switch_session(target_meta, &mut state, Some(&store)).unwrap();
+        rt2.shutdown().await;
+        assert!(store.load_meta(&empty_id_2).unwrap().is_none());
     }
 
     #[tokio::test]
