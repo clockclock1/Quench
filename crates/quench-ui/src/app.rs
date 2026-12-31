@@ -9621,6 +9621,12 @@ impl QuenchApp {
             .active_session_id
             .clone()
             .map(|sid| (sid, self.workbench.active_browser_tab_id));
+        let display = self
+            .workbench
+            .browser_current
+            .as_deref()
+            .map(quench_core::browser::format_browser_address_for_display)
+            .unwrap_or_default();
         let next = crate::browser_workspace::switch_address_draft(
             &mut self.browser_input_drafts,
             self.browser_input_tab
@@ -9629,10 +9635,10 @@ impl QuenchApp {
             key.as_ref(),
             self.browser_address_input.read(cx).value().as_str(),
             &self.browser_address_baseline,
-            self.workbench.browser_current.as_deref().unwrap_or(""),
+            &display,
         );
         self.browser_input_tab = key;
-        self.browser_address_baseline = self.workbench.browser_current.clone().unwrap_or_default();
+        self.browser_address_baseline = display;
         self.browser_synced_url = self.workbench.browser_current.clone();
         self.browser_address_input
             .update(cx, |input, cx| input.set_value(next, window, cx));
@@ -9721,11 +9727,11 @@ impl QuenchApp {
         } else {
             (self.workbench.active_browser_tab_id, false)
         };
-        self.browser_address_baseline.clone_from(&normalized);
+        let display = quench_core::browser::format_browser_address_for_display(&normalized);
+        self.browser_address_baseline.clone_from(&display);
         self.browser_synced_url = Some(normalized.clone());
-        self.browser_address_input.update(cx, |input, cx| {
-            input.set_value(normalized.clone(), window, cx)
-        });
+        self.browser_address_input
+            .update(cx, |input, cx| input.set_value(display, window, cx));
         if created_new {
             self.dispatch(
                 BridgeCommand::BrowserOpenTab {
@@ -14784,11 +14790,12 @@ impl Render for QuenchApp {
             let focused = state.focus_handle(cx).is_focused(window);
             let value = state.value();
             if browser_can_mirror_address(focused, value.as_ref(), &self.browser_address_baseline) {
-                let changed = value.as_ref() != current;
-                self.browser_address_baseline.clone_from(&current);
-                self.browser_synced_url = Some(current.clone());
+                let display = quench_core::browser::format_browser_address_for_display(&current);
+                let changed = value.as_ref() != display;
+                self.browser_address_baseline.clone_from(&display);
+                self.browser_synced_url = Some(current);
                 if changed {
-                    input.update(cx, |state, cx| state.set_value(current, window, cx));
+                    input.update(cx, |state, cx| state.set_value(display, window, cx));
                 }
             }
         }

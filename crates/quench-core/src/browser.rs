@@ -339,6 +339,62 @@ fn normalize_percent_hex(value: &str) -> String {
     result
 }
 
+fn decode_percent_byte(bytes: &[u8], index: usize) -> Option<u8> {
+    if bytes.get(index) != Some(&b'%') || index + 2 >= bytes.len() {
+        return None;
+    }
+    let hi = char::from(bytes[index + 1]).to_digit(16)?;
+    let lo = char::from(bytes[index + 2]).to_digit(16)?;
+    Some((hi * 16 + lo) as u8)
+}
+
+/// Formats a browser address for human-readable omnibox display by decoding contiguous
+/// non-ASCII UTF-8 `%XX` sequences (such as Chinese path segments and query values).
+///
+/// ASCII escapes (`%20`, `%2F`, `%3F`, `%26`, `%3D`, `%23`, `%25`, ...) and malformed or
+/// non-UTF-8 sequences are preserved verbatim so re-navigation stays lossless.
+pub fn format_browser_address_for_display(address: &str) -> String {
+    if !address.contains('%') {
+        return address.to_owned();
+    }
+    let bytes = address.as_bytes();
+    let mut out = String::with_capacity(address.len());
+    let mut plain_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(first) = decode_percent_byte(bytes, i)
+            && first >= 0x80
+        {
+            let run_start = i;
+            let mut decoded = Vec::new();
+            while i < bytes.len() {
+                if let Some(b) = decode_percent_byte(bytes, i)
+                    && b >= 0x80
+                {
+                    decoded.push(b);
+                    i += 3;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&decoded)
+                && !text.chars().any(char::is_control)
+            {
+                out.push_str(&address[plain_start..run_start]);
+                out.push_str(text);
+                plain_start = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if plain_start == 0 {
+        return address.to_owned();
+    }
+    out.push_str(&address[plain_start..]);
+    out
+}
+
 /// Matches equivalent native navigation addresses without treating a different file as the same.
 pub fn browser_addresses_match(a: &str, b: &str) -> bool {
     if a == b {
@@ -812,5 +868,34 @@ mod tests {
         // A NaN/zero scale falls back to 1.0 instead of producing a garbage rect.
         let fallback = browser_host_rect((0, 0), (10.0, 10.0), (20.0, 30.0), 0.0);
         assert_eq!((fallback.width, fallback.height), (20, 30));
+    }
+
+    #[test]
+    fn format_browser_address_for_display_decodes_utf8_and_preserves_ascii_escapes() {
+        assert_eq!(
+            format_browser_address_for_display(
+                "http://127.0.0.1:8124/%E7%9C%9F%E4%BA%BA%E4%BA%92%E5%8A%A8/index.html"
+            ),
+            "http://127.0.0.1:8124/真人互动/index.html"
+        );
+        assert_eq!(
+            format_browser_address_for_display(
+                "file:///D:/code/%E7%9C%9F%E4%BA%BA%20v1/a%26b.html?q=%E6%B5%8B%E8%AF%95&x=1%25"
+            ),
+            "file:///D:/code/真人%20v1/a%26b.html?q=测试&x=1%25"
+        );
+        assert_eq!(
+            format_browser_address_for_display("http://127.0.0.1:8124/真人/foo-%FF%FE"),
+            "http://127.0.0.1:8124/真人/foo-%FF%FE"
+        );
+        // Round-tripping a displayed Chinese HTTP URL back through navigation validation succeeds.
+        let display = format_browser_address_for_display(
+            "http://127.0.0.1:8124/%E7%9C%9F%E4%BA%BA/a%20b.html?q=%E6%B5%8B%E8%AF%95",
+        );
+        let (nav, _) = prepare_browser_navigation(&display).unwrap();
+        assert_eq!(
+            nav,
+            "http://127.0.0.1:8124/%E7%9C%9F%E4%BA%BA/a%20b.html?q=%E6%B5%8B%E8%AF%95"
+        );
     }
 }
