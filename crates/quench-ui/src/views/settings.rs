@@ -600,6 +600,7 @@ pub struct SettingsInputs {
     pub sched_permission: Entity<InputState>,
     /// Automation tab: LAN WebUI TCP port.
     pub webui_port: Entity<InputState>,
+    pub webui_password: Entity<InputState>,
     /// Command id of the shortcut currently being recorded, if any.
     pub recording_shortcut: Option<String>,
     /// Global settings search filter input.
@@ -972,6 +973,11 @@ impl SettingsInputs {
             sched_permission: cx
                 .new(|cx| InputState::new(window, cx).placeholder("ask / accept-edits / auto")),
             webui_port: cx.new(|cx| InputState::new(window, cx).placeholder("17890")),
+            webui_password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("abc123!@#")
+            }),
             agent_guide_open: false,
             guide_note: None,
             recording_shortcut: None,
@@ -1611,6 +1617,10 @@ pub struct SettingsActions {
     pub toggle_webui_allow_lan: Option<BoolHandler>,
     /// Rotates the 6-digit WebUI pairing code.
     pub rotate_webui_code: Option<Handler>,
+    /// Saves the fixed WebUI password from `SettingsInputs::webui_password`.
+    pub save_webui_password: Option<Handler>,
+    /// Clears the configured fixed WebUI password.
+    pub clear_webui_password: Option<Handler>,
     /// Toggles tool-approval permission for one paired WebUI device.
     pub toggle_webui_device_approve:
         Option<crate::views::settings_management::DeviceApproveHandler>,
@@ -2472,7 +2482,7 @@ pub fn render(
             ))
             .child(render_lan_webui(
                 locale,
-                settings.webui_allow_lan,
+                settings,
                 extended.webui_status,
                 extended.webui_error,
                 inputs,
@@ -7933,16 +7943,20 @@ pub(crate) fn render_scheduled_page(
 
 fn render_lan_webui(
     locale: Locale,
-    allow_lan: bool,
+    settings: &AppSettings,
     webui_status: Option<&WebUiStatus>,
     webui_error: Option<&str>,
     inputs: &SettingsInputs,
     actions: &Rc<SettingsActions>,
     tokens: &ThemeTokens,
 ) -> impl IntoElement {
+    let allow_lan = settings.webui_allow_lan;
+    let password_enabled = settings.webui_password_hash.is_some();
     let start_actions = actions.clone();
     let stop_actions = actions.clone();
     let lan_actions = actions.clone();
+    let save_pw_actions = actions.clone();
+    let clear_pw_actions = actions.clone();
     let copy_url_actions = actions.clone();
     let open_url_actions = actions.clone();
     let rotate_actions = actions.clone();
@@ -7999,6 +8013,71 @@ fn render_lan_webui(
                         .primary()
                         .on_click(move |_, window, cx| call(&start_actions.start_webui, window, cx))
                 }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(10.0))
+                        .child(field(
+                            "auto_webui_password",
+                            t(locale, TextKey::WebUiPasswordLabel),
+                            &inputs.webui_password,
+                            tokens,
+                        ))
+                        .child(
+                            super::controls::form_action(
+                                Button::new("webui-save-password-btn"),
+                                tokens,
+                            )
+                            .debug_selector(|| "webui-save-password-btn".into())
+                            .label(t(locale, TextKey::WebUiPasswordSave))
+                            .outline()
+                            .on_click(move |_, window, cx| {
+                                call(&save_pw_actions.save_webui_password, window, cx)
+                            }),
+                        )
+                        .when(password_enabled, |row| {
+                            row.child(
+                                super::controls::form_action(
+                                    Button::new("webui-clear-password-btn"),
+                                    tokens,
+                                )
+                                .debug_selector(|| "webui-clear-password-btn".into())
+                                .label(t(locale, TextKey::WebUiPasswordClear))
+                                .ghost()
+                                .on_click(move |_, window, cx| {
+                                    call(&clear_pw_actions.clear_webui_password, window, cx)
+                                }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            Label::new(t(locale, TextKey::WebUiPasswordHint))
+                                .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                .text_color(tokens.text_muted),
+                        )
+                        .when(password_enabled, |el| {
+                            el.child(
+                                Label::new(t(locale, TextKey::WebUiPasswordSetBadge))
+                                    .id("webui-password-set-badge")
+                                    .text_size(tokens.ui_text(TEXT_MICRO_PX))
+                                    .text_color(tokens.status_ok),
+                            )
+                        }),
+                ),
         );
     if let Some(status) = webui_status {
         let url_copy = status.url.clone();

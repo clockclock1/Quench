@@ -12,6 +12,7 @@ base64.workspace = true
 bytes.workspace = true
 directories.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 httpdate.workspace = true
 qrcode.workspace = true

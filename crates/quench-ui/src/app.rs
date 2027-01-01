@@ -12485,6 +12485,67 @@ impl QuenchApp {
             rotate_webui_code: Some(callback(weak.clone(), |app, _window, cx| {
                 app.dispatch(BridgeCommand::RotateWebUiCode, cx);
             })),
+            save_webui_password: Some(callback(weak.clone(), |app, window, cx| {
+                let raw = app
+                    .settings_inputs
+                    .webui_password
+                    .read(cx)
+                    .value()
+                    .to_string();
+                if raw.is_empty() {
+                    app.show_toast(
+                        match app.workbench.locale {
+                            Locale::ZhCn => "密码不能为空。",
+                            Locale::ZhTw => "密碼不能為空。",
+                            _ => "Password cannot be empty.",
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                if raw.chars().count() > quench_core::WEBUI_PASSWORD_MAX_CHARS {
+                    app.show_toast(
+                        match app.workbench.locale {
+                            Locale::ZhCn => "密码长度不能超过 256 个字符。",
+                            Locale::ZhTw => "密碼長度不能超過 256 個字元。",
+                            _ => "Password cannot exceed 256 characters.",
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                app.dispatch(
+                    BridgeCommand::SetWebUiPassword {
+                        password: Some(raw),
+                    },
+                    cx,
+                );
+                app.settings_inputs
+                    .webui_password
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                app.show_toast(
+                    match app.workbench.locale {
+                        Locale::ZhCn => "已保存 WebUI 固定密码。",
+                        Locale::ZhTw => "已儲存 WebUI 固定密碼。",
+                        _ => "Saved fixed WebUI password.",
+                    },
+                    cx,
+                );
+            })),
+            clear_webui_password: Some(callback(weak.clone(), |app, window, cx| {
+                app.dispatch(BridgeCommand::SetWebUiPassword { password: None }, cx);
+                app.settings_inputs
+                    .webui_password
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                app.show_toast(
+                    match app.workbench.locale {
+                        Locale::ZhCn => "已清除 WebUI 固定密码。",
+                        Locale::ZhTw => "已清除 WebUI 固定密碼。",
+                        _ => "Cleared fixed WebUI password.",
+                    },
+                    cx,
+                );
+            })),
             toggle_webui_device_approve: Some(std::rc::Rc::new({
                 let weak = weak.clone();
                 move |device_id: String, can_approve: bool, _window: &mut Window, cx: &mut App| {

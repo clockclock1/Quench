@@ -217,9 +217,10 @@ pub use voice::{
 };
 pub use webui::{
     PairedDevice, PendingWebUiApproval, WEBUI_MAX_ATTACHMENT_BYTES, WEBUI_MAX_ATTACHMENTS,
-    WebUiAction, WebUiAttachment, WebUiChatSubmission, WebUiEventHub, WebUiModelOption,
-    WebUiServer, WebUiStatus, WebUiWorkspaceOption, build_generative_preview_html, detect_lan_ip,
-    render_pairing_badge_svg,
+    WEBUI_PASSWORD_MAX_CHARS, WebUiAction, WebUiAttachment, WebUiChatSubmission, WebUiEventHub,
+    WebUiModelOption, WebUiServer, WebUiStatus, WebUiWorkspaceOption,
+    build_generative_preview_html, detect_lan_ip, hash_webui_password, render_pairing_badge_svg,
+    verify_webui_password,
 };
 pub use worktree::{
     MergeStrategy, REGISTRY_FILE, REGISTRY_SCHEMA_VERSION, REGISTRY_SUBDIR, WorktreeDiffSummary,

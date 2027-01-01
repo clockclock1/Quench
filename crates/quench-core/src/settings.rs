@@ -713,6 +713,10 @@ pub struct AppSettings {
     /// Defaults to `false` (loopback-only `127.0.0.1`).
     #[serde(default)]
     pub webui_allow_lan: bool,
+    /// Optional salted SHA-256 hash of a user-configured fixed WebUI password.
+    /// Never stores or logs plaintext passwords.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webui_password_hash: Option<String>,
     /// Whether native OS desktop notifications fire on background approvals / turn completions.
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
@@ -833,6 +837,7 @@ impl Default for AppSettings {
             remote_hosts: Vec::new(),
             webui_port: None,
             webui_allow_lan: false,
+            webui_password_hash: None,
             desktop_notifications: false,
             web_search_backend: quench_tools::WebSearchBackend::default(),
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),
@@ -892,6 +897,10 @@ impl fmt::Debug for AppSettings {
             .field("remote_hosts", &self.remote_hosts)
             .field("webui_port", &self.webui_port)
             .field("webui_allow_lan", &self.webui_allow_lan)
+            .field(
+                "webui_password_hash",
+                &self.webui_password_hash.as_ref().map(|_| "[set]"),
+            )
             .field("desktop_notifications", &self.desktop_notifications)
             .field("tool_budget", &self.tool_budget)
             .field("external_path_grants", &self.external_path_grants)
@@ -2358,6 +2367,7 @@ mod tests {
             }],
             webui_port: Some(17890),
             webui_allow_lan: true,
+            webui_password_hash: None,
             desktop_notifications: true,
             web_search_backend: quench_tools::WebSearchBackend::DuckDuckGo,
             tool_budget: crate::tool_budget::ToolBudgetPolicy::default(),

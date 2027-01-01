@@ -682,6 +682,11 @@ pub enum TextKey {
     WebUiRevokeDevice,
     WebUiCanApprove,
     WebUiReadOnly,
+    WebUiPasswordLabel,
+    WebUiPasswordHint,
+    WebUiPasswordSave,
+    WebUiPasswordClear,
+    WebUiPasswordSetBadge,
     StartWebUi,
     StopWebUi,
     CopyPairingUrl,
@@ -1350,6 +1355,11 @@ pub const ALL_TEXT_KEYS: &[TextKey] = &[
     TextKey::WebUiRevokeDevice,
     TextKey::WebUiCanApprove,
     TextKey::WebUiReadOnly,
+    TextKey::WebUiPasswordLabel,
+    TextKey::WebUiPasswordHint,
+    TextKey::WebUiPasswordSave,
+    TextKey::WebUiPasswordClear,
+    TextKey::WebUiPasswordSetBadge,
     TextKey::StartWebUi,
     TextKey::StopWebUi,
     TextKey::CopyPairingUrl,
@@ -6592,6 +6602,67 @@ pub const fn t(locale: Locale, key: TextKey) -> &'static str {
             Locale::Es => "Aprobar",
             Locale::Fr => "Approuver",
             Locale::PtBr => "Aprovar",
+        },
+        TextKey::WebUiPasswordLabel => match locale {
+            Locale::En => "Fixed password (optional)",
+            Locale::ZhCn => "固定登录密码（可选）",
+            Locale::ZhTw => "固定登入密碼（選填）",
+            Locale::Ja => "固定パスワード（任意）",
+            Locale::Ko => "고정 비밀번호 (선택)",
+            Locale::De => "Festes Passwort (optional)",
+            Locale::Es => "Contraseña fija (opcional)",
+            Locale::Fr => "Mot de passe fixe (optionnel)",
+            Locale::PtBr => "Senha fixa (opcional)",
+        },
+        TextKey::WebUiPasswordHint => match locale {
+            Locale::En => {
+                "Letters, digits, symbols, and Unicode are supported. Stored as a salted hash."
+            }
+            Locale::ZhCn => "支持字母、数字、符号及中文等任意字符，仅以加盐哈希安全保存。",
+            Locale::ZhTw => "支援字母、數字、符號與中文等任意字元，僅以加鹽雜湊安全儲存。",
+            Locale::Ja => "英数字・記号・Unicode が使えます。ソルト付きハッシュで保存します。",
+            Locale::Ko => "문자, 숫자, 기호, 유니코드를 모두 지원하며 솔트 해시로 저장됩니다.",
+            Locale::De => {
+                "Buchstaben, Ziffern, Symbole und Unicode. Als gesalzener Hash gespeichert."
+            }
+            Locale::Es => {
+                "Admite letras, números, símbolos y Unicode. Se guarda como hash con sal."
+            }
+            Locale::Fr => "Lettres, chiffres, symboles et Unicode. Stocké en hachage salé.",
+            Locale::PtBr => "Aceita letras, números, símbolos e Unicode. Salvo como hash com sal.",
+        },
+        TextKey::WebUiPasswordSave => match locale {
+            Locale::En => "Save password",
+            Locale::ZhCn => "保存密码",
+            Locale::ZhTw => "儲存密碼",
+            Locale::Ja => "パスワードを保存",
+            Locale::Ko => "비밀번호 저장",
+            Locale::De => "Passwort speichern",
+            Locale::Es => "Guardar contraseña",
+            Locale::Fr => "Enregistrer",
+            Locale::PtBr => "Salvar senha",
+        },
+        TextKey::WebUiPasswordClear => match locale {
+            Locale::En => "Clear",
+            Locale::ZhCn => "清除",
+            Locale::ZhTw => "清除",
+            Locale::Ja => "クリア",
+            Locale::Ko => "지우기",
+            Locale::De => "Löschen",
+            Locale::Es => "Limpiar",
+            Locale::Fr => "Effacer",
+            Locale::PtBr => "Limpar",
+        },
+        TextKey::WebUiPasswordSetBadge => match locale {
+            Locale::En => "Password enabled",
+            Locale::ZhCn => "已设置固定密码",
+            Locale::ZhTw => "已設定固定密碼",
+            Locale::Ja => "固定パスワード有効",
+            Locale::Ko => "고정 비밀번호 설정됨",
+            Locale::De => "Passwort aktiv",
+            Locale::Es => "Contraseña activa",
+            Locale::Fr => "Mot de passe actif",
+            Locale::PtBr => "Senha ativa",
         },
         TextKey::WebUiReadOnly => match locale {
             Locale::En => "Read only",

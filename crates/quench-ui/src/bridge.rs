@@ -878,6 +878,12 @@ pub enum BridgeCommand {
         /// Device id returned when pairing.
         device_id: String,
     },
+    /// Configure (`Some`) or clear (`None`) the fixed WebUI login password.
+    /// Hashed on the worker thread before persisting — never logged or stored in plaintext.
+    SetWebUiPassword {
+        /// Raw password text (letters, digits, symbols, Unicode), or `None` to clear.
+        password: Option<String>,
+    },
     /// Probe SSH connectivity to a configured [`RemoteHost`].
     ProbeRemoteHost {
         /// Remote host to test.
@@ -5750,6 +5756,7 @@ impl Worker {
                         if !prev_devices.is_empty() {
                             server.restore_devices(prev_devices);
                         }
+                        server.set_password_hash(self.model_settings.webui_password_hash.clone());
                         if let Ok(mut guard) = self.webui_hub.lock() {
                             *guard = Some(server.event_hub());
                         }
@@ -5809,6 +5816,57 @@ impl Worker {
                         status: Some(server.status()),
                         error: None,
                     });
+                }
+            }
+            BridgeCommand::SetWebUiPassword { password } => {
+                let hash_result = match password {
+                    Some(raw) => quench_core::hash_webui_password(&raw).map(Some),
+                    None => Ok(None),
+                };
+                match hash_result {
+                    Ok(hash) => {
+                        self.model_settings.webui_password_hash = hash.clone();
+                        if let Some(server) = &self.webui {
+                            server.set_password_hash(hash);
+                        }
+                        let to_save = self.model_settings.clone();
+                        let saved = tokio::task::spawn_blocking(move || {
+                            let s = FileSettingsStore::default_location()?;
+                            s.save_settings(&to_save)
+                        })
+                        .await;
+                        match saved {
+                            Ok(Ok(())) => {
+                                self.emit(BridgeEvent::SettingsSaved {
+                                    settings: self.model_settings.clone(),
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                self.emit(BridgeEvent::WebUiStatusChanged {
+                                    status: self.webui.as_ref().map(WebUiServer::status),
+                                    error: Some(err.to_string()),
+                                });
+                                return ControlFlow::Continue;
+                            }
+                            Err(err) => {
+                                self.emit(BridgeEvent::WebUiStatusChanged {
+                                    status: self.webui.as_ref().map(WebUiServer::status),
+                                    error: Some(err.to_string()),
+                                });
+                                return ControlFlow::Continue;
+                            }
+                        }
+                        self.emit(BridgeEvent::WebUiStatusChanged {
+                            status: self.webui.as_ref().map(WebUiServer::status),
+                            error: None,
+                        });
+                    }
+                    Err(err) => {
+                        self.emit(BridgeEvent::WebUiStatusChanged {
+                            status: self.webui.as_ref().map(WebUiServer::status),
+                            error: Some(err.to_string()),
+                        });
+                    }
                 }
             }
             BridgeCommand::ProbeRemoteHost { host } => {
@@ -9404,11 +9462,14 @@ impl Worker {
             Some(quench_core::WebUiAction::Approve {
                 call_id,
                 allow,
+                allow_session,
                 reason,
                 ..
             }) => {
                 if let Some(session_id) = target_id {
-                    let decision = if allow {
+                    let decision = if allow && allow_session {
+                        quench_core::ApprovalDecision::ApproveForSession
+                    } else if allow {
                         quench_core::ApprovalDecision::Approve
                     } else {
                         quench_core::ApprovalDecision::Reject { reason }
@@ -9419,6 +9480,265 @@ impl Worker {
                     )
                     .await;
                 }
+            }
+            Some(quench_core::WebUiAction::RenameSession {
+                session_id,
+                title,
+                reply,
+            }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    let _ = reply.send(Err("bad session id".into()));
+                    return;
+                };
+                let id_clone = sid.clone();
+                let title_clone = title.clone();
+                let res = store_call(self.store.clone(), move |store| {
+                    let Some(mut meta) = store.load_meta(&id_clone)? else {
+                        return Err(CoreError::Session("session not found".into()));
+                    };
+                    meta.title = title_clone;
+                    store.save_meta(&meta)?;
+                    Ok(meta)
+                })
+                .await;
+                match res {
+                    Ok(meta) => {
+                        self.emit(BridgeEvent::SessionUpdated { meta });
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err.to_string()));
+                    }
+                }
+            }
+            Some(quench_core::WebUiAction::DeleteSession { session_id, reply }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    let _ = reply.send(Err("bad session id".into()));
+                    return;
+                };
+                self.delete_session(sid, false).await;
+                let _ = reply.send(Ok(()));
+            }
+            Some(quench_core::WebUiAction::TogglePin {
+                session_id,
+                pinned,
+                reply,
+            }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    let _ = reply.send(Err("bad session id".into()));
+                    return;
+                };
+                let res = store_call(self.store.clone(), move |store| {
+                    let Some(mut meta) = store.load_meta(&sid)? else {
+                        return Err(CoreError::Session("session not found".into()));
+                    };
+                    meta.pinned = pinned;
+                    store.save_meta(&meta)?;
+                    Ok(meta)
+                })
+                .await;
+                match res {
+                    Ok(meta) => {
+                        self.emit(BridgeEvent::SessionUpdated { meta });
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err.to_string()));
+                    }
+                }
+            }
+            Some(quench_core::WebUiAction::SetArchived {
+                session_id,
+                archived,
+                reply,
+            }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    let _ = reply.send(Err("bad session id".into()));
+                    return;
+                };
+                self.set_session_archived(sid, archived).await;
+                let _ = reply.send(Ok(()));
+            }
+            Some(quench_core::WebUiAction::Compact { .. }) => {
+                if let Some(session_id) = target_id {
+                    self.send_agent_command(session_id, UserCommand::CompactConversation)
+                        .await;
+                }
+            }
+            Some(quench_core::WebUiAction::SetModes {
+                agent_mode,
+                permission_mode,
+                thinking_level,
+                ..
+            }) => {
+                if let Some(session_id) = target_id {
+                    let next_agent =
+                        agent_mode.and_then(|raw| match raw.to_ascii_lowercase().as_str() {
+                            "plan" => Some(AgentMode::Plan),
+                            "goal" => Some(AgentMode::Goal),
+                            "agent" => Some(AgentMode::Agent),
+                            _ => None,
+                        });
+                    let next_perm =
+                        permission_mode.and_then(|raw| match raw.to_ascii_lowercase().as_str() {
+                            "ask" => Some(PermissionMode::Ask),
+                            "accept_edits" | "acceptedits" => Some(PermissionMode::AcceptEdits),
+                            "auto" => Some(PermissionMode::Auto),
+                            _ => None,
+                        });
+                    if next_agent.is_some() || next_perm.is_some() {
+                        let id = session_id.clone();
+                        if let Ok(Some(meta)) =
+                            store_call(self.store.clone(), move |store| store.load_meta(&id)).await
+                        {
+                            let (cur_agent, cur_perm) = meta.execution_modes();
+                            let agent = next_agent.unwrap_or(cur_agent);
+                            let perm = next_perm.unwrap_or(cur_perm);
+                            self.change_session_execution(
+                                session_id.clone(),
+                                meta.workspace,
+                                meta.execution_revision,
+                                Some((agent, perm)),
+                                None,
+                            )
+                            .await;
+                        }
+                    }
+                    if let Some(raw) = thinking_level {
+                        let level = match raw.to_ascii_lowercase().as_str() {
+                            "off" | "none" => Some(ThinkingLevel::Off),
+                            "low" => Some(ThinkingLevel::Low),
+                            "medium" | "med" => Some(ThinkingLevel::Medium),
+                            "high" => Some(ThinkingLevel::High),
+                            _ => None,
+                        };
+                        if let Some(level) = level {
+                            self.change_session_model(session_id, None, Some(level))
+                                .await;
+                        }
+                    }
+                }
+            }
+            Some(quench_core::WebUiAction::RewindTurn {
+                session_id,
+                turn,
+                resend,
+            }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    return;
+                };
+                if let Some(session) = self.sessions.remove(&sid) {
+                    session.stop().await;
+                }
+                let id_copy = sid.clone();
+                let rewound = store_call(self.store.clone(), move |store| {
+                    store.rewind_to_turn(&id_copy, turn)
+                })
+                .await;
+                if let Ok(quench_core::RewindResult {
+                    meta,
+                    kept_records,
+                    rewound_user_message,
+                    ..
+                }) = rewound
+                {
+                    let _ = self.spawn_session(&meta, &kept_records);
+                    let (prompt, images) = match rewound_user_message {
+                        SessionRecord::UserMessage {
+                            content, images, ..
+                        }
+                        | SessionRecord::Supplement {
+                            content, images, ..
+                        } => (content, images),
+                        _ => (String::new(), Vec::new()),
+                    };
+                    self.emit(BridgeEvent::SessionUpdated { meta: meta.clone() });
+                    self.emit(BridgeEvent::TurnRewound {
+                        retry_ticket: None,
+                        session_id: sid.clone(),
+                        meta,
+                        records: kept_records,
+                        prompt: prompt.clone(),
+                        images: images.clone(),
+                        restore_draft: false,
+                        resend: false,
+                        rollback_outcome: None,
+                        snapshots: Vec::new(),
+                    });
+                    if let Some(hub) = self.webui_hub.lock().ok().and_then(|g| g.clone()) {
+                        hub.notify_sessions_changed();
+                    }
+                    if resend && (!prompt.is_empty() || !images.is_empty()) {
+                        self.send_agent_command(
+                            sid,
+                            UserCommand::SendMessage {
+                                content: prompt,
+                                images,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
+            Some(quench_core::WebUiAction::LoadAcp { session_id, reply }) => {
+                let Ok(sid) = SessionId::new(session_id) else {
+                    let _ = reply.send(None);
+                    return;
+                };
+                let store = self.store.clone();
+                let acp_root = self.store.acp_data_root();
+                let base = self.base.clone();
+                let settings = self.model_settings.clone();
+                let overview = tokio::task::spawn_blocking(move || {
+                    let meta = store.load_meta(&sid).ok()??;
+                    if meta
+                        .model_selection
+                        .as_ref()
+                        .is_some_and(|s| !s.available(&settings))
+                    {
+                        return None;
+                    }
+                    let config = Self::config_for_session(&base, &settings, &meta);
+                    let mut acp_cfg = config.acp.clone();
+                    acp_cfg.model_context_limit = config.effective_context_window_tokens() as usize;
+                    let system_prompt = config.full_system_prompt();
+                    let records = store.load_records(&sid).ok()?;
+                    let conversation = quench_core::rebuild_conversation(&system_prompt, &records);
+                    let cores = quench_core::acp::quench_messages_to_core(conversation.messages());
+                    let acp_store = acp_root
+                        .and_then(|root| quench_core::acp::AcpStore::open(root).ok())
+                        .or_else(|| {
+                            quench_core::data_root()
+                                .ok()
+                                .and_then(|root| quench_core::acp::AcpStore::open(root).ok())
+                        });
+                    let mut env = acp_store
+                        .and_then(|s| s.load(&sid).ok())
+                        .unwrap_or_default();
+                    quench_core::acp::assign_refs(
+                        &cores,
+                        &mut env.state,
+                        |m| {
+                            quench_core::acp::is_rendered_summary_message(m)
+                                || quench_core::acp::is_retrieved_message_id(&m.id)
+                        },
+                        |_| false,
+                    );
+                    let pruned = quench_core::acp::prune(&cores, &env.state);
+                    let token_count: usize = pruned
+                        .iter()
+                        .map(quench_core::acp::count_message_tokens)
+                        .sum();
+                    Some(quench_core::acp::build_status_overview(
+                        &env.state,
+                        &pruned,
+                        token_count,
+                        &acp_cfg,
+                    ))
+                })
+                .await
+                .unwrap_or(None);
+                let _ = reply.send(overview);
             }
             Some(quench_core::WebUiAction::SwitchModel {
                 session_id: explicit_sid,

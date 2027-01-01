@@ -480,14 +480,16 @@ pub enum WebUiAction {
         /// Target session id, or `None` for active session.
         session_id: Option<String>,
     },
-    /// Answer a pending tool/diff approval (`allow_once` vs `deny`).
+    /// Answer a pending tool/diff approval (`allow_once`, `allow_session`, or `deny`).
     Approve {
         /// Target session id, or `None` for active session.
         session_id: Option<String>,
         /// Pending tool call id.
         call_id: String,
-        /// `true` for Allow Once, `false` for Deny.
+        /// `true` to approve, `false` to deny.
         allow: bool,
+        /// When `true` and `allow` is `true`, approve for the rest of this session.
+        allow_session: bool,
         /// Optional refusal reason.
         reason: Option<String>,
     },
@@ -506,6 +508,72 @@ pub enum WebUiAction {
         title: Option<String>,
         /// Sends back the created session id or an error message.
         reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Rename an existing session from the WebUI.
+    RenameSession {
+        /// Target session id.
+        session_id: String,
+        /// New display title.
+        title: String,
+        /// Sends back `Ok(())` or an error message.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Delete a session from the WebUI (privileged devices only).
+    DeleteSession {
+        /// Target session id.
+        session_id: String,
+        /// Sends back `Ok(())` or an error message.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Pin or unpin a session.
+    TogglePin {
+        /// Target session id.
+        session_id: String,
+        /// Desired pinned flag.
+        pinned: bool,
+        /// Sends back `Ok(())` or an error message.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Archive or unarchive a session.
+    SetArchived {
+        /// Target session id.
+        session_id: String,
+        /// Desired archived flag.
+        archived: bool,
+        /// Sends back `Ok(())` or an error message.
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Trigger manual context compaction in the target session.
+    Compact {
+        /// Target session id, or `None` for active session.
+        session_id: Option<String>,
+    },
+    /// Update agent mode, permission mode, or thinking level for the target session.
+    SetModes {
+        /// Target session id, or `None` for active session.
+        session_id: Option<String>,
+        /// Optional `"agent"` / `"plan"` / `"goal"`.
+        agent_mode: Option<String>,
+        /// Optional `"ask"` / `"accept_edits"` / `"auto"`.
+        permission_mode: Option<String>,
+        /// Optional `"off"` / `"low"` / `"medium"` / `"high"`.
+        thinking_level: Option<String>,
+    },
+    /// Rewind a session to `turn` (optionally re-sending the prompt).
+    RewindTurn {
+        /// Target session id.
+        session_id: String,
+        /// Zero-based user turn index.
+        turn: usize,
+        /// Whether to resend the rewound user prompt immediately.
+        resend: bool,
+    },
+    /// Load structured ACP compression overview for `session_id`.
+    LoadAcp {
+        /// Target session id.
+        session_id: String,
+        /// Sends back the computed overview or `None` if unavailable.
+        reply: oneshot::Sender<Option<crate::acp::AcpOverview>>,
     },
 }
 
@@ -549,10 +617,78 @@ pub struct WebUiStatus {
     pub url: String,
     /// Whether LAN clients (`0.0.0.0`) are allowed to connect.
     pub allow_lan: bool,
+    /// Whether a fixed password is configured for WebUI login.
+    pub password_enabled: bool,
     /// 6-digit one-time pairing code accepted by `/api/pair`.
     pub pairing_code: String,
     /// Currently paired devices.
     pub paired_devices: Vec<PairedDevice>,
+}
+
+/// Maximum accepted length of a fixed WebUI password (in Unicode scalar values).
+pub const WEBUI_PASSWORD_MAX_CHARS: usize = 256;
+const WEBUI_PASSWORD_ROUNDS: usize = 4_096;
+
+/// Hashes a user-chosen fixed WebUI password (letters, digits, symbols, Unicode, spaces)
+/// into a salted iterated SHA-256 string (`s256$<salt_hex>$<hash_hex>`).
+///
+/// Rejects empty passwords or passwords longer than [`WEBUI_PASSWORD_MAX_CHARS`] characters.
+pub fn hash_webui_password(password: &str) -> Result<String, CoreError> {
+    if password.is_empty() {
+        return Err(CoreError::Config("WebUI password cannot be empty".into()));
+    }
+    if password.chars().count() > WEBUI_PASSWORD_MAX_CHARS {
+        return Err(CoreError::Config(format!(
+            "WebUI password cannot exceed {WEBUI_PASSWORD_MAX_CHARS} characters"
+        )));
+    }
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|err| CoreError::Config(format!("RNG failed: {err}")))?;
+    let digest = derive_webui_password_hash(&salt, password.as_bytes());
+    Ok(format!(
+        "s256${}${}",
+        hex::encode(salt),
+        hex::encode(digest)
+    ))
+}
+
+/// Verifies `password` against a hash produced by [`hash_webui_password`] using constant-time compare.
+pub fn verify_webui_password(password: &str, stored_hash: &str) -> bool {
+    let mut parts = stored_hash.split('$');
+    if parts.next() != Some("s256") {
+        return false;
+    }
+    let (Some(salt_hex), Some(expected_hex), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(salt), Ok(expected)) = (hex::decode(salt_hex), hex::decode(expected_hex)) else {
+        return false;
+    };
+    if salt.len() != 16 || expected.len() != 32 {
+        return false;
+    }
+    let actual = derive_webui_password_hash(&salt, password.as_bytes());
+    let mut diff = 0u8;
+    for (a, b) in actual.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn derive_webui_password_hash(salt: &[u8], password: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(password);
+    let mut digest: [u8; 32] = hasher.finalize().into();
+    for round in 0..WEBUI_PASSWORD_ROUNDS {
+        let mut h = Sha256::new();
+        h.update(digest);
+        h.update(salt);
+        h.update((round as u32).to_le_bytes());
+        digest = h.finalize().into();
+    }
+    digest
 }
 
 const PAIR_MAX_FAILURES: u32 = 5;
@@ -567,6 +703,7 @@ struct PairAttemptState {
 #[derive(Debug)]
 struct WebUiSharedState {
     allow_lan: bool,
+    password_hash: Option<String>,
     master_token: String,
     pairing_code: String,
     devices: Vec<PairedDevice>,
@@ -616,6 +753,7 @@ impl WebUiServer {
         let pairing_code = generate_six_digit_code();
         let shared = Arc::new(Mutex::new(WebUiSharedState {
             allow_lan,
+            password_hash: None,
             master_token: token.clone(),
             pairing_code,
             devices: Vec::new(),
@@ -696,6 +834,18 @@ impl WebUiServer {
         self.allow_lan
     }
 
+    /// Installs or clears the salted fixed-password hash used by `/api/pair`.
+    pub fn set_password_hash(&self, password_hash: Option<String>) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.password_hash = password_hash;
+        }
+    }
+
+    /// Returns whether a fixed password is currently configured.
+    pub fn password_enabled(&self) -> bool {
+        self.shared.lock().is_ok_and(|g| g.password_hash.is_some())
+    }
+
     /// Rotates the 6-digit pairing code and returns the new code.
     pub fn rotate_pairing_code(&self) -> String {
         let code = generate_six_digit_code();
@@ -746,10 +896,16 @@ impl WebUiServer {
         } else {
             self.addr.ip().to_string()
         };
-        let (pairing_code, paired_devices) = self
+        let (pairing_code, paired_devices, password_enabled) = self
             .shared
             .lock()
-            .map(|g| (g.pairing_code.clone(), g.devices.clone()))
+            .map(|g| {
+                (
+                    g.pairing_code.clone(),
+                    g.devices.clone(),
+                    g.password_hash.is_some(),
+                )
+            })
             .unwrap_or_default();
         WebUiStatus {
             running: true,
@@ -759,6 +915,7 @@ impl WebUiServer {
                 SocketAddr::new(host.parse().unwrap_or(self.addr.ip()), self.addr.port())
             ),
             allow_lan: self.allow_lan,
+            password_enabled,
             pairing_code,
             paired_devices,
         }
@@ -1066,9 +1223,11 @@ async fn handle_connection(
         };
     }
 
-    // Pairing endpoint: exchanges 6-digit code for a persistent per-device bearer token + HttpOnly cookie.
+    // Pairing/login endpoint: exchanges either the fixed password (any letters/digits/symbols)
+    // or the 6-digit one-time pairing code for a per-device token + HttpOnly cookie.
     if method == "POST" && path == "/api/pair" {
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let password_opt = parsed.get("password").and_then(|v| v.as_str());
         let code = parsed
             .get("code")
             .and_then(|v| v.as_str())
@@ -1084,13 +1243,12 @@ async fn handle_connection(
         enum PairOutcome {
             Ok(String, String),
             Locked,
-            BadCode,
+            BadCreds(bool),
         }
         let outcome = shared
             .lock()
             .map(|mut guard| {
                 let now = Instant::now();
-                let code_matches = code == guard.pairing_code;
                 let entry = guard.pair_attempts.entry(peer.ip()).or_default();
                 if let Some(until) = entry.locked_until {
                     if now < until {
@@ -1099,12 +1257,22 @@ async fn handle_connection(
                     entry.locked_until = None;
                     entry.failures = 0;
                 }
-                if !code_matches {
+                let using_password = password_opt.is_some();
+                let matches = if let Some(pwd) = password_opt {
+                    guard
+                        .password_hash
+                        .as_deref()
+                        .is_some_and(|hash| !pwd.is_empty() && verify_webui_password(pwd, hash))
+                } else {
+                    !code.is_empty() && code == guard.pairing_code
+                };
+                if !matches {
+                    let entry = guard.pair_attempts.entry(peer.ip()).or_default();
                     entry.failures = entry.failures.saturating_add(1);
                     if entry.failures >= PAIR_MAX_FAILURES {
                         entry.locked_until = Some(now + PAIR_COOLDOWN);
                     }
-                    return PairOutcome::BadCode;
+                    return PairOutcome::BadCreds(using_password);
                 }
                 guard.pair_attempts.remove(&peer.ip());
                 let seq = guard.next_device_seq;
@@ -1118,11 +1286,13 @@ async fn handle_connection(
                     paired_at_ms: crate::scheduler::now_epoch_ms(),
                 };
                 guard.devices.push(device.clone());
-                // Rotate one-time code immediately after successful pairing.
-                guard.pairing_code = generate_six_digit_code();
+                // Rotate one-time code immediately when paired with code.
+                if !using_password {
+                    guard.pairing_code = generate_six_digit_code();
+                }
                 PairOutcome::Ok(device.id, dev_token)
             })
-            .unwrap_or(PairOutcome::BadCode);
+            .unwrap_or(PairOutcome::BadCreds(false));
         return match outcome {
             PairOutcome::Ok(device_id, token) => {
                 let _ = chat_tx.send(WebUiChatSubmission {
@@ -1156,7 +1326,16 @@ async fn handle_connection(
                 )
                 .await
             }
-            PairOutcome::BadCode => {
+            PairOutcome::BadCreds(true) => {
+                write_response(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    r#"{"error":"invalid password"}"#,
+                )
+                .await
+            }
+            PairOutcome::BadCreds(false) => {
                 write_response(
                     &mut stream,
                     403,
@@ -1196,8 +1375,11 @@ async fn handle_connection(
         .or_else(|| extract_cookie_token(head));
     let Some(principal) = authorize_request(&shared, provided_token.as_deref()) else {
         if method == "GET" && path == "/" {
-            let allow_lan = shared.lock().map(|g| g.allow_lan).unwrap_or(false);
-            let pair_html = assets::pairing_page_html(allow_lan);
+            let (allow_lan, password_enabled) = shared
+                .lock()
+                .map(|g| (g.allow_lan, g.password_hash.is_some()))
+                .unwrap_or((false, false));
+            let pair_html = assets::pairing_page_html(allow_lan, password_enabled);
             return write_response(&mut stream, 200, "text/html; charset=utf-8", &pair_html).await;
         }
         return write_response(
@@ -1215,11 +1397,15 @@ async fn handle_connection(
             write_response(&mut stream, 200, "text/html; charset=utf-8", &html).await
         }
         ("GET", "/api/status") => {
-            let allow_lan = shared.lock().map(|g| g.allow_lan).unwrap_or(false);
+            let (allow_lan, password_enabled) = shared
+                .lock()
+                .map(|g| (g.allow_lan, g.password_hash.is_some()))
+                .unwrap_or((false, false));
             let body = serde_json::json!({
                 "ok": true,
                 "running": true,
                 "allow_lan": allow_lan,
+                "password_enabled": password_enabled,
                 "device_name": principal.device_name,
                 "can_approve": principal.can_approve || principal.is_master,
                 "pending_approvals": hub.snapshot_approvals(),
@@ -1279,12 +1465,14 @@ async fn handle_connection(
             write_response(&mut stream, 200, "application/json", &body).await
         }
         ("GET", "/api/sessions") => {
+            let include_archived = extract_query_param(query, "include_archived")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let sessions = store.list_sessions().unwrap_or_default();
             let states = hub.snapshot_states();
             let approvals = hub.snapshot_approvals();
             let enriched: Vec<serde_json::Value> = sessions
                 .into_iter()
-                .filter(|s| !s.archived)
+                .filter(|s| include_archived || !s.archived)
                 .map(|s| {
                     let mut val = serde_json::to_value(&s).unwrap_or_default();
                     if let Some(obj) = val.as_object_mut() {
@@ -1303,6 +1491,190 @@ async fn handle_connection(
                 .collect();
             let body = serde_json::to_string(&enriched).unwrap_or_else(|_| "[]".to_string());
             write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("GET", "/api/files") => {
+            let ws_param = extract_query_param(query, "workspace")
+                .map(|v| percent_decode_query_value(&v))
+                .unwrap_or_default();
+            let q = extract_query_param(query, "q")
+                .map(|v| percent_decode_query_value(&v))
+                .unwrap_or_default();
+            let allowed = hub.snapshot_workspaces();
+            let matched = allowed
+                .iter()
+                .find(|w| w.path == ws_param)
+                .map(|w| PathBuf::from(&w.path));
+            let Some(ws_path) = matched else {
+                return chat_error(&mut stream, 403, "workspace is not registered in Quench").await;
+            };
+            let files =
+                tokio::task::spawn_blocking(move || crate::list_workspace_files(&ws_path, &q, 60))
+                    .await
+                    .unwrap_or_default();
+            let body = serde_json::to_string(&files).unwrap_or_else(|_| "[]".to_string());
+            write_response(&mut stream, 200, "application/json", &body).await
+        }
+        ("POST", "/api/sessions/rename") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let title = parsed
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            if session_id.is_empty() || title.is_empty() {
+                return chat_error(&mut stream, 400, "missing session_id or title").await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: Some(session_id.clone()),
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::RenameSession {
+                        session_id,
+                        title,
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    hub.notify_sessions_changed();
+                    write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+                }
+                Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
+                _ => chat_error(&mut stream, 503, "could not rename session").await,
+            }
+        }
+        ("POST", "/api/sessions/delete") => {
+            if !principal.can_approve && !principal.is_master {
+                return chat_error(&mut stream, 403, "this paired device is read-only").await;
+            }
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if session_id.is_empty() {
+                return chat_error(&mut stream, 400, "missing session_id").await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: Some(session_id.clone()),
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::DeleteSession {
+                        session_id,
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    hub.notify_sessions_changed();
+                    write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+                }
+                Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
+                _ => chat_error(&mut stream, 503, "could not delete session").await,
+            }
+        }
+        ("POST", "/api/sessions/pin") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pinned = parsed
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if session_id.is_empty() {
+                return chat_error(&mut stream, 400, "missing session_id").await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: Some(session_id.clone()),
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::TogglePin {
+                        session_id,
+                        pinned,
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    hub.notify_sessions_changed();
+                    write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+                }
+                Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
+                _ => chat_error(&mut stream, 503, "could not update pin state").await,
+            }
+        }
+        ("POST", "/api/sessions/archive") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let archived = parsed
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if session_id.is_empty() {
+                return chat_error(&mut stream, 400, "missing session_id").await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: Some(session_id.clone()),
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::SetArchived {
+                        session_id,
+                        archived,
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Ok(()))) => {
+                    hub.notify_sessions_changed();
+                    write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+                }
+                Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
+                _ => chat_error(&mut stream, 503, "could not update archive state").await,
+            }
         }
         ("POST", "/api/sessions/new") => {
             let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -1342,6 +1714,62 @@ async fn handle_connection(
                 }
                 Ok(Ok(Err(err))) => chat_error(&mut stream, 400, &err).await,
                 _ => chat_error(&mut stream, 503, "could not create session").await,
+            }
+        }
+        ("GET", p) if p.starts_with("/api/sessions/") && p.ends_with("/export") => {
+            let id_raw = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/export");
+            match SessionId::new(id_raw) {
+                Ok(sid) => {
+                    let Ok(Some(meta)) = store.load_meta(&sid) else {
+                        return chat_error(&mut stream, 404, "session not found").await;
+                    };
+                    let records = store.load_records(&sid).unwrap_or_default();
+                    let md = crate::export_session_markdown(&meta, &records);
+                    let disposition = format!("attachment; filename=\"{}.md\"", sid.as_str());
+                    write_response_with_headers(
+                        &mut stream,
+                        200,
+                        "text/markdown; charset=utf-8",
+                        &[("Content-Disposition", &disposition)],
+                        &md,
+                    )
+                    .await
+                }
+                Err(_) => chat_error(&mut stream, 400, "bad id").await,
+            }
+        }
+        ("GET", p) if p.starts_with("/api/sessions/") && p.ends_with("/acp") => {
+            let id_raw = p
+                .trim_start_matches("/api/sessions/")
+                .trim_end_matches("/acp");
+            if SessionId::new(id_raw).is_err() {
+                return chat_error(&mut stream, 400, "bad id").await;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if chat_tx
+                .send(WebUiChatSubmission {
+                    session_id: Some(id_raw.to_string()),
+                    prompt: String::new(),
+                    images: Vec::new(),
+                    action: Some(WebUiAction::LoadAcp {
+                        session_id: id_raw.to_string(),
+                        reply: reply_tx,
+                    }),
+                })
+                .is_err()
+            {
+                return chat_error(&mut stream, 503, "the desktop agent is unavailable").await;
+            }
+            match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+                Ok(Ok(Some(overview))) => {
+                    let body =
+                        serde_json::to_string(&overview).unwrap_or_else(|_| "null".to_string());
+                    write_response(&mut stream, 200, "application/json", &body).await
+                }
+                Ok(Ok(None)) => write_response(&mut stream, 200, "application/json", "null").await,
+                _ => chat_error(&mut stream, 503, "could not load ACP overview").await,
             }
         }
         ("GET", p) if p.starts_with("/api/sessions/") => {
@@ -1486,6 +1914,96 @@ async fn handle_connection(
             });
             write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
         }
+        ("POST", "/api/compact") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let _ = chat_tx.send(WebUiChatSubmission {
+                session_id: session_id.clone(),
+                prompt: String::new(),
+                images: Vec::new(),
+                action: Some(WebUiAction::Compact { session_id }),
+            });
+            write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+        }
+        ("POST", "/api/modes") => {
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let agent_mode = parsed
+                .get("agent_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let permission_mode = parsed
+                .get("permission_mode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let thinking_level = parsed
+                .get("thinking_level")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if permission_mode.is_some() && !principal.can_approve && !principal.is_master {
+                return chat_error(
+                    &mut stream,
+                    403,
+                    "read-only device cannot change permissions",
+                )
+                .await;
+            }
+            let _ = chat_tx.send(WebUiChatSubmission {
+                session_id: session_id.clone(),
+                prompt: String::new(),
+                images: Vec::new(),
+                action: Some(WebUiAction::SetModes {
+                    session_id,
+                    agent_mode,
+                    permission_mode,
+                    thinking_level,
+                }),
+            });
+            write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+        }
+        ("POST", "/api/rewind") => {
+            if !principal.can_approve && !principal.is_master {
+                return chat_error(&mut stream, 403, "this paired device is read-only").await;
+            }
+            let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let session_id = parsed
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let Some(turn) = parsed.get("turn").and_then(|v| v.as_u64()) else {
+                return chat_error(&mut stream, 400, "missing turn").await;
+            };
+            let resend = parsed
+                .get("resend")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if session_id.is_empty() {
+                return chat_error(&mut stream, 400, "missing session_id").await;
+            }
+            let _ = chat_tx.send(WebUiChatSubmission {
+                session_id: Some(session_id.clone()),
+                prompt: String::new(),
+                images: Vec::new(),
+                action: Some(WebUiAction::RewindTurn {
+                    session_id,
+                    turn: turn as usize,
+                    resend,
+                }),
+            });
+            write_response(&mut stream, 200, "application/json", r#"{"ok":true}"#).await
+        }
         ("POST", "/api/approve") => {
             if !principal.can_approve && !principal.is_master {
                 return write_response(
@@ -1517,9 +2035,16 @@ async fn handle_connection(
                 .get("allow")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let allow_session = allow
+                && parsed
+                    .get("allow_session")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             let reason = parsed
                 .get("reason")
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let session_id = parsed
                 .get("session_id")
@@ -1536,6 +2061,7 @@ async fn handle_connection(
                     session_id,
                     call_id,
                     allow,
+                    allow_session,
                     reason,
                 }),
             });
@@ -1598,6 +2124,43 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn percent_decode_query_value(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn write_response(
@@ -2043,5 +2606,386 @@ mod tests {
         assert_eq!(restored["can_approve"], false);
         assert_eq!(restored["allow_lan"], true);
         lan_server.stop();
+    }
+
+    #[test]
+    fn webui_password_hash_supports_letters_digits_symbols_unicode_and_spaces() {
+        let samples = [
+            "Abc123!@#$%^&*()_+-=[]{}|;':\",./<>?",
+            "密码123!@# 中文",
+            "  space pass  ",
+            "!",
+            &"a!1中".repeat(WEBUI_PASSWORD_MAX_CHARS / 4),
+        ];
+        for pw in samples {
+            let h1 = hash_webui_password(pw).expect("hash password");
+            let h2 = hash_webui_password(pw).expect("hash password twice");
+            assert!(h1.starts_with("s256$"));
+            assert_ne!(h1, h2, "salt must vary per hash");
+            assert!(!h1.contains(pw) || pw.len() <= 2);
+            assert!(verify_webui_password(pw, &h1));
+            assert!(verify_webui_password(pw, &h2));
+            assert!(!verify_webui_password(&format!("{pw}x"), &h1));
+            assert!(!verify_webui_password("", &h1));
+        }
+        assert!(hash_webui_password("").is_err());
+        let too_long = "a".repeat(WEBUI_PASSWORD_MAX_CHARS + 1);
+        assert!(hash_webui_password(&too_long).is_err());
+
+        let valid = hash_webui_password("Qu3nch!@#").unwrap();
+        assert!(!verify_webui_password("Qu3nch!@#", "plain$Qu3nch!@#"));
+        assert!(!verify_webui_password("Qu3nch!@#", "s256$deadbeef$bad"));
+        let mut tampered = valid.clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == '0' { '1' } else { '0' });
+        assert!(!verify_webui_password("Qu3nch!@#", &tampered));
+    }
+
+    #[test]
+    fn percent_decode_query_value_handles_windows_paths_utf8_and_bad_escapes() {
+        assert_eq!(
+            percent_decode_query_value("D%3A%5Ccode%5CQuench"),
+            r"D:\code\Quench"
+        );
+        assert_eq!(
+            percent_decode_query_value("%E4%B8%AD%E6%96%87+file.rs"),
+            "中文 file.rs"
+        );
+        assert_eq!(percent_decode_query_value("%中"), "%中");
+        assert_eq!(percent_decode_query_value("a%ZZb%2"), "a%ZZb%2");
+    }
+
+    #[tokio::test]
+    async fn webui_password_login_and_management_endpoints_enforce_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "# hello\n").unwrap();
+        let store = Arc::new(FileSessionStore::open(dir.path()).unwrap());
+        let mut active =
+            SessionMeta::new(SessionId::generate(), "Active Session", dir.path(), "m1");
+        active.pinned = true;
+        store.save_meta(&active).unwrap();
+        let mut archived =
+            SessionMeta::new(SessionId::generate(), "Old Archived", dir.path(), "m1");
+        archived.archived = true;
+        store.save_meta(&archived).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let server = WebUiServer::start_with_options("127.0.0.1:0", false, store, tx)
+            .await
+            .unwrap();
+        let pw = "Qu3nch!@# 中文 pass";
+        let pw_hash = hash_webui_password(pw).unwrap();
+        server.set_password_hash(Some(pw_hash.clone()));
+        assert!(server.password_enabled());
+        assert!(server.status().password_enabled);
+
+        // AppSettings Debug must never reveal the password hash or plaintext.
+        let settings = crate::settings::AppSettings {
+            webui_password_hash: Some(pw_hash),
+            ..Default::default()
+        };
+        let debug_str = format!("{settings:?}");
+        assert!(debug_str.contains("[set]"));
+        assert!(!debug_str.contains("s256$"));
+
+        let hub = server.event_hub();
+        let ws_str = dir.path().display().to_string();
+        hub.set_workspaces(vec![WebUiWorkspaceOption {
+            path: ws_str.clone(),
+            name: "demo".into(),
+        }]);
+
+        let url = server.status().url;
+        let client = reqwest::Client::new();
+
+        // Unauthenticated landing page presents password login mode.
+        let landing = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert!(landing.contains("Password") || landing.contains("密码"));
+
+        // Password login issues a device token without rotating the 6-digit pairing code.
+        let orig_code = server.pairing_code();
+        let login = client
+            .post(format!("{url}api/pair"))
+            .json(&serde_json::json!({ "password": pw, "name": "Fixed Pass Browser" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 200);
+        let set_cookie = login
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("quench_token="));
+        let login_json: serde_json::Value = login.json().await.unwrap();
+        let dev_token = login_json["token"].as_str().unwrap().to_string();
+        let dev_id = login_json["device_id"].as_str().unwrap().to_string();
+        assert_eq!(server.pairing_code(), orig_code);
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::PairingChanged)
+        ));
+
+        // 6-digit pairing code fallback still works when password is enabled.
+        let code_login = client
+            .post(format!("{url}api/pair"))
+            .json(&serde_json::json!({ "code": orig_code, "name": "Code Phone" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(code_login.status(), 200);
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::PairingChanged)
+        ));
+
+        // /api/status reports password_enabled.
+        let st: serde_json::Value = client
+            .get(format!("{url}api/status"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["password_enabled"], true);
+
+        // /api/sessions hides archived sessions by default and includes them with ?include_archived=1.
+        let default_list: serde_json::Value = client
+            .get(format!("{url}api/sessions"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(default_list.as_array().unwrap().len(), 1);
+        assert_eq!(default_list[0]["pinned"], true);
+
+        let full_list: serde_json::Value = client
+            .get(format!("{url}api/sessions?include_archived=1"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(full_list.as_array().unwrap().len(), 2);
+
+        // /api/files URL-decodes workspace & query and rejects unregistered workspaces.
+        let encoded_ws = ws_str
+            .replace('%', "%25")
+            .replace('\\', "%5C")
+            .replace(':', "%3A")
+            .replace(' ', "%20");
+        let files: serde_json::Value = client
+            .get(format!("{url}api/files?workspace={encoded_ws}&q=README"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            files
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("README.md"))
+        );
+        let bad_ws = client
+            .get(format!("{url}api/files?workspace=%2Fnot-registered&q=a"))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ws.status(), 403);
+
+        // Export session returns Markdown attachment.
+        let export = client
+            .get(format!("{url}api/sessions/{}/export", active.id.as_str()))
+            .bearer_auth(&dev_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(export.status(), 200);
+        assert!(
+            export
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/markdown")
+        );
+        assert!(export.text().await.unwrap().contains("Active Session"));
+
+        // Rename, pin, archive, compact, and ACP routes dispatch expected actions.
+        let rename_url = format!("{url}api/sessions/rename");
+        let tok = dev_token.clone();
+        let rc = client.clone();
+        let sid = active.id.as_str().to_string();
+        let rename_task = tokio::spawn(async move {
+            rc.post(rename_url)
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "session_id": sid, "title": "Renamed" }))
+                .send()
+                .await
+                .unwrap()
+        });
+        let Some(WebUiAction::RenameSession { title, reply, .. }) = rx.recv().await.unwrap().action
+        else {
+            panic!("expected RenameSession");
+        };
+        assert_eq!(title, "Renamed");
+        reply.send(Ok(())).unwrap();
+        assert_eq!(rename_task.await.unwrap().status(), 200);
+
+        let pin_url = format!("{url}api/sessions/pin");
+        let tok = dev_token.clone();
+        let rc = client.clone();
+        let sid = active.id.as_str().to_string();
+        let pin_task = tokio::spawn(async move {
+            rc.post(pin_url)
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "session_id": sid, "pinned": false }))
+                .send()
+                .await
+                .unwrap()
+        });
+        let Some(WebUiAction::TogglePin { pinned, reply, .. }) = rx.recv().await.unwrap().action
+        else {
+            panic!("expected TogglePin");
+        };
+        assert!(!pinned);
+        reply.send(Ok(())).unwrap();
+        assert_eq!(pin_task.await.unwrap().status(), 200);
+
+        let arch_url = format!("{url}api/sessions/archive");
+        let tok = dev_token.clone();
+        let rc = client.clone();
+        let sid = active.id.as_str().to_string();
+        let arch_task = tokio::spawn(async move {
+            rc.post(arch_url)
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "session_id": sid, "archived": true }))
+                .send()
+                .await
+                .unwrap()
+        });
+        let Some(WebUiAction::SetArchived {
+            archived, reply, ..
+        }) = rx.recv().await.unwrap().action
+        else {
+            panic!("expected SetArchived");
+        };
+        assert!(archived);
+        reply.send(Ok(())).unwrap();
+        assert_eq!(arch_task.await.unwrap().status(), 200);
+
+        let acp_url = format!("{url}api/sessions/{}/acp", active.id.as_str());
+        let tok = dev_token.clone();
+        let rc = client.clone();
+        let acp_task =
+            tokio::spawn(async move { rc.get(acp_url).bearer_auth(tok).send().await.unwrap() });
+        let Some(WebUiAction::LoadAcp { reply, .. }) = rx.recv().await.unwrap().action else {
+            panic!("expected LoadAcp");
+        };
+        reply.send(None).unwrap();
+        assert_eq!(acp_task.await.unwrap().status(), 200);
+
+        let compact = client
+            .post(format!("{url}api/compact"))
+            .bearer_auth(&dev_token)
+            .json(&serde_json::json!({ "session_id": active.id.as_str() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(compact.status(), 200);
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::Compact { .. })
+        ));
+
+        // Privileged approval forwards allow_session and trimmed reason.
+        let approve = client
+            .post(format!("{url}api/approve"))
+            .bearer_auth(&dev_token)
+            .json(&serde_json::json!({
+                "session_id": active.id.as_str(),
+                "call_id": "call-s1",
+                "allow": true,
+                "allow_session": true,
+                "reason": "  ok  "
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve.status(), 200);
+        assert!(matches!(
+            rx.recv().await.unwrap().action,
+            Some(WebUiAction::Approve {
+                allow: true,
+                allow_session: true,
+                reason: Some(ref r),
+                ..
+            }) if r == "ok"
+        ));
+
+        // Read-only devices are blocked from destructive/permission routes.
+        assert!(server.set_device_can_approve(&dev_id, false));
+        for (path, payload) in [
+            (
+                "api/sessions/delete",
+                serde_json::json!({ "session_id": active.id.as_str() }),
+            ),
+            (
+                "api/rewind",
+                serde_json::json!({ "session_id": active.id.as_str(), "turn": 1, "resend": true }),
+            ),
+            (
+                "api/modes",
+                serde_json::json!({ "session_id": active.id.as_str(), "permission_mode": "auto" }),
+            ),
+            (
+                "api/approve",
+                serde_json::json!({ "call_id": "c1", "allow": true }),
+            ),
+        ] {
+            let denied = client
+                .post(format!("{url}{path}"))
+                .bearer_auth(&dev_token)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), 403, "expected 403 for {path}");
+        }
+
+        // Wrong passwords share the rate limiter and lock out with 429.
+        for _ in 0..PAIR_MAX_FAILURES {
+            let bad = client
+                .post(format!("{url}api/pair"))
+                .json(&serde_json::json!({ "password": "wrong!", "name": "Probe" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), 403);
+        }
+        let locked = client
+            .post(format!("{url}api/pair"))
+            .json(&serde_json::json!({ "password": pw, "name": "Probe" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), 429);
+
+        server.stop();
     }
 }
